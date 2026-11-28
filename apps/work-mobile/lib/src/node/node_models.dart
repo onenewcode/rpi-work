@@ -40,6 +40,7 @@ class SessionSummary {
     required this.id,
     required this.title,
     required this.status,
+    this.activity,
     this.projectId,
     required this.updatedAt,
     required this.lastSeq,
@@ -53,6 +54,7 @@ class SessionSummary {
       id: id,
       title: _optionalString(json['title']) ?? id,
       status: _string(json['status']),
+      activity: _optionalString(json['activity']),
       projectId: _optionalString(json['projectId']),
       updatedAt: _integer(json['updatedAt']),
       lastSeq: _integer(json['lastSeq']),
@@ -64,6 +66,7 @@ class SessionSummary {
   final String id;
   final String title;
   final String status;
+  final String? activity;
   final String? projectId;
   final int updatedAt;
   final int lastSeq;

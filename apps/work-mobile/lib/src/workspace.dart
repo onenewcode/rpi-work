@@ -8,6 +8,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import 'conversation/conversation.dart';
 import 'node/work_node.dart';
+import 'session_status.dart';
 import 'work_controls.dart';
 import 'work_theme.dart';
 
@@ -37,6 +38,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   String? _lastSessionId;
   WorkspaceCatalog? _catalog;
   SessionSummary? _selected;
+  String? _liveSessionStatus;
   String? _projectId;
   String? _error;
   Timer? _refreshTimer;
@@ -235,13 +237,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
-  String? _activeStatus(SessionSummary session) => switch (session.status) {
-    'running' => '运行中',
-    'starting' => '启动中',
-    'awaiting_input' || 'waiting_for_input' => '等待回答',
-    'cancelling' || 'stopping' => '正在停止',
-    _ => null,
-  };
+  String? _sessionLabel(SessionSummary session) => sessionStatusLabel(
+    session.id == _selected?.id
+        ? _liveSessionStatus ?? catalogSessionStatus(session)
+        : catalogSessionStatus(session),
+  );
+
+  void _sessionStatusChanged(String id, String? status) {
+    if (!mounted || _selected?.id != id || _liveSessionStatus == status) return;
+    setState(() => _liveSessionStatus = status);
+  }
 
   Future<void> _workspaceActions() async {
     final action = await showWorkPanel<String>(
@@ -325,30 +330,86 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   void _openConversation(SessionSummary session) {
+    if (session.id == _selected?.id) return;
     setState(() {
       _selected = session;
+      _liveSessionStatus = null;
       _lastSessionId = session.id;
     });
   }
 
   void _closeConversation() {
-    setState(() => _selected = null);
+    setState(() {
+      _selected = null;
+      _liveSessionStatus = null;
+    });
     unawaited(_refresh(manual: true));
   }
 
+  List<SessionSummary> _switcherSessions() {
+    final sessions = [...?_catalog?.sessions];
+    if (_selected case final current?
+        when !sessions.any((session) => session.id == current.id)) {
+      sessions.add(current);
+    }
+    return sessions..sort(_compareSessions);
+  }
+
+  Map<String, String> get _projectNames => {
+    for (final project in _catalog?.projects ?? const <WorkProject>[])
+      project.id: project.name,
+  };
+
+  Widget _switcherAction(
+    SessionSummary session,
+    String? projectName,
+    VoidCallback onPressed, {
+    required String keyPrefix,
+  }) {
+    Widget action() => WorkPanelAction(
+      key: ValueKey('$keyPrefix-${session.id}'),
+      icon: session.pinned ? LucideIcons300.pin : LucideIcons300.messageSquare,
+      label: session.title,
+      description: [
+        ?projectName,
+        ?_sessionLabel(session),
+        if (_submissions[session.id]?.hasDraft == true) '有草稿',
+        if (session.archived) '已归档',
+      ].join(' · '),
+      selected: session.id == _selected?.id,
+      onPressed: onPressed,
+    );
+    final submission = _submissions[session.id];
+    return submission == null
+        ? action()
+        : ListenableBuilder(
+            listenable: submission,
+            builder: (_, _) => action(),
+          );
+  }
+
+  Widget _sessionDrawer() {
+    final projectNames = _projectNames;
+    return _SessionDrawer(
+      sessions: _switcherSessions(),
+      projectNames: projectNames,
+      sessionAction: (session, closeDrawer) =>
+          _switcherAction(session, projectNames[session.projectId], () {
+            closeDrawer();
+            _openConversation(session);
+          }, keyPrefix: 'drawer-session'),
+      emptyMessage: _error ?? (_catalog == null ? '正在读取项目和会话…' : '暂无会话。'),
+      onAllSessions: _selected == null ? null : _closeConversation,
+      onSettings: _workspaceActions,
+      onNewSession: _busy || _catalog?.projects.isNotEmpty != true
+          ? null
+          : _newSession,
+    );
+  }
+
   Future<void> _showSessionSwitcher() async {
-    final sessions = [...?_catalog?.sessions]
-      ..sort(
-        (a, b) => a.pinned == b.pinned
-            ? b.updatedAt.compareTo(a.updatedAt)
-            : a.pinned
-            ? -1
-            : 1,
-      );
-    final projectNames = {
-      for (final project in _catalog?.projects ?? const <WorkProject>[])
-        project.id: project.name,
-    };
+    final sessions = _switcherSessions();
+    final projectNames = _projectNames;
     var query = '';
     final picked = await showWorkPanel<SessionSummary>(
       context,
@@ -386,28 +447,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ),
                 ),
               for (final session in matches)
-                WorkPanelAction(
-                  key: ValueKey('switch-${session.id}'),
-                  icon: session.pinned
-                      ? LucideIcons300.pin
-                      : LucideIcons300.messageSquare,
-                  label: session.title,
-                  description: [
-                    ?projectNames[session.projectId],
-                    ?_activeStatus(session),
-                    if (_submissions[session.id]?.hasDraft == true) '有草稿',
-                    if (session.archived) '已归档',
-                  ].join(' · '),
-                  selected: session.id == _selected?.id,
-                  onPressed: () => Navigator.pop(context, session),
+                _switcherAction(
+                  session,
+                  projectNames[session.projectId],
+                  () => Navigator.pop(context, session),
+                  keyPrefix: 'switch',
                 ),
             ],
           );
         },
       ),
     );
-    if (!mounted || picked == null || picked.id == _selected?.id) return;
-    _openConversation(picked);
+    if (mounted && picked != null) _openConversation(picked);
   }
 
   Future<void> _nodeDetails() => showWorkPanel<void>(
@@ -426,7 +477,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         const Divider(),
         WorkPanelAction(
           icon: LucideIcons300.scanLine,
-          label: '断开并重新扫码',
+          label: '断开连接',
           onPressed: () {
             Navigator.pop(context);
             widget.disconnect();
@@ -448,7 +499,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       return PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && mounted) _closeConversation();
+          if (didPop || !mounted) return;
+          if (ModalRoute.of(context)?.willHandlePopInternally == true) {
+            Navigator.of(context).pop();
+          } else {
+            _closeConversation();
+          }
         },
         child: _ConversationReveal(
           key: ValueKey('reveal-${selected.id}'),
@@ -469,6 +525,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               }
             },
             switchSession: _showSessionSwitcher,
+            drawer: _sessionDrawer(),
+            sessionStatusChanged: (status) =>
+                _sessionStatusChanged(selected.id, status),
             authorizationLost: widget.authorizationLost,
           ),
         ),
@@ -477,28 +536,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
     final catalog = _catalog;
     final projects = catalog?.projects ?? const <WorkProject>[];
-    final projectNames = {
-      for (final project in projects) project.id: project.name,
-    };
+    final projectNames = _projectNames;
     final query = _search.text.trim().toLowerCase();
     final filtered =
         query.isNotEmpty ||
         _projectId != null ||
         _includeArchived ||
         _onlyActive;
-    final sessions =
-        (catalog?.sessions ?? const <SessionSummary>[]).where((session) {
-          return (_includeArchived || !session.archived) &&
-              (!_onlyActive || _activeStatus(session) != null) &&
-              (_projectId == null || session.projectId == _projectId) &&
-              _matchesSession(session, projectNames[session.projectId], query);
-        }).toList()..sort(
-          (a, b) => a.pinned == b.pinned
-              ? b.updatedAt.compareTo(a.updatedAt)
-              : a.pinned
-              ? -1
-              : 1,
-        );
+    final sessions = (catalog?.sessions ?? const <SessionSummary>[]).where((
+      session,
+    ) {
+      return (_includeArchived || !session.archived) &&
+          (!_onlyActive ||
+              activeSessionStatusLabel(catalogSessionStatus(session)) !=
+                  null) &&
+          (_projectId == null || session.projectId == _projectId) &&
+          _matchesSession(session, projectNames[session.projectId], query);
+    }).toList()..sort(_compareSessions);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final pinned = sessions.where((session) => session.pinned);
@@ -629,6 +683,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: theme.appBarTheme.systemOverlayStyle!,
       child: Scaffold(
+        drawer: _sessionDrawer(),
         backgroundColor: colors.surfaceContainerLow,
         body: SafeArea(
           child: Center(
@@ -653,6 +708,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         ),
                         child: Row(
                           children: [
+                            Builder(
+                              builder: (context) => IconButton(
+                                tooltip: '打开会话侧栏',
+                                color: colors.onSurfaceVariant,
+                                onPressed: Scaffold.of(context).openDrawer,
+                                icon: const Icon(LucideIcons300.panelLeft),
+                              ),
+                            ),
                             Expanded(
                               child: DefaultTextStyle(
                                 style: theme.textTheme.titleMedium!.copyWith(
@@ -694,15 +757,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
   }
 
-  bool _matchesSession(
-    SessionSummary session,
-    String? projectName,
-    String query,
-  ) =>
-      query.isEmpty ||
-      session.title.toLowerCase().contains(query) ||
-      projectName?.toLowerCase().contains(query) == true;
-
   Widget _searchField(ColorScheme colors) {
     final border = OutlineInputBorder(
       borderRadius: BorderRadius.circular(9),
@@ -734,20 +788,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
   }
 
-  Widget _sectionHeading(String title, ThemeData theme) => Padding(
-    padding: const EdgeInsetsDirectional.fromSTEB(2, 16, 0, 6),
-    child: Semantics(
-      header: true,
-      child: Text(
-        title,
-        style: theme.textTheme.labelLarge?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-    ),
-  );
-
   Widget _sessionTile(
     SessionSummary session,
     String? projectName,
@@ -758,7 +798,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ? session.title
         : '$projectName · ${session.title}';
     final details = [
-      ?_activeStatus(session),
+      ?_sessionLabel(session),
       if (_submissions[session.id]?.hasDraft == true) '有草稿',
       if (session.archived) '已归档',
       if (_projectId == null && projectName != null) projectName,
@@ -959,6 +999,191 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         );
     }
+  }
+}
+
+int _compareSessions(SessionSummary a, SessionSummary b) {
+  if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+  return b.updatedAt.compareTo(a.updatedAt);
+}
+
+bool _matchesSession(
+  SessionSummary session,
+  String? projectName,
+  String query,
+) =>
+    query.isEmpty ||
+    session.title.toLowerCase().contains(query) ||
+    projectName?.toLowerCase().contains(query) == true;
+
+Widget _sectionHeading(String title, ThemeData theme) => Padding(
+  padding: const EdgeInsetsDirectional.fromSTEB(2, 16, 0, 6),
+  child: Semantics(
+    header: true,
+    child: Text(
+      title,
+      style: theme.textTheme.labelLarge?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+        fontWeight: FontWeight.w700,
+      ),
+    ),
+  ),
+);
+
+class _SessionDrawer extends StatefulWidget {
+  const _SessionDrawer({
+    required this.sessions,
+    required this.projectNames,
+    required this.sessionAction,
+    required this.emptyMessage,
+    required this.onAllSessions,
+    required this.onSettings,
+    required this.onNewSession,
+  });
+
+  final List<SessionSummary> sessions;
+  final Map<String, String> projectNames;
+  final Widget Function(SessionSummary, VoidCallback) sessionAction;
+  final String emptyMessage;
+  final VoidCallback? onAllSessions;
+  final VoidCallback onSettings;
+  final VoidCallback? onNewSession;
+
+  @override
+  State<_SessionDrawer> createState() => _SessionDrawerState();
+}
+
+class _SessionDrawerState extends State<_SessionDrawer> {
+  String _query = '';
+
+  void _close() {
+    FocusScope.of(context).unfocus();
+    Scaffold.of(context).closeDrawer();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final matches = widget.sessions.where(
+      (session) => _matchesSession(
+        session,
+        widget.projectNames[session.projectId],
+        _query,
+      ),
+    );
+    final pinned = matches.where((session) => session.pinned);
+    final recent = matches.where((session) => !session.pinned);
+    return Drawer(
+      width: 304,
+      semanticLabel: '会话侧栏',
+      backgroundColor: colors.surface,
+      child: SafeArea(
+        child: Padding(
+          padding: EdgeInsets.only(bottom: keyboard),
+          child: Column(
+            children: [
+              Expanded(
+                child: ListView(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              '会话',
+                              style: theme.textTheme.titleLarge,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '新建会话',
+                          icon: const Icon(LucideIcons300.squarePen, size: 19),
+                          onPressed: widget.onNewSession == null
+                              ? null
+                              : () {
+                                  _close();
+                                  widget.onNewSession?.call();
+                                },
+                        ),
+                        IconButton(
+                          tooltip: '关闭会话侧栏',
+                          onPressed: _close,
+                          icon: const Icon(LucideIcons300.x, size: 19),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      contextMenuBuilder: workEditableMenu,
+                      onChanged: (value) =>
+                          setState(() => _query = value.trim().toLowerCase()),
+                      decoration: const InputDecoration(
+                        labelText: '搜索会话',
+                        prefixIcon: Icon(LucideIcons300.search, size: 16),
+                      ),
+                    ),
+                    if (matches.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            widget.sessions.isEmpty
+                                ? widget.emptyMessage
+                                : '没有符合条件的会话。',
+                          ),
+                        ),
+                      ),
+                    if (pinned.isNotEmpty) ...[
+                      _sectionHeading('置顶', theme),
+                      for (final session in pinned)
+                        widget.sessionAction(session, _close),
+                    ],
+                    if (recent.isNotEmpty) ...[
+                      _sectionHeading(_query.isEmpty ? '最近' : '搜索结果', theme),
+                      for (final session in recent)
+                        widget.sessionAction(session, _close),
+                    ],
+                  ],
+                ),
+              ),
+              if (keyboard == 0) ...[
+                const Divider(),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+                  child: Column(
+                    children: [
+                      WorkPanelAction(
+                        icon: LucideIcons300.list,
+                        label: '全部会话',
+                        onPressed: () {
+                          _close();
+                          widget.onAllSessions?.call();
+                        },
+                      ),
+                      WorkPanelAction(
+                        icon: LucideIcons300.slidersHorizontal,
+                        label: '工作台设置',
+                        onPressed: () {
+                          _close();
+                          widget.onSettings();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

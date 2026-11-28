@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import '../node/work_node.dart';
+import '../session_status.dart';
 import '../work_controls.dart';
 import '../work_theme.dart';
 import 'draft_attachment.dart';
@@ -43,6 +44,8 @@ class ConversationScreen extends StatefulWidget {
     required this.submission,
     required this.close,
     this.switchSession,
+    this.drawer,
+    this.sessionStatusChanged,
     this.previewChanged,
     required this.authorizationLost,
   });
@@ -52,6 +55,8 @@ class ConversationScreen extends StatefulWidget {
   final SessionSubmission submission;
   final VoidCallback close;
   final VoidCallback? switchSession;
+  final Widget? drawer;
+  final ValueChanged<String?>? sessionStatusChanged;
   final ValueChanged<String>? previewChanged;
   final VoidCallback authorizationLost;
 
@@ -63,12 +68,14 @@ class _ConversationScreenState extends State<ConversationScreen>
     with WidgetsBindingObserver {
   late final _draft = TextEditingController(text: _submission.draft);
   final _scroll = ScrollController();
+  final _toolUpdates = ValueNotifier(0);
   static const _latestDistance = 120.0;
   bool _showLatest = false;
   StreamSubscription<WireEvent>? _live;
   Timer? _retry;
   Transcript? _transcript;
   SessionAccess? _access;
+  String? _runtimeStatus;
   String? _connectionError;
   String? _actionError;
   String? _dialogRequest;
@@ -119,6 +126,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _submission.removeListener(_submissionChanged);
     _draft.dispose();
     _scroll.dispose();
+    _toolUpdates.dispose();
     super.dispose();
   }
 
@@ -189,6 +197,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       final projection = Transcript.fromSnapshot(snapshot);
       setState(() {
         _transcript = projection;
+        _runtimeStatus = snapshot.status;
         _access = access;
         _targetSeq = snapshot.lastSeq;
         _canReadState = _knownState(snapshot.status);
@@ -197,6 +206,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         _settledThrough(snapshot);
         if (!projection.running) _cancelRequested = false;
       });
+      _reportSessionStatus();
+      _toolUpdates.value++;
       widget.previewChanged?.call(projection.latestPreview);
       if (openError != null) return;
       _live = widget.node
@@ -246,6 +257,18 @@ class _ConversationScreenState extends State<ConversationScreen>
     _ => false,
   };
 
+  String? get _sessionStatus {
+    final projection = _transcript;
+    if (projection == null) return catalogSessionStatus(widget.session);
+    if (_cancelRequested) return 'stopping';
+    if (projection.dialogs.isNotEmpty) return 'awaiting_input';
+    if (activeSessionStatusLabel(_runtimeStatus) != null) return _runtimeStatus;
+    return projection.running ? 'running' : _runtimeStatus;
+  }
+
+  void _reportSessionStatus() =>
+      widget.sessionStatusChanged?.call(_sessionStatus);
+
   void _onEvent(int generation, Transcript projection, WireEvent event) {
     if (!_current(generation)) return;
     final nearEnd = !_awayFromLatest;
@@ -262,15 +285,24 @@ class _ConversationScreenState extends State<ConversationScreen>
       }
       if (event.type == 'operation_accepted' || event.type == 'agent_start') {
         _canReadState = true;
+        _runtimeStatus = 'running';
+      }
+      if (event.type == 'ui_dialog_closed' && projection.dialogs.isEmpty) {
+        _runtimeStatus = projection.running ? 'running' : 'idle';
       }
       if (event.type == 'agent_settled') {
         _canReadState = true;
+        _runtimeStatus = 'idle';
         if (_submission.cursor case final start?) {
           if ((event.seq ?? projection.cursor) > start) _settled();
         }
         _cancelRequested = false;
       }
     });
+    _reportSessionStatus();
+    if (event.type.startsWith('tool_execution_')) {
+      _toolUpdates.value++;
+    }
     if (event.type == 'message_end') {
       widget.previewChanged?.call(projection.latestPreview);
     }
@@ -517,6 +549,7 @@ class _ConversationScreenState extends State<ConversationScreen>
           _transcript?.running == true &&
           _transcript?.settlementCount == settled) {
         setState(() => _cancelRequested = true);
+        _reportSessionStatus();
       }
     } on NodeException catch (error) {
       _actionFailed(error);
@@ -681,6 +714,38 @@ class _ConversationScreenState extends State<ConversationScreen>
     return '${start == 0 ? '' : '…'}$excerpt${runes.length > 150 ? '…' : ''}';
   }
 
+  Future<void> _showTools() async {
+    await showWorkPanel<void>(
+      context,
+      title: '工具记录',
+      builder: (context) => ListenableBuilder(
+        listenable: _toolUpdates,
+        builder: (context, _) {
+          final tools = _transcript!.messages.reversed.where(
+            (entry) => entry.isTool,
+          );
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final tool in tools.take(50))
+                ChatMessageTile(key: ValueKey(tool.id), message: tool),
+              if (tools.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Text('当前加载的会话记录暂无工具调用。'),
+                ),
+              if (tools.length > 50)
+                const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Text('这里显示最近 50 条工具记录，更早的记录可在会话中查看。'),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   Widget _title(ThemeData theme, String status, TextStyle? statusStyle) =>
       Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -720,6 +785,13 @@ class _ConversationScreenState extends State<ConversationScreen>
     final statusHeight =
         scaler.scale(statusStyle?.fontSize ?? 12) *
         (statusStyle?.height ?? 1.35);
+    final compactActions =
+        widget.drawer != null &&
+        (MediaQuery.sizeOf(context).width < 460 || scaler.scale(14) > 20);
+    final canSearch =
+        transcript?.messages.any((message) => !message.isTool) == true;
+    final hasTools =
+        transcript?.messages.any((message) => message.isTool) == true;
     final status = _loading
         ? '正在同步…'
         : _connectionError != null
@@ -730,14 +802,10 @@ class _ConversationScreenState extends State<ConversationScreen>
         ? '正在追赶会话记录…'
         : _cancelRequested
         ? '正在停止…'
-        : dialogs.isNotEmpty
-        ? '等待回答'
-        : running
-        ? '运行中'
-        : pending
-        ? (_submission.unknown ? '发送待核对' : '等待节点确认')
-        : '已连接';
+        : sessionStatusLabel(_sessionStatus) ??
+              (pending ? (_submission.unknown ? '发送待核对' : '等待节点确认') : '已连接');
     return Scaffold(
+      drawer: widget.drawer,
       appBar: AppBar(
         toolbarHeight: (titleHeight + statusHeight + 8).clamp(
           theme.appBarTheme.toolbarHeight ?? kToolbarHeight,
@@ -780,17 +848,56 @@ class _ConversationScreenState extends State<ConversationScreen>
                 ),
               ),
         actions: [
-          if (transcript?.messages.any((message) => !message.isTool) == true)
-            IconButton(
-              tooltip: '搜索消息',
-              onPressed: _searchMessages,
-              icon: const Icon(LucideIcons300.search, size: 18),
+          if (widget.drawer != null)
+            Builder(
+              builder: (context) => IconButton(
+                tooltip: '打开会话侧栏',
+                onPressed: Scaffold.of(context).openDrawer,
+                icon: const Icon(LucideIcons300.panelLeft, size: 18),
+              ),
             ),
-          IconButton(
-            tooltip: '重新同步',
-            onPressed: _loading ? null : _sync,
-            icon: const Icon(LucideIcons300.refreshCw, size: 18),
-          ),
+          if (compactActions)
+            PopupMenuButton<VoidCallback>(
+              tooltip: '会话操作',
+              icon: const Icon(LucideIcons300.ellipsis, size: 19),
+              onSelected: (open) => open(),
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: _searchMessages,
+                  enabled: canSearch,
+                  child: const Text('搜索消息'),
+                ),
+                PopupMenuItem(
+                  value: _showTools,
+                  enabled: hasTools,
+                  child: const Text('工具记录'),
+                ),
+                PopupMenuItem(
+                  value: _sync,
+                  enabled: !_loading,
+                  child: const Text('重新同步'),
+                ),
+              ],
+            )
+          else ...[
+            if (hasTools)
+              IconButton(
+                tooltip: '工具记录',
+                onPressed: _showTools,
+                icon: const Icon(LucideIcons300.terminal, size: 18),
+              ),
+            if (canSearch)
+              IconButton(
+                tooltip: '搜索消息',
+                onPressed: _searchMessages,
+                icon: const Icon(LucideIcons300.search, size: 18),
+              ),
+            IconButton(
+              tooltip: '重新同步',
+              onPressed: _loading ? null : _sync,
+              icon: const Icon(LucideIcons300.refreshCw, size: 18),
+            ),
+          ],
           const SizedBox(width: 4),
         ],
       ),

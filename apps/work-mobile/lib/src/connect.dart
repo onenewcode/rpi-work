@@ -8,6 +8,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import 'node/work_node.dart';
+import 'node_login.dart';
 import 'work_controls.dart';
 import 'work_theme.dart';
 
@@ -17,12 +18,14 @@ class ConnectScreen extends StatefulWidget {
   const ConnectScreen({
     super.key,
     required this.connect,
+    this.login,
     this.notice,
     this.showUpdates,
     this.pickImage,
   });
 
   final Future<void> Function(PairingCode, bool Function()) connect;
+  final NodeLogin? login;
   final String? notice;
   final VoidCallback? showUpdates;
   final Future<XFile?> Function()? pickImage;
@@ -143,6 +146,24 @@ class _ConnectScreenState extends State<ConnectScreen>
     }
   }
 
+  Future<void> _manualLogin(NodeLogin login) async {
+    _reset();
+    final attempt = _attempt;
+    await showWorkPanel<void>(
+      context,
+      title: '用户名和密码登录',
+      avoidKeyboard: true,
+      builder: (_) => NodeLoginForm(
+        login: (address, username, secret, isCurrent) => login(
+          address,
+          username,
+          secret,
+          () => mounted && attempt == _attempt && isCurrent(),
+        ),
+      ),
+    );
+  }
+
   Future<void> _authorize() async {
     final code = _code;
     if (code == null) return;
@@ -229,7 +250,7 @@ class _ConnectScreenState extends State<ConnectScreen>
                       ),
                       const SizedBox(height: 10),
                       Text(
-                        '在电脑的 RPI Work 中打开「工作协同」并签发一次性授权。',
+                        '在电脑的 RPI Work 中打开「工作协同」，查看连接地址、授权二维码或共享密码。',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: colors.onSurfaceVariant,
                         ),
@@ -351,6 +372,16 @@ class _ConnectScreenState extends State<ConnectScreen>
                           ),
                         ],
                       ),
+                      if (widget.login case final login?
+                          when !_scan && code == null) ...[
+                        const SizedBox(height: 12),
+                        const Divider(),
+                        TextButton.icon(
+                          onPressed: busy ? null : () => _manualLogin(login),
+                          icon: const Icon(LucideIcons300.logIn),
+                          label: const Text('用户名和密码登录'),
+                        ),
+                      ],
                     ],
                   ),
                 ),

@@ -69,6 +69,25 @@ class _WorkHomeState extends State<WorkHome> {
 
   Future<void> _connect(PairingCode code, bool Function() isCurrent) async {
     final node = await WorkNode.connect(code, isCurrent: isCurrent);
+    _acceptNode(node, isCurrent);
+  }
+
+  Future<void> _login(
+    String address,
+    String username,
+    String password,
+    bool Function() isCurrent,
+  ) async {
+    final node = await WorkNode.login(
+      address,
+      username,
+      password,
+      isCurrent: isCurrent,
+    );
+    _acceptNode(node, isCurrent);
+  }
+
+  void _acceptNode(WorkNode node, bool Function() isCurrent) {
     if (!mounted || !isCurrent()) {
       unawaited(node.logout().catchError((Object _) {}));
       return;
@@ -88,7 +107,7 @@ class _WorkHomeState extends State<WorkHome> {
     }
     setState(() {
       _node = null;
-      _notice = expired ? '节点授权已结束，请重新扫码。' : null;
+      _notice = expired ? '节点授权已结束，请重新连接。' : null;
     });
   }
 
@@ -106,6 +125,7 @@ class _WorkHomeState extends State<WorkHome> {
     if (node == null) {
       return ConnectScreen(
         connect: _connect,
+        login: _login,
         notice: _notice,
         showUpdates: showUpdates,
       );

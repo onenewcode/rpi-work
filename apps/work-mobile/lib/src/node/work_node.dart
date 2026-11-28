@@ -14,6 +14,8 @@ const _timeout = Duration(seconds: 20);
 const _invalidResponse = 'The node returned an invalid response.';
 
 class WorkNode {
+  static const sharedUsername = 'work';
+
   WorkNode._(this.origin, this.nodeId)
     : _cookieName =
           'rpi_work_desktop_${sha256.convert(utf8.encode(nodeId)).toString().substring(0, 16)}',
@@ -60,35 +62,96 @@ class WorkNode {
         );
       }
       checkCode();
-      await node._request(
-        'POST',
-        ['auth', 'qr', 'redeem'],
-        authenticated: false,
-        mutation: true,
-        body: {'ticket': code._ticket},
-        captureCookie: true,
-        decode: (value) {
-          if (_object(value)['authenticated'] != true) {
-            throw const FormatException();
-          }
-        },
-      );
-      await node._request(
-        'GET',
-        ['auth'],
-        decode: (value) {
-          if (_object(value)['authenticated'] != true) {
-            throw const NodeException(
-              'The node did not confirm authorization.',
-              status: 401,
-            );
-          }
-        },
-      );
+      await node._authorize(['auth', 'qr', 'redeem'], {'ticket': code._ticket});
       return node;
     } finally {
       if (node._cookie == null || !node._confirmed) node.close();
     }
+  }
+
+  static Future<WorkNode> login(
+    String address,
+    String username,
+    String password, {
+    bool Function()? isCurrent,
+  }) async {
+    if (username.trim() != sharedUsername) {
+      throw const NodeException('共享登录的用户名为 work。');
+    }
+    if (password.isEmpty) throw const NodeException('请输入共享密码。');
+    final Uri origin;
+    try {
+      origin = _normalizePairingOrigin(address);
+    } on FormatException {
+      throw const NodeException('请输入完整的节点地址，包含 http:// 或 https://。');
+    }
+    final probe = WorkNode._(origin, '');
+    final Json health;
+    try {
+      health = await probe._request(
+        'GET',
+        ['health'],
+        authenticated: false,
+        decode: _object,
+      );
+    } finally {
+      probe.close();
+    }
+    final nodeId = health['nodeId'];
+    if (health['sharingEnabled'] != true ||
+        nodeId is! String ||
+        !_validRealtimeId(nodeId)) {
+      throw const NodeException('请使用已开启「工作协同」的 RPI Work 节点地址。');
+    }
+    if (isCurrent?.call() == false) {
+      throw const NodeException('登录已取消。');
+    }
+    final node = WorkNode._(origin, nodeId);
+    try {
+      await node._authorize(
+        ['auth'],
+        {'username': sharedUsername, 'password': password},
+      );
+      return node;
+    } on NodeException catch (error) {
+      if (error.status == 401) {
+        throw const NodeException('登录未获授权，请检查电脑上的共享密码。', status: 401);
+      }
+      if (error.status == 429) {
+        throw const NodeException('登录尝试过多，请稍后重试。', status: 429);
+      }
+      rethrow;
+    } finally {
+      if (!node._confirmed) node.close();
+    }
+  }
+
+  Future<void> _authorize(List<String> path, Json body) async {
+    await _request(
+      'POST',
+      path,
+      authenticated: false,
+      mutation: true,
+      body: body,
+      captureCookie: true,
+      decode: (value) {
+        if (_object(value)['authenticated'] != true) {
+          throw const FormatException();
+        }
+      },
+    );
+    await _request(
+      'GET',
+      ['auth'],
+      decode: (value) {
+        if (_object(value)['authenticated'] != true) {
+          throw const NodeException(
+            'The node did not confirm authorization.',
+            status: 401,
+          );
+        }
+      },
+    );
   }
 
   bool _confirmed = false;

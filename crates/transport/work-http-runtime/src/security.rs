@@ -382,6 +382,7 @@ pub async fn auth(
 }
 #[derive(Deserialize)]
 pub struct Login {
+    username: Option<String>,
     password: String,
 }
 pub async fn login(
@@ -398,7 +399,9 @@ pub async fn login(
     attempts.push(now);
     drop(attempts);
     let digest: [u8; 32] = Sha256::digest(body.password.as_bytes()).into();
-    if !bool::from(state.security.password.ct_eq(&digest)) {
+    if !bool::from(state.security.password.ct_eq(&digest))
+        || body.username.as_deref().is_some_and(|name| name != "work")
+    {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(token) = crate::random_secret() else {

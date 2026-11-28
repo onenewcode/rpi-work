@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_picker/image_picker.dart';
@@ -82,6 +84,110 @@ class _Pairing {
 }
 
 void main() {
+  testWidgets(
+    'manual login validates credentials and stays usable above the keyboard',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 568);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      var logins = 0;
+      await tester.pumpWidget(
+        WorkMobileApp(
+          home: ConnectScreen(
+            connect: (_, _) async => fail('Unexpected QR login.'),
+            login: (address, username, secret, isCurrent) async {
+              expect(
+                (address, username, secret),
+                (_origin, 'work', ' example '),
+              );
+              expect(isCurrent(), isTrue);
+              if (++logins == 1) {
+                throw const NodeException('请检查共享密码。', status: 401);
+              }
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('打开相机'), findsOneWidget);
+      final open = find.text('用户名和密码登录');
+      await tester.ensureVisible(open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      final address = find.widgetWithText(TextFormField, '节点地址');
+      final username = find.widgetWithText(TextFormField, '用户名');
+      final secret = find.widgetWithText(TextFormField, '共享密码');
+      final submit = find.text('登录并打开');
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(find.text('请输入共享密码。'), findsOneWidget);
+      expect(logins, 0);
+      await tester.enterText(address, _origin);
+      await tester.enterText(username, 'work');
+      await tester.enterText(secret, ' example ');
+      expect(
+        tester
+            .widget<EditableText>(
+              find.descendant(of: secret, matching: find.byType(EditableText)),
+            )
+            .obscureText,
+        isTrue,
+      );
+      tester.view.viewInsets = const FakeViewPadding(bottom: 282);
+      await tester.pumpAndSettle();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(find.text('请检查共享密码。'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(logins, 2);
+      expect(address, findsNothing);
+    },
+  );
+
+  testWidgets('dismissing a pending login invalidates the connection attempt', (
+    tester,
+  ) async {
+    final request = Completer<void>();
+    bool Function()? current;
+    await tester.pumpWidget(
+      WorkMobileApp(
+        home: ConnectScreen(
+          connect: (_, _) async => fail('Unexpected QR login.'),
+          login: (_, _, _, isCurrent) async {
+            current = isCurrent;
+            await request.future;
+          },
+        ),
+      ),
+    );
+    await tester.tap(find.text('用户名和密码登录'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextFormField, '节点地址'), _origin);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '共享密码'),
+      'example',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(current?.call(), isTrue);
+    await tester.tap(find.byTooltip('关闭'));
+    expect(current?.call(), isFalse);
+    request.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('打开相机'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   final scenarios = <String, Future<void> Function(_Pairing)>{
     '013 gallery cancel restores the two entry actions': (flow) async {
       await flow.tester.tap(find.text('从相册选取'));

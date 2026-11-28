@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 
 // Keep the framework Material theme shared with the Markdown renderer.
 // ignore: deprecated_member_use
@@ -88,6 +89,26 @@ class Transcript {
     final replayTools = _toolPositions.map(
       (id, index) => MapEntry(id, replay[index]),
     );
+    final historyCalls = <String, Json>{};
+    for (final data in history) {
+      if (_role(data) != 'assistant') continue;
+      final content = data['content'] ?? data['blocks'];
+      if (content is! List) continue;
+      for (final part in content) {
+        if (part is Json &&
+            const {
+              'toolCall',
+              'tool_call',
+              'tool_use',
+            }.contains(part['type']) &&
+            part['redacted'] != true &&
+            !part.containsKey('thinking') &&
+            !part.containsKey('reasoning')) {
+          final id = _string(part['id']) ?? _string(part['toolCallId']);
+          if (id != null) historyCalls[id] = part;
+        }
+      }
+    }
     _messages.clear();
     _messagePositions.clear();
     _toolPositions.clear();
@@ -97,8 +118,13 @@ class Transcript {
     for (final data in history) {
       final role = _role(data);
       if (role == 'tool' || role == 'toolResult' || role == 'tool_result') {
-        final tool = replayTools[data['toolCallId']];
-        _applyTool(data, 'tool_execution_end', previous: tool);
+        final id = data['toolCallId'];
+        _applyTool(
+          data,
+          'tool_execution_end',
+          previous: replayTools[id],
+          historyCall: historyCalls[id],
+        );
       } else if (role == 'user' || role == 'assistant') {
         _applyMessage({'message': data}, 'message_end');
         final message = _messages.last;
@@ -258,27 +284,48 @@ class Transcript {
     }
   }
 
-  void _applyTool(Json data, String type, {ChatMessage? previous}) {
+  void _applyTool(
+    Json data,
+    String type, {
+    ChatMessage? previous,
+    Json? historyCall,
+  }) {
     final id = _string(data['toolCallId']);
     if (id == null) return;
     final position = _toolPositions[id];
     if (position != null) previous = _messages[position];
     final result = data['result'] ?? data['partialResult'] ?? data['content'];
-    final output = _publicText(result);
-    final error = _string(data['error']);
-    final failed = error != null || data['isError'] == true;
+    final isError = data['isError'];
+    final error =
+        _string(data['error']) ??
+        (isError == false ? null : previous?.toolError);
+    final failed =
+        error != null ||
+        isError == true ||
+        (isError != false && previous?.toolStatus == 'Failed');
     final projected = ChatMessage._(
       id: id,
       role: 'tool',
       sessionId: _sessionId,
-      blocks: result == null && error == null
+      blocks: result == null
           ? previous?._blocks ?? const {}
-          : {0: output.trim().isEmpty ? error ?? '' : output},
+          : {0: _publicText(result)},
       toolName:
           _string(data['toolName']) ??
           _string(data['name']) ??
+          _string(historyCall?['name']) ??
+          _string(historyCall?['toolName']) ??
           previous?.toolName ??
           'Tool',
+      toolArguments:
+          _toolArguments(data['arguments'] ?? data['args']) ??
+          _toolArguments(
+            historyCall?['arguments'] ??
+                historyCall?['input'] ??
+                historyCall?['args'],
+          ) ??
+          previous?.toolArguments,
+      toolError: error,
       toolStatus: switch (type) {
         'tool_execution_end' when failed => 'Failed',
         'tool_execution_end' => 'Completed',
@@ -306,6 +353,8 @@ class ChatMessage {
     required Map<int, String> blocks,
     this.toolName,
     this.toolStatus,
+    this.toolArguments,
+    this.toolError,
     this._sessionId,
     this._hasImage = false,
     this._complete = false,
@@ -322,13 +371,25 @@ class ChatMessage {
   (String, String, Object?) get _historyKey => (role, text, _timestamp);
   final String? toolName;
   final String? toolStatus;
+  final String? toolArguments;
+  final String? toolError;
   bool get isTool => role == 'tool';
 
+  String get toolStatusLabel => switch (toolStatus) {
+    'Failed' => '失败',
+    'Running' => '运行中',
+    'Completed' => '已完成',
+    _ => toolStatus ?? '',
+  };
+
+  // Desktop text attachments and project references carry their own spacing.
+  String get _body => _blocks.values
+      .where((text) => text.isNotEmpty)
+      .join(role == 'assistant' ? '\n\n' : '');
+
   String get text {
-    // Desktop text attachments and project references carry their own spacing.
-    final body = _blocks.values
-        .where((text) => text.isNotEmpty)
-        .join(role == 'assistant' ? '\n\n' : '');
+    final body = _body;
+    if (isTool && body.trim().isEmpty) return toolError ?? '';
     if (!_hasImage) return body;
     final caption = body.trimRight();
     return caption.isEmpty ? '[图片附件]' : '$caption\n\n[图片附件]';
@@ -431,17 +492,13 @@ class ChatMessageTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final text = message.text;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     if (message.isTool) {
-      final status = switch (message.toolStatus) {
-        'Failed' => '失败',
-        'Running' => '运行中',
-        'Completed' => '已完成',
-        _ => message.toolStatus ?? '',
-      };
-      final hasOutput = text.trim().isNotEmpty;
+      final output = message._body;
+      final arguments = message.toolArguments;
+      final error = message.toolError;
+      final hasOutput = output.trim().isNotEmpty;
       return ExpansionTile(
         key: ValueKey((message._sessionId, message.id)),
         minTileHeight: 48,
@@ -467,7 +524,7 @@ class ChatMessageTile extends StatelessWidget {
           style: theme.textTheme.bodySmall,
         ),
         subtitle: Text(
-          status,
+          message.toolStatusLabel,
           style: theme.textTheme.labelMedium?.copyWith(
             color: message.toolStatus == 'Failed'
                 ? colors.error
@@ -477,27 +534,25 @@ class ChatMessageTile extends StatelessWidget {
         children: [
           const Divider(),
           const SizedBox(height: 8),
-          Text(
-            hasOutput
-                ? '工具结果'
-                : message.toolStatus == 'Running'
-                ? '暂无输出'
-                : '无输出',
-            style: theme.textTheme.labelMedium?.copyWith(
-              color: colors.onSurfaceVariant,
-            ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 8,
+            children: [
+              if (arguments != null) _toolDetail(theme, '工具参数', arguments),
+              if (hasOutput)
+                _toolDetail(theme, '工具结果', output)
+              else if (error == null)
+                _toolDetail(
+                  theme,
+                  message.toolStatus == 'Running' ? '暂无输出' : '无输出',
+                ),
+              if (error != null) _toolDetail(theme, '工具错误', error),
+            ],
           ),
-          if (hasOutput) ...[
-            const SizedBox(height: 4),
-            SelectableText(
-              text,
-              style: theme.textTheme.bodySmall,
-              contextMenuBuilder: workEditableMenu,
-            ),
-          ],
         ],
       );
     }
+    final text = message.text;
     if (text.trim().isEmpty) return const SizedBox.shrink();
     final reading = theme.textTheme.bodyLarge!;
     return Padding(
@@ -588,6 +643,25 @@ class ChatMessageTile extends StatelessWidget {
     );
   }
 
+  Widget _toolDetail(ThemeData theme, String label, [String? text]) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    spacing: 4,
+    children: [
+      Text(
+        label,
+        style: theme.textTheme.labelMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      if (text != null)
+        SelectableText(
+          text,
+          style: theme.textTheme.bodySmall,
+          contextMenuBuilder: workEditableMenu,
+        ),
+    ],
+  );
+
   Future<void> _copyReply(BuildContext context, String text) async {
     var feedback = '已复制回复 Markdown';
     try {
@@ -639,6 +713,20 @@ Future<void> _openMessageLink(BuildContext context, String? href) async {
   if (context.mounted) {
     ScaffoldMessenger.maybeOf(context)
         ?.showSnackBar(const SnackBar(content: Text('无法打开链接。')));
+  }
+}
+
+String? _toolArguments(Object? value) {
+  if (value == null ||
+      (value is Map && value.isEmpty) ||
+      (value is List && value.isEmpty)) {
+    return null;
+  }
+  if (value is String) return value.trim().isEmpty ? null : value;
+  try {
+    return const JsonEncoder.withIndent('  ').convert(value);
+  } on JsonUnsupportedObjectError {
+    return null;
   }
 }
 

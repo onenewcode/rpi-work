@@ -561,6 +561,189 @@ void main() {
     },
   );
 
+  testWidgets('workspace drawer groups and searches the session catalog', (
+    tester,
+  ) async {
+    final node = _Node(
+      _catalog(
+        sessions: [
+          _session('older', 'Older work', updated: 1),
+          _session(
+            'archived',
+            'Archived work',
+            project: 'beta',
+            archived: true,
+          ),
+          _session('pinned', 'Pinned work', pinned: true),
+          _session('newer', 'Newer work', updated: 2, status: 'starting'),
+          _session(
+            'review',
+            'Needs review',
+            status: 'running',
+            activity: 'awaitingApproval',
+          ),
+        ],
+      ),
+    );
+    await _show(tester, node);
+    await _openDrawer(tester);
+
+    final labels = ['置顶', 'Pinned work', '最近', 'Newer work', 'Older work'];
+    final offsets = [
+      for (final label in labels) tester.getTopLeft(_drawerText(label)).dy,
+    ];
+    expect(offsets, orderedEquals([...offsets]..sort()));
+    expect(_drawerText('Alpha · 启动中'), findsOneWidget);
+    expect(_drawerText('Alpha · 等待回答'), findsOneWidget);
+    expect(_drawerText('Beta · 已归档'), findsOneWidget);
+
+    final search = find.descendant(
+      of: _drawer,
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(search, '  BeTA ');
+    await tester.pumpAndSettle();
+    expect(_drawerText('Pinned work'), findsNothing);
+    expect(_drawerText('Archived work').hitTestable(), findsOneWidget);
+    await tester.tap(_drawerText('Archived work'));
+    await tester.pumpAndSettle();
+    expect(_drawer, findsNothing);
+    expect(node.openedSessions, ['archived']);
+    expect(find.byType(ConversationScreen), findsOneWidget);
+  });
+
+  testWidgets('conversation drawer preserves the workspace and system back', (
+    tester,
+  ) async {
+    final node = _Node(
+      _catalog(
+        sessions: [
+          _session('a', 'First work'),
+          _session('b', 'Second work', project: 'beta'),
+        ],
+      ),
+    )..commands = {'prompt'};
+    await _show(tester, node);
+    await _selectProject(tester, 'Alpha');
+    await tester.tap(find.text('First work'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '保留这条草稿');
+    await _openDrawer(tester);
+
+    expect(_drawerText('Alpha · 有草稿'), findsOneWidget);
+    expect(
+      tester.getSemantics(
+        find.descendant(
+          of: _drawer,
+          matching: find.bySemanticsLabel(RegExp('First work')),
+        ),
+      ),
+      isSemantics(hasSelectedState: true, isSelected: true),
+    );
+    expect(_drawerText('Second work'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(_drawer, findsNothing);
+    expect(find.text('保留这条草稿'), findsOneWidget);
+    expect(find.byType(ConversationScreen), findsOneWidget);
+
+    await _openDrawer(tester);
+    await tester.tap(_drawerText('工作台设置'));
+    await tester.pumpAndSettle();
+    expect(_drawer, findsNothing);
+    expect(find.byType(WorkPanel), findsOneWidget);
+    expect(find.text('刷新会话'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    await _openDrawer(tester);
+    await tester.tap(_drawerText('全部会话'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ConversationScreen), findsNothing);
+    expect(find.byTooltip('筛选会话 · Alpha'), findsOneWidget);
+    expect(find.text('有草稿'), findsOneWidget);
+    expect(find.text('Second work'), findsNothing);
+  });
+
+  testWidgets('drawer shows the live status of the open conversation', (
+    tester,
+  ) async {
+    final node = _Node(
+      _catalog(sessions: [_session('a', 'First work', status: 'starting')]),
+    );
+    await _show(tester, node);
+    await tester.tap(find.text('First work'));
+    await tester.pumpAndSettle();
+    await _openDrawer(tester);
+    expect(_drawerText('Alpha · 启动中'), findsNothing);
+
+    node.emit('agent_start', 1);
+    await tester.pumpAndSettle();
+    expect(_drawerText('Alpha · 运行中'), findsOneWidget);
+
+    node.emit('agent_settled', 2);
+    await tester.pumpAndSettle();
+    expect(_drawerText('Alpha · 运行中'), findsNothing);
+  });
+
+  testWidgets('the compact conversation menu shows live tool details', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(360, 720));
+    final node = _Node(_catalog(sessions: [_session('a', 'Tool session')]));
+    await _show(tester, node);
+    await tester.tap(find.text('Tool session'));
+    await tester.pumpAndSettle();
+    node.emit('tool_execution_start', 1, {
+      'toolCallId': 'tool-1',
+      'toolName': 'read',
+      'args': {'path': 'README.md'},
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('会话操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('工具记录'));
+    await tester.pumpAndSettle();
+    final panel = find.byType(WorkPanel);
+    Finder inside(String label) =>
+        find.descendant(of: panel, matching: find.text(label));
+    await tester.tap(inside('read'));
+    await tester.pumpAndSettle();
+    expect(inside('工具参数'), findsOneWidget);
+    expect(inside('运行中'), findsOneWidget);
+    node.emit('tool_execution_end', 2, {
+      'toolCallId': 'tool-1',
+      'isError': true,
+      'error': 'File unavailable',
+    });
+    await tester.pumpAndSettle();
+    expect(inside('工具错误'), findsOneWidget);
+    expect(inside('失败'), findsOneWidget);
+  });
+
+  testWidgets('drawer search remains usable above the keyboard', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(320, 568));
+    final platform = tester.platformDispatcher;
+    platform.textScaleFactorTestValue = 2;
+    addTearDown(platform.clearTextScaleFactorTestValue);
+    addTearDown(tester.view.resetViewInsets);
+    await _show(
+      tester,
+      _Node(_catalog(sessions: [_session('a', 'Focus work')])),
+    );
+    await _openDrawer(tester);
+    await tester.enterText(
+      find.descendant(of: _drawer, matching: find.byType(TextField)),
+      'focus',
+    );
+    tester.view.viewInsets = const FakeViewPadding(bottom: 290);
+    await tester.pumpAndSettle();
+    expect(_drawerText('Focus work').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     '041 new session uses the selected project without another picker',
     (tester) async {
@@ -737,6 +920,7 @@ SessionSummary _session(
   String title, {
   String project = 'alpha',
   String status = 'idle',
+  String? activity,
   int updated = 0,
   bool pinned = false,
   bool archived = false,
@@ -745,6 +929,7 @@ SessionSummary _session(
   title: title,
   projectId: project,
   status: status,
+  activity: activity,
   updatedAt: updated,
   lastSeq: 0,
   pinned: pinned,
@@ -779,6 +964,16 @@ Future<void> _show(WidgetTester tester, _Node node) async {
 }
 
 final _projectFilter = find.byKey(const ValueKey('project-filter'));
+final _drawer = find.byType(Drawer);
+
+Finder _drawerText(String text) =>
+    find.descendant(of: _drawer, matching: find.text(text));
+
+Future<void> _openDrawer(WidgetTester tester) async {
+  await tester.tap(find.byTooltip('打开会话侧栏'));
+  await tester.pumpAndSettle();
+  expect(_drawer, findsOneWidget);
+}
 
 Future<void> _selectProject(WidgetTester tester, String name) async {
   await tester.tap(_projectFilter);
@@ -938,6 +1133,9 @@ class _Node extends Fake implements WorkNode {
 
   List<Json> messages = const [];
   final _stream = StreamController<WireEvent>.broadcast();
+
+  void emit(String type, int seq, [Json data = const {}]) =>
+      _stream.add(WireEvent(type: type, seq: seq, data: data));
 
   @override
   Stream<WireEvent> events(

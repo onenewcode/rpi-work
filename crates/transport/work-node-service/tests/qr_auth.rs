@@ -260,6 +260,29 @@ async fn owner_ticket_issues_ordinary_auth_cookie_once_and_can_logout() {
 }
 
 #[tokio::test]
+async fn shared_login_accepts_work_username_and_preserves_legacy_clients() {
+    let f = Fixture::new("shared-login-node", false, true);
+    for (body, status) in [
+        (
+            json!({"username":"other","password":"isolated-test-password"}),
+            401,
+        ),
+        (json!({"username":"work","password":"wrong"}), 401),
+        (
+            json!({"username":"work","password":"isolated-test-password"}),
+            200,
+        ),
+        (json!({"password":"isolated-test-password"}), 200),
+    ] {
+        let client = browser();
+        let response = post(&client, &f, "/api/v1/auth", body).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers().contains_key("set-cookie"), status == 200);
+    }
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn http_issue_needs_auth_and_all_mutations_retain_security_checks() {
     let f = Fixture::new("http-qr", true, true);
     let client = browser();

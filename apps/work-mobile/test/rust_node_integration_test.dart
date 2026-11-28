@@ -66,6 +66,17 @@ void main() {
       final ticket = jsonDecode(await utf8.decoder.bind(issued).join()) as Json;
 
       await HttpOverrides.runWithHttpOverrides(() async {
+        final manual = await WorkNode.login(
+          'http://192.0.2.1:13031',
+          WorkNode.sharedUsername,
+          password,
+        );
+        expect(manual.nodeId, nodeId);
+        expect(
+          (await manual.catalog()).sessions.any((session) => session.id == id),
+          isTrue,
+        );
+        await manual.logout();
         final node = await WorkNode.connect(
           PairingCode.parse(
             jsonEncode({
