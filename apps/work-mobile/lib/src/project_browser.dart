@@ -857,16 +857,17 @@ class _CodeRowsState extends State<_CodeRows> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final dark = colors.brightness == Brightness.dark;
     final gutterStyle = widget.style.copyWith(color: colors.onSurfaceVariant);
     final code = widget.code;
-    Widget number(int? number) => SizedBox(
+    Widget number(int? number, TextStyle style) => SizedBox(
       width: widget.gutter,
       child: Padding(
         padding: const EdgeInsets.only(right: 8),
         child: Text(
           number?.toString() ?? '',
           textAlign: TextAlign.right,
-          style: gutterStyle,
+          style: style,
         ),
       ),
     );
@@ -877,36 +878,90 @@ class _CodeRowsState extends State<_CodeRows> {
       itemCount: code.lines.length,
       itemBuilder: (_, index) {
         final row = code._diff[index];
+        final line = code.lines[index];
         final selected = widget.highlight == index + 1;
-        final background = switch (row?.kind) {
-          _LineKind.added => colors.surfaceContainerHighest,
-          _LineKind.removed => colors.surfaceContainerLow,
-          _LineKind.hunk => colors.surfaceContainer,
-          _ => selected ? colors.secondaryContainer : colors.surface,
+        final (background, gutter, ink) = switch ((row?.kind, dark)) {
+          (_LineKind.added, false) => (
+            const Color(0xffdafbe1),
+            const Color(0xffaceebb),
+            const Color(0xff116329),
+          ),
+          (_LineKind.added, true) => (
+            const Color(0xff122a20),
+            const Color(0xff1a4130),
+            const Color(0xffaff5b4),
+          ),
+          (_LineKind.removed, false) => (
+            const Color(0xffffebe9),
+            const Color(0xffffcecb),
+            const Color(0xff82071e),
+          ),
+          (_LineKind.removed, true) => (
+            const Color(0xff341e22),
+            const Color(0xff54272d),
+            const Color(0xffffdcd7),
+          ),
+          (_LineKind.hunk, false) => (
+            const Color(0xffddf4ff),
+            const Color(0xffb6e3ff),
+            const Color(0xff0550ae),
+          ),
+          (_LineKind.hunk, true) => (
+            const Color(0xff192b42),
+            const Color(0xff243d5b),
+            const Color(0xffa5d6ff),
+          ),
+          _ => (
+            selected ? colors.secondaryContainer : colors.surface,
+            null,
+            null,
+          ),
         };
+        final fileHeader =
+            code.isDiff && row == null && line.startsWith('diff --git ');
+        final lineStyle = widget.style.copyWith(
+          color:
+              ink ??
+              (code.isDiff && row == null && !fileHeader
+                  ? colors.onSurfaceVariant
+                  : colors.onSurface),
+          fontWeight: fileHeader ? FontWeight.w600 : null,
+        );
+        final numberStyle = ink == null
+            ? gutterStyle
+            : gutterStyle.copyWith(color: ink);
         return Semantics(
           selected: selected ? true : null,
           child: ColoredBox(
             color: background,
             child: Row(
               textDirection: TextDirection.ltr,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (code.isDiff) number(row?.oldLine),
-                number(code.isDiff ? row?.newLine : index + 1),
-                Expanded(
-                  child: Text(
-                    code.lines[index].replaceAll('\t', '    '),
-                    style: switch (row?.kind) {
-                      _LineKind.added => widget.style.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                      _LineKind.removed => gutterStyle,
-                      _ => widget.style,
-                    },
+                ColoredBox(
+                  color: gutter ?? background,
+                  child: Row(
                     textDirection: TextDirection.ltr,
-                    softWrap: false,
-                    maxLines: 1,
-                    overflow: TextOverflow.visible,
+                    children: [
+                      if (code.isDiff) number(row?.oldLine, numberStyle),
+                      number(
+                        code.isDiff ? row?.newLine : index + 1,
+                        numberStyle,
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      line.replaceAll('\t', '    '),
+                      style: lineStyle,
+                      textDirection: TextDirection.ltr,
+                      softWrap: false,
+                      maxLines: 1,
+                      overflow: TextOverflow.visible,
+                    ),
                   ),
                 ),
               ],
