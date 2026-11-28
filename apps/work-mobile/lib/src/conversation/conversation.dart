@@ -19,6 +19,8 @@ class SessionSubmission extends ChangeNotifier {
   final _attachments = <DraftAttachment>[];
   bool _readingAttachments = false;
 
+  bool get hasDraft => draft.trim().isNotEmpty || _attachments.isNotEmpty;
+
   void changeDraft(String value) {
     if (draft == value) return;
     draft = value;
@@ -321,9 +323,6 @@ class _ConversationScreenState extends State<ConversationScreen>
       !_submission.sending &&
       _submission.cursor == null;
 
-  bool get _hasDraft =>
-      _draft.text.trim().isNotEmpty || _submission._attachments.isNotEmpty;
-
   bool get _canAddAttachments =>
       _access?.commands.contains('prompt') == true &&
       !_submission.sending &&
@@ -399,7 +398,9 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   Future<void> _send() async {
     final submission = _submission;
-    if (!_canSend || !_hasDraft || submission._readingAttachments) return;
+    if (!_canSend || !submission.hasDraft || submission._readingAttachments) {
+      return;
+    }
     final files = List.of(submission._attachments);
     final images = files.where((file) => file.mime != null);
     if (images.isNotEmpty && _access?.imagePrompts != true) {
@@ -588,6 +589,98 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
+  Future<void> _searchMessages() async {
+    final transcript = _transcript;
+    if (transcript == null) return;
+    final messages = transcript.messages.reversed
+        .where((message) => !message.isTool)
+        .toList();
+    String query = '';
+    ChatMessage? selected;
+    await showWorkPanel<void>(
+      context,
+      title: '搜索消息',
+      avoidKeyboard: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setPanelState) {
+          final pattern = RegExp(
+            RegExp.escape(query),
+            caseSensitive: false,
+            unicode: true,
+          );
+          final matches = <(ChatMessage, String)>[];
+          if (query.isNotEmpty && selected == null) {
+            for (final message in messages) {
+              final text = message.text;
+              final match = pattern.firstMatch(text);
+              if (match == null) continue;
+              matches.add((message, _messageExcerpt(text, match.start)));
+              if (matches.length == 31) break;
+            }
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                autofocus: true,
+                contextMenuBuilder: workEditableMenu,
+                decoration: const InputDecoration(labelText: '关键词'),
+                onChanged: (value) => setPanelState(() {
+                  query = value.trim();
+                  selected = null;
+                }),
+              ),
+              const SizedBox(height: 8),
+              if (selected case final message?) ...[
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton.icon(
+                    onPressed: () => setPanelState(() => selected = null),
+                    icon: const Icon(LucideIcons300.arrowLeftDir, size: 16),
+                    label: const Text('返回搜索结果'),
+                  ),
+                ),
+                ChatMessageTile(message: message),
+              ] else ...[
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    query.isNotEmpty && matches.isEmpty
+                        ? '已加载的消息中没有匹配结果。'
+                        : '搜索已加载的消息',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+                for (final (message, excerpt) in matches.take(30))
+                  WorkPanelAction(
+                    icon: LucideIcons300.messageSquare,
+                    label: excerpt,
+                    description: message.role == 'user' ? '你' : '回复',
+                    onPressed: () {
+                      FocusScope.of(context).unfocus();
+                      setPanelState(() => selected = message);
+                      Scrollable.maybeOf(context)?.position.jumpTo(0);
+                    },
+                  ),
+                if (matches.length > 30) const Text('仅显示最近 30 条结果，请缩小搜索范围。'),
+              ],
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  String _messageExcerpt(String text, int matchStart) {
+    var start = (matchStart - 32).clamp(0, text.length - 1);
+    if (text.codeUnitAt(start) & 0xfc00 == 0xdc00) start++;
+    final runes = text.substring(start).runes.take(151).toList();
+    final excerpt = String.fromCharCodes(runes.take(150))
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return '${start == 0 ? '' : '…'}$excerpt${runes.length > 150 ? '…' : ''}';
+  }
+
   Widget _title(ThemeData theme, String status, TextStyle? statusStyle) =>
       Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -687,6 +780,12 @@ class _ConversationScreenState extends State<ConversationScreen>
                 ),
               ),
         actions: [
+          if (transcript?.messages.any((message) => !message.isTool) == true)
+            IconButton(
+              tooltip: '搜索消息',
+              onPressed: _searchMessages,
+              icon: const Icon(LucideIcons300.search, size: 18),
+            ),
           IconButton(
             tooltip: '重新同步',
             onPressed: _loading ? null : _sync,
@@ -851,7 +950,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     final showAbort = running && _access?.commands.contains('abort') == true;
     final action = showAbort
         ? (_canAbort ? _abort : null)
-        : (_canSend && _hasDraft && !_submission._readingAttachments
+        : (_canSend && _submission.hasDraft && !_submission._readingAttachments
               ? _send
               : null);
     final primary = action != null && !showAbort;

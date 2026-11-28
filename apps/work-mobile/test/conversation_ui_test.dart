@@ -284,6 +284,51 @@ void main() {
     expect(node.prompts, isEmpty);
   });
 
+  testWidgets(
+    'message search opens a read-only result without moving the timeline',
+    (t) async {
+      final node = _Node()
+        ..frame = _snapshot(
+          messages: [
+            {'role': 'assistant', 'content': '**检查完成**。编号 [Release-1]，请核对。'},
+            for (var i = 0; i < 20; i++) {'role': 'user', 'content': '历史消息 $i'},
+          ],
+        );
+      final submission = await _open(t, node, draft: '已有草稿');
+      final latest = find.text('历史消息 19');
+      expect(latest.hitTestable(), findsOneWidget);
+      await t.tap(_icon('搜索消息'));
+      await t.pumpAndSettle();
+      final panel = find.byType(WorkPanel);
+      final searchField = find.descendant(
+        of: panel,
+        matching: find.byType(TextField),
+      );
+      await t.enterText(searchField, '未知关键字');
+      await t.pumpAndSettle();
+      expect(find.text('已加载的消息中没有匹配结果。'), findsOneWidget);
+      await t.enterText(searchField, ' [release-1] ');
+      await t.pumpAndSettle();
+      await t.tap(
+        find.widgetWithText(WorkPanelAction, '**检查完成**。编号 [Release-1]，请核对。'),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('返回搜索结果'), findsOneWidget);
+      expect(
+        find.descendant(of: panel, matching: _icon('复制回复 Markdown')),
+        findsOneWidget,
+      );
+      await t.tap(find.text('返回搜索结果'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('Release-1'), findsOneWidget);
+      await t.tap(_icon('关闭'));
+      await t.pumpAndSettle();
+      expect(latest.hitTestable(), findsOneWidget);
+      expect(submission.draft, '已有草稿');
+      expect(node.prompts, isEmpty);
+    },
+  );
+
   testWidgets('051 subscription handshake displays connecting and gates send', (
     t,
   ) async {

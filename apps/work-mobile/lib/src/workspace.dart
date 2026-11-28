@@ -40,6 +40,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Timer? _refreshTimer;
   Future<void>? _loading;
   bool _includeArchived = false;
+  bool _onlyActive = false;
   bool _busy = false;
   int _catalogRevision = 0;
 
@@ -176,47 +177,69 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
 
   Future<void> _showFilters(List<WorkProject> projects) async {
-    final filter = await showWorkPanel<({String? project, bool archived})>(
-      context,
-      title: '筛选项目',
-      builder: (context) {
-        void pick(String? project, bool archived) =>
-            Navigator.pop(context, (project: project, archived: archived));
-        return Column(
-          children: [
-            WorkPanelAction(
-              icon: LucideIcons300.folders,
-              label: '全部项目',
-              selected: _projectId == null,
-              onPressed: () => pick(null, _includeArchived),
-            ),
-            for (final project in projects)
-              WorkPanelAction(
-                icon: LucideIcons300.folder,
-                label: project.name,
-                description: project.path,
-                selected: project.id == _projectId,
-                onPressed: () => pick(project.id, _includeArchived),
-              ),
-            const Divider(),
-            WorkPanelAction(
-              icon: LucideIcons300.archive,
-              label: '包含归档',
-              selected: _includeArchived,
-              onPressed: () => pick(_projectId, !_includeArchived),
-            ),
-          ],
+    final filter =
+        await showWorkPanel<({String? project, bool archived, bool active})>(
+          context,
+          title: '筛选项目',
+          builder: (context) {
+            void pick(String? project, {bool? archived, bool? active}) =>
+                Navigator.pop(context, (
+                  project: project,
+                  archived: archived ?? _includeArchived,
+                  active: active ?? _onlyActive,
+                ));
+            return Column(
+              children: [
+                WorkPanelAction(
+                  icon: LucideIcons300.folders,
+                  label: '全部项目',
+                  selected: _projectId == null,
+                  onPressed: () => pick(null),
+                ),
+                for (final project in projects)
+                  WorkPanelAction(
+                    icon: LucideIcons300.folder,
+                    label: project.name,
+                    description: project.path,
+                    selected: project.id == _projectId,
+                    onPressed: () => pick(project.id),
+                  ),
+                const Divider(),
+                WorkPanelAction(
+                  icon: LucideIcons300.activity,
+                  label: '只看进行中',
+                  description: '运行中或等待回答的会话',
+                  selected: _onlyActive,
+                  onPressed: () => pick(_projectId, active: !_onlyActive),
+                ),
+                WorkPanelAction(
+                  icon: LucideIcons300.archive,
+                  label: '包含归档',
+                  selected: _includeArchived,
+                  onPressed: () =>
+                      pick(_projectId, archived: !_includeArchived),
+                ),
+              ],
+            );
+          },
         );
-      },
-    );
     if (!mounted || filter == null) return;
     setState(() {
       _projectId = _catalog?.projects.any((p) => p.id == filter.project) == true
           ? filter.project
           : null;
       _includeArchived = filter.archived;
+      _onlyActive = filter.active;
     });
   }
+
+  String? _activeStatus(SessionSummary session) => switch (session.status) {
+    'running' => '运行中',
+    'starting' => '启动中',
+    'awaiting_input' || 'waiting_for_input' => '等待回答',
+    'cancelling' || 'stopping' => '正在停止',
+    _ => null,
+  };
 
   Future<void> _workspaceActions() async {
     final action = await showWorkPanel<String>(
@@ -361,10 +384,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   label: session.title,
                   description: [
                     ?projectNames[session.projectId],
-                    if (session.status == 'running') '运行中',
-                    if (session.status == 'awaiting_input' ||
-                        session.status == 'waiting_for_input')
-                      '等待回答',
+                    ?_activeStatus(session),
+                    if (_submissions[session.id]?.hasDraft == true) '有草稿',
                     if (session.archived) '已归档',
                   ].join(' · '),
                   selected: session.id == _selected?.id,
@@ -450,10 +471,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       for (final project in projects) project.id: project.name,
     };
     final query = _search.text.trim().toLowerCase();
-    final filtered = query.isNotEmpty || _projectId != null || _includeArchived;
+    final filtered =
+        query.isNotEmpty ||
+        _projectId != null ||
+        _includeArchived ||
+        _onlyActive;
     final sessions =
         (catalog?.sessions ?? const <SessionSummary>[]).where((session) {
           return (_includeArchived || !session.archived) &&
+              (!_onlyActive || _activeStatus(session) != null) &&
               (_projectId == null || session.projectId == _projectId) &&
               _matchesSession(session, projectNames[session.projectId], query);
         }).toList()..sort(
@@ -509,6 +535,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             tooltip: [
               '筛选会话',
               ?projectNames[_projectId],
+              if (_onlyActive) '只看进行中',
               if (_includeArchived) '包含归档',
             ].join(' · '),
             onPressed: catalog == null ? null : () => _showFilters(projects),
@@ -518,7 +545,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(9),
               ),
-              backgroundColor: _projectId != null || _includeArchived
+              backgroundColor:
+                  _projectId != null || _includeArchived || _onlyActive
                   ? colors.primaryContainer
                   : colors.surface,
               foregroundColor: colors.onSurfaceVariant,
@@ -570,6 +598,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     _search.clear();
                     _projectId = null;
                     _includeArchived = false;
+                    _onlyActive = false;
                   }),
                   child: const Text('清除筛选'),
                 ),
@@ -719,7 +748,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         ? session.title
         : '$projectName · ${session.title}';
     final details = [
-      if (session.status == 'running') '运行中',
+      ?_activeStatus(session),
+      if (_submissions[session.id]?.hasDraft == true) '有草稿',
       if (session.archived) '已归档',
       if (_projectId == null && projectName != null) projectName,
       ?_previews[session.id],

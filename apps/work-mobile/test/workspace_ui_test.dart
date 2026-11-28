@@ -236,6 +236,61 @@ void main() {
     },
   );
 
+  testWidgets('active filter combines with projects and clears with search', (
+    tester,
+  ) async {
+    final node = _Node(
+      _catalog(
+        sessions: [
+          _session('a', 'Ready for input', status: 'waiting_for_input'),
+          _session('b', 'Background job', project: 'beta', status: 'running'),
+          _session('c', 'Finished work'),
+        ],
+      ),
+    );
+    await _show(tester, node);
+    await _selectProject(tester, 'Alpha');
+    await _selectProject(tester, '只看进行中');
+    expect(find.text('Ready for input'), findsOneWidget);
+    expect(find.text('等待回答'), findsOneWidget);
+    expect(find.text('Background job'), findsNothing);
+    expect(find.text('Finished work'), findsNothing);
+    await _search(tester, '无匹配');
+    await tester.tap(find.text('清除筛选'));
+    await tester.pumpAndSettle();
+    expect(find.text('Background job'), findsOneWidget);
+    expect(find.text('Finished work'), findsOneWidget);
+  });
+
+  testWidgets('draft indicator follows edits across list and switcher', (
+    tester,
+  ) async {
+    final node = _Node(
+      _catalog(
+        sessions: [_session('a', 'First work'), _session('b', 'Second work')],
+      ),
+    )..commands = {'prompt'};
+    await _show(tester, node);
+    await tester.tap(find.text('First work'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '稍后发送');
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('有草稿 · Alpha'), findsOneWidget);
+    await tester.tap(find.text('Second work'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('切换会话'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha · 有草稿'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('switch-a')));
+    await tester.pumpAndSettle();
+    expect(find.text('稍后发送'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '');
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('有草稿'), findsNothing);
+  });
+
   testWidgets('034 archive updates only the chosen session and hides its row', (
     tester,
   ) async {
@@ -860,9 +915,11 @@ class _Node extends Fake implements WorkNode {
     );
   }
 
+  Set<String> commands = {};
+
   @override
-  Future<SessionAccess> access(String id) async => const SessionAccess(
-    commands: {},
+  Future<SessionAccess> access(String id) async => SessionAccess(
+    commands: commands,
     snapshotLimit: false,
     dialogReply: false,
   );
