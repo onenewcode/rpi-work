@@ -61,6 +61,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     with WidgetsBindingObserver {
   late final _draft = TextEditingController(text: _submission.draft);
   final _scroll = ScrollController();
+  static const _latestDistance = 120.0;
+  bool _showLatest = false;
   StreamSubscription<WireEvent>? _live;
   Timer? _retry;
   Transcript? _transcript;
@@ -90,6 +92,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     WidgetsBinding.instance.addObserver(this);
     _draft.addListener(_draftUpdated);
     _submission.addListener(_submissionChanged);
+    _scroll.addListener(_updateLatestShortcut);
     unawaited(_sync());
   }
 
@@ -243,7 +246,7 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   void _onEvent(int generation, Transcript projection, WireEvent event) {
     if (!_current(generation)) return;
-    final nearEnd = !_scroll.hasClients || _scroll.position.extentBefore < 120;
+    final nearEnd = !_awayFromLatest;
     try {
       projection.apply(event);
     } on TranscriptResyncRequired catch (error) {
@@ -566,12 +569,23 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
+  bool get _awayFromLatest =>
+      _scroll.hasClients && _scroll.position.extentBefore >= _latestDistance;
+
+  void _updateLatestShortcut() {
+    if (!mounted) return;
+    final showLatest = _awayFromLatest;
+    if (showLatest != _showLatest) setState(() => _showLatest = showLatest);
+  }
+
   void _scrollToEnd() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scroll.hasClients) {
-        _scroll.jumpTo(_scroll.position.minScrollExtent);
-      }
-    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToLatest());
+  }
+
+  void _jumpToLatest() {
+    if (mounted && _scroll.hasClients) {
+      _scroll.jumpTo(_scroll.position.minScrollExtent);
+    }
   }
 
   Widget _title(ThemeData theme, String status, TextStyle? statusStyle) =>
@@ -690,7 +704,38 @@ class _ConversationScreenState extends State<ConversationScreen>
                 children: [
                   if (_loading && transcript != null)
                     const LinearProgressIndicator(),
-                  Expanded(child: _timeline(transcript, dialogs)),
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        NotificationListener<ScrollMetricsNotification>(
+                          onNotification: (notification) {
+                            if (notification.depth == 0) {
+                              _updateLatestShortcut();
+                            }
+                            return false;
+                          },
+                          child: _timeline(transcript, dialogs),
+                        ),
+                        if (_showLatest &&
+                            (transcript?.messages.isNotEmpty == true ||
+                                dialogs.isNotEmpty ||
+                                transcript?.hasMore == true))
+                          PositionedDirectional(
+                            end: 18,
+                            bottom: 8,
+                            child: IconButton.filledTonal(
+                              tooltip: '回到最新消息',
+                              onPressed: _jumpToLatest,
+                              icon: const Icon(
+                                LucideIcons300.arrowDown,
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                   if (_connectionError != null ||
                       _actionError != null ||
                       _canReview)

@@ -9,6 +9,7 @@ Future<T?> showWorkPanel<T>(
   BuildContext context, {
   required String title,
   required WidgetBuilder builder,
+  bool avoidKeyboard = false,
 }) {
   return showModalBottomSheet<T>(
     context: context,
@@ -18,12 +19,21 @@ Future<T?> showWorkPanel<T>(
     backgroundColor: Colors.transparent,
     elevation: 0,
     constraints: const BoxConstraints(maxWidth: 560),
-    builder: (context) => ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.78,
-      ),
-      child: WorkPanel(title: title, child: builder(context)),
-    ),
+    builder: (context) {
+      final panel = ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+        ),
+        child: WorkPanel(title: title, child: builder(context)),
+      );
+      if (!avoidKeyboard) return panel;
+      return Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: panel,
+      );
+    },
   );
 }
 

@@ -439,7 +439,12 @@ void main() {
           _catalog(
             sessions: [
               _session('a', 'First work'),
-              _session('b', 'Second work', project: 'beta', status: 'running'),
+              _session(
+                'b',
+                'Second work',
+                project: 'beta',
+                status: 'awaiting_input',
+              ),
             ],
           ),
         );
@@ -464,7 +469,32 @@ void main() {
           isSemantics(hasSelectedState: true, isSelected: true),
         );
 
+        final panelSearch = find.descendant(
+          of: find.byType(WorkPanel),
+          matching: find.byType(TextField),
+        );
+        addTearDown(tester.view.resetViewInsets);
+        await tester.enterText(panelSearch, '无匹配');
+        tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+        await tester.pumpAndSettle();
+        expect(find.text('没有符合条件的会话。'), findsOneWidget);
+        await tester.enterText(panelSearch, '  seConD ');
+        await tester.pumpAndSettle();
+        expect(second.hitTestable(), findsOneWidget);
+        await tester.enterText(panelSearch, 'betA');
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('switch-a')), findsNothing);
+        expect(find.text('Beta · 等待回答'), findsOneWidget);
+        expect(
+          tester.getBottomRight(second).dy,
+          lessThanOrEqualTo(
+            (tester.view.physicalSize.height - 280) /
+                tester.view.devicePixelRatio,
+          ),
+        );
+
         await tester.tap(second);
+        tester.view.resetViewInsets();
         await tester.pumpAndSettle();
         expect(find.byType(WorkPanel), findsNothing);
         expect(node.openedSessions, ['a', 'b']);

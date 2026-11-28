@@ -232,12 +232,56 @@ void main() {
         ],
       );
     final submission = await _open(t, node, draft: '未发送');
+    final latest = _icon('回到最新消息');
     expect(find.text('历史消息 34').hitTestable(), findsOneWidget);
+    expect(latest, findsNothing);
     await t.showKeyboard(_input);
     await t.drag(find.byType(ListView), const Offset(0, 220));
     await t.pumpAndSettle();
     expect(_editor(t).focusNode.hasFocus, isFalse);
+    expect(latest.hitTestable(), findsOneWidget);
+
+    node.emit('message_end', 8, {
+      'message': {'role': 'user', 'content': '最新收到的消息'},
+    });
+    await t.pumpAndSettle();
+    expect(latest.hitTestable(), findsOneWidget);
+    expect(find.text('最新收到的消息').hitTestable(), findsNothing);
+    await t.tap(latest);
+    await t.pumpAndSettle();
+    expect(find.text('最新收到的消息').hitTestable(), findsOneWidget);
+    expect(latest, findsNothing);
     expect(submission.draft, '未发送');
+  });
+
+  testWidgets('copy reply preserves the original Markdown and the draft', (
+    t,
+  ) async {
+    const reply = '**检查完成**\n\n```sh\nflutter analyze\n```';
+    String? copied;
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final node = _Node()
+      ..frame = _snapshot(
+        messages: [
+          {'role': 'assistant', 'content': reply},
+        ],
+      );
+    final submission = await _open(t, node, draft: '后续问题');
+    await t.tap(_icon('复制回复 Markdown'));
+    await t.pumpAndSettle();
+    expect(copied, reply);
+    expect(find.text('已复制回复 Markdown'), findsOneWidget);
+    expect(submission.draft, '后续问题');
+    expect(node.prompts, isEmpty);
   });
 
   testWidgets('051 subscription handshake displays connecting and gates send', (

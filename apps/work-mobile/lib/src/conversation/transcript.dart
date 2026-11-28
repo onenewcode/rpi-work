@@ -3,6 +3,7 @@ import 'dart:collection';
 // Keep the framework Material theme shared with the Markdown renderer.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:markdown/markdown.dart' as md;
@@ -529,47 +530,75 @@ class ChatMessageTile extends StatelessWidget {
                 ),
               ),
             )
-          // Keep text selectable without competing with code and table swipes.
-          : SelectionArea(
-              contextMenuBuilder: workReadOnlyMenu,
-              child: MarkdownBody(
-                data: text,
-                builders: {'img': _MarkdownImagePlaceholder()},
-                onTapLink: (_, href, _) => _openMessageLink(context, href),
-                styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
-                  p: reading,
-                  a: reading.copyWith(decoration: TextDecoration.underline),
-                  h1: theme.textTheme.headlineSmall,
-                  h2: theme.textTheme.titleLarge,
-                  h3: theme.textTheme.titleMedium,
-                  h4: theme.textTheme.titleSmall,
-                  h5: theme.textTheme.titleSmall,
-                  h6: theme.textTheme.titleSmall,
-                  listBullet: reading,
-                  listIndent: 20,
-                  blockSpacing: 10,
-                  code: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 13,
-                    backgroundColor: colors.surfaceContainer,
-                  ),
-                  codeblockDecoration: BoxDecoration(
-                    color: colors.surfaceContainer,
-                    borderRadius: workControlRadius,
-                    border: Border.all(color: colors.outlineVariant),
-                  ),
-                  blockquote: reading.copyWith(color: colors.onSurfaceVariant),
-                  blockquoteDecoration: BoxDecoration(
-                    border: BorderDirectional(
-                      start: BorderSide(color: colors.outline, width: 2),
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Keep text selectable without competing with code and table swipes.
+                SelectionArea(
+                  contextMenuBuilder: workReadOnlyMenu,
+                  child: MarkdownBody(
+                    data: text,
+                    builders: {'img': _MarkdownImagePlaceholder()},
+                    onTapLink: (_, href, _) => _openMessageLink(context, href),
+                    styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
+                      p: reading,
+                      a: reading.copyWith(decoration: TextDecoration.underline),
+                      h1: theme.textTheme.headlineSmall,
+                      h2: theme.textTheme.titleLarge,
+                      h3: theme.textTheme.titleMedium,
+                      h4: theme.textTheme.titleSmall,
+                      h5: theme.textTheme.titleSmall,
+                      h6: theme.textTheme.titleSmall,
+                      listBullet: reading,
+                      listIndent: 20,
+                      blockSpacing: 10,
+                      code: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 13,
+                        backgroundColor: colors.surfaceContainer,
+                      ),
+                      codeblockDecoration: BoxDecoration(
+                        color: colors.surfaceContainer,
+                        borderRadius: workControlRadius,
+                        border: Border.all(color: colors.outlineVariant),
+                      ),
+                      blockquote: reading.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                      blockquoteDecoration: BoxDecoration(
+                        border: BorderDirectional(
+                          start: BorderSide(color: colors.outline, width: 2),
+                        ),
+                      ),
+                      tableColumnWidth: const FixedColumnWidth(144),
+                      tableBorder: TableBorder.all(
+                        color: colors.outlineVariant,
+                      ),
                     ),
                   ),
-                  tableColumnWidth: const FixedColumnWidth(144),
-                  tableBorder: TableBorder.all(color: colors.outlineVariant),
                 ),
-              ),
+                if (message._complete)
+                  IconButton(
+                    tooltip: '复制回复 Markdown',
+                    onPressed: () => _copyReply(context, text),
+                    icon: const Icon(LucideIcons300.copy, size: 16),
+                  ),
+              ],
             ),
     );
+  }
+
+  Future<void> _copyReply(BuildContext context, String text) async {
+    var feedback = '已复制回复 Markdown';
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } on PlatformException {
+      feedback = '复制失败，请选择文本后重试。';
+    }
+    if (!context.mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(SnackBar(content: Text(feedback)));
   }
 }
 

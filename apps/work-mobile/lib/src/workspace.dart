@@ -316,30 +316,64 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       for (final project in _catalog?.projects ?? const <WorkProject>[])
         project.id: project.name,
     };
+    var query = '';
     final picked = await showWorkPanel<SessionSummary>(
       context,
       title: '切换会话',
-      builder: (context) => sessions.isEmpty
-          ? const Padding(padding: EdgeInsets.all(12), child: Text('暂无可切换的会话。'))
-          : Column(
-              children: [
-                for (final session in sessions)
-                  WorkPanelAction(
-                    key: ValueKey('switch-${session.id}'),
-                    icon: session.pinned
-                        ? LucideIcons300.pin
-                        : LucideIcons300.messageSquare,
-                    label: session.title,
-                    description: [
-                      ?projectNames[session.projectId],
-                      if (session.status == 'running') '运行中',
-                      if (session.archived) '已归档',
-                    ].join(' · '),
-                    selected: session.id == _selected?.id,
-                    onPressed: () => Navigator.pop(context, session),
-                  ),
-              ],
+      avoidKeyboard: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setPanelState) {
+          final matches = sessions.where(
+            (session) => _matchesSession(
+              session,
+              projectNames[session.projectId],
+              query,
             ),
+          );
+          return Column(
+            children: [
+              if (sessions.isNotEmpty) ...[
+                TextField(
+                  contextMenuBuilder: workEditableMenu,
+                  onChanged: (value) =>
+                      setPanelState(() => query = value.trim().toLowerCase()),
+                  decoration: const InputDecoration(
+                    labelText: '搜索会话',
+                    prefixIcon: Icon(LucideIcons300.search, size: 16),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              if (matches.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(sessions.isEmpty ? '暂无可切换的会话。' : '没有符合条件的会话。'),
+                  ),
+                ),
+              for (final session in matches)
+                WorkPanelAction(
+                  key: ValueKey('switch-${session.id}'),
+                  icon: session.pinned
+                      ? LucideIcons300.pin
+                      : LucideIcons300.messageSquare,
+                  label: session.title,
+                  description: [
+                    ?projectNames[session.projectId],
+                    if (session.status == 'running') '运行中',
+                    if (session.status == 'awaiting_input' ||
+                        session.status == 'waiting_for_input')
+                      '等待回答',
+                    if (session.archived) '已归档',
+                  ].join(' · '),
+                  selected: session.id == _selected?.id,
+                  onPressed: () => Navigator.pop(context, session),
+                ),
+            ],
+          );
+        },
+      ),
     );
     if (!mounted || picked == null || picked.id == _selected?.id) return;
     _openConversation(picked);
@@ -419,12 +453,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final filtered = query.isNotEmpty || _projectId != null || _includeArchived;
     final sessions =
         (catalog?.sessions ?? const <SessionSummary>[]).where((session) {
-          final projectName = projectNames[session.projectId] ?? '';
           return (_includeArchived || !session.archived) &&
               (_projectId == null || session.projectId == _projectId) &&
-              (query.isEmpty ||
-                  session.title.toLowerCase().contains(query) ||
-                  projectName.toLowerCase().contains(query));
+              _matchesSession(session, projectNames[session.projectId], query);
         }).toList()..sort(
           (a, b) => a.pinned == b.pinned
               ? b.updatedAt.compareTo(a.updatedAt)
@@ -623,6 +654,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ),
     );
   }
+
+  bool _matchesSession(
+    SessionSummary session,
+    String? projectName,
+    String query,
+  ) =>
+      query.isEmpty ||
+      session.title.toLowerCase().contains(query) ||
+      projectName?.toLowerCase().contains(query) == true;
 
   Widget _searchField(ColorScheme colors) {
     final border = OutlineInputBorder(
