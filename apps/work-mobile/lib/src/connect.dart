@@ -18,11 +18,13 @@ class ConnectScreen extends StatefulWidget {
     super.key,
     required this.connect,
     this.notice,
+    this.showUpdates,
     this.pickImage,
   });
 
   final Future<void> Function(PairingCode, bool Function()) connect;
   final String? notice;
+  final VoidCallback? showUpdates;
   final Future<XFile?> Function()? pickImage;
 
   @override
@@ -179,7 +181,17 @@ class _ConnectScreenState extends State<ConnectScreen>
     final error = _error ?? widget.notice;
     final busy = _picking || _connecting;
     return Scaffold(
-      appBar: AppBar(title: const WorkWordmark()),
+      appBar: AppBar(
+        title: const WorkWordmark(),
+        actions: [
+          if (widget.showUpdates != null)
+            IconButton(
+              tooltip: '应用更新',
+              onPressed: widget.showUpdates,
+              icon: const Icon(LucideIcons300.download),
+            ),
+        ],
+      ),
       body: SafeArea(
         top: false,
         child: Center(

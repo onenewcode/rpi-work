@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 // The Markdown renderer reads the framework Material theme.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'src/android_updates.dart';
 import 'src/connect.dart';
 import 'src/node/work_node.dart';
 import 'src/work_theme.dart';
@@ -42,6 +44,28 @@ class WorkHome extends StatefulWidget {
 class _WorkHomeState extends State<WorkHome> {
   WorkNode? _node;
   String? _notice;
+  AndroidUpdates? _updates;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isAndroid) {
+      _updates = AndroidUpdates(onAutomaticallyPrepared: _notifyUpdate)
+        ..start();
+    }
+  }
+
+  void _notifyUpdate() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('应用更新已下载并校验。'),
+        action: SnackBarAction(label: '查看', onPressed: _showUpdates),
+      ),
+    );
+  }
+
+  void _showUpdates() => unawaited(_updates?.showPanel(context));
 
   Future<void> _connect(PairingCode code, bool Function() isCurrent) async {
     final node = await WorkNode.connect(code, isCurrent: isCurrent);
@@ -70,6 +94,7 @@ class _WorkHomeState extends State<WorkHome> {
 
   @override
   void dispose() {
+    _updates?.dispose();
     _node?.close();
     super.dispose();
   }
@@ -77,10 +102,18 @@ class _WorkHomeState extends State<WorkHome> {
   @override
   Widget build(BuildContext context) {
     final node = _node;
-    if (node == null) return ConnectScreen(connect: _connect, notice: _notice);
+    final showUpdates = _updates == null ? null : _showUpdates;
+    if (node == null) {
+      return ConnectScreen(
+        connect: _connect,
+        notice: _notice,
+        showUpdates: showUpdates,
+      );
+    }
     return WorkspaceScreen(
       key: ObjectKey(node),
       node: node,
+      showUpdates: showUpdates,
       disconnect: () => _disconnect(node),
       authorizationLost: () => _disconnect(node, expired: true),
     );

@@ -13,6 +13,9 @@ import kotlin.concurrent.thread
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        AndroidUpdates(this).register(
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/android_updates"),
+        )
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/clipboard_attachments")
             .setMethodCallHandler { call, result ->
                 if (call.method != "read") {

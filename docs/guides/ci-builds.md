@@ -17,6 +17,8 @@
 
 `Flutter Android / arm64` 使用 Flutter 3.50.1、JDK 21、Android SDK 36 和 NDK 28.2.13676358 构建 ARM64 APK。分支、PR 和手动运行可从 **Artifacts → rpi-work-android-arm64** 下载临时签名的 `rpi-work-android-arm64-dev.apk`。版本标签使用仓库现有的 `ANDROID_KEYSTORE_BASE64` 和 `ANDROID_KEYSTORE_PASSWORD` 签名，并校验签名、应用 ID 和 ABI。安装过临时签名版的设备需要先卸载临时版，才能安装固定签名的正式 APK。
 
+Android 客户端可在配对页右上角或「工作台设置 → 应用更新」手动检查。开启「自动更新」后，应用在启动和前台使用期间检查并下载新版。更新只读取此仓库的最新正式 Release，要求同时发布 `rpi-work-android-arm64.apk` 和对应的 `.sha256`。客户端会校验 SHA-256、包名、版本和签名，最终由用户在 Android 系统安装界面确认。
+
 ## 发布桌面版和 Android APK
 
 1. 更新 `apps/work-gpui/Cargo.toml`、同目录的 `Cargo.lock` 和发布说明。 [发布说明](../../apps/work-gpui/RELEASE.md)

@@ -17,11 +17,13 @@ class WorkspaceScreen extends StatefulWidget {
     required this.node,
     required this.disconnect,
     required this.authorizationLost,
+    this.showUpdates,
   });
 
   final WorkNode node;
   final VoidCallback disconnect;
   final VoidCallback authorizationLost;
+  final VoidCallback? showUpdates;
 
   @override
   State<WorkspaceScreen> createState() => _WorkspaceScreenState();
@@ -264,6 +266,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             label: '节点连接',
             onPressed: () => Navigator.pop(context, 'node'),
           ),
+          if (widget.showUpdates != null)
+            WorkPanelAction(
+              icon: LucideIcons300.download,
+              label: '应用更新',
+              onPressed: () => Navigator.pop(context, 'updates'),
+            ),
         ],
       ),
     );
@@ -275,6 +283,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         await _refresh(manual: true);
       case 'node':
         await _nodeDetails();
+      case 'updates':
+        widget.showUpdates?.call();
     }
   }
 
