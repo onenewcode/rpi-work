@@ -433,29 +433,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               : 1,
         );
     final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final colors = theme.colorScheme.copyWith(
-      primary: Color(dark ? 0xff9fdbba : 0xff175e49),
-      onPrimary: Color(dark ? 0xff102d21 : 0xffffffff),
-      primaryContainer: Color(dark ? 0xff263d32 : 0xffe1eee7),
-      surface: Color(dark ? 0xff181f1c : 0xfffdfdfd),
-      onSurface: Color(dark ? 0xffedf3ef : 0xff192421),
-      onSurfaceVariant: Color(dark ? 0xffb0c0b7 : 0xff506259),
-      surfaceContainer: Color(dark ? 0xff222c27 : 0xfff2f5f3),
-      surfaceContainerHighest: Color(dark ? 0xff29372f : 0xffeef3f0),
-      outlineVariant: Color(dark ? 0xff394a41 : 0xffdce5de),
-    );
+    final colors = theme.colorScheme;
     final pinned = sessions.where((session) => session.pinned);
     final recent = sessions.where((session) => !session.pinned);
     final now = DateTime.now();
-    final workspaceTheme = theme.copyWith(
-      colorScheme: colors,
-      dividerTheme: theme.dividerTheme.copyWith(color: colors.outlineVariant),
-      textTheme: theme.textTheme.apply(
-        bodyColor: colors.onSurface,
-        displayColor: colors.onSurface,
-      ),
-    );
     final content = <Widget>[
       Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -465,7 +446,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               header: true,
               child: Text(
                 '会话',
-                style: workspaceTheme.textTheme.headlineSmall?.copyWith(
+                style: theme.textTheme.headlineSmall?.copyWith(
                   fontSize: 26,
                   fontWeight: FontWeight.w700,
                 ),
@@ -477,8 +458,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             child: FilledButton.icon(
               onPressed: _busy || projects.isEmpty ? null : _newSession,
               style: FilledButton.styleFrom(
-                backgroundColor: colors.primary,
-                foregroundColor: colors.onPrimary,
                 textStyle: theme.textTheme.labelLarge?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),
@@ -567,90 +546,74 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         ),
       if (pinned.isNotEmpty) ...[
-        _sectionHeading('置顶', workspaceTheme),
+        _sectionHeading('置顶', theme),
         for (final session in pinned)
-          _sessionTile(
-            session,
-            projectNames[session.projectId],
-            workspaceTheme,
-            now,
-          ),
+          _sessionTile(session, projectNames[session.projectId], theme, now),
       ],
       if (recent.isNotEmpty) ...[
-        _sectionHeading(query.isEmpty ? '最近' : '搜索结果', workspaceTheme),
+        _sectionHeading(query.isEmpty ? '最近' : '搜索结果', theme),
         for (final session in recent)
-          _sessionTile(
-            session,
-            projectNames[session.projectId],
-            workspaceTheme,
-            now,
-          ),
+          _sessionTile(session, projectNames[session.projectId], theme, now),
       ],
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: theme.appBarTheme.systemOverlayStyle!,
-      child: Theme(
-        data: workspaceTheme,
-        child: Scaffold(
-          backgroundColor: Color(dark ? 0xff111714 : 0xffebefec),
-          body: SafeArea(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 720),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 12),
-                  child: Material(
-                    color: colors.surface,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(24),
-                      side: BorderSide(color: colors.outlineVariant),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Column(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: DefaultTextStyle(
-                                  style: workspaceTheme.textTheme.titleMedium!
-                                      .copyWith(fontWeight: FontWeight.w700),
-                                  child: const WorkWordmark(logoSize: 34),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: '工作台设置',
-                                color: colors.onSurfaceVariant,
-                                onPressed: _workspaceActions,
-                                icon: const Icon(
-                                  LucideIcons300.slidersHorizontal,
-                                ),
-                              ),
-                            ],
-                          ),
+      child: Scaffold(
+        backgroundColor: colors.surfaceContainerLow,
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 12),
+                child: Material(
+                  color: colors.surface,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(24),
+                    side: BorderSide(color: colors.outlineVariant),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      Container(
+                        color: theme.appBarTheme.backgroundColor,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
                         ),
-                        const Divider(),
-                        Expanded(
-                          child: RefreshIndicator(
-                            onRefresh: () => _refresh(manual: true),
-                            child: ListView(
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              padding: const EdgeInsets.fromLTRB(
-                                18,
-                                20,
-                                18,
-                                28,
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: DefaultTextStyle(
+                                style: theme.textTheme.titleMedium!.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                                child: const WorkWordmark(logoSize: 34),
                               ),
-                              children: content,
                             ),
+                            IconButton(
+                              tooltip: '工作台设置',
+                              color: colors.onSurfaceVariant,
+                              onPressed: _workspaceActions,
+                              icon: const Icon(
+                                LucideIcons300.slidersHorizontal,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Divider(),
+                      Expanded(
+                        child: RefreshIndicator(
+                          onRefresh: () => _refresh(manual: true),
+                          child: ListView(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            padding: const EdgeInsets.fromLTRB(18, 20, 18, 28),
+                            children: content,
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -674,14 +637,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         onChanged: (_) => setState(() {}),
         decoration: InputDecoration(
           hintText: '搜索会话',
-          fillColor: colors.surfaceContainer,
-          hintStyle: TextStyle(color: colors.onSurfaceVariant),
           border: border,
           enabledBorder: border,
           focusedBorder: border.copyWith(
-            borderSide: BorderSide(color: colors.primary),
+            borderSide: BorderSide(color: colors.onSurfaceVariant),
           ),
-          prefixIconColor: colors.onSurfaceVariant,
           prefixIcon: const Icon(LucideIcons300.search, size: 16),
           suffixIcon: _search.text.isEmpty
               ? null

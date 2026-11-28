@@ -8,6 +8,7 @@ import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/conversation/conversation.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 import 'package:work_mobile/src/work_controls.dart';
+import 'package:work_mobile/src/work_theme.dart';
 import 'package:work_mobile/src/workspace.dart';
 
 void main() {
@@ -608,10 +609,7 @@ void main() {
       ),
     );
 
-    for (final (brightness, expectedBackground) in [
-      (Brightness.light, const Color(0xfffdfdfd)),
-      (Brightness.dark, const Color(0xff181f1c)),
-    ]) {
+    for (final brightness in Brightness.values) {
       platform.platformBrightnessTestValue = brightness;
       await tester.pumpAndSettle();
       final text = find.text('运行中 · Alpha');
@@ -619,7 +617,7 @@ void main() {
       final surface = theme.colorScheme.surface;
       final foreground = tester.widget<Text>(text).style!.color!;
       expect(theme.brightness, brightness);
-      expect(surface, expectedBackground);
+      expect(theme.colorScheme, workTheme(brightness).colorScheme);
       expect(_contrast(foreground, surface), greaterThanOrEqualTo(4.5));
     }
   });
