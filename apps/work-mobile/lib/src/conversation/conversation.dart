@@ -41,6 +41,7 @@ class ConversationScreen extends StatefulWidget {
     required this.submission,
     required this.close,
     this.switchSession,
+    this.previewChanged,
     required this.authorizationLost,
   });
 
@@ -49,6 +50,7 @@ class ConversationScreen extends StatefulWidget {
   final SessionSubmission submission;
   final VoidCallback close;
   final VoidCallback? switchSession;
+  final ValueChanged<String>? previewChanged;
   final VoidCallback authorizationLost;
 
   @override
@@ -190,6 +192,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _settledThrough(snapshot);
         if (!projection.running) _cancelRequested = false;
       });
+      widget.previewChanged?.call(projection.latestPreview);
       if (openError != null) return;
       _live = widget.node
           .events(
@@ -263,6 +266,9 @@ class _ConversationScreenState extends State<ConversationScreen>
         _cancelRequested = false;
       }
     });
+    if (event.type == 'message_end') {
+      widget.previewChanged?.call(projection.latestPreview);
+    }
     if (nearEnd) _scrollToEnd();
   }
 

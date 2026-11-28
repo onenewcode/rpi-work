@@ -64,12 +64,11 @@ void main() {
     expect(find.text('节点还没有项目。请先新建项目。'), findsOneWidget);
     expect(
       tester
-          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '新建会话'))
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '新建会话'))
           .onPressed,
       isNull,
     );
-    await tester.tap(find.byTooltip('新建项目'));
-    await tester.pumpAndSettle();
+    await _settingsAction(tester, '新建项目');
     expect(find.widgetWithText(TextField, '项目名称'), findsOneWidget);
   });
 
@@ -82,7 +81,7 @@ void main() {
     expect(find.text('没有符合条件的会话。'), findsNothing);
     expect(
       tester
-          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '新建会话'))
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '新建会话'))
           .onPressed,
       isNotNull,
     );
@@ -107,7 +106,6 @@ void main() {
       ),
     );
 
-    expect(find.text('筛选项目'), findsOneWidget);
     await _selectProject(tester, '/work/beta');
     expect(find.text('Alpha only'), findsNothing);
     expect(find.text('Beta only'), findsOneWidget);
@@ -181,15 +179,13 @@ void main() {
     );
 
     await _selectProject(tester, 'Beta');
-    await tester.tap(find.text('包含归档'));
-    await tester.pumpAndSettle();
+    await _selectProject(tester, '包含归档');
     await _search(tester, 'unmatched');
     expect(find.text('没有符合条件的会话。'), findsOneWidget);
     await tester.tap(find.text('清除筛选'));
     await tester.pumpAndSettle();
     expect(find.text('Current work'), findsOneWidget);
     expect(find.text('Old work'), findsNothing);
-    expect(find.text('全部项目'), findsOneWidget);
     expect(
       tester.widget<TextField>(find.byType(TextField)).controller!.text,
       isEmpty,
@@ -210,6 +206,8 @@ void main() {
           ),
         );
 
+        await tester.tap(_projectFilter);
+        await tester.pumpAndSettle();
         final control = find.bySemanticsLabel('包含归档');
         expect(find.text('包含归档').hitTestable(), findsOneWidget);
         expect(
@@ -220,12 +218,14 @@ void main() {
         expect(find.text('暂无未归档会话。'), findsOneWidget);
         await tester.tap(find.text('包含归档'));
         await tester.pumpAndSettle();
+        expect(find.text('Archived work'), findsOneWidget);
+        expect(find.text('已归档 · Alpha'), findsOneWidget);
+        await tester.tap(_projectFilter);
+        await tester.pumpAndSettle();
         expect(
           tester.getSemantics(control),
           isSemantics(hasSelectedState: true, isSelected: true),
         );
-        expect(find.text('Archived work'), findsOneWidget);
-        expect(find.text('已归档 · Alpha'), findsOneWidget);
         await tester.tap(find.text('包含归档'));
         await tester.pumpAndSettle();
         expect(find.text('Archived work'), findsNothing);
@@ -256,13 +256,11 @@ void main() {
         _catalog(sessions: [_session('a', 'Old work', archived: true)]),
       );
       await _show(tester, node);
-      await tester.tap(find.text('包含归档'));
-      await tester.pumpAndSettle();
+      await _selectProject(tester, '包含归档');
 
       await _sessionAction(tester, 'Alpha · Old work：会话操作', '恢复会话');
       expect(node.preferences, [(id: 'a', pinned: null, archived: false)]);
-      await tester.tap(find.text('包含归档'));
-      await tester.pumpAndSettle();
+      await _selectProject(tester, '包含归档');
       expect(find.text('Old work'), findsOneWidget);
       expect(find.textContaining('已归档'), findsNothing);
     },
@@ -295,6 +293,45 @@ void main() {
     } finally {
       semantics.dispose();
     }
+  });
+
+  testWidgets('session rows show local time and the last opened preview', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day, 11, 42);
+    final yesterday = DateTime(now.year, now.month, now.day - 1, 10, 18);
+    final node =
+        _Node(
+            _catalog(
+              sessions: [
+                _session('a', 'Release', updated: today.millisecondsSinceEpoch),
+                _session(
+                  'b',
+                  'Review',
+                  updated: yesterday.millisecondsSinceEpoch,
+                ),
+              ],
+            ),
+          )
+          ..messages = const [
+            {'role': 'user', 'content': '整理发布说明\n更多内容'},
+          ];
+    await _show(tester, node);
+    expect(find.text('11:42'), findsOneWidget);
+    expect(find.text('昨天'), findsOneWidget);
+    await tester.tap(find.text('Release'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha · 整理发布说明'), findsOneWidget);
+    final row = find
+        .ancestor(
+          of: find.byKey(const ValueKey('a')),
+          matching: find.byType(Semantics),
+        )
+        .first;
+    expect(tester.widget<Semantics>(row).properties.selected, isTrue);
   });
 
   testWidgets('037 pin and unpin move a session between sections', (
@@ -358,7 +395,7 @@ void main() {
     await _beginProject(tester, '  Gamma  ');
     await tester.pumpAndSettle();
     expect(node.createdProjects, ['Gamma']);
-    expect(find.text('Gamma'), findsOneWidget);
+    expect(find.byTooltip('筛选会话 · Gamma'), findsOneWidget);
     expect(find.text('Existing work'), findsNothing);
     expect(node.catalogCalls, 2);
   });
@@ -481,10 +518,7 @@ void main() {
       await tester.pump();
       expect(node.catalogCalls, 2);
 
-      final selectedProject = find.descendant(
-        of: _projectFilter,
-        matching: find.text('Gamma'),
-      );
+      final selectedProject = find.byTooltip('筛选会话 · Gamma');
       final fresh = Completer<WorkspaceCatalog>();
       node.nextCatalog = () => fresh.future;
       creating.complete();
@@ -511,8 +545,7 @@ void main() {
     expect(find.textContaining('显示上次读取的结果'), findsOneWidget);
     expect(find.text('Cached session'), findsOneWidget);
     node.data = _catalog(sessions: [_session('b', 'Current session')]);
-    await tester.tap(find.byTooltip('刷新会话'));
-    await tester.pumpAndSettle();
+    await _settingsAction(tester, '刷新会话');
     expect(find.textContaining('节点暂时离线'), findsNothing);
     expect(find.text('Cached session'), findsNothing);
     expect(find.text('Current session'), findsOneWidget);
@@ -545,9 +578,8 @@ void main() {
       for (final control in [
         find.byType(TextField),
         _projectFilter,
-        find.widgetWithText(OutlinedButton, '包含归档'),
-        find.byTooltip('刷新会话'),
-        find.widgetWithText(OutlinedButton, '新建会话'),
+        find.byTooltip('工作台设置'),
+        find.widgetWithText(FilledButton, '新建会话'),
         menu,
       ]) {
         await tester.ensureVisible(control);
@@ -577,16 +609,14 @@ void main() {
     );
 
     for (final (brightness, expectedBackground) in [
-      (Brightness.light, const Color(0xfffafafa)),
-      (Brightness.dark, const Color(0xff1b1b1b)),
+      (Brightness.light, const Color(0xfffdfdfd)),
+      (Brightness.dark, const Color(0xff181f1c)),
     ]) {
       platform.platformBrightnessTestValue = brightness;
       await tester.pumpAndSettle();
       final text = find.text('运行中 · Alpha');
       final theme = Theme.of(tester.element(text));
-      final surface = tester
-          .widget<Scaffold>(find.byType(Scaffold))
-          .backgroundColor!;
+      final surface = theme.colorScheme.surface;
       final foreground = tester.widget<Text>(text).style!.color!;
       expect(theme.brightness, brightness);
       expect(surface, expectedBackground);
@@ -691,9 +721,15 @@ Future<void> _sessionAction(
   await tester.pumpAndSettle();
 }
 
-Future<void> _beginProject(WidgetTester tester, String name) async {
-  await tester.tap(find.byTooltip('新建项目'));
+Future<void> _settingsAction(WidgetTester tester, String action) async {
+  await tester.tap(find.byTooltip('工作台设置'));
   await tester.pumpAndSettle();
+  await tester.tap(find.text(action).hitTestable());
+  await tester.pumpAndSettle();
+}
+
+Future<void> _beginProject(WidgetTester tester, String name) async {
+  await _settingsAction(tester, '新建项目');
   await tester.enterText(find.widgetWithText(TextField, '项目名称'), name);
   await tester.tap(find.text('保存'));
 }
@@ -809,12 +845,13 @@ class _Node extends Fake implements WorkNode {
         sessionId: id,
         status: 'idle',
         lastSeq: 0,
-        messages: const [],
+        messages: messages,
         events: const [],
         pendingDialogs: const [],
         hasMore: false,
       );
 
+  List<Json> messages = const [];
   final _stream = StreamController<WireEvent>.broadcast();
 
   @override

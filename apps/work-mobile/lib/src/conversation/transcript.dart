@@ -60,6 +60,18 @@ class Transcript {
   late final List<ChatMessage> messages = UnmodifiableListView(_messages);
   List<PendingDialog> get dialogs => List.unmodifiable(_dialogs.values);
 
+  String get latestPreview {
+    for (final message in _messages.reversed) {
+      if (message.isTool || !message._complete) continue;
+      final text = message.text.trim();
+      if (text.isEmpty) continue;
+      final lineEnd = text.indexOf(RegExp(r'[\r\n]'));
+      final line = lineEnd < 0 ? text : text.substring(0, lineEnd).trimRight();
+      return String.fromCharCodes(line.runes.take(160));
+    }
+    return '';
+  }
+
   int _cursor = 0;
   int get cursor => _cursor;
   bool _running = false;

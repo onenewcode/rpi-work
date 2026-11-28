@@ -211,7 +211,9 @@ ThemeData workTheme(Brightness brightness) {
 }
 
 class WorkWordmark extends StatelessWidget {
-  const WorkWordmark({super.key});
+  const WorkWordmark({super.key, this.logoSize = 22});
+
+  final double logoSize;
 
   @override
   Widget build(BuildContext context) => Row(
@@ -219,12 +221,14 @@ class WorkWordmark extends StatelessWidget {
     children: [
       Image.asset(
         'assets/rpi.png',
-        width: 22,
-        height: 22,
+        width: logoSize,
+        height: logoSize,
         excludeFromSemantics: true,
       ),
       const SizedBox(width: 8),
-      const Text('RPI Work'),
+      const Flexible(
+        child: Text('RPI Work', maxLines: 2, overflow: TextOverflow.ellipsis),
+      ),
     ],
   );
 }
