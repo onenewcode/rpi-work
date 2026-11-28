@@ -8,6 +8,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import 'conversation/conversation.dart';
 import 'node/work_node.dart';
+import 'project_browser.dart';
 import 'session_status.dart';
 import 'work_controls.dart';
 import 'work_theme.dart';
@@ -35,6 +36,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final _submissions = <String, SessionSubmission>{};
   final _search = TextEditingController();
   final _previews = <String, String>{};
+  final _seenSettlements = <(String, Object)>{};
+  Map<String, SessionSummary>? _notificationBaseline;
+  late bool _foreground;
+  int _foregroundRevision = 0;
   String? _lastSessionId;
   WorkspaceCatalog? _catalog;
   SessionSummary? _selected;
@@ -51,9 +56,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   @override
   void initState() {
     super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     unawaited(_refresh());
-    _startRefreshTimer();
+    if (_foreground) _startRefreshTimer();
   }
 
   void _startRefreshTimer() {
@@ -65,11 +72,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) {
       _startRefreshTimer();
       unawaited(_refresh());
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
+    } else {
+      _foregroundRevision++;
+      _notificationBaseline = null;
       _refreshTimer?.cancel();
     }
   }
@@ -106,6 +115,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _loadCatalog(int revision) async {
+    final foregroundRevision = _foregroundRevision;
     try {
       final catalog = await widget.node.catalog();
       if (!mounted || revision != _catalogRevision) return;
@@ -116,8 +126,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _projectId = null;
         }
       });
+      if (_foreground && foregroundRevision == _foregroundRevision) {
+        _notifySettlements(catalog.sessions);
+      }
     } on NodeException catch (error) {
       if (!mounted || revision != _catalogRevision) return;
+      _notificationBaseline = null;
       if (error.authorizationLost) {
         widget.authorizationLost();
       } else {
@@ -126,6 +140,66 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _error = '无法刷新项目和会话。$detail${error.message}';
         });
       }
+    }
+  }
+
+  void _notifySettlements(List<SessionSummary> sessions) {
+    final previous = _notificationBaseline;
+    _notificationBaseline = {
+      for (final session in sessions) session.id: session,
+    };
+    for (final session in sessions) {
+      final settlement = session.latestSettlement;
+      final outcome = settlement?['outcome'];
+      final failed = switch (outcome) {
+        'failed' || 'error' || 'interrupted' => true,
+        'completed' => false,
+        _ => null,
+      };
+      if (failed == null) continue;
+
+      final seq = settlement?['seq'];
+      final identity = settlement?['runId'] ?? settlement?['requestId'] ?? seq;
+      final firstSeen =
+          identity == null || _seenSettlements.add((session.id, identity));
+      final before = previous?[session.id];
+      if (!firstSeen ||
+          before == null ||
+          session.archived ||
+          session.id == _selected?.id ||
+          session.lastSeq <= before.lastSeq ||
+          activeSessionStatusLabel(catalogSessionStatus(session)) != null) {
+        continue;
+      }
+      // An explicit event cursor can identify delayed history. Older payloads
+      // without a settlement identity need an observed active-to-idle change.
+      if ((seq is int && seq <= before.lastSeq) ||
+          (identity == null &&
+              activeSessionStatusLabel(catalogSessionStatus(before)) == null)) {
+        continue;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${failed ? '会话执行失败' : '会话已完成'} · ${session.title}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          duration: Duration(seconds: failed ? 12 : 6),
+          persist: false,
+          showCloseIcon: true,
+          action: SnackBarAction(
+            label: '打开会话',
+            onPressed: () {
+              if (!mounted) return;
+              final current = _catalog?.sessions
+                  .where((entry) => entry.id == session.id)
+                  .firstOrNull;
+              if (current != null) _openConversation(current);
+            },
+          ),
+        ),
+      );
     }
   }
 
@@ -237,11 +311,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
-  String? _sessionLabel(SessionSummary session) => sessionStatusLabel(
-    session.id == _selected?.id
-        ? _liveSessionStatus ?? catalogSessionStatus(session)
-        : catalogSessionStatus(session),
-  );
+  String? _sessionLabel(SessionSummary session) {
+    final liveStatus = session.id == _selected?.id ? _liveSessionStatus : null;
+    return sessionIssue(session, liveStatus: liveStatus)?.label ??
+        sessionStatusLabel(liveStatus ?? catalogSessionStatus(session));
+  }
 
   void _sessionStatusChanged(String id, String? status) {
     if (!mounted || _selected?.id != id || _liveSessionStatus == status) return;
@@ -529,6 +603,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             sessionStatusChanged: (status) =>
                 _sessionStatusChanged(selected.id, status),
             authorizationLost: widget.authorizationLost,
+            openProject: current.projectId == null
+                ? null
+                : () => showProjectBrowser(
+                    context,
+                    widget.node,
+                    current.projectId!,
+                    authorizationLost: widget.authorizationLost,
+                  ),
+            openProjectLink: (href) {
+              final projectId = current.projectId;
+              final link = projectFileLink(href);
+              if (projectId == null || link == null) return false;
+              unawaited(
+                showProjectBrowser(
+                  context,
+                  widget.node,
+                  projectId,
+                  authorizationLost: widget.authorizationLost,
+                  initialPath: link.path,
+                  line: link.line,
+                ),
+              );
+              return true;
+            },
           ),
         ),
       );
@@ -1004,6 +1102,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
 int _compareSessions(SessionSummary a, SessionSummary b) {
   if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+  if (!a.pinned) {
+    final priority = catalogSessionPriority(a)
+        .compareTo(catalogSessionPriority(b));
+    if (priority != 0) return priority;
+  }
   return b.updatedAt.compareTo(a.updatedAt);
 }
 

@@ -12,6 +12,8 @@ import '../session_status.dart';
 import '../work_controls.dart';
 import '../work_theme.dart';
 import 'draft_attachment.dart';
+import 'message_queue.dart';
+import 'question_history.dart';
 import 'transcript.dart';
 
 class SessionSubmission extends ChangeNotifier {
@@ -33,6 +35,7 @@ class SessionSubmission extends ChangeNotifier {
 
   bool sending = false;
   bool unknown = false;
+  bool queueOutcomeUnknown = false;
   int? cursor;
 }
 
@@ -47,6 +50,8 @@ class ConversationScreen extends StatefulWidget {
     this.drawer,
     this.sessionStatusChanged,
     this.previewChanged,
+    this.openProject,
+    this.openProjectLink,
     required this.authorizationLost,
   });
 
@@ -58,6 +63,8 @@ class ConversationScreen extends StatefulWidget {
   final Widget? drawer;
   final ValueChanged<String?>? sessionStatusChanged;
   final ValueChanged<String>? previewChanged;
+  final VoidCallback? openProject;
+  final bool Function(String? href)? openProjectLink;
   final VoidCallback authorizationLost;
 
   @override
@@ -69,6 +76,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   late final _draft = TextEditingController(text: _submission.draft);
   final _scroll = ScrollController();
   final _toolUpdates = ValueNotifier(0);
+  final _queueUpdates = ValueNotifier(0);
   static const _latestDistance = 120.0;
   bool _showLatest = false;
   StreamSubscription<WireEvent>? _live;
@@ -76,6 +84,9 @@ class _ConversationScreenState extends State<ConversationScreen>
   Transcript? _transcript;
   SessionAccess? _access;
   String? _runtimeStatus;
+  bool _pendingResume = false;
+  bool _canContinueRun = false;
+  String? _runError;
   String? _connectionError;
   String? _actionError;
   String? _dialogRequest;
@@ -127,6 +138,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _draft.dispose();
     _scroll.dispose();
     _toolUpdates.dispose();
+    _queueUpdates.dispose();
     super.dispose();
   }
 
@@ -198,9 +210,17 @@ class _ConversationScreenState extends State<ConversationScreen>
       setState(() {
         _transcript = projection;
         _runtimeStatus = snapshot.status;
+        _pendingResume = snapshot.pendingResume;
+        _setSettlement(
+          snapshot.latestSettlement ??
+              (snapshot.lastSeq >= widget.session.lastSeq
+                  ? widget.session.latestSettlement
+                  : null),
+        );
         _access = access;
         _targetSeq = snapshot.lastSeq;
-        _canReadState = _knownState(snapshot.status);
+        _canReadState =
+            _knownState(snapshot.status) || _pendingResume || _canContinueRun;
         _loading = false;
         _connectionError = openError?.message;
         _settledThrough(snapshot);
@@ -249,6 +269,8 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool _knownState(String? status) => switch (status) {
     'ready' ||
     'idle' ||
+    'failed' ||
+    'interrupted' ||
     'running' ||
     'awaiting_input' ||
     'waiting_for_input' ||
@@ -266,11 +288,28 @@ class _ConversationScreenState extends State<ConversationScreen>
     return projection.running ? 'running' : _runtimeStatus;
   }
 
+  void _setSettlement(Json? settlement) {
+    final outcome = settlement?['outcome'];
+    _canContinueRun =
+        const {
+          'failed',
+          'error',
+          'interrupted',
+          'aborted',
+          'cancelled',
+        }.contains(outcome) ||
+        (outcome == null &&
+            const {'failed', 'interrupted'}.contains(_runtimeStatus));
+    final error = settlement?['error'];
+    _runError = error is String && _canContinueRun ? error : null;
+  }
+
   void _reportSessionStatus() =>
       widget.sessionStatusChanged?.call(_sessionStatus);
 
   void _onEvent(int generation, Transcript projection, WireEvent event) {
     if (!_current(generation)) return;
+    if (event.seq case final seq? when seq <= projection.cursor) return;
     final nearEnd = !_awayFromLatest;
     try {
       projection.apply(event);
@@ -286,6 +325,8 @@ class _ConversationScreenState extends State<ConversationScreen>
       if (event.type == 'operation_accepted' || event.type == 'agent_start') {
         _canReadState = true;
         _runtimeStatus = 'running';
+        _pendingResume = false;
+        _setSettlement(null);
       }
       if (event.type == 'ui_dialog_closed' && projection.dialogs.isEmpty) {
         _runtimeStatus = projection.running ? 'running' : 'idle';
@@ -293,6 +334,8 @@ class _ConversationScreenState extends State<ConversationScreen>
       if (event.type == 'agent_settled') {
         _canReadState = true;
         _runtimeStatus = 'idle';
+        _pendingResume = event.data['pendingResume'] == true;
+        _setSettlement(event.data);
         if (_submission.cursor case final start?) {
           if ((event.seq ?? projection.cursor) > start) _settled();
         }
@@ -302,6 +345,15 @@ class _ConversationScreenState extends State<ConversationScreen>
     _reportSessionStatus();
     if (event.type.startsWith('tool_execution_')) {
       _toolUpdates.value++;
+    }
+    if ({
+          'agent_start',
+          'agent_settled',
+          'message_start',
+          'operation_accepted',
+        }.contains(event.type) ||
+        event.type.contains('queue')) {
+      _queueUpdates.value++;
     }
     if (event.type == 'message_end') {
       widget.previewChanged?.call(projection.latestPreview);
@@ -315,6 +367,13 @@ class _ConversationScreenState extends State<ConversationScreen>
       if (!_current(generation) || _live == null) return;
       setState(() {
         if (summary.lastSeq > _targetSeq) _targetSeq = summary.lastSeq;
+        if (summary.lastSeq >= (_transcript?.cursor ?? 0)) {
+          _pendingResume = summary.pendingResume;
+          if (summary.latestSettlement != null &&
+              _transcript?.running != true) {
+            _setSettlement(summary.latestSettlement);
+          }
+        }
         _failures = 0;
         _online = true;
         _connectionError = null;
@@ -353,6 +412,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       _transcript!.dialogs.isEmpty &&
       _access?.commands.contains('prompt') == true &&
       !_submission.sending &&
+      !_submission.queueOutcomeUnknown &&
       _submission.cursor == null;
 
   bool get _canAddAttachments =>
@@ -428,9 +488,110 @@ class _ConversationScreenState extends State<ConversationScreen>
     return workSelectionMenu(context, editor.contextMenuAnchors, buttons);
   }
 
-  Future<void> _send() async {
+  bool get _canQueue =>
+      _caughtUp &&
+      _transcript?.running == true &&
+      !_cancelRequested &&
+      !_stopping &&
+      _access?.commands.contains('queue_message') == true &&
+      !_submission.sending &&
+      !_submission.queueOutcomeUnknown &&
+      _submission._attachments.isEmpty &&
+      !_submission._readingAttachments &&
+      _draft.text.trim().isNotEmpty;
+
+  bool get _canContinue =>
+      _caughtUp &&
+      _transcript?.running == false &&
+      _transcript!.dialogs.isEmpty &&
+      !_submission.sending &&
+      !_submission.queueOutcomeUnknown &&
+      _submission.cursor == null &&
+      !_submission.hasDraft &&
+      !_submission._readingAttachments &&
+      (_pendingResume
+          ? _access?.commands.contains('resume_pending') == true
+          : _canContinueRun && _canSend);
+
+  Future<void> _continue() async {
+    if (!_canContinue) return;
+    if (!_pendingResume) {
+      await _send(continueRun: true);
+      return;
+    }
     final submission = _submission;
-    if (!_canSend || !submission.hasDraft || submission._readingAttachments) {
+    final start = _transcript!.cursor;
+    setState(() {
+      _actionError = null;
+      submission.sending = true;
+      submission.cursor = start;
+      submission.unknown = false;
+    });
+    try {
+      if (!await widget.node.resumePending(_id)) {
+        if (submission.cursor == start) _settled();
+        if (mounted) await _sync();
+      } else if (mounted && submission.cursor == start) {
+        setState(() => _pendingResume = false);
+      }
+    } on NodeException catch (error) {
+      if (submission.cursor == start) {
+        if (error.outcomeUnknown) {
+          submission.unknown = true;
+        } else {
+          _settled();
+        }
+      }
+      _actionFailed(error);
+      if (mounted && error.outcomeUnknown) unawaited(_sync());
+    } finally {
+      submission.sending = false;
+      submission.refresh();
+    }
+  }
+
+  Future<void> _enqueue() async {
+    if (!_canQueue) return;
+    final submission = _submission;
+    final revision = submission.draftRevision;
+    final text = _draft.text;
+    setState(() {
+      _actionError = null;
+      submission.sending = true;
+    });
+    try {
+      if (!await widget.node.enqueueMessage(_id, text)) {
+        throw const NodeException('节点未接受这条排队消息，草稿已保留。');
+      }
+      if (revision == submission.draftRevision) submission.changeDraft('');
+      if (mounted) {
+        _queueUpdates.value++;
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已加入消息队列')));
+      }
+    } on NodeException catch (error) {
+      if (error.outcomeUnknown) submission.queueOutcomeUnknown = true;
+      if (!mounted) return;
+      if (error.authorizationLost) {
+        widget.authorizationLost();
+      } else {
+        setState(
+          () => _actionError = error.outcomeUnknown
+              ? '排队结果未知。请核对队列和会话记录，草稿已保留。'
+              : error.message,
+        );
+      }
+    } finally {
+      submission.sending = false;
+      submission.refresh();
+    }
+  }
+
+  Future<void> _send({bool continueRun = false}) async {
+    final submission = _submission;
+    if (!_canSend ||
+        (!submission.hasDraft && !continueRun) ||
+        submission._readingAttachments) {
       return;
     }
     final files = List.of(submission._attachments);
@@ -441,7 +602,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     final String text;
     try {
-      text = DraftAttachment.promptText(_draft.text, files);
+      text = continueRun
+          ? '请继续。'
+          : DraftAttachment.promptText(_draft.text, files);
     } on FormatException catch (error) {
       setState(() => _actionError = error.message);
       return;
@@ -487,6 +650,35 @@ class _ConversationScreenState extends State<ConversationScreen>
     } finally {
       submission.sending = false;
       submission.refresh();
+    }
+  }
+
+  bool get _canReviewQueue =>
+      _submission.queueOutcomeUnknown && !_submission.sending && _caughtUp;
+
+  Future<void> _unlockQueueAfterReview() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => WorkDialog(
+        title: '恢复排队和发送',
+        content: const Text('请核对消息队列和会话记录。若上一条已经加入队列或送达，再次发送会产生重复消息。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('返回'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('已核对'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true && _canReviewQueue) {
+      setState(() {
+        _submission.queueOutcomeUnknown = false;
+        _actionError = null;
+      });
     }
   }
 
@@ -673,7 +865,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                     label: const Text('返回搜索结果'),
                   ),
                 ),
-                ChatMessageTile(message: message),
+                ChatMessageTile(
+                  message: message,
+                  openProjectLink: widget.openProjectLink,
+                ),
               ] else ...[
                 Semantics(
                   liveRegion: true,
@@ -713,6 +908,42 @@ class _ConversationScreenState extends State<ConversationScreen>
         .trim();
     return '${start == 0 ? '' : '…'}$excerpt${runes.length > 150 ? '…' : ''}';
   }
+
+  bool get _hasNativeHistory =>
+      _access?.commands.containsAll(const {
+        'get_message_summaries',
+        'get_message_window',
+      }) ==
+      true;
+
+  Future<void> _showQuestionHistory() => showQuestionHistory(
+    context,
+    node: widget.node,
+    sessionId: _id,
+    nativeHistory: _hasNativeHistory,
+    messages: List.of(_transcript?.messages ?? const []),
+    authorizationLost: widget.authorizationLost,
+    openProjectLink: widget.openProjectLink,
+  );
+
+  Future<void> _showQueue() => showMessageQueue(
+    context,
+    node: widget.node,
+    sessionId: _id,
+    commands: _access?.commands ?? const {},
+    canMutate: () =>
+        mounted &&
+        _caughtUp &&
+        !_submission.sending &&
+        !_submission.queueOutcomeUnknown,
+    authorizationLost: widget.authorizationLost,
+    updates: _queueUpdates,
+    restoreDraft: (text) {
+      if (!mounted || _submission.hasDraft || _submission.sending) return false;
+      _submission.changeDraft(text);
+      return true;
+    },
+  );
 
   Future<void> _showTools() async {
     await showWorkPanel<void>(
@@ -786,12 +1017,15 @@ class _ConversationScreenState extends State<ConversationScreen>
         scaler.scale(statusStyle?.fontSize ?? 12) *
         (statusStyle?.height ?? 1.35);
     final compactActions =
-        widget.drawer != null &&
-        (MediaQuery.sizeOf(context).width < 460 || scaler.scale(14) > 20);
+        MediaQuery.sizeOf(context).width < 560 || scaler.scale(14) > 20;
     final canSearch =
         transcript?.messages.any((message) => !message.isTool) == true;
     final hasTools =
         transcript?.messages.any((message) => message.isTool) == true;
+    final hasQuestions =
+        _hasNativeHistory ||
+        transcript?.messages.any((message) => message.role == 'user') == true;
+    final hasQueue = _access?.commands.contains('get_queue') == true;
     final status = _loading
         ? '正在同步…'
         : _connectionError != null
@@ -803,6 +1037,11 @@ class _ConversationScreenState extends State<ConversationScreen>
         : _cancelRequested
         ? '正在停止…'
         : sessionStatusLabel(_sessionStatus) ??
+              (_pendingResume
+                  ? '待恢复'
+                  : _canContinueRun
+                  ? '已中断'
+                  : null) ??
               (pending ? (_submission.unknown ? '发送待核对' : '等待节点确认') : '已连接');
     return Scaffold(
       drawer: widget.drawer,
@@ -856,30 +1095,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                 icon: const Icon(LucideIcons300.panelLeft, size: 18),
               ),
             ),
-          if (compactActions)
-            PopupMenuButton<VoidCallback>(
-              tooltip: '会话操作',
-              icon: const Icon(LucideIcons300.ellipsis, size: 19),
-              onSelected: (open) => open(),
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: _searchMessages,
-                  enabled: canSearch,
-                  child: const Text('搜索消息'),
-                ),
-                PopupMenuItem(
-                  value: _showTools,
-                  enabled: hasTools,
-                  child: const Text('工具记录'),
-                ),
-                PopupMenuItem(
-                  value: _sync,
-                  enabled: !_loading,
-                  child: const Text('重新同步'),
-                ),
-              ],
-            )
-          else ...[
+          if (!compactActions) ...[
             if (hasTools)
               IconButton(
                 tooltip: '工具记录',
@@ -898,6 +1114,47 @@ class _ConversationScreenState extends State<ConversationScreen>
               icon: const Icon(LucideIcons300.refreshCw, size: 18),
             ),
           ],
+          if (compactActions ||
+              widget.openProject != null ||
+              hasQuestions ||
+              hasQueue)
+            PopupMenuButton<VoidCallback>(
+              tooltip: '会话操作',
+              icon: const Icon(LucideIcons300.ellipsis, size: 19),
+              onSelected: (open) => open(),
+              itemBuilder: (_) => [
+                if (compactActions)
+                  PopupMenuItem(
+                    value: _searchMessages,
+                    enabled: canSearch,
+                    child: const Text('搜索消息'),
+                  ),
+                if (widget.openProject != null)
+                  PopupMenuItem(
+                    value: widget.openProject,
+                    child: const Text('项目文件和变更'),
+                  ),
+                if (hasQuestions)
+                  PopupMenuItem(
+                    value: _showQuestionHistory,
+                    child: const Text('提问历史'),
+                  ),
+                if (hasQueue)
+                  PopupMenuItem(value: _showQueue, child: const Text('消息队列')),
+                if (compactActions)
+                  PopupMenuItem(
+                    value: _showTools,
+                    enabled: hasTools,
+                    child: const Text('工具记录'),
+                  ),
+                if (compactActions)
+                  PopupMenuItem(
+                    value: _sync,
+                    enabled: !_loading,
+                    child: const Text('重新同步'),
+                  ),
+              ],
+            ),
           const SizedBox(width: 4),
         ],
       ),
@@ -944,7 +1201,9 @@ class _ConversationScreenState extends State<ConversationScreen>
                   ),
                   if (_connectionError != null ||
                       _actionError != null ||
-                      _canReview)
+                      _canReview ||
+                      _canReviewQueue ||
+                      (!running && _runError != null))
                     ConstrainedBox(
                       constraints: BoxConstraints(
                         maxHeight: (constraints.maxHeight - 74).clamp(
@@ -962,7 +1221,13 @@ class _ConversationScreenState extends State<ConversationScreen>
                                 onPressed: _unlockAfterReview,
                                 child: const Text('已核对会话，恢复发送'),
                               ),
+                            if (_canReviewQueue)
+                              TextButton(
+                                onPressed: _unlockQueueAfterReview,
+                                child: const Text('已核对队列和会话，恢复发送'),
+                              ),
                             for (final message in [
+                              if (!running && _runError != null) _runError!,
                               ?_connectionError,
                               ?_actionError,
                             ])
@@ -1002,7 +1267,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             : const Text('会话记录暂时无法读取。'),
       );
     }
-    final messages = transcript.messages;
+    final messages = transcript.displayMessages;
     final hasMore = transcript.hasMore;
     if (messages.isEmpty && dialogs.isEmpty && !hasMore) {
       return const Center(child: Text('此会话暂无消息'));
@@ -1034,7 +1299,12 @@ class _ConversationScreenState extends State<ConversationScreen>
         }
         final position = index - (hasMore ? 1 : 0);
         if (position < messages.length) {
-          return ChatMessageTile(message: messages[position]);
+          final message = messages[position];
+          return ChatMessageTile(
+            key: ValueKey((message.role, message.id ?? position)),
+            message: message,
+            openProjectLink: widget.openProjectLink,
+          );
         }
         final dialog = dialogs[position - messages.length];
         return _QuestionCard(
@@ -1054,9 +1324,25 @@ class _ConversationScreenState extends State<ConversationScreen>
   Widget _composer(bool running, double availableHeight) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final showAbort = running && _access?.commands.contains('abort') == true;
-    final action = showAbort
+    final showQueue =
+        running &&
+        !_cancelRequested &&
+        !_stopping &&
+        _access?.commands.contains('queue_message') == true &&
+        _draft.text.trim().isNotEmpty &&
+        _submission._attachments.isEmpty;
+    final showAbort =
+        running && !showQueue && _access?.commands.contains('abort') == true;
+    final showContinue =
+        !running &&
+        !_submission.hasDraft &&
+        (_pendingResume || _canContinueRun);
+    final VoidCallback? action = showQueue
+        ? (_canQueue ? _enqueue : null)
+        : showAbort
         ? (_canAbort ? _abort : null)
+        : showContinue
+        ? (_canContinue ? _continue : null)
         : (_canSend && _submission.hasDraft && !_submission._readingAttachments
               ? _send
               : null);
@@ -1161,8 +1447,20 @@ class _ConversationScreenState extends State<ConversationScreen>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (!compact) attach,
+                  if (showQueue && _access?.commands.contains('abort') == true)
+                    IconButton(
+                      tooltip: '停止生成',
+                      onPressed: _canAbort ? _abort : null,
+                      icon: const Icon(LucideIcons300.square, size: 17),
+                    ),
                   IconButton(
-                    tooltip: showAbort ? '停止生成' : '发送消息',
+                    tooltip: showQueue
+                        ? '加入消息队列'
+                        : showAbort
+                        ? '停止生成'
+                        : showContinue
+                        ? '继续'
+                        : '发送消息',
                     onPressed: action,
                     style: IconButton.styleFrom(
                       padding: EdgeInsets.zero,
@@ -1190,6 +1488,8 @@ class _ConversationScreenState extends State<ConversationScreen>
                               : Icon(
                                   showAbort
                                       ? LucideIcons300.square
+                                      : showContinue
+                                      ? LucideIcons300.play
                                       : LucideIcons300.arrowUp,
                                   size: 17,
                                   color: primary

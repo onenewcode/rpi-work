@@ -27,6 +27,28 @@ const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
 
 void main() {
+  testWidgets(
+    'explicit continue creates a user turn after failure without a recovery queue',
+    (t) async {
+      final node = _Node();
+      final submission = await _open(t, node);
+      await t.pumpAndSettle();
+      node.emit('agent_start', 8);
+      node.emit('agent_settled', 9, {'outcome': 'failed', 'error': '执行失败，请重试'});
+      await t.pumpAndSettle();
+      expect(find.text('执行失败，请重试'), findsOneWidget);
+      expect(_enabled(t, _icon('继续')), isTrue);
+      await t.tap(_icon('继续'));
+      await t.pumpAndSettle();
+      expect(node.prompts, ['请继续。']);
+      expect(submission.draft, isEmpty);
+      node.emit('agent_start', 10);
+      node.emit('agent_settled', 11, {'outcome': 'completed'});
+      await t.pumpAndSettle();
+      expect(_icon('继续'), findsNothing);
+    },
+  );
+
   testWidgets('the paperclip opens the app panel before selecting a file', (
     t,
   ) async {

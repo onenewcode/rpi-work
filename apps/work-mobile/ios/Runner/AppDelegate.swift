@@ -1,8 +1,11 @@
+import AVFoundation
 import Flutter
 import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let replySpeech = ReplySpeech()
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -12,6 +15,7 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    replySpeech.register(with: engineBridge.applicationRegistrar.messenger())
     let channel = FlutterMethodChannel(
       name: "rpi_work/clipboard_attachments",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
@@ -79,5 +83,91 @@ import UIKit
       remaining -= data.count
       return ["name": name, "bytes": FlutterStandardTypedData(bytes: data)]
     }
+  }
+}
+
+private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
+  private lazy var synthesizer: AVSpeechSynthesizer = {
+    let synthesizer = AVSpeechSynthesizer()
+    synthesizer.delegate = self
+    synthesizer.usesApplicationAudioSession = false
+    return synthesizer
+  }()
+
+  private var pending: (utterance: AVSpeechUtterance, result: FlutterResult)?
+
+  func register(with messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "rpi_work/reply_read_aloud", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(false)
+        return
+      }
+      switch call.method {
+      case "speak":
+        self.speak(call.arguments, result: result)
+      case "stop":
+        self.stop()
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(didEnterBackground(_:)),
+      name: UIScene.didEnterBackgroundNotification, object: nil)
+  }
+
+  @objc private func didEnterBackground(_ notification: Notification) {
+    stop()
+  }
+
+  private func speak(_ arguments: Any?, result: @escaping FlutterResult) {
+    guard let args = arguments as? [String: String], let text = args["text"],
+      !text.isEmpty, text.utf16.count <= 240,
+      let language = args["language"], ["zh-CN", "en-US"].contains(language)
+    else {
+      result(FlutterError(code: "invalid_utterance", message: nil, details: nil))
+      return
+    }
+    guard UIApplication.shared.applicationState != .background else {
+      result(false)
+      return
+    }
+    stop()
+    let languagePrefix = String(language.prefix(2)) + "-"
+    let voice = AVSpeechSynthesisVoice(language: language)
+      ?? AVSpeechSynthesisVoice.speechVoices().first { $0.language.hasPrefix(languagePrefix) }
+    guard let voice = voice else {
+      result(FlutterError(code: "voice_unavailable", message: nil, details: nil))
+      return
+    }
+    let utterance = AVSpeechUtterance(string: text)
+    utterance.voice = voice
+    pending = (utterance, result)
+    synthesizer.speak(utterance)
+  }
+
+  private func stop() {
+    guard let request = pending else { return }
+    pending = nil
+    synthesizer.stopSpeaking(at: .immediate)
+    request.result(false)
+  }
+
+  private func finish(_ utterance: AVSpeechUtterance, completed: Bool) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let request = self.pending, request.utterance === utterance else { return }
+      self.pending = nil
+      request.result(completed)
+    }
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    finish(utterance, completed: true)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    finish(utterance, completed: false)
   }
 }

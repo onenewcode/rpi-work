@@ -6,8 +6,11 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+part 'history_reads.dart';
 part 'node_models.dart';
 part 'pairing_code.dart';
+part 'project_reads.dart';
+part 'queue_commands.dart';
 part 'realtime.dart';
 
 const _timeout = Duration(seconds: 20);

@@ -11,8 +11,14 @@ import java.io.IOException
 import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
+    private var replySpeech: ReplySpeech? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        replySpeech = ReplySpeech(
+            this,
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/reply_read_aloud"),
+        )
         AndroidUpdates(this).register(
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/android_updates"),
         )
@@ -50,6 +56,22 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        replySpeech?.setForeground(true)
+    }
+
+    override fun onStop() {
+        replySpeech?.setForeground(false)
+        super.onStop()
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        replySpeech?.close()
+        replySpeech = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     private fun readAttachment(uri: Uri, remaining: Int): Map<String, Any> {

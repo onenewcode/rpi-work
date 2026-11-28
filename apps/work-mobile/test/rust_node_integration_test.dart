@@ -91,6 +91,7 @@ void main() {
           final catalog = await node.catalog();
           expect(catalog.projects.single.id, ready['projectId']);
           expect(catalog.sessions.single.id, id);
+          await node.projectDirectory(catalog.projects.single.id, '');
           final project = await node.createProject('Flutter mobile test');
           expect(
             (await node.catalog()).projects.map((item) => item.id),
@@ -102,7 +103,8 @@ void main() {
           expect(opened.title, 'Mobile integration');
           expect(opened.pinned, true);
           final access = await node.access(id);
-          expect(access.commands, contains('prompt'));
+          expect(access.commands, containsAll(['prompt', 'get_queue']));
+          expect(await node.getQueue(id), isEmpty);
           expect(access.imagePrompts, isTrue);
           final snapshot = await node.snapshot(
             id,

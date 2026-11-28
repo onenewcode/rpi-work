@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/src/node/work_node.dart';
+import 'package:work_mobile/src/project_browser.dart';
 
 const _nodeId = 'node-fixture';
 const _sessionId = 'session-fixture';
@@ -25,6 +26,125 @@ final _nodeHash = sha256
 final _cookie = 'rpi_work_desktop_$_nodeHash=$_token';
 
 void main() {
+  test('project links resolve paths and line anchors within the project', () {
+    expect(projectFileLink('./docs/Setup%20Guide.md#L18'), (
+      path: 'docs/Setup Guide.md',
+      line: 18,
+    ));
+    for (final link in [
+      'https://example.org/README.md',
+      '/README.md',
+      '../README.md',
+      'docs/%2e%2e/README.md',
+      'docs/a%2Fb',
+      '.git/config',
+      'docs/.env.local',
+      'README.md?raw=true',
+    ]) {
+      expect(projectFileLink(link), isNull, reason: link);
+    }
+  });
+
+  test(
+    'uses authenticated paths for project previews and staged differences',
+    () async {
+      final fixture = await _Fixture.start(
+        reply: (uri, _) {
+          final path = uri.queryParameters['path'];
+          return switch (uri.pathSegments.last) {
+            'files' => {
+              'path': path,
+              'entries': [
+                {
+                  'name': 'Setup Guide.md',
+                  'path': 'docs/Setup Guide.md',
+                  'kind': 'file',
+                  'size': 0,
+                },
+              ],
+              'pagination': {'complete': true},
+            },
+            'file' => {'path': path, 'content': ''},
+            'diff' => {'path': path, 'staged': true, 'patch': '+guide'},
+            _ => null,
+          };
+        },
+      );
+      final node = await fixture.connect();
+      final listing = await node.projectDirectory('project', 'docs');
+      expect(listing.entries.single.path, 'docs/Setup Guide.md');
+      final file = listing.entries.single.path;
+      expect(await node.projectFile('project', file), isEmpty);
+      expect(await node.projectDiff('project', file, staged: true), '+guide');
+      expect(
+        fixture.requests
+            .skip(3)
+            .every((r) => r.cookie == _cookie && r.marker == '1'),
+        isTrue,
+      );
+      expect(Uri.splitQueryString(fixture.requests.last.query), {
+        'path': file,
+        'staged': 'true',
+      });
+    },
+  );
+
+  test(
+    'supports queue mutation and distinguishes resume skip and rejection',
+    () async {
+      var rejectResume = false;
+      final fixture = await _Fixture.start(
+        reply: (uri, body) {
+          if (uri.pathSegments.last != 'commands') return null;
+          final input = jsonDecode(body) as Json;
+          final command = input['type'];
+          return {
+            'type': 'response',
+            'command': command,
+            'success': true,
+            'data': switch (command) {
+              'get_queue' => {
+                'count': 1,
+                'items': [
+                  {'entryId': 'q1', 'queue': 'followUp', 'text': 'next'},
+                ],
+              },
+              'queue_message' => {'accepted': true, 'entryId': 'q2'},
+              'cancel_queued' => {
+                'entryId': input['entryId'],
+                'outcome': 'alreadyconsumed',
+              },
+              'resume_pending' =>
+                rejectResume ? {'accepted': false} : {'resumed': false},
+              _ => throw StateError('unexpected command'),
+            },
+          };
+        },
+      );
+      final node = await fixture.connect();
+      final item = (await node.getQueue(_sessionId)).single;
+      expect(item.isPending, isTrue);
+      expect(await node.enqueueMessage(_sessionId, 'next'), isTrue);
+      expect(
+        await node.cancelQueued(_sessionId, item.entryId),
+        QueueCancellation.alreadyConsumed,
+      );
+      expect(await node.resumePending(_sessionId), isFalse);
+      rejectResume = true;
+      await expectLater(
+        node.resumePending(_sessionId),
+        throwsA(isA<NodeException>()),
+      );
+      expect(fixture.requests.skip(3).map((r) => jsonDecode(r.body)), [
+        {'type': 'get_queue', 'includeCompleted': false},
+        {'type': 'queue_message', 'message': 'next', 'deliverAs': 'followUp'},
+        {'type': 'cancel_queued', 'entryId': 'q1'},
+        {'type': 'resume_pending'},
+        {'type': 'resume_pending'},
+      ]);
+    },
+  );
+
   test(
     'checks health identity and sharing before posting the pairing ticket',
     () async {
@@ -240,6 +360,7 @@ class _Fixture {
     this.helloEpoch,
     this.redirectPath,
     this.onSubscribe,
+    this.reply,
   );
 
   static Future<_Fixture> start({
@@ -248,6 +369,7 @@ class _Fixture {
     String helloEpoch = 'node-epoch',
     String? redirectPath,
     void Function(WebSocket, Json)? onSubscribe,
+    Json? Function(Uri, String)? reply,
   }) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final fixture = _Fixture(
@@ -257,6 +379,7 @@ class _Fixture {
       helloEpoch,
       redirectPath,
       onSubscribe,
+      reply,
     );
     server.listen(fixture.handle);
     addTearDown(() async {
@@ -274,6 +397,7 @@ class _Fixture {
   final String helloEpoch;
   final String? redirectPath;
   final void Function(WebSocket, Json)? onSubscribe;
+  final Json? Function(Uri, String)? reply;
   final requests =
       <
         ({
@@ -382,7 +506,7 @@ class _Fixture {
         'capabilities': _capabilities,
       },
       '/api/v1/auth' || '/api/v1/auth/qr/redeem' => {'authenticated': true},
-      _ => null,
+      _ => reply?.call(request.uri, requests.last.body),
     };
     if (payload == null) response.statusCode = HttpStatus.notFound;
     response.headers.contentType = ContentType.json;

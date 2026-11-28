@@ -351,6 +351,150 @@ void main() {
     }
   });
 
+  testWidgets('recent sessions prioritize activity and show explicit issues', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(800, 900));
+    await _show(
+      tester,
+      _Node(
+        _catalog(
+          sessions: [
+            _session(
+              'pin-active',
+              'Older pin',
+              pinned: true,
+              status: 'running',
+            ),
+            _session('pin-new', 'Newer pin', pinned: true, updated: 20),
+            _session('resume', 'Resume', updated: 10, pendingResume: true),
+            _session(
+              'failed',
+              'Interrupted',
+              updated: 9,
+              error: 'Connection lost',
+            ),
+            _session('offline', 'Offline', updated: 8, status: 'offline'),
+            _session('running', 'Running', updated: 7, status: 'running'),
+            _session(
+              'waiting',
+              'Waiting',
+              activity: 'awaitingApproval',
+              latestSettlement: const {
+                'outcome': 'failed',
+                'pendingResume': true,
+              },
+              error: 'Previous failure',
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final positions = [
+      for (final title in [
+        'Newer pin',
+        'Older pin',
+        'Waiting',
+        'Running',
+        'Resume',
+        'Interrupted',
+        'Offline',
+      ])
+        tester.getTopLeft(find.text(title)).dy,
+    ];
+    expect(positions, orderedEquals([...positions]..sort()));
+    expect(find.text('等待回答 · Alpha'), findsOneWidget);
+    expect(find.text('待恢复 · Alpha'), findsOneWidget);
+    expect(find.text('已中断 · Alpha'), findsOneWidget);
+    expect(find.text('离线 · Alpha'), findsOneWidget);
+  });
+
+  testWidgets('foreground settlements notify once and open the other session', (
+    tester,
+  ) async {
+    final current = _session('current', 'Current work');
+    final active = _session(
+      'active',
+      'Background work',
+      status: 'running',
+      seq: 3,
+    );
+    final old = _session('old', 'Old work', seq: 10);
+    final previous = _session(
+      'previous',
+      'Earlier work',
+      seq: 12,
+      latestSettlement: const {'outcome': 'failed', 'seq': 12},
+    );
+    final node = _Node(_catalog(sessions: [current, active, old, previous]));
+    await _show(tester, node);
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.tap(find.text('Current work'));
+    await tester.pumpAndSettle();
+
+    final delayed = _session(
+      'old',
+      'Old work',
+      seq: 11,
+      latestSettlement: const {'outcome': 'failed', 'seq': 9},
+    );
+    final completed = _session(
+      'active',
+      'Background work',
+      seq: 4,
+      latestSettlement: const {'outcome': 'completed', 'seq': 4},
+    );
+    node.data = _catalog(sessions: [current, completed, delayed, previous]);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('会话已完成 · Background work'), findsOneWidget);
+    expect(node.openedSessions, ['current']);
+    await tester.tap(find.text('打开会话'));
+    await tester.pumpAndSettle();
+    expect(node.openedSessions, ['current', 'active']);
+    expect(find.text('Background work'), findsOneWidget);
+
+    final failed = _session(
+      'current',
+      'Current work',
+      seq: 1,
+      latestSettlement: const {'outcome': 'failed', 'runId': 'failed-run'},
+    );
+    node.data = _catalog(sessions: [failed, completed, delayed, previous]);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('会话执行失败 · Current work'), findsOneWidget);
+    final sameFailure = _session(
+      'current',
+      'Current work',
+      seq: 2,
+      latestSettlement: failed.latestSettlement,
+    );
+    node.data = _catalog(sessions: [sameFailure, completed, delayed, previous]);
+    await tester.pump(const Duration(seconds: 13));
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    node.data = _catalog(
+      sessions: [
+        _session(
+          'current',
+          'Current work',
+          seq: 3,
+          latestSettlement: const {'outcome': 'completed', 'seq': 3},
+        ),
+        completed,
+        delayed,
+        previous,
+      ],
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+  });
+
   testWidgets('session rows show local time and the last opened preview', (
     tester,
   ) async {
@@ -922,8 +1066,12 @@ SessionSummary _session(
   String status = 'idle',
   String? activity,
   int updated = 0,
+  int seq = 0,
   bool pinned = false,
   bool archived = false,
+  Json? latestSettlement,
+  bool pendingResume = false,
+  String? error,
 }) => SessionSummary(
   id: id,
   title: title,
@@ -931,9 +1079,12 @@ SessionSummary _session(
   status: status,
   activity: activity,
   updatedAt: updated,
-  lastSeq: 0,
+  lastSeq: seq,
   pinned: pinned,
   archived: archived,
+  latestSettlement: latestSettlement,
+  pendingResume: pendingResume,
+  error: error,
 );
 
 void _setViewport(WidgetTester tester, Size size) {
@@ -1099,8 +1250,12 @@ class _Node extends Fake implements WorkNode {
               title: title ?? session.title,
               projectId: session.projectId,
               status: session.status,
+              activity: session.activity,
               updatedAt: session.updatedAt,
               lastSeq: session.lastSeq,
+              latestSettlement: session.latestSettlement,
+              pendingResume: session.pendingResume,
+              error: session.error,
               pinned: pinned ?? session.pinned,
               archived: archived ?? session.archived,
             )

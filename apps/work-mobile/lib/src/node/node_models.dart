@@ -41,6 +41,9 @@ class SessionSummary {
     required this.title,
     required this.status,
     this.activity,
+    this.error,
+    this.pendingResume = false,
+    this.latestSettlement,
     this.projectId,
     required this.updatedAt,
     required this.lastSeq,
@@ -55,6 +58,11 @@ class SessionSummary {
       title: _optionalString(json['title']) ?? id,
       status: _string(json['status']),
       activity: _optionalString(json['activity']),
+      error: _optionalString(json['error']),
+      pendingResume: json['pendingResume'] == true,
+      latestSettlement: json['latestSettlement'] is Json
+          ? _object(json['latestSettlement'])
+          : null,
       projectId: _optionalString(json['projectId']),
       updatedAt: _integer(json['updatedAt']),
       lastSeq: _integer(json['lastSeq']),
@@ -67,6 +75,9 @@ class SessionSummary {
   final String title;
   final String status;
   final String? activity;
+  final String? error;
+  final bool pendingResume;
+  final Json? latestSettlement;
   final String? projectId;
   final int updatedAt;
   final int lastSeq;
@@ -126,6 +137,8 @@ class SessionSnapshot {
   const SessionSnapshot({
     required this.sessionId,
     this.status,
+    this.pendingResume = false,
+    this.latestSettlement,
     required this.lastSeq,
     required this.messages,
     required this.events,
@@ -139,6 +152,10 @@ class SessionSnapshot {
     return SessionSnapshot(
       sessionId: _string(json['sessionId']),
       status: _optionalString(json['status']),
+      pendingResume: json['pendingResume'] == true,
+      latestSettlement: json['latestSettlement'] is Json
+          ? _object(json['latestSettlement'])
+          : null,
       lastSeq: _integer(json['lastSeq'] ?? 0),
       messages: _array(json['messages'] ?? const [], _object),
       events: _array(json['events'] ?? const [], (value) {
@@ -159,6 +176,8 @@ class SessionSnapshot {
 
   final String sessionId;
   final String? status;
+  final bool pendingResume;
+  final Json? latestSettlement;
   final int lastSeq;
   final List<Json> messages;
   final List<WireEvent> events;

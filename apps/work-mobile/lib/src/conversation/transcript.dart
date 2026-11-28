@@ -13,6 +13,9 @@ import 'package:url_launcher/url_launcher.dart';
 import '../node/work_node.dart';
 import '../work_controls.dart';
 import '../work_theme.dart';
+import 'read_aloud.dart';
+
+part 'structured_tools.dart';
 
 class TranscriptResyncRequired implements Exception {
   const TranscriptResyncRequired(this.cursor, {this.receivedSeq});
@@ -60,6 +63,23 @@ class Transcript {
   final _toolPositions = <String, int>{};
   final _dialogs = <String, PendingDialog>{};
   late final List<ChatMessage> messages = UnmodifiableListView(_messages);
+  List<ChatMessage> get displayMessages {
+    final rows = <ChatMessage>[];
+    for (final message in _messages) {
+      if (rows.isNotEmpty &&
+          isTodoUpdate(rows.last) &&
+          isTodoUpdate(message) &&
+          rows.last.toolStatus == 'Completed' &&
+          message.toolStatus == 'Completed' &&
+          structuredToolSummary(message) != null) {
+        rows[rows.length - 1] = message;
+      } else {
+        rows.add(message);
+      }
+    }
+    return rows;
+  }
+
   List<PendingDialog> get dialogs => List.unmodifiable(_dialogs.values);
 
   String get latestPreview {
@@ -295,6 +315,16 @@ class Transcript {
     final position = _toolPositions[id];
     if (position != null) previous = _messages[position];
     final result = data['result'] ?? data['partialResult'] ?? data['content'];
+    final rawArguments =
+        data['arguments'] ??
+        data['args'] ??
+        historyCall?['arguments'] ??
+        historyCall?['input'] ??
+        historyCall?['args'] ??
+        previous?.rawToolArguments;
+    final rawResult = historyCall != null || data.containsKey('role')
+        ? data
+        : result ?? previous?.rawToolResult;
     final isError = data['isError'];
     final error =
         _string(data['error']) ??
@@ -317,14 +347,9 @@ class Transcript {
           _string(historyCall?['toolName']) ??
           previous?.toolName ??
           'Tool',
-      toolArguments:
-          _toolArguments(data['arguments'] ?? data['args']) ??
-          _toolArguments(
-            historyCall?['arguments'] ??
-                historyCall?['input'] ??
-                historyCall?['args'],
-          ) ??
-          previous?.toolArguments,
+      toolArguments: _toolArguments(rawArguments),
+      rawToolArguments: rawArguments,
+      rawToolResult: rawResult,
       toolError: error,
       toolStatus: switch (type) {
         'tool_execution_end' when failed => 'Failed',
@@ -354,6 +379,8 @@ class ChatMessage {
     this.toolName,
     this.toolStatus,
     this.toolArguments,
+    this.rawToolArguments,
+    this.rawToolResult,
     this.toolError,
     this._sessionId,
     this._hasImage = false,
@@ -372,6 +399,8 @@ class ChatMessage {
   final String? toolName;
   final String? toolStatus;
   final String? toolArguments;
+  final Object? rawToolArguments;
+  final Object? rawToolResult;
   final String? toolError;
   bool get isTool => role == 'tool';
 
@@ -486,9 +515,14 @@ DialogChoice? _dialogChoice(Object? option, bool selectorAnswer) {
 }
 
 class ChatMessageTile extends StatelessWidget {
-  const ChatMessageTile({super.key, required this.message});
+  const ChatMessageTile({
+    super.key,
+    required this.message,
+    this.openProjectLink,
+  });
 
   final ChatMessage message;
+  final bool Function(String? href)? openProjectLink;
 
   @override
   Widget build(BuildContext context) {
@@ -499,6 +533,8 @@ class ChatMessageTile extends StatelessWidget {
       final arguments = message.toolArguments;
       final error = message.toolError;
       final hasOutput = output.trim().isNotEmpty;
+      final structured = structuredToolDetails(message, theme);
+      final summary = structuredToolSummary(message);
       return ExpansionTile(
         key: ValueKey((message._sessionId, message.id)),
         minTileHeight: 48,
@@ -524,7 +560,11 @@ class ChatMessageTile extends StatelessWidget {
           style: theme.textTheme.bodySmall,
         ),
         subtitle: Text(
-          message.toolStatusLabel,
+          summary == null
+              ? message.toolStatusLabel
+              : '${message.toolStatusLabel} · $summary',
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
           style: theme.textTheme.labelMedium?.copyWith(
             color: message.toolStatus == 'Failed'
                 ? colors.error
@@ -534,20 +574,24 @@ class ChatMessageTile extends StatelessWidget {
         children: [
           const Divider(),
           const SizedBox(height: 8),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 8,
-            children: [
-              if (arguments != null) _toolDetail(theme, '工具参数', arguments),
-              if (hasOutput)
-                _toolDetail(theme, '工具结果', output)
-              else if (error == null)
-                _toolDetail(
-                  theme,
-                  message.toolStatus == 'Running' ? '暂无输出' : '无输出',
-                ),
-              if (error != null) _toolDetail(theme, '工具错误', error),
-            ],
+          ?structured,
+          _ToolRawDetails(
+            structured: structured != null,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 8,
+              children: [
+                if (arguments != null) _toolDetail(theme, '工具参数', arguments),
+                if (hasOutput)
+                  _toolDetail(theme, '工具结果', output)
+                else if (error == null)
+                  _toolDetail(
+                    theme,
+                    message.toolStatus == 'Running' ? '暂无输出' : '无输出',
+                  ),
+                if (error != null) _toolDetail(theme, '工具错误', error),
+              ],
+            ),
           ),
         ],
       );
@@ -594,7 +638,11 @@ class ChatMessageTile extends StatelessWidget {
                   child: MarkdownBody(
                     data: text,
                     builders: {'img': _MarkdownImagePlaceholder()},
-                    onTapLink: (_, href, _) => _openMessageLink(context, href),
+                    onTapLink: (_, href, _) {
+                      if (openProjectLink?.call(href) != true) {
+                        _openMessageLink(context, href);
+                      }
+                    },
                     styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
                       p: reading,
                       a: reading.copyWith(decoration: TextDecoration.underline),
@@ -633,10 +681,15 @@ class ChatMessageTile extends StatelessWidget {
                   ),
                 ),
                 if (message._complete)
-                  IconButton(
-                    tooltip: '复制回复 Markdown',
-                    onPressed: () => _copyReply(context, text),
-                    icon: const Icon(LucideIcons300.copy, size: 16),
+                  Wrap(
+                    children: [
+                      IconButton(
+                        tooltip: '复制回复 Markdown',
+                        onPressed: () => _copyReply(context, text),
+                        icon: const Icon(LucideIcons300.copy, size: 16),
+                      ),
+                      ReplyReadAloud(text: text),
+                    ],
                   ),
               ],
             ),
@@ -674,6 +727,23 @@ class ChatMessageTile extends StatelessWidget {
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(SnackBar(content: Text(feedback)));
   }
+}
+
+class _ToolRawDetails extends StatelessWidget {
+  const _ToolRawDetails({required this.structured, required this.child});
+
+  final bool structured;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => structured
+      ? ExpansionTile(
+          title: const Text('原始参数和结果'),
+          tilePadding: EdgeInsets.zero,
+          expandedCrossAxisAlignment: CrossAxisAlignment.start,
+          children: [child],
+        )
+      : child;
 }
 
 class _MarkdownImagePlaceholder extends MarkdownElementBuilder {
