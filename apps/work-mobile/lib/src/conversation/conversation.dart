@@ -24,6 +24,7 @@ import 'transcript.dart';
 const _presentationChannel = MethodChannel(
   'rpi_work/conversation_presentation',
 );
+const _stoppingLabel = '正在停止…';
 
 class SessionSubmission extends ChangeNotifier {
   String draft = '';
@@ -1334,6 +1335,12 @@ class _ConversationScreenState extends State<ConversationScreen>
     final transcript = _transcript;
     final dialogs = transcript?.dialogs ?? const <PendingDialog>[];
     final running = transcript?.running == true;
+    final stopping =
+        running &&
+        (_stopping ||
+            _cancelRequested ||
+            _runtimeStatus == 'stopping' ||
+            _runtimeStatus == 'cancelling');
     final pending = _submission.cursor != null;
     final theme = Theme.of(context);
     final scaler = MediaQuery.textScalerOf(context);
@@ -1360,8 +1367,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         ? (_active ? '正在连接…' : '实时连接已暂停')
         : !_caughtUp
         ? '正在追赶会话记录…'
-        : _cancelRequested
-        ? '正在停止…'
+        : stopping
+        ? _stoppingLabel
         : sessionStatusLabel(_sessionStatus) ??
               (_pendingResume
                   ? '待恢复'
@@ -1634,7 +1641,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ),
                       ),
                     ),
-                    if (running && dialogs.isEmpty) const _ExecutionWaiting(),
+                    if (stopping || (running && dialogs.isEmpty))
+                      _ExecutionWaiting(
+                        label: stopping ? _stoppingLabel : '执行中',
+                      ),
                     _composer(running, constraints.maxHeight),
                     _footer(
                       runtime: _runtimeSummary,
@@ -2337,7 +2347,9 @@ class _QuestionCardState extends State<_QuestionCard> {
 }
 
 class _ExecutionWaiting extends StatefulWidget {
-  const _ExecutionWaiting();
+  const _ExecutionWaiting({required this.label});
+
+  final String label;
 
   @override
   State<_ExecutionWaiting> createState() => _ExecutionWaitingState();
@@ -2395,7 +2407,7 @@ class _ExecutionWaitingState extends State<_ExecutionWaiting> {
               const SizedBox(width: 3),
               Flexible(
                 child: Text(
-                  '执行中',
+                  widget.label,
                   style: theme.textTheme.labelSmall?.copyWith(color: color),
                 ),
               ),

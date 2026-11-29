@@ -26,6 +26,13 @@ final _review = find.text('已核对会话，恢复发送');
 const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
 
+List<Decoration> _waitingDots(WidgetTester tester) => [
+  for (var index = 0; index < 3; index++)
+    tester
+        .widget<DecoratedBox>(find.byKey(ValueKey('waiting-dot-$index')))
+        .decoration,
+];
+
 void main() {
   testWidgets('the header opens a floating conversation node panel', (t) async {
     final node = _Node();
@@ -128,15 +135,9 @@ void main() {
 
       node.emit('agent_start', 8);
       await t.pumpAndSettle();
-      List<Decoration> dots() => [
-        for (var index = 0; index < 3; index++)
-          t
-              .widget<DecoratedBox>(find.byKey(ValueKey('waiting-dot-$index')))
-              .decoration,
-      ];
-      final initial = dots();
+      final initial = _waitingDots(t);
       await t.pump(const Duration(milliseconds: 240));
-      expect(dots(), isNot(initial));
+      expect(_waitingDots(t), isNot(initial));
       for (final control in [model, thinking]) {
         final button = find.descendant(
           of: control,
@@ -749,24 +750,53 @@ void main() {
         ..frame = _snapshot(status: 'running')
         ..abortRequest = Completer<void>();
       await _open(t, node, draft: '下一条');
+      final stopping = find.text('正在停止…');
       expect(find.byTooltip('运行中'), findsOneWidget);
+      expect(find.text('执行中'), findsOneWidget);
       expect(t.getSize(_stop).shortestSide, greaterThanOrEqualTo(48));
       await t.tap(_stop);
       await t.pump();
+      expect(stopping, findsOneWidget);
+      expect(find.text('执行中'), findsNothing);
       expect(_enabled(t, _stop), isFalse);
+      final beforeResponse = _waitingDots(t);
+      await t.pump(const Duration(milliseconds: 240));
+      expect(_waitingDots(t), isNot(beforeResponse));
       await t.tap(_stop, warnIfMissed: false);
       expect(node.aborts, 1);
       node.abortRequest!.complete();
       await t.pumpAndSettle();
       expect(find.byTooltip('正在停止…'), findsOneWidget);
+      expect(stopping, findsOneWidget);
       expect(_enabled(t, _stop), isFalse);
+      final afterResponse = _waitingDots(t);
+      await t.pump(const Duration(milliseconds: 240));
+      expect(_waitingDots(t), isNot(afterResponse));
       node.emit('agent_settled', 8);
       await t.pumpAndSettle();
       expect(find.byTooltip('已连接'), findsOneWidget);
+      expect(stopping, findsNothing);
+      expect(find.byKey(const ValueKey('waiting-dot-0')), findsNothing);
       expect(_stop, findsNothing);
       expect(_enabled(t, _send), isTrue);
     },
   );
+
+  testWidgets('a rejected stop returns to the running indicator', (t) async {
+    final node = _Node()
+      ..frame = _snapshot(status: 'running')
+      ..abortRequest = Completer<void>();
+    await _open(t, node);
+    await t.tap(_stop);
+    await t.pump();
+    expect(find.text('正在停止…'), findsOneWidget);
+    node.abortRequest!.completeError(const NodeException('节点拒绝停止。'));
+    await t.pumpAndSettle();
+    expect(find.text('节点拒绝停止。'), findsOneWidget);
+    expect(find.text('正在停止…'), findsNothing);
+    expect(find.text('执行中'), findsOneWidget);
+    expect(_enabled(t, _stop), isTrue);
+  });
 
   testWidgets(
     '062 successful send leaves edits made during the request intact',
