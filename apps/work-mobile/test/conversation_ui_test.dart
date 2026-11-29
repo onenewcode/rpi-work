@@ -68,6 +68,46 @@ void main() {
     expect(t.getRect(timing).top, greaterThan(t.getRect(_send).bottom));
   });
 
+  testWidgets(
+    'runtime controls stay inside the composer with a narrow keyboard',
+    (t) async {
+      _display(t, const Size(320, 568), scale: 2);
+      final node = _Node()
+        ..commands = {
+          'prompt',
+          'abort',
+          'get_available_models',
+          'set_model',
+          'get_available_thinking_levels',
+          'set_thinking_level',
+        };
+      await _open(t, node, draft: '待发送的消息');
+      await t.showKeyboard(_input);
+      t.view.viewInsets = const FakeViewPadding(bottom: 248);
+      await t.pumpAndSettle();
+      final model = find.byTooltip('选择 Provider 和模型');
+      final thinking = find.byTooltip('选择思考等级');
+      expect(model.hitTestable(), findsOneWidget);
+      expect(thinking.hitTestable(), findsOneWidget);
+      expect(t.getCenter(model).dy, t.getCenter(_send).dy);
+      expect(t.getCenter(thinking).dy, t.getCenter(_send).dy);
+      expect(t.getRect(model).bottom, lessThanOrEqualTo(320));
+      expect(_send.hitTestable(), findsOneWidget);
+      expect(t.takeException(), isNull);
+
+      node.emit('agent_start', 8);
+      await t.pumpAndSettle();
+      for (final control in [model, thinking]) {
+        final button = find.descendant(
+          of: control,
+          matching: find.byType(TextButton),
+        );
+        expect(t.widget<TextButton>(button).onPressed, isNull);
+      }
+      expect(_stop.hitTestable(), findsOneWidget);
+    },
+  );
+
   testWidgets('grouped tools preserve message boundaries and the saved view', (
     t,
   ) async {

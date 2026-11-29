@@ -1120,24 +1120,28 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
-  Future<void> _showRuntime() {
+  bool get _canChangeRuntime =>
+      mounted &&
+      _caughtUp &&
+      !_stopping &&
+      !_cancelRequested &&
+      _transcript?.running == false &&
+      _transcript!.dialogs.isEmpty &&
+      !_submission.sending &&
+      !_submission.queueOutcomeUnknown &&
+      _submission.cursor == null;
+
+  Future<void> _showRuntime([RuntimePicker? picker]) {
     stopAutoRead(sessionId: _id);
     return showRuntimePanel(
       context,
       node: widget.node,
       sessionId: _id,
       commands: _access?.commands ?? const {},
-      canWrite: () =>
-          mounted &&
-          _caughtUp &&
-          !_stopping &&
-          _transcript?.running == false &&
-          _transcript!.dialogs.isEmpty &&
-          !_submission.sending &&
-          _submission.cursor == null,
+      canWrite: () => _canChangeRuntime,
       changed: () => unawaited(_refreshRuntimeSummary()),
       lastCompactionSummary: _transcript?.latestCompactionSummary,
-      authorizationLost: widget.authorizationLost,
+      picker: picker,
     );
   }
 
@@ -1412,20 +1416,6 @@ class _ConversationScreenState extends State<ConversationScreen>
           icon: LucideIcons300.timer,
           value: duration.timeLabel,
           description: '最近一轮耗时 ${duration.label}',
-        ),
-      if (runtime?.modelLabel case final model?)
-        (
-          icon: LucideIcons300.cpu,
-          value: [
-            model,
-            if (runtime?.thinkingLevel case final level?)
-              '推理${runtimeThinkingLabel(level)}',
-          ].join(' · '),
-          description: [
-            '模型 $model',
-            if (runtime?.thinkingLevel case final level?)
-              '推理强度 ${runtimeThinkingLabel(level)}',
-          ].join('，'),
         ),
     ];
     final compactActions =
@@ -1874,6 +1864,49 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
+  Widget _composerRuntimeButton(RuntimePicker picker) {
+    final theme = Theme.of(context);
+    final isModel = picker == RuntimePicker.model;
+    final summary = _runtimeSummary;
+    final label = isModel
+        ? summary?.modelLabel ?? 'Provider／模型'
+        : switch (summary?.thinkingLevel) {
+            final String level => runtimeThinkingLabel(level),
+            null => '思考',
+          };
+    return Tooltip(
+      message: picker.title,
+      excludeFromSemantics: true,
+      child: TextButton(
+        onPressed: _canChangeRuntime && summary?.busy != true
+            ? () => _showRuntime(picker)
+            : null,
+        style: TextButton.styleFrom(
+          foregroundColor: theme.colorScheme.onSurfaceVariant,
+          textStyle: theme.textTheme.labelMedium,
+          minimumSize: const Size(48, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 4,
+          children: [
+            Icon(isModel ? LucideIcons300.cpu : LucideIcons300.brain, size: 15),
+            Flexible(
+              child: Text(
+                label,
+                semanticsLabel: '${picker.title}，$label',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const Icon(LucideIcons300.chevronDown, size: 12),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _composer(bool running, double availableHeight) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -1901,6 +1934,11 @@ class _ConversationScreenState extends State<ConversationScreen>
               : null);
     final primary = action != null && !showAbort;
     final compact = availableHeight < 300;
+    final commands = _access?.commands;
+    final showModel = RuntimePicker.model.supportedBy(commands);
+    final showThinking = RuntimePicker.thinking.supportedBy(commands);
+    final hasRuntimeControls = showModel || showThinking;
+    final inline = compact && (!hasRuntimeControls || availableHeight < 205);
     final files = _submission._attachments;
     const paperclip = Icon(LucideIcons300.paperclip, size: 19);
     final attach = IconButton(
@@ -1933,14 +1971,14 @@ class _ConversationScreenState extends State<ConversationScreen>
         child: Padding(
           padding: EdgeInsets.fromLTRB(12, compact ? 3 : 6, 6, 3),
           child: Flex(
-            direction: compact ? Axis.horizontal : Axis.vertical,
-            crossAxisAlignment: compact
+            direction: inline ? Axis.horizontal : Axis.vertical,
+            crossAxisAlignment: inline
                 ? CrossAxisAlignment.center
                 : CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (compact) attach,
-              if (!compact && files.isNotEmpty)
+              if (inline) attach,
+              if (!inline && !compact && files.isNotEmpty)
                 SizedBox(
                   height: 48,
                   child: ListView(
@@ -1950,7 +1988,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                   ),
                 ),
               Flexible(
-                flex: compact ? 1 : 0,
+                flex: inline ? 1 : 0,
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
                     maxHeight: compact
@@ -1997,12 +2035,34 @@ class _ConversationScreenState extends State<ConversationScreen>
                 ),
               ),
               Row(
-                mainAxisAlignment: compact
-                    ? MainAxisAlignment.end
-                    : MainAxisAlignment.spaceBetween,
+                mainAxisAlignment: MainAxisAlignment.end,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!compact) attach,
+                  if (inline && hasRuntimeControls)
+                    IconButton(
+                      tooltip: 'Provider 和思考等级',
+                      onPressed: _showRuntime,
+                      icon: const Icon(
+                        LucideIcons300.slidersHorizontal,
+                        size: 18,
+                      ),
+                    ),
+                  if (!inline) ...[
+                    attach,
+                    if (showModel)
+                      Expanded(
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: _composerRuntimeButton(RuntimePicker.model),
+                        ),
+                      )
+                    else
+                      const Spacer(),
+                    if (showThinking)
+                      Flexible(
+                        child: _composerRuntimeButton(RuntimePicker.thinking),
+                      ),
+                  ],
                   if (showQueue && _access?.commands.contains('abort') == true)
                     IconButton(
                       tooltip: '停止生成',

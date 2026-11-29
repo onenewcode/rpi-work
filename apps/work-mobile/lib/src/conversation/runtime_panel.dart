@@ -6,6 +6,22 @@ import 'package:flutter/material.dart';
 
 import '../node/work_node.dart';
 
+enum RuntimePicker {
+  model('选择 Provider 和模型', 'get_available_models', 'set_model'),
+  thinking('选择思考等级', 'get_available_thinking_levels', 'set_thinking_level');
+
+  const RuntimePicker(this.title, this.listCommand, this.setCommand);
+
+  final String title;
+  final String listCommand;
+  final String setCommand;
+
+  bool supportedBy(Set<String>? commands) =>
+      commands != null &&
+      commands.contains(listCommand) &&
+      commands.contains(setCommand);
+}
+
 Future<void> showRuntimePanel(
   BuildContext context, {
   required WorkNode node,
@@ -15,6 +31,7 @@ Future<void> showRuntimePanel(
   VoidCallback? authorizationLost,
   VoidCallback? changed,
   String? lastCompactionSummary,
+  RuntimePicker? picker,
 }) => Navigator.of(context).push<void>(
   MaterialPageRoute<void>(
     fullscreenDialog: true,
@@ -26,6 +43,7 @@ Future<void> showRuntimePanel(
       authorizationLost: authorizationLost,
       changed: changed,
       lastCompactionSummary: lastCompactionSummary,
+      picker: picker,
     ),
   ),
 );
@@ -39,6 +57,7 @@ class _RuntimePanel extends StatefulWidget {
     this.authorizationLost,
     this.changed,
     this.lastCompactionSummary,
+    this.picker,
   });
 
   final WorkNode node;
@@ -48,6 +67,7 @@ class _RuntimePanel extends StatefulWidget {
   final VoidCallback? authorizationLost;
   final VoidCallback? changed;
   final String? lastCompactionSummary;
+  final RuntimePicker? picker;
 
   @override
   State<_RuntimePanel> createState() => _RuntimePanelState();
@@ -145,17 +165,23 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             : null;
       }(),
       () async {
-        _models = rpi && _supports('get_available_models')
+        _models =
+            rpi &&
+                widget.picker != RuntimePicker.thinking &&
+                _supports(RuntimePicker.model.listCommand)
             ? await _read('模型', () => _node.runtimeModels(_id))
             : null;
       }(),
       () async {
-        _levels = rpi && _supports('get_available_thinking_levels')
+        _levels =
+            rpi &&
+                widget.picker != RuntimePicker.model &&
+                _supports(RuntimePicker.thinking.listCommand)
             ? await _read('推理强度', () => _node.runtimeThinkingLevels(_id))
             : null;
       }(),
       () async {
-        _tools = _supports('get_available_tools')
+        _tools = widget.picker == null && _supports('get_available_tools')
             ? await _read('工具', () => _node.runtimeTools(_id))
             : null;
         _toolDraft = _tools?.activeTools?.toSet();
@@ -194,48 +220,59 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               _notice = '节点已响应，当前配置值仍待确认。';
             }
           });
+          if (widget.picker != null &&
+              acknowledged &&
+              _notice == null &&
+              ModalRoute.of(context)?.isCurrent == true) {
+            widget.changed?.call();
+            Navigator.of(context).pop();
+          }
         }
       }
     }
   }
 
+  bool _isCurrentModel(RuntimeModel model) =>
+      _summary?.modelId == model.id && _summary?.provider == model.provider;
+
+  bool _isCurrentLevel(String level) => _summary?.thinkingLevel == level;
+
+  Future<void> _setModel(RuntimeModel model) => _write(
+    () => _node.setRuntimeModel(_id, model),
+    command: RuntimePicker.model.setCommand,
+    confirmed: () => _isCurrentModel(model),
+  );
+
+  Future<void> _setLevel(String level) => _write(
+    () => _node.setRuntimeThinking(_id, level),
+    command: RuntimePicker.thinking.setCommand,
+    confirmed: () => _isCurrentLevel(level),
+  );
+
   Future<void> _chooseModel() async {
     final models = _models;
     if (models == null) return;
     final selected = await _pick<RuntimeModel>(
-      '选择模型',
+      RuntimePicker.model.title,
       models,
       label: (item) => item.name,
-      detail: (item) => '${item.provider} · ${item.id}',
-      selected: (item) =>
-          _summary?.modelId == item.id && _summary?.provider == item.provider,
+      detail: _modelDetail,
+      selected: _isCurrentModel,
       search: true,
     );
-    if (!mounted || selected == null) return;
-    await _write(
-      () => _node.setRuntimeModel(_id, selected),
-      command: 'set_model',
-      confirmed: () =>
-          _summary?.modelId == selected.id &&
-          _summary?.provider == selected.provider,
-    );
+    if (mounted && selected != null) await _setModel(selected);
   }
 
   Future<void> _chooseLevel() async {
     final levels = _levels;
     if (levels == null) return;
     final selected = await _pick<String>(
-      '选择推理强度',
+      RuntimePicker.thinking.title,
       levels,
       label: runtimeThinkingLabel,
-      selected: (item) => _summary?.thinkingLevel == item,
+      selected: _isCurrentLevel,
     );
-    if (!mounted || selected == null) return;
-    await _write(
-      () => _node.setRuntimeThinking(_id, selected),
-      command: 'set_thinking_level',
-      confirmed: () => _summary?.thinkingLevel == selected,
-    );
+    if (mounted && selected != null) await _setLevel(selected);
   }
 
   Future<void> _chooseOption(RuntimeOption option) async {
@@ -266,68 +303,28 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     String? Function(T)? detail,
     bool search = false,
   }) {
-    var query = '';
     return showDialog<T>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) {
-          final matches = options.where((item) {
-            final text = '${label(item)} ${detail?.call(item) ?? ''}'
-                .toLowerCase();
-            return text.contains(query);
-          }).toList();
-          return AlertDialog(
-            title: Text(title),
-            content: SizedBox(
-              width: 420,
-              height: 420,
-              child: Column(
-                children: [
-                  if (search)
-                    TextField(
-                      decoration: const InputDecoration(
-                        prefixIcon: Icon(Icons.search),
-                        hintText: '搜索名称、提供商或模型 ID',
-                      ),
-                      onChanged: (value) =>
-                          update(() => query = value.trim().toLowerCase()),
-                    ),
-                  Expanded(
-                    child: matches.isEmpty
-                        ? const Center(child: Text('没有匹配的选项'))
-                        : ListView.builder(
-                            itemCount: matches.length,
-                            itemBuilder: (context, index) {
-                              final item = matches[index];
-                              final subtitle = detail?.call(item);
-                              final current = selected(item);
-                              return ListTile(
-                                title: Text(label(item)),
-                                subtitle: subtitle == null
-                                    ? null
-                                    : Text(subtitle),
-                                trailing: current
-                                    ? const Icon(Icons.check)
-                                    : null,
-                                selected: current,
-                                onTap: current
-                                    ? null
-                                    : () => Navigator.of(context).pop(item),
-                              );
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('关闭'),
-              ),
-            ],
-          );
-        },
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: SizedBox(
+          width: 420,
+          height: 420,
+          child: _RuntimeChoices<T>(
+            options: options,
+            label: label,
+            detail: detail,
+            selected: selected,
+            search: search,
+            choose: (item) => Navigator.of(context).pop(item),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+        ],
       ),
     );
   }
@@ -419,8 +416,84 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     if (!_reading) unawaited(_refresh());
   }
 
+  Widget _buildPicker(RuntimePicker picker) {
+    final enabled = _canEdit(command: picker.setCommand);
+    final count = picker == RuntimePicker.model
+        ? _models?.length
+        : _levels?.length;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(picker.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '刷新',
+            icon: const Icon(Icons.refresh),
+            onPressed: _reading || _writing || _expired ? null : _refresh,
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: Column(
+              children: [
+                if (_reading || _writing) const LinearProgressIndicator(),
+                if (!_reading &&
+                    _errors.isEmpty &&
+                    count != null &&
+                    count > 0 &&
+                    !enabled &&
+                    !_writing)
+                  const ListTile(title: Text('会话当前无法切换，请在空闲时重试。')),
+                if (_notice case final notice?) ListTile(title: Text(notice)),
+                Expanded(
+                  child: _errors.isNotEmpty
+                      ? ListView(
+                          children: [
+                            for (final entry in _errors.entries)
+                              ListTile(
+                                title: Text(entry.key),
+                                subtitle: Text(entry.value),
+                              ),
+                          ],
+                        )
+                      : switch (picker) {
+                          RuntimePicker.model
+                              when _models?.isNotEmpty == true =>
+                            _RuntimeChoices<RuntimeModel>(
+                              options: _models!,
+                              label: (item) => item.name,
+                              detail: _modelDetail,
+                              selected: _isCurrentModel,
+                              search: true,
+                              choose: enabled ? _setModel : null,
+                            ),
+                          RuntimePicker.thinking
+                              when _levels?.isNotEmpty == true =>
+                            _RuntimeChoices<String>(
+                              options: _levels!,
+                              label: runtimeThinkingLabel,
+                              selected: _isCurrentLevel,
+                              choose: enabled ? _setLevel : null,
+                            ),
+                          _ =>
+                            _reading
+                                ? const SizedBox.shrink()
+                                : const Center(child: Text('节点未提供可选项。')),
+                        },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.picker case final picker?) return _buildPicker(picker);
     final summary = _summary;
     final models = _models;
     final levels = _levels;
@@ -599,6 +672,79 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       ),
     ),
   );
+}
+
+String _modelDetail(RuntimeModel model) => '${model.provider} · ${model.id}';
+
+class _RuntimeChoices<T> extends StatefulWidget {
+  const _RuntimeChoices({
+    required this.options,
+    required this.label,
+    required this.selected,
+    this.detail,
+    this.search = false,
+    this.choose,
+  });
+
+  final List<T> options;
+  final String Function(T) label;
+  final bool Function(T) selected;
+  final String? Function(T)? detail;
+  final bool search;
+  final ValueChanged<T>? choose;
+
+  @override
+  State<_RuntimeChoices<T>> createState() => _RuntimeChoicesState<T>();
+}
+
+class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final matches = widget.options.where((item) {
+      final text = '${widget.label(item)} ${widget.detail?.call(item) ?? ''}';
+      return text.toLowerCase().contains(_query);
+    }).toList();
+    return Column(
+      children: [
+        if (widget.search)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: TextField(
+              decoration: const InputDecoration(
+                prefixIcon: Icon(Icons.search),
+                hintText: '搜索名称、提供商或模型 ID',
+              ),
+              onChanged: (value) =>
+                  setState(() => _query = value.trim().toLowerCase()),
+            ),
+          ),
+        Expanded(
+          child: matches.isEmpty
+              ? const Center(child: Text('没有匹配的选项'))
+              : ListView.builder(
+                  itemCount: matches.length,
+                  itemBuilder: (context, index) {
+                    final item = matches[index];
+                    final subtitle = widget.detail?.call(item);
+                    final current = widget.selected(item);
+                    return ListTile(
+                      title: Text(widget.label(item)),
+                      subtitle: subtitle == null ? null : Text(subtitle),
+                      trailing: current ? const Icon(Icons.check) : null,
+                      selected: current,
+                      enabled: current || widget.choose != null,
+                      onTap: current || widget.choose == null
+                          ? null
+                          : () => widget.choose!(item),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
 }
 
 bool _sameTools(Set<String>? a, Set<String> b) =>
