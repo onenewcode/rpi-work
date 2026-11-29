@@ -494,6 +494,14 @@ class ChatMessage {
     this._usage,
   }) : _blocks = Map.unmodifiable(blocks);
 
+  ChatMessage.pendingPrompt(String text, {required bool hasImage})
+    : this._(id: null, role: 'user', blocks: {0: text}, hasImage: hasImage);
+
+  bool matchesUserPrompt(ChatMessage prompt) =>
+      role == 'user' &&
+      _hasImage == prompt._hasImage &&
+      _body.trim() == prompt._body.trim();
+
   final String? id;
   final String role;
   final Map<int, String> _blocks;

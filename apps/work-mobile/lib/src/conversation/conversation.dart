@@ -31,6 +31,7 @@ class SessionSubmission extends ChangeNotifier {
   final _reclaimedImages = <ReclaimedQueueImage>[];
   final _activityOverrides = <String, bool>{};
   bool _readingAttachments = false;
+  final _localPrompts = <_PendingPrompt>[];
 
   bool get hasDraft => draft.trim().isNotEmpty || _attachments.isNotEmpty;
 
@@ -47,6 +48,47 @@ class SessionSubmission extends ChangeNotifier {
   bool unknown = false;
   bool queueOutcomeUnknown = false;
   int? cursor;
+}
+
+class _PendingPrompt {
+  _PendingPrompt(this.message, Transcript transcript)
+    : cursor = transcript.cursor,
+      anchor = transcript.displayRows.lastOrNull?.message {
+    takeEcho(transcript, <ChatMessage>{});
+  }
+
+  final ChatMessage message;
+  final ChatMessage? anchor;
+  final int cursor;
+  bool accepted = false;
+  final _seenIds = <String>{};
+  int _seenAnonymous = 0;
+
+  bool isAnchor(ChatMessage entry) {
+    final previous = anchor;
+    return previous != null &&
+        (identical(entry, previous) ||
+            (previous.id != null &&
+                entry.id == previous.id &&
+                entry.role == previous.role));
+  }
+
+  bool takeEcho(Transcript transcript, Set<ChatMessage> claimed) {
+    final messages = transcript.messages;
+    final after = anchor == null ? -1 : messages.lastIndexWhere(isAnchor);
+    var anonymous = 0;
+    ChatMessage? echo;
+    for (final (index, entry) in messages.indexed) {
+      if (!entry.matchesUserPrompt(message)) continue;
+      final id = entry.id;
+      final unseen = id == null
+          ? ++anonymous > _seenAnonymous
+          : _seenIds.add(id);
+      if (unseen && index > after && !claimed.contains(entry)) echo = entry;
+    }
+    if (anonymous > _seenAnonymous) _seenAnonymous = anonymous;
+    return echo != null && claimed.add(echo);
+  }
 }
 
 class ConversationScreen extends StatefulWidget {
@@ -235,6 +277,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       final projection = Transcript.fromSnapshot(snapshot);
       setState(() {
         _transcript = projection;
+        _reconcilePrompts(projection);
         _runtimeStatus = snapshot.status;
         _pendingResume = snapshot.pendingResume;
         _setSettlement(
@@ -352,6 +395,11 @@ class _ConversationScreenState extends State<ConversationScreen>
       return;
     }
     setState(() {
+      if (event.data['message'] case final Json message
+          when event.type.startsWith('message_') &&
+              (message['role'] ?? message['kind']) == 'user') {
+        _reconcilePrompts(projection);
+      }
       if (event.type == 'ready') {
         final target = event.data['lastSeq'];
         if (target is int && target > _targetSeq) _targetSeq = target;
@@ -706,13 +754,8 @@ class _ConversationScreenState extends State<ConversationScreen>
       return;
     }
     final revision = submission.draftRevision;
-    final start = _transcript!.cursor;
-    setState(() {
-      _actionError = null;
-      submission.sending = true;
-      submission.cursor = start;
-      submission.unknown = false;
-    });
+    final pending = _showSentPrompt(text, hasImage: images.isNotEmpty);
+    final start = submission.cursor;
     try {
       if (images.isEmpty) {
         await widget.node.prompt(_id, text);
@@ -723,9 +766,11 @@ class _ConversationScreenState extends State<ConversationScreen>
           images.map((image) => image.imageBlock()).toList(),
         );
       }
+      pending.accepted = true;
       submission._attachments.removeWhere(files.contains);
       if (revision == submission.draftRevision) submission.changeDraft('');
     } on NodeException catch (error) {
+      if (!error.outcomeUnknown) submission._localPrompts.remove(pending);
       if (submission.cursor == start) {
         if (error.outcomeUnknown) {
           submission.unknown = true;
@@ -755,15 +800,13 @@ class _ConversationScreenState extends State<ConversationScreen>
   Future<void> _sendQueuedWhenIdle(String text) async {
     if (!_canSend) throw const QueuedSendUnavailable();
     final submission = _submission;
-    final start = _transcript!.cursor;
-    submission
-      ..sending = true
-      ..cursor = start
-      ..unknown = false;
-    submission.refresh();
+    final pending = _showSentPrompt(text);
+    final start = submission.cursor;
     try {
       await widget.node.prompt(_id, text);
+      pending.accepted = true;
     } on NodeException catch (error) {
+      if (!error.outcomeUnknown) submission._localPrompts.remove(pending);
       if (submission.cursor == start) {
         submission.unknown = error.outcomeUnknown;
         if (!error.outcomeUnknown) submission.cursor = null;
@@ -772,6 +815,38 @@ class _ConversationScreenState extends State<ConversationScreen>
     } finally {
       submission.sending = false;
       submission.refresh();
+    }
+  }
+
+  _PendingPrompt _showSentPrompt(String text, {bool hasImage = false}) {
+    final transcript = _transcript!;
+    final pending = _PendingPrompt(
+      ChatMessage.pendingPrompt(text, hasImage: hasImage),
+      transcript,
+    );
+    setState(() {
+      _actionError = null;
+      _submission
+        ..sending = true
+        ..cursor = transcript.cursor
+        ..unknown = false
+        .._localPrompts.add(pending);
+    });
+    _scrollToEnd();
+    return pending;
+  }
+
+  void _reconcilePrompts(Transcript transcript) {
+    final prompts = _submission._localPrompts;
+    if (prompts.isEmpty) return;
+    final claimed = <ChatMessage>{};
+    // A new echo belongs to the latest matching submission first.
+    for (var index = prompts.length - 1; index >= 0; index--) {
+      final prompt = prompts[index];
+      if (transcript.cursor > prompt.cursor &&
+          prompt.takeEcho(transcript, claimed)) {
+        prompts.removeAt(index);
+      }
     }
   }
 
@@ -847,6 +922,11 @@ class _ConversationScreenState extends State<ConversationScreen>
         _canReview &&
         _submission.cursor == cursor) {
       setState(() {
+        if (_submission.unknown) {
+          _submission._localPrompts.removeWhere(
+            (prompt) => prompt.cursor == cursor && !prompt.accepted,
+          );
+        }
         _settled();
         _actionError = null;
       });
@@ -1674,6 +1754,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             constraints: const BoxConstraints(maxWidth: 760),
             child: LayoutBuilder(
               builder: (context, constraints) {
+                final tight = constraints.maxHeight < 180;
                 return Column(
                   children: [
                     if (_loading && transcript != null)
@@ -1695,10 +1776,15 @@ class _ConversationScreenState extends State<ConversationScreen>
                                       }
                                       return false;
                                     },
-                                    child: _timeline(transcript, dialogs),
+                                    child: _timeline(
+                                      transcript,
+                                      dialogs,
+                                      tight: tight,
+                                    ),
                                   ),
                                   if (_showLatest &&
-                                      (transcript?.messages.isNotEmpty ==
+                                      (_submission._localPrompts.isNotEmpty ||
+                                          transcript?.messages.isNotEmpty ==
                                               true ||
                                           dialogs.isNotEmpty ||
                                           transcript?.hasMore == true))
@@ -1727,11 +1813,16 @@ class _ConversationScreenState extends State<ConversationScreen>
                                 (!running && _runError != null))
                               ConstrainedBox(
                                 constraints: BoxConstraints(
-                                  maxHeight:
-                                      constraints.maxHeight * 0.35 <
-                                          history.maxHeight
-                                      ? constraints.maxHeight * 0.35
-                                      : history.maxHeight,
+                                  maxHeight: (constraints.maxHeight * 0.35)
+                                      .clamp(
+                                        0.0,
+                                        tight
+                                            ? (history.maxHeight - 72).clamp(
+                                                0.0,
+                                                history.maxHeight,
+                                              )
+                                            : history.maxHeight,
+                                      ),
                                 ),
                                 child: SingleChildScrollView(
                                   primary: false,
@@ -1790,15 +1881,16 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ),
                       ),
                     ),
-                    if (stopping || (running && dialogs.isEmpty))
+                    if (!tight && (stopping || (running && dialogs.isEmpty)))
                       _ExecutionWaiting(
                         label: stopping ? stoppingLabel : runningLabel,
                       ),
                     _composer(running, constraints.maxHeight),
-                    _footer(
-                      runtime: _runtimeSummary,
-                      compact: constraints.maxHeight < 300,
-                    ),
+                    if (!tight)
+                      _footer(
+                        runtime: _runtimeSummary,
+                        compact: constraints.maxHeight < 300,
+                      ),
                   ],
                 );
               },
@@ -1809,7 +1901,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-  Widget _timeline(Transcript? transcript, List<PendingDialog> dialogs) {
+  Widget _timeline(
+    Transcript? transcript,
+    List<PendingDialog> dialogs, {
+    required bool tight,
+  }) {
     if (transcript == null) {
       return Center(
         child: _loading
@@ -1823,6 +1919,21 @@ class _ConversationScreenState extends State<ConversationScreen>
       );
     }
     final rows = transcript.displayRows;
+    var unanchored = 0;
+    for (final pending in _submission._localPrompts.reversed) {
+      final anchor = pending.anchor;
+      final anchorIndex = anchor == null
+          ? -1
+          : rows.lastIndexWhere((row) => pending.isAnchor(row.message));
+      rows.insert(
+        anchor == null
+            ? 0
+            : anchorIndex < 0
+            ? rows.length - unanchored++
+            : anchorIndex + 1,
+        (message: pending.message, previousTodoUpdates: []),
+      );
+    }
     final hasMore = transcript.hasMore;
     if (rows.isEmpty && dialogs.isEmpty && !hasMore) {
       return Center(
@@ -1957,7 +2068,9 @@ class _ConversationScreenState extends State<ConversationScreen>
       // Anchor to the latest row without estimating the height of older rows.
       reverse: true,
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
+      padding: tight
+          ? const EdgeInsets.symmetric(horizontal: 18, vertical: 4)
+          : const EdgeInsets.fromLTRB(18, 18, 18, 12),
       itemCount: items.length,
       findChildIndexCallback: (key) => indices[key],
       itemBuilder: (context, index) {
@@ -2148,7 +2261,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                         controller: _draft,
                         contextMenuBuilder: _pasteMenu,
                         minLines: 1,
-                        maxLines: compact ? 2 : 4,
+                        maxLines: availableHeight < 180 ? 1 : (compact ? 2 : 4),
                         textInputAction: TextInputAction.newline,
                         style: theme.textTheme.bodyLarge,
                         keyboardType: TextInputType.multiline,

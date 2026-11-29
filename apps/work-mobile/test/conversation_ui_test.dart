@@ -12,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/src/work_controls.dart';
 import 'package:work_mobile/src/work_theme.dart';
 import 'package:work_mobile/src/conversation/conversation.dart';
+import 'package:work_mobile/src/conversation/transcript.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 
 final _input = find.byWidgetPredicate(
@@ -646,6 +647,152 @@ void main() {
     expect(find.byTooltip('等待节点确认'), findsOneWidget);
   });
 
+  testWidgets('sending returns to the latest message before and after echo', (
+    t,
+  ) async {
+    const text = '同一条消息';
+    final node = _Node()
+      ..promptRequest = Completer<void>()
+      ..frame = _snapshot(
+        messages: [
+          const {'role': 'user', 'entryId': 'earlier', 'content': text},
+          for (var i = 0; i < 35; i++) {'role': 'user', 'content': '历史消息 $i'},
+        ],
+      );
+    await _open(t, node, draft: text);
+    await t.drag(find.byType(ListView), const Offset(0, 310));
+    await t.pumpAndSettle();
+    expect(_icon('回到最新消息'), findsOneWidget);
+    await t.tap(_send);
+    await t.pump();
+    await t.pump();
+    final bubble = find.widgetWithText(SelectableText, text);
+    expect(bubble.hitTestable(), findsOneWidget);
+    expect(_icon('回到最新消息'), findsNothing);
+    node.promptRequest!.complete();
+    await t.pumpAndSettle();
+    expect(bubble.hitTestable(), findsOneWidget);
+    node.emit('agent_start', 8);
+    node.emit('message_end', 9, {
+      'message': {'role': 'user', 'entryId': 'new', 'content': text},
+    });
+    await t.pumpAndSettle();
+    expect(bubble, findsOneWidget);
+    expect(bubble.hitTestable(), findsOneWidget);
+    final tile = find.ancestor(
+      of: bubble,
+      matching: find.byType(ChatMessageTile),
+    );
+    expect(t.widget<ChatMessageTile>(tile).message.id, 'new');
+  });
+
+  testWidgets('the sent message stays visible above a landscape keyboard', (
+    t,
+  ) async {
+    _display(t, const Size(568, 320), scale: 2);
+    t.view.viewInsets = const FakeViewPadding(bottom: 132);
+    final node = _Node()..promptRequest = Completer<void>();
+    await _open(t, node, draft: '短消息');
+    await t.showKeyboard(_input);
+    await t.tap(_send);
+    await t.pump();
+    await t.pump();
+    final bubble = find.widgetWithText(SelectableText, '短消息');
+    expect(bubble.hitTestable(), findsOneWidget);
+    expect(t.getRect(bubble).bottom, lessThan(t.getTopLeft(_input).dy));
+    expect(_editor(t).focusNode.hasFocus, isTrue);
+    node.promptRequest!.complete();
+    await t.pumpAndSettle();
+    expect(bubble.hitTestable(), findsOneWidget);
+    node.emit('agent_start', 8);
+    node.emit('message_end', 9, {
+      'message': {'role': 'user', 'entryId': 'sent', 'content': '短消息'},
+    });
+    await t.pumpAndSettle();
+    expect(bubble.hitTestable(), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('sent messages survive settlement when a node omits the echo', (
+    t,
+  ) async {
+    const text = '发送记录';
+    final node = _Node();
+    await _open(t, node, draft: text);
+    await t.tap(_send);
+    await t.pumpAndSettle();
+    node.emit('agent_start', 8);
+    node.emit('message_end', 9, {
+      'message': {'role': 'assistant', 'entryId': 'reply', 'content': '已收到'},
+    });
+    node.emit('agent_settled', 10);
+    await t.pumpAndSettle();
+    final bubble = find.widgetWithText(SelectableText, text);
+    expect(bubble.hitTestable(), findsOneWidget);
+    expect(
+      t.getTopLeft(bubble).dy,
+      lessThan(t.getTopLeft(find.text('已收到')).dy),
+    );
+
+    await t.enterText(_input, text);
+    await t.pump();
+    expect(_enabled(t, _send), isTrue);
+    await t.tap(_send);
+    await t.pumpAndSettle();
+    expect(node.prompts, [text, text]);
+    expect(bubble, findsNWidgets(2));
+    node.emit('agent_start', 11);
+    node.emit('message_end', 12, {
+      'message': {'role': 'user', 'entryId': 'new', 'content': text},
+    });
+    node.emit('agent_settled', 13);
+    await t.pumpAndSettle();
+    expect(bubble, findsNWidgets(2));
+    final tiles = t.widgetList<ChatMessageTile>(
+      find.ancestor(of: bubble, matching: find.byType(ChatMessageTile)),
+    );
+    expect(
+      tiles.map((tile) => tile.message.id),
+      unorderedEquals(['new', null]),
+    );
+  });
+
+  testWidgets('resync only merges a matching message after the send anchor', (
+    t,
+  ) async {
+    const text = '已提交的消息';
+    const old = {'role': 'user', 'entryId': 'old', 'content': text};
+    const anchor = {
+      'role': 'assistant',
+      'entryId': 'anchor',
+      'content': '上一条回复',
+    };
+    const echo = {'role': 'user', 'entryId': 'echo', 'content': text};
+    final node = _Node()..frame = _snapshot(messages: [anchor]);
+    await _open(t, node, draft: text);
+    await t.tap(_send);
+    await t.pumpAndSettle();
+
+    final tiles = find.byWidgetPredicate(
+      (widget) => widget is ChatMessageTile && widget.message.text == text,
+    );
+    node.frame = _snapshot(seq: 8, messages: [old, anchor]);
+    await t.tap(_icon('重新同步'));
+    await t.pumpAndSettle();
+    expect(
+      t.widgetList<ChatMessageTile>(tiles).map((tile) => tile.message.id),
+      unorderedEquals(['old', null]),
+    );
+
+    node.frame = _snapshot(seq: 9, messages: [old, anchor, echo]);
+    await t.tap(_icon('重新同步'));
+    await t.pumpAndSettle();
+    expect(
+      t.widgetList<ChatMessageTile>(tiles).map((tile) => tile.message.id),
+      unorderedEquals(['old', 'echo']),
+    );
+  });
+
   testWidgets('058 Tab reaches Send and hardware activation submits', (
     t,
   ) async {
@@ -802,6 +949,7 @@ void main() {
     expect(find.text('节点拒绝了会话操作。').hitTestable(), findsOneWidget);
     expect(_review, findsNothing);
     expect(submission.draft, '原消息');
+    expect(find.widgetWithText(SelectableText, '原消息'), findsNothing);
     expect(_enabled(t, _send), isTrue);
   });
 
