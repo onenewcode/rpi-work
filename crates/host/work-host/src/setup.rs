@@ -471,7 +471,7 @@ async fn find_with_system_command(
 ) -> Result<Option<PathBuf>, Failure> {
     ensure_running(cancel)?;
     #[cfg(target_os = "macos")]
-    let (mut command, absent_code) = {
+    let (mut command, absent_codes) = {
         let mut command = Command::new("/usr/bin/whereis");
         // The system's whereis also invokes manpath, even in binary-only mode.
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -482,21 +482,22 @@ async fn find_with_system_command(
         )
         .map_err(|error| Failure::runtime(format!("无法查找 rpi：{error}")))?;
         command.args(["-b", "-q", "rpi"]).env("PATH", path);
-        (command, None)
+        (command, &[][..])
     };
     #[cfg(windows)]
-    let (mut command, absent_code) = {
+    let (mut command, absent_codes) = {
         let system = std::env::var_os("SystemRoot")
             .ok_or_else(|| Failure::runtime("无法找到 Windows 系统目录。".into()))?;
         let mut command = Command::new(PathBuf::from(system).join("System32/where.exe"));
         command.arg("$PATH:rpi.exe");
-        (command, Some(1))
+        (command, &[1][..])
     };
     #[cfg(not(any(target_os = "macos", windows)))]
-    let (mut command, absent_code) = {
+    let (mut command, absent_codes) = {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "command -v rpi"]);
-        (command, Some(1))
+        // dash returns 127 for a missing command, while bash returns 1.
+        (command, &[1, 127][..])
     };
     command.stdin(Stdio::null()).kill_on_drop(true);
     let output = tokio::select! {
@@ -507,7 +508,10 @@ async fn find_with_system_command(
                 .map_err(|error| Failure::runtime(format!("无法运行系统命令查找 rpi：{error}")))?
         }
     };
-    let reported_absence = absent_code.is_some_and(|code| output.status.code() == Some(code));
+    let reported_absence = output
+        .status
+        .code()
+        .is_some_and(|code| absent_codes.contains(&code));
     if !output.status.success() && !reported_absence {
         return Err(Failure::runtime(format!(
             "系统查找 rpi 失败：{}",

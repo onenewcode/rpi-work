@@ -7,7 +7,7 @@ use gpui::{
 use work_client::DiscoveredNode;
 use work_viewmodel::connection::normalize_address;
 
-use super::Shell;
+use super::{Shell, feature_entries::WEB_PACKAGE};
 use crate::data::Node;
 use crate::icons::icon;
 
@@ -505,6 +505,7 @@ impl Shell {
             .local
             .as_ref()
             .and_then(|sharing| sharing.discovery_enabled);
+        let enabled = enabled.filter(|_| self.node.as_ref().is_some_and(Node::is_local));
         div().child(
             self.setting_switch("allow-node-discovery", enabled == Some(true))
                 .when(
@@ -640,6 +641,28 @@ impl Shell {
         else {
             return body;
         };
+        let body = body.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(self.text(
+                    format!("{WEB_PACKAGE} · {}", self.extension_status(WEB_PACKAGE)),
+                    12.0,
+                    palette.muted,
+                ))
+                .child(
+                    self.collaboration_button(
+                        "recheck-web-extension",
+                        self.tr("刷新状态", "Refresh Status"),
+                    )
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.read_resource_catalog(cx);
+                        shell.refresh_local_sharing(None, cx);
+                    })),
+                ),
+        );
         body.child(self.local_access_row(
             self.tr("允许浏览器访问", "Allow Browser Access"),
             self.tr(

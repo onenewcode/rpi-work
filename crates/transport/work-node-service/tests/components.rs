@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use work_client::{WorkClient, WorkspaceClient};
 use work_core::components::{Action, Bundle, Call, InstallRequest, Manifest, Panel};
@@ -10,6 +13,8 @@ use work_node_service::{HttpServer, ServerConfig};
 struct SharingOwner {
     control: work_node_service::SharingControl,
     address: String,
+    discovery: AtomicBool,
+    port: Mutex<Option<u16>>,
 }
 impl work_http_component::RemoteAccessOwner for SharingOwner {
     fn snapshot(&self) -> work_http_component::Snapshot {
@@ -28,12 +33,23 @@ impl work_http_component::RemoteAccessOwner for SharingOwner {
             web: work_http_component::WebAccess::default(),
             configuration: None,
             restart_required: false,
-            discovery_enabled: None,
-            web_port: None,
+            discovery_enabled: Some(self.discovery.load(Ordering::Relaxed)),
+            web_port: Some(work_http_component::WebPort {
+                configured: *self.port.lock().unwrap(),
+                ..Default::default()
+            }),
         }
     }
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         self.control.set_enabled(enabled);
+        Ok(())
+    }
+    fn set_discovery_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.discovery.store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+    fn set_web_port(&self, port: Option<u16>) -> Result<(), String> {
+        *self.port.lock().unwrap() = port;
         Ok(())
     }
 }
@@ -143,6 +159,8 @@ async fn components_share_the_owner_and_do_not_start_an_agent() {
                 Arc::new(SharingOwner {
                     control: server.sharing_control(),
                     address: format!("http://{}/", server.address()),
+                    discovery: AtomicBool::new(true),
+                    port: Mutex::new(None),
                 }),
             )
             .unwrap();
@@ -158,6 +176,42 @@ async fn components_share_the_owner_and_do_not_start_an_agent() {
                 .unwrap();
             assert_eq!(status["canConfigure"], false);
             assert!(status.get("password").is_none());
+            let remote_workspace = WorkspaceClient::Remote(remote.clone());
+            for (capability, args) in [
+                ("node.discovery.write", serde_json::json!({"enabled":false})),
+                ("node.web.port", serde_json::json!({"port":23841})),
+            ] {
+                assert!(
+                    remote_workspace
+                        .component_capability(capability, args.clone())
+                        .await
+                        .is_err()
+                );
+                local.component_capability(capability, args).await.unwrap();
+            }
+            let sharing = local
+                .component_capability("node.sharing.read", serde_json::json!({}))
+                .await
+                .unwrap();
+            assert_eq!(sharing["discoveryEnabled"], false);
+            assert_eq!(sharing["webPort"]["configured"], 23841);
+            for args in [serde_json::json!({}), serde_json::json!({"port":65536})] {
+                assert!(
+                    local
+                        .component_capability("node.web.port", args)
+                        .await
+                        .is_err()
+                );
+            }
+            local
+                .component_capability("node.web.port", serde_json::json!({"port":null}))
+                .await
+                .unwrap();
+            let sharing = local
+                .component_capability("node.sharing.read", serde_json::json!({}))
+                .await
+                .unwrap();
+            assert!(sharing["webPort"]["configured"].is_null());
             let set = |enabled| Call {
                 action: "set-enabled".into(),
                 arguments: serde_json::json!({"enabled":enabled}),

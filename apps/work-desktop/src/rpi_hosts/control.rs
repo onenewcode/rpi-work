@@ -11,6 +11,7 @@ use std::{
 };
 
 use serde_json::Value;
+use tokio::{io::AsyncReadExt, process::Command};
 
 #[derive(Clone)]
 pub(super) struct Preferences {
@@ -20,10 +21,9 @@ pub(super) struct Preferences {
 }
 
 pub(super) enum PreferenceChange {
-    DefaultTerminal(bool),
-    DefaultArea(String),
+    DefaultTerminal(#[cfg_attr(not(unix), allow(dead_code))] bool),
+    DefaultArea(#[cfg_attr(not(unix), allow(dead_code))] String),
 }
-use tokio::{io::AsyncReadExt, process::Command};
 
 const SETTINGS_LIMIT: u64 = 64 * 1024;
 const PROFILE_LIMIT: u64 = 256 * 1024;
@@ -160,7 +160,13 @@ pub(super) fn save_preferences(
     }
     #[cfg(not(unix))]
     {
-        let _ = (expected, change);
+        drop(expected);
+        match change {
+            PreferenceChange::DefaultTerminal(enabled) => {
+                let _ = enabled;
+            }
+            PreferenceChange::DefaultArea(area) => drop(area),
+        }
         Err("此平台不支持终端 Native Host 模式。".into())
     }
 }

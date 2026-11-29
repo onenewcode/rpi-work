@@ -48,6 +48,20 @@ pub fn bundle() -> Result<Bundle, String> {
                     },
                 ),
                 (
+                    "set-discovery-enabled".into(),
+                    Action {
+                        capability: "node.discovery.write".into(),
+                        local_only: true,
+                    },
+                ),
+                (
+                    "set-web-port".into(),
+                    Action {
+                        capability: "node.web.port".into(),
+                        local_only: true,
+                    },
+                ),
+                (
                     "set-web-enabled".into(),
                     Action {
                         capability: "node.web.write".into(),

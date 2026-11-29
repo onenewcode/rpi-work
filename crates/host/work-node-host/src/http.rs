@@ -59,7 +59,7 @@ struct OwnedSharing {
     web_preference: PathBuf,
     web_port_file: PathBuf,
     discovery_preference: PathBuf,
-    startup_web_port: Option<u16>,
+    startup_web_port: Result<Option<u16>, String>,
     preference: Option<PathBuf>,
     configuration_file: PathBuf,
     configuration: Configuration,
@@ -190,7 +190,7 @@ pub fn set_web_port(port: Option<u16>) -> Result<(), String> {
         return Err("请输入 1 到 65535 之间的端口。".into());
     }
     save_web_port(&state.web_port_file, port)?;
-    let restart_required = port != state.startup_web_port;
+    let restart_required = state.startup_web_port.as_ref() != Ok(&port);
     if let Some(status) = state.info.web_port.as_mut() {
         status.configured = port;
         status.restart_required = restart_required;
@@ -239,13 +239,13 @@ pub(crate) fn start(
         _ => preference::load(&discovery_preference),
     };
     let saved_web_port = read_web_port(&web_port_file);
-    let startup_web_port = saved_web_port.as_ref().copied().unwrap_or_default();
+    let startup_web_port = saved_web_port.clone();
     let mut web_port = WebPort {
-        configured: startup_web_port,
+        configured: startup_web_port.as_ref().copied().unwrap_or_default(),
         overridden: std::env::var_os("RPI_WORK_WEB_LISTEN_PORT").is_some(),
         ..WebPort::default()
     };
-    let result = prepare(client, data, options);
+    let result = prepare(client, data, options, saved_web_port);
     match result {
         Ok((servers, mut info, preference, configuration)) => {
             let control = servers
@@ -269,7 +269,7 @@ pub(crate) fn start(
                 info.warning = format!("局域网节点发现不可用：{error}");
             }
             if let Err(error) = &discovery_pref {
-                info.warning = error.clone();
+                info.warning.clone_from(error);
             }
             info.discovery_enabled = Some(discovery_pref.unwrap_or(false));
             web_port.listening = servers
@@ -352,6 +352,7 @@ fn prepare(
     client: &NodeConnection,
     data: &Path,
     options: &LaunchOverrides,
+    saved_web_port: Result<Option<u16>, String>,
 ) -> Result<(Vec<HttpServer>, Sharing, PathBuf, Configuration), String> {
     let workspace = client;
     let saved = configuration::load(&data.join("http-component.json"))?;
@@ -506,7 +507,14 @@ fn prepare(
     let mut servers: Vec<_> = remote.into_iter().collect();
     let web_result = match asset_error {
         Some(error) => Err(error),
-        None => prepare_web(client, data, web_config, password_digest, web_port),
+        None => prepare_web(
+            client,
+            data,
+            web_config,
+            password_digest,
+            web_port,
+            saved_web_port,
+        ),
     };
     let web = match web_result {
         Ok((server, web)) => {
@@ -585,23 +593,24 @@ fn prepare_web(
     mut config: ServerConfig,
     digest: Option<[u8; 32]>,
     proxy_port: Option<u16>,
+    saved_port: Result<Option<u16>, String>,
 ) -> Result<(HttpServer, work_http_component::WebAccess), String> {
-    let configured = if std::env::var_os("RPI_WORK_WEB_LISTEN_PORT").is_none() {
-        read_web_port(&data.join("web-port.json"))?
-    } else {
-        None
-    };
     let port = match std::env::var("RPI_WORK_WEB_LISTEN_PORT") {
         Ok(port) => port
             .parse::<u16>()
             .map_err(|_| "RPI_WORK_WEB_LISTEN_PORT 无效")?,
-        Err(_) if configured.is_some() => configured.unwrap(),
-        Err(_) if config.bind.port() == 0 => 0,
-        Err(_) => config
-            .bind
-            .port()
-            .checked_add(1)
-            .ok_or("Web 端口超出范围，请配置 RPI_WORK_WEB_LISTEN_PORT")?,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("RPI_WORK_WEB_LISTEN_PORT 无效".into());
+        }
+        Err(std::env::VarError::NotPresent) => match saved_port? {
+            Some(port) => port,
+            None if config.bind.port() == 0 => 0,
+            None => config
+                .bind
+                .port()
+                .checked_add(1)
+                .ok_or("Web 端口超出范围，请配置 RPI_WORK_WEB_LISTEN_PORT")?,
+        },
     };
     config.bind.set_port(port);
     // Each entrance has its own origin allowlist and authentication epoch.
@@ -664,6 +673,9 @@ pub(crate) fn mark_stopped() {
             state.info.enabled = false;
             state.info.web.enabled = false;
             state.info.web.listening = false;
+            if let Some(port) = state.info.web_port.as_mut() {
+                port.listening = None;
+            }
             state.info.status = "HTTP and workspace stopped".into();
             state.control = None;
             state.web_control = None;
@@ -675,6 +687,19 @@ pub(crate) fn mark_stopped() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_port_preferences_can_restore_the_default_and_repair_an_invalid_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("web-port.json");
+        assert_eq!(read_web_port(&path).unwrap(), None);
+        std::fs::write(&path, "0").unwrap();
+        assert!(read_web_port(&path).is_err());
+        save_web_port(&path, Some(23841)).unwrap();
+        assert_eq!(read_web_port(&path).unwrap(), Some(23841));
+        save_web_port(&path, None).unwrap();
+        assert_eq!(read_web_port(&path).unwrap(), None);
+    }
 
     #[test]
     fn node_identity_is_persisted_without_an_agent_or_global_environment() {
