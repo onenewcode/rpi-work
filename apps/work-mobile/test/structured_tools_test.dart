@@ -56,6 +56,48 @@ Future<void> _show(WidgetTester tester, ChatMessage message) =>
     );
 
 void main() {
+  testWidgets(
+    'consecutive todo cards expose prior tool-only assistant updates',
+    (tester) async {
+      Json call(String id) => {
+        'role': 'assistant',
+        'content': [
+          {'type': 'toolCall', 'id': id, 'name': 'functions.todo'},
+        ],
+      };
+      Json result(String id, String text) => {
+        ..._result('functions.todo', text),
+        'toolCallId': id,
+      };
+      final transcript = _snapshot([
+        call('a'),
+        result('a', '0/1 completed\n[•] #0: Previous update'),
+        call('b'),
+        result('b', '1/1 completed\n[✓] #0: Latest update'),
+      ]);
+      final row = transcript.displayRows.single;
+      expect(row.previousTodoUpdates.single.id, 'a');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ChatMessageTile(
+              message: row.message,
+              earlierTodoUpdates: row.previousTodoUpdates,
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('functions.todo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('先前 1 次更新'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('第 1 次'));
+      await tester.pumpAndSettle();
+      expect(find.text('Previous update'), findsOneWidget);
+      expect(find.text('Latest update'), findsOneWidget);
+    },
+  );
+
   testWidgets('todo preserves aggregate progress and the returned scope', (
     tester,
   ) async {

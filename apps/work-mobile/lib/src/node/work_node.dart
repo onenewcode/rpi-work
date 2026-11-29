@@ -12,6 +12,8 @@ part 'pairing_code.dart';
 part 'project_reads.dart';
 part 'queue_commands.dart';
 part 'realtime.dart';
+part 'runtime_commands.dart';
+part 'session_branches.dart';
 
 const _timeout = Duration(seconds: 20);
 const _invalidResponse = 'The node returned an invalid response.';

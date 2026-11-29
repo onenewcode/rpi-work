@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import 'conversation/conversation.dart';
+import 'conversation/question_history.dart' show QuestionHistoryForkCancelled;
+import 'conversation/read_aloud.dart';
 import 'node/work_node.dart';
 import 'project_browser.dart';
 import 'session_status.dart';
@@ -34,6 +36,7 @@ class WorkspaceScreen extends StatefulWidget {
 class _WorkspaceScreenState extends State<WorkspaceScreen>
     with WidgetsBindingObserver {
   final _submissions = <String, SessionSubmission>{};
+  final _uncertainBranches = <String>{};
   final _search = TextEditingController();
   final _previews = <String, String>{};
   final _seenSettlements = <(String, Object)>{};
@@ -345,6 +348,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             label: '节点连接',
             onPressed: () => Navigator.pop(context, 'node'),
           ),
+          WorkPanelAction(
+            icon: LucideIcons300.volume2,
+            label: '回复朗读',
+            onPressed: () => Navigator.pop(context, 'speech'),
+          ),
           if (widget.showUpdates != null)
             WorkPanelAction(
               icon: LucideIcons300.download,
@@ -362,6 +370,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         await _refresh(manual: true);
       case 'node':
         await _nodeDetails();
+      case 'speech':
+        await showReplyReadingSettings(context);
       case 'updates':
         widget.showUpdates?.call();
     }
@@ -401,6 +411,88 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
     if (!mounted || title == null || title == session.title) return;
     await _mutate(() => widget.node.renameSession(session.id, title));
+  }
+
+  Future<void> _forkFromQuestion(SessionSummary session, String entryId) async {
+    if (_selected?.id != session.id ||
+        !await _branchSession(session, entryId: entryId)) {
+      throw const QuestionHistoryForkCancelled();
+    }
+  }
+
+  Future<bool> _branchSession(SessionSummary source, {String? entryId}) async {
+    if (_busy) return false;
+    if (_uncertainBranches.contains(source.id)) {
+      _snack('上次创建结果未知。请核对会话列表，本次连接内无法从此会话再次创建。');
+      return false;
+    }
+    final selection = _selected?.id;
+    final workspaceRoute = ModalRoute.of(context);
+    final heading = entryId == null ? '克隆会话' : '从此提问创建分支';
+    final title = await showDialog<String>(
+      context: context,
+      builder: (context) => _NameDialog(heading: heading, label: '新会话名称'),
+    );
+    if (!mounted || title == null || _busy || _selected?.id != selection) {
+      return false;
+    }
+
+    String? destination;
+    var opened = false;
+    await _mutate(() async {
+      try {
+        final id = entryId == null
+            ? await widget.node.cloneSession(source.id, title: title)
+            : await widget.node.forkSession(
+                source.id,
+                entryId: entryId,
+                title: title,
+              );
+        if (!mounted) return;
+        if (_catalog?.sessions.any((session) => session.id == id) == true) {
+          throw const NodeException('节点返回了已有会话的 ID。', outcomeUnknown: true);
+        }
+        destination = id;
+        final summary = await widget.node.getSession(id);
+        if (!mounted) return;
+        if (source.projectId != null && summary.projectId != source.projectId) {
+          throw const NodeException('新会话的项目与来源会话不一致。');
+        }
+        if (_catalog case final catalog?) {
+          setState(() {
+            _catalog = WorkspaceCatalog(
+              projects: catalog.projects,
+              sessions: [...catalog.sessions, summary],
+            );
+          });
+        }
+        if (_selected?.id == selection) {
+          _openConversation(summary);
+          opened = true;
+        } else {
+          _snack('已创建会话「${summary.title}」。');
+        }
+      } on NodeException catch (error) {
+        if (!mounted) return;
+        if (destination == null && error.outcomeUnknown) {
+          _uncertainBranches.add(source.id);
+          _snack('创建结果未知。请核对会话列表，避免重复创建。');
+        } else if (destination != null) {
+          _snack('节点已创建会话 $destination。无法读取会话，请在列表中查找。');
+        } else if (!error.authorizationLost) {
+          _snack(error.message);
+        }
+        if (error.authorizationLost) {
+          if (entryId != null && workspaceRoute?.isActive == true) {
+            workspaceRoute!.navigator?.popUntil(
+              (route) => route == workspaceRoute,
+            );
+          }
+          rethrow;
+        }
+      }
+    });
+    return opened;
   }
 
   void _openConversation(SessionSummary session) {
@@ -599,6 +691,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               }
             },
             switchSession: _showSessionSwitcher,
+            forkFromQuestion: (entryId) => _forkFromQuestion(current, entryId),
             drawer: _sessionDrawer(),
             sessionStatusChanged: (status) =>
                 _sessionStatusChanged(selected.id, status),
@@ -1064,6 +1157,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             onPressed: () => Navigator.pop(context, 'rename'),
           ),
           WorkPanelAction(
+            icon: LucideIcons300.copy,
+            label: '克隆会话',
+            description: _uncertainBranches.contains(session.id)
+                ? '上次创建结果未知，请核对会话列表'
+                : null,
+            onPressed: _uncertainBranches.contains(session.id)
+                ? null
+                : () => Navigator.pop(context, 'clone'),
+          ),
+          WorkPanelAction(
             icon: session.pinned ? LucideIcons300.pinOff : LucideIcons300.pin,
             label: session.pinned ? '取消置顶' : '置顶',
             onPressed: () => Navigator.pop(context, 'pin'),
@@ -1082,6 +1185,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     switch (action) {
       case 'rename':
         await _rename(session);
+      case 'clone':
+        await _branchSession(session);
       case 'pin':
         await _mutate(
           () => widget.node.setSessionPreferences(

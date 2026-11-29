@@ -11,13 +11,20 @@ const _channel = MethodChannel('rpi_work/reply_read_aloud');
 void main() {
   final calls = <MethodCall>[];
   final utterances = <Completer<bool>>[];
+  var savedAutoRead = false;
 
   setUp(() {
     calls.clear();
     utterances.clear();
+    savedAutoRead = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_channel, (call) async {
           calls.add(call);
+          if (call.method == 'getAutoReadEnabled') return savedAutoRead;
+          if (call.method == 'setAutoReadEnabled') {
+            savedAutoRead = call.arguments['enabled'] as bool;
+            return null;
+          }
           if (call.method != 'speak') return null;
           final utterance = Completer<bool>();
           utterances.add(utterance);
@@ -180,6 +187,110 @@ $long''',
     expect(find.textContaining('下载或启用中文语音'), findsOneWidget);
     expect(find.byTooltip('朗读'), findsOneWidget);
   });
+
+  testWidgets(
+    'saves opt-in and shares playback and stops with manual controls',
+    (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(
+        _host(
+          Builder(
+            builder: (context) => Column(
+              children: [
+                const ReplyReadAloud(
+                  text: 'Manual. Follow-up.',
+                  sessionId: 'chat',
+                  replyId: 'first',
+                ),
+                TextButton(
+                  onPressed: () => showReplyReadingSettings(context),
+                  child: const Text('设置'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      await initializeReplyAutoRead();
+      autoReadNewReply('chat', 'Previous reply.', replyId: 'old');
+      expect(utterances, isEmpty);
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      final toggle = find.byType(SwitchListTile);
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(savedAutoRead, isTrue);
+      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+      expect(utterances, isEmpty);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+
+      autoReadNewReply('chat', 'Live reply. Follow-up.', replyId: 'first');
+      autoReadNewReply('chat', 'Duplicate.', replyId: 'first');
+      await tester.pump();
+      expect(utterances, hasLength(1));
+      expect(find.byTooltip('停止朗读'), findsOneWidget);
+      stopAutoRead(sessionId: 'other');
+      await tester.pump();
+      expect(calls.last.method, 'speak');
+      await tester.tap(find.byTooltip('停止朗读'));
+      utterances[0].complete(true);
+      await tester.pump();
+      expect(calls.last.method, 'stop');
+      expect(utterances, hasLength(1));
+
+      await tester.tap(find.byTooltip('朗读'));
+      await tester.pump();
+      stopAutoRead(sessionId: 'chat');
+      autoReadNewReply('chat', 'While reading manually.', replyId: 'second');
+      await tester.pump();
+      expect(utterances, hasLength(2));
+      expect(calls.last.arguments, {'text': 'Manual.', 'language': 'en-US'});
+      await tester.tap(find.byTooltip('停止朗读'));
+      utterances[1].complete(false);
+      await tester.pump();
+      autoReadNewReply('chat', 'Duplicate later.', replyId: 'second');
+      expect(utterances, hasLength(2));
+
+      autoReadNewReply('chat', 'Another live reply.', replyId: 'third');
+      await tester.pump();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '停止朗读'));
+      utterances[2].complete(false);
+      await tester.pumpAndSettle();
+      expect(calls.last.method, 'stop');
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+
+      autoReadNewReply('chat', 'One. Two.', replyId: 'fourth');
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      utterances[3].complete(true);
+      autoReadNewReply('chat', 'While inactive.', replyId: 'fifth');
+      await tester.pump();
+      expect(calls.last.method, 'stop');
+      expect(utterances, hasLength(4));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(utterances, hasLength(4));
+
+      autoReadNewReply('chat', 'Last live reply.', replyId: 'sixth');
+      await tester.pump();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
+      utterances[4].complete(false);
+      await tester.pumpAndSettle();
+      expect(savedAutoRead, isFalse);
+      expect(calls[calls.length - 2].method, 'stop');
+      expect(calls.last.method, 'setAutoReadEnabled');
+      autoReadNewReply('chat', 'While disabled.', replyId: 'seventh');
+      expect(utterances, hasLength(5));
+    },
+  );
 }
 
 Widget _host(Widget child) => MaterialApp(home: Scaffold(body: child));

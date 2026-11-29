@@ -95,6 +95,7 @@ private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
   }()
 
   private var pending: (utterance: AVSpeechUtterance, result: FlutterResult)?
+  private static let autoReadPreference = "reply_read_aloud.auto_read_enabled"
 
   func register(with messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(name: "rpi_work/reply_read_aloud", binaryMessenger: messenger)
@@ -108,6 +109,17 @@ private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
         self.speak(call.arguments, result: result)
       case "stop":
         self.stop()
+        result(nil)
+      case "getAutoReadEnabled":
+        result(UserDefaults.standard.bool(forKey: Self.autoReadPreference))
+      case "setAutoReadEnabled":
+        guard let arguments = call.arguments as? [String: Any],
+          let enabled = arguments["enabled"] as? Bool
+        else {
+          result(FlutterError(code: "invalid_preference", message: nil, details: nil))
+          return
+        }
+        UserDefaults.standard.set(enabled, forKey: Self.autoReadPreference)
         result(nil)
       default:
         result(FlutterMethodNotImplemented)

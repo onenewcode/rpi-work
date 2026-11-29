@@ -14,6 +14,8 @@ Future<void> showMessageQueue(
   required String sessionId,
   required Set<String> commands,
   required bool Function() canMutate,
+  bool Function()? isRunning,
+  Future<void> Function(String)? sendWhenIdle,
   VoidCallback? authorizationLost,
   required bool Function(String) restoreDraft,
   ValueListenable<int>? updates,
@@ -25,6 +27,8 @@ Future<void> showMessageQueue(
       sessionId: sessionId,
       commands: commands,
       canMutate: canMutate,
+      isRunning: isRunning,
+      sendWhenIdle: sendWhenIdle,
       authorizationLost: authorizationLost,
       restoreDraft: restoreDraft,
       updates: updates,
@@ -38,6 +42,8 @@ class _MessageQueue extends StatefulWidget {
     required this.sessionId,
     required this.commands,
     required this.canMutate,
+    required this.isRunning,
+    required this.sendWhenIdle,
     required this.authorizationLost,
     required this.restoreDraft,
     required this.updates,
@@ -47,6 +53,9 @@ class _MessageQueue extends StatefulWidget {
   final String sessionId;
   final Set<String> commands;
   final bool Function() canMutate;
+  final bool Function()? isRunning;
+  // The conversation checks idle admission and throws NodeException on failure.
+  final Future<void> Function(String)? sendWhenIdle;
   final VoidCallback? authorizationLost;
   final bool Function(String) restoreDraft;
   final ValueListenable<int>? updates;
@@ -56,7 +65,14 @@ class _MessageQueue extends StatefulWidget {
 }
 
 class _MessageQueueState extends State<_MessageQueue> {
+  static final _uncertainCancellations = Expando<Map<String, Set<String>>>();
+
   final _editor = TextEditingController();
+  late final Set<String> _uncertainEntries =
+      (_uncertainCancellations[widget.node] ??= {}).putIfAbsent(
+        widget.sessionId,
+        () => {},
+      );
   List<QueuedMessage>? _items;
   QueuedMessage? _editing;
   String? _readError;
@@ -82,7 +98,23 @@ class _MessageQueueState extends State<_MessageQueue> {
       _readError == null &&
       _editing == null &&
       item.isPending &&
+      !_uncertainEntries.contains(item.entryId) &&
       (_items?.contains(item) ?? false);
+
+  bool get _supportsSendNow =>
+      widget.isRunning != null &&
+      (widget.commands.contains('queue_message') ||
+          (widget.commands.contains('prompt') && widget.sendWhenIdle != null));
+
+  bool _canDeliverNow(bool running) => running
+      ? widget.commands.contains('queue_message')
+      : widget.commands.contains('prompt') && widget.sendWhenIdle != null;
+
+  bool _canSendNow(QueuedMessage item) =>
+      _supportsSendNow &&
+      item.canEdit &&
+      _canCancel(item) &&
+      _canDeliverNow(widget.isRunning!());
 
   @override
   void initState() {
@@ -130,13 +162,18 @@ class _MessageQueueState extends State<_MessageQueue> {
   void _handleAuthorization(NodeException error) {
     if (!error.authorizationLost || _authorizationExpired) return;
     setState(() => _authorizationExpired = true);
+    if (_editing == null) _closeAfterAuthorizationLoss();
+  }
+
+  bool _closeAfterAuthorizationLoss() {
     final notify = widget.authorizationLost;
-    if (notify == null) return;
+    if (!_authorizationExpired || notify == null) return false;
     final route = ModalRoute.of(context);
     if (route != null && route.isActive) {
       route.navigator?.removeRoute(route);
     }
     notify();
+    return true;
   }
 
   Future<void> _write(
@@ -194,26 +231,88 @@ class _MessageQueueState extends State<_MessageQueue> {
       edit ? '撤回并编辑' : '移除',
     );
     if (!confirmed || !mounted || !_canCancel(item)) return;
-    await _write(() async {
-      final outcome = await widget.node.cancelQueued(
-        widget.sessionId,
-        item.entryId,
-      );
-      if (!mounted) return;
-      setState(() {
-        if (outcome == QueueCancellation.cancelled && edit) {
-          _editor.text = item.text;
-          _editing = item;
-          _replacementUnconfirmed = false;
-        } else {
-          _notice = switch (outcome) {
-            QueueCancellation.cancelled => '已移除排队消息。',
-            QueueCancellation.alreadyCleared => '这条消息已被清除。',
-            QueueCancellation.alreadyConsumed => '节点已领取这条消息。',
-          };
+    await _write(
+      () async {
+        final outcome = await widget.node.cancelQueued(
+          widget.sessionId,
+          item.entryId,
+        );
+        if (!mounted) return;
+        setState(() {
+          if (outcome == QueueCancellation.cancelled && edit) {
+            _beginEditing(item);
+          } else {
+            _notice = _cancellationNotice(outcome);
+          }
+        });
+      },
+      uncertainMessage: '撤回结果未知。请核对刷新后的队列与会话记录。',
+      onUncertain: () => _uncertainEntries.add(item.entryId),
+    );
+  }
+
+  String _cancellationNotice(QueueCancellation outcome) => switch (outcome) {
+    QueueCancellation.cancelled => '已移除排队消息。',
+    QueueCancellation.alreadyCleared => '这条消息已被清除。',
+    QueueCancellation.alreadyConsumed => '节点已领取这条消息。',
+  };
+
+  void _beginEditing(QueuedMessage item) {
+    _editor.text = item.text;
+    _editing = item;
+    _replacementUnconfirmed = false;
+  }
+
+  Future<void> _sendNow(QueuedMessage item) async {
+    if (!_canSendNow(item)) return;
+    var cancelled = false;
+    await _write(
+      () async {
+        final outcome = await widget.node.cancelQueued(
+          widget.sessionId,
+          item.entryId,
+        );
+        if (!mounted) return;
+        if (outcome != QueueCancellation.cancelled) {
+          setState(() => _notice = _cancellationNotice(outcome));
+          return;
         }
-      });
-    }, uncertainMessage: '撤回结果未知。请核对刷新后的队列与会话记录。');
+
+        cancelled = true;
+        setState(() => _beginEditing(item));
+        final running = widget.isRunning!();
+        if (!widget.canMutate() || !_canDeliverNow(running)) {
+          setState(() => _notice = '会话状态已变化，消息已撤回并保留在编辑区。');
+          return;
+        }
+
+        if (running) {
+          final accepted = await widget.node.enqueueMessage(
+            widget.sessionId,
+            item.text,
+            deliverAs: 'steer',
+          );
+          if (!accepted) {
+            throw const NodeException('节点拒绝了立即发送。');
+          }
+        } else {
+          await widget.sendWhenIdle!(item.text);
+        }
+        if (!mounted) return;
+        setState(() {
+          _finishEditing();
+          _notice = running ? '已加入当前运行的引导队列。' : '节点已接受发送。';
+        });
+      },
+      uncertainMessage: '立即发送结果未知。消息副本已保留，请核对队列与会话记录。',
+      onUncertain: () {
+        if (!cancelled) {
+          _uncertainEntries.add(item.entryId);
+          _beginEditing(item);
+        }
+        _replacementUnconfirmed = true;
+      },
+    );
   }
 
   bool _canRequeue(QueuedMessage item) =>
@@ -249,11 +348,16 @@ class _MessageQueueState extends State<_MessageQueue> {
     );
   }
 
-  void _restore() {
+  Future<void> _restore() async {
     if (_writing || _editor.text.trim().isEmpty) return;
+    if (_replacementUnconfirmed &&
+        !await _confirm('带回结果未知的消息？', '请先核对队列和会话记录，避免重复发送。', '已核对，带回')) {
+      return;
+    }
+    if (!mounted || _writing || _editing == null) return;
     if (widget.restoreDraft(_editor.text)) {
       _finishEditing();
-      Navigator.of(context).pop();
+      if (!_closeAfterAuthorizationLoss()) Navigator.of(context).pop();
     } else {
       setState(() => _notice = '无法带回输入框。您可以在此编辑或复制消息，现有草稿已保留。');
     }
@@ -272,13 +376,17 @@ class _MessageQueueState extends State<_MessageQueue> {
         _finishEditing();
         _notice = null;
       });
+      _closeAfterAuthorizationLoss();
     }
   }
 
   Widget _buildEditor(QueuedMessage item) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Text('编辑已撤回的消息', style: Theme.of(context).textTheme.titleMedium),
+      Text(
+        _replacementUnconfirmed ? '保留的消息副本' : '编辑已撤回的消息',
+        style: Theme.of(context).textTheme.titleMedium,
+      ),
       const SizedBox(height: 8),
       TextField(
         controller: _editor,
@@ -335,12 +443,19 @@ class _MessageQueueState extends State<_MessageQueue> {
             'in-progress' => '已领取',
             _ => item.status!,
           }),
+          if (item.isPending && _uncertainEntries.contains(item.entryId))
+            const Text('撤回结果未知，请核对队列与会话记录。'),
           if (item.isPending &&
               widget.canMutate() &&
               widget.commands.contains('cancel_queued'))
             Wrap(
               spacing: 8,
               children: [
+                if (_supportsSendNow && item.canEdit)
+                  TextButton(
+                    onPressed: _canSendNow(item) ? () => _sendNow(item) : null,
+                    child: const Text('立即发送'),
+                  ),
                 if (item.canEdit)
                   TextButton(
                     onPressed: _canCancel(item)

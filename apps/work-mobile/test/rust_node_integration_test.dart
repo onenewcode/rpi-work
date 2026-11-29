@@ -103,7 +103,16 @@ void main() {
           expect(opened.title, 'Mobile integration');
           expect(opened.pinned, true);
           final access = await node.access(id);
-          expect(access.commands, containsAll(['prompt', 'get_queue']));
+          expect(
+            access.commands,
+            containsAll(['prompt', 'get_queue', 'get_state']),
+          );
+          final configuration = await node.runtimeConfiguration(id);
+          expect(configuration.protocol, 'rpi');
+          expect(configuration.commands, contains('get_available_models'));
+          expect((await node.runtimeSummary(id)).busy, isFalse);
+          expect(await node.runtimeModels(id), isEmpty);
+          expect(await node.runtimeThinkingLevels(id), isEmpty);
           expect(await node.getQueue(id), isEmpty);
           expect(access.imagePrompts, isTrue);
           final snapshot = await node.snapshot(

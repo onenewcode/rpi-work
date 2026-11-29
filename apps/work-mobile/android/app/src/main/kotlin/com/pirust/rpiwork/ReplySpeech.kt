@@ -10,6 +10,7 @@ import java.util.Locale
 
 internal class ReplySpeech(context: Context, private val channel: MethodChannel) {
     private val appContext = context.applicationContext
+    private val preferences = appContext.getSharedPreferences("reply_read_aloud", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private var engine: TextToSpeech? = null
     private var ready = false
@@ -50,6 +51,16 @@ internal class ReplySpeech(context: Context, private val channel: MethodChannel)
                 "stop" -> {
                     cancel()
                     result.success(null)
+                }
+                "getAutoReadEnabled" -> result.success(preferences.getBoolean("auto_read_enabled", false))
+                "setAutoReadEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled")
+                    if (enabled == null) {
+                        result.error("invalid_preference", null, null)
+                    } else {
+                        preferences.edit().putBoolean("auto_read_enabled", enabled).apply()
+                        result.success(null)
+                    }
                 }
                 else -> result.notImplemented()
             }

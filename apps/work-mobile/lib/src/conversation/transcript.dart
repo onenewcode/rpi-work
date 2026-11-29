@@ -13,6 +13,8 @@ import 'package:url_launcher/url_launcher.dart';
 import '../node/work_node.dart';
 import '../work_controls.dart';
 import '../work_theme.dart';
+import 'chat_previews.dart';
+import 'live_questions.dart';
 import 'read_aloud.dart';
 
 part 'structured_tools.dart';
@@ -49,6 +51,11 @@ class Transcript {
       if (seq != null) replayCursor = seq;
     }
     _mergeHistory(snapshot.messages);
+    final last = snapshot.latestSettlement;
+    if (last?['outcome'] == 'compacted' &&
+        !_messages.any((message) => message.role == 'compaction')) {
+      _addCompaction(last!);
+    }
     _cursor = snapshot.lastSeq;
     _dialogs.clear();
     for (final data in snapshot.pendingDialogs) {
@@ -63,28 +70,57 @@ class Transcript {
   final _toolPositions = <String, int>{};
   final _dialogs = <String, PendingDialog>{};
   late final List<ChatMessage> messages = UnmodifiableListView(_messages);
-  List<ChatMessage> get displayMessages {
-    final rows = <ChatMessage>[];
+  List<ChatMessage> get displayMessages => [
+    for (final row in displayRows) row.message,
+  ];
+
+  List<({ChatMessage message, List<ChatMessage> previousTodoUpdates})>
+  get displayRows {
+    final rows =
+        <({ChatMessage message, List<ChatMessage> previousTodoUpdates})>[];
     for (final message in _messages) {
-      if (rows.isNotEmpty &&
-          isTodoUpdate(rows.last) &&
+      // Tool-only assistant messages already get their own tool cards.
+      if (message.role == 'assistant' && message.text.trim().isEmpty) continue;
+      final previous = rows.lastOrNull;
+      if (previous != null &&
+          isTodoUpdate(previous.message) &&
           isTodoUpdate(message) &&
-          rows.last.toolStatus == 'Completed' &&
+          previous.message.toolStatus == 'Completed' &&
           message.toolStatus == 'Completed' &&
           structuredToolSummary(message) != null) {
-        rows[rows.length - 1] = message;
+        previous.previousTodoUpdates.add(previous.message);
+        rows[rows.length - 1] = (
+          message: message,
+          previousTodoUpdates: previous.previousTodoUpdates,
+        );
       } else {
-        rows.add(message);
+        rows.add((message: message, previousTodoUpdates: []));
       }
     }
     return rows;
+  }
+
+  ChatMessage? _justCompletedReply;
+  ChatMessage? get justCompletedReply => _justCompletedReply;
+
+  String? get latestCompactionSummary {
+    for (final message in _messages.reversed) {
+      if (message.role == 'compaction' && message.text.isNotEmpty) {
+        return message.text;
+      }
+    }
+    return null;
   }
 
   List<PendingDialog> get dialogs => List.unmodifiable(_dialogs.values);
 
   String get latestPreview {
     for (final message in _messages.reversed) {
-      if (message.isTool || !message._complete) continue;
+      if (message.isTool ||
+          message.role == 'compaction' ||
+          !message._complete) {
+        continue;
+      }
       final text = message.text.trim();
       if (text.isEmpty) continue;
       final lineEnd = text.indexOf(RegExp(r'[\r\n]'));
@@ -145,6 +181,8 @@ class Transcript {
           previous: replayTools[id],
           historyCall: historyCalls[id],
         );
+      } else if (role == 'compaction') {
+        _addCompaction(data);
       } else if (role == 'user' || role == 'assistant') {
         _applyMessage({'message': data}, 'message_end');
         final message = _messages.last;
@@ -187,6 +225,7 @@ class Transcript {
   }
 
   void apply(WireEvent event) {
+    _justCompletedReply = null;
     final seq = event.seq;
     if (event.type == 'resync_required') {
       throw TranscriptResyncRequired(cursor, receivedSeq: seq);
@@ -213,7 +252,12 @@ class Transcript {
       case 'agent_settled':
         _running = false;
         _activeAssistant = null;
-        if (!history) _settlementCount++;
+        if (!history) {
+          _settlementCount++;
+          if (data['outcome'] == 'compacted') {
+            _addCompaction(data, seq: event.seq);
+          }
+        }
       case 'message_start':
       case 'message_update':
       case 'message_end':
@@ -230,6 +274,20 @@ class Transcript {
       case 'ui_dialog_closed':
         _dialogs.remove(data['requestId']);
     }
+  }
+
+  void _addCompaction(Json data, {int? seq}) {
+    final summary = _string(data['summary']);
+    final count = data['tokensBefore'];
+    _messages.add(
+      ChatMessage._(
+        id: _messageId(data) ?? (seq == null ? null : 'compaction:$seq'),
+        role: 'compaction',
+        blocks: {0: ?summary},
+        tokensBefore: count is int && count >= 0 ? count : null,
+        complete: true,
+      ),
+    );
   }
 
   void _applyMessage(Json data, String type, {int? seq}) {
@@ -282,6 +340,10 @@ class Transcript {
     final projected = ChatMessage._(
       id: id ?? previous?.id,
       role: role,
+      sessionId: _sessionId,
+      replyId: role == 'assistant' && type == 'message_end'
+          ? id ?? previous?.id ?? (seq == null ? null : 'event:$seq')
+          : null,
       blocks: blocks,
       hasImage: hasImage,
       complete: type == 'message_end',
@@ -296,6 +358,9 @@ class Transcript {
     final projectedId = projected.id;
     if (projectedId != null) _messagePositions[(role, projectedId)] = position;
     if (role == 'assistant') {
+      if (type == 'message_end' && previous?._complete != true) {
+        _justCompletedReply = projected;
+      }
       if (type != 'message_end') {
         _activeAssistant = position;
       } else if (active == position) {
@@ -383,6 +448,8 @@ class ChatMessage {
     this.rawToolResult,
     this.toolError,
     this._sessionId,
+    this.replyId,
+    this.tokensBefore,
     this._hasImage = false,
     this._complete = false,
     this._timestamp,
@@ -392,6 +459,8 @@ class ChatMessage {
   final String role;
   final Map<int, String> _blocks;
   final String? _sessionId;
+  final String? replyId;
+  final int? tokensBefore;
   final bool _hasImage;
   final bool _complete;
   final Object? _timestamp;
@@ -432,6 +501,7 @@ class PendingDialog {
     required this.title,
     required this.method,
     required this.choices,
+    required this.structured,
   });
 
   static PendingDialog? _fromData(Json data) {
@@ -468,6 +538,7 @@ class PendingDialog {
           '',
       title: _string(raw['title']) ?? _string(raw['header']),
       method: method,
+      structured: parseStructuredQuestionDialog(raw),
       choices: List.unmodifiable([
         if (method == 'select' && options is List)
           for (final option in options)
@@ -483,6 +554,7 @@ class PendingDialog {
   final String? title;
   final String method;
   final List<DialogChoice> choices;
+  final StructuredQuestionDialog? structured;
 }
 
 class DialogChoice {
@@ -519,15 +591,40 @@ class ChatMessageTile extends StatelessWidget {
     super.key,
     required this.message,
     this.openProjectLink,
+    this.loadProjectImage,
+    this.durationLabel,
+    this.earlierTodoUpdates = const [],
   });
 
   final ChatMessage message;
   final bool Function(String? href)? openProjectLink;
+  final Future<Uint8List> Function(String)? loadProjectImage;
+  final String? durationLabel;
+  final List<ChatMessage> earlierTodoUpdates;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    if (message.role == 'compaction') {
+      final details = message.text;
+      final count = message.tokensBefore;
+      const title = Text('已压缩会话上下文');
+      final subtitle = count == null ? null : Text('压缩前 $count Token');
+      return Card(
+        child: details.isEmpty
+            ? ListTile(title: title, subtitle: subtitle)
+            : ExpansionTile(
+                title: title,
+                subtitle: subtitle,
+                expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                children: [
+                  SelectableText(details, contextMenuBuilder: workEditableMenu),
+                ],
+              ),
+      );
+    }
     if (message.isTool) {
       final output = message._body;
       final arguments = message.toolArguments;
@@ -560,9 +657,7 @@ class ChatMessageTile extends StatelessWidget {
           style: theme.textTheme.bodySmall,
         ),
         subtitle: Text(
-          summary == null
-              ? message.toolStatusLabel
-              : '${message.toolStatusLabel} · $summary',
+          [message.toolStatusLabel, ?durationLabel, ?summary].join(' · '),
           maxLines: 3,
           overflow: TextOverflow.ellipsis,
           style: theme.textTheme.labelMedium?.copyWith(
@@ -575,6 +670,27 @@ class ChatMessageTile extends StatelessWidget {
           const Divider(),
           const SizedBox(height: 8),
           ?structured,
+          if (earlierTodoUpdates.isNotEmpty)
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: Text('先前 ${earlierTodoUpdates.length} 次更新'),
+              expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (index, update) in earlierTodoUpdates.indexed)
+                  ExpansionTile(
+                    key: ValueKey(update.id),
+                    tilePadding: const EdgeInsetsDirectional.only(start: 10),
+                    title: Text(
+                      '第 ${index + 1} 次 · ${structuredToolSummary(update) ?? update.toolStatusLabel}',
+                    ),
+                    expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      structuredToolDetails(update, theme) ??
+                          _toolDetail(theme, '工具结果', update.text),
+                    ],
+                  ),
+              ],
+            ),
           _ToolRawDetails(
             structured: structured != null,
             child: Column(
@@ -637,7 +753,10 @@ class ChatMessageTile extends StatelessWidget {
                   contextMenuBuilder: workReadOnlyMenu,
                   child: MarkdownBody(
                     data: text,
-                    builders: {'img': _MarkdownImagePlaceholder()},
+                    builders: chatPreviewBuilders(
+                      openProjectLink: openProjectLink,
+                      loadProjectImage: loadProjectImage,
+                    ),
                     onTapLink: (_, href, _) {
                       if (openProjectLink?.call(href) != true) {
                         _openMessageLink(context, href);
@@ -688,7 +807,13 @@ class ChatMessageTile extends StatelessWidget {
                         onPressed: () => _copyReply(context, text),
                         icon: const Icon(LucideIcons300.copy, size: 16),
                       ),
-                      ReplyReadAloud(text: text),
+                      ReplyReadAloud(
+                        text: text,
+                        sessionId: message.replyId == null
+                            ? null
+                            : message._sessionId,
+                        replyId: message.replyId,
+                      ),
                     ],
                   ),
               ],

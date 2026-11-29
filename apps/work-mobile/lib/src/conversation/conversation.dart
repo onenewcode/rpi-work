@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 // Keep the framework Material theme shared with the Markdown renderer.
@@ -12,14 +13,19 @@ import '../session_status.dart';
 import '../work_controls.dart';
 import '../work_theme.dart';
 import 'draft_attachment.dart';
+import 'execution_trace.dart';
+import 'live_questions.dart';
 import 'message_queue.dart';
 import 'question_history.dart';
+import 'read_aloud.dart';
+import 'runtime_panel.dart';
 import 'transcript.dart';
 
 class SessionSubmission extends ChangeNotifier {
   String draft = '';
   int draftRevision = 0;
   final _attachments = <DraftAttachment>[];
+  final _reclaimedImages = <ReclaimedQueueImage>[];
   bool _readingAttachments = false;
 
   bool get hasDraft => draft.trim().isNotEmpty || _attachments.isNotEmpty;
@@ -52,6 +58,7 @@ class ConversationScreen extends StatefulWidget {
     this.previewChanged,
     this.openProject,
     this.openProjectLink,
+    this.forkFromQuestion,
     required this.authorizationLost,
   });
 
@@ -65,6 +72,7 @@ class ConversationScreen extends StatefulWidget {
   final ValueChanged<String>? previewChanged;
   final VoidCallback? openProject;
   final bool Function(String? href)? openProjectLink;
+  final Future<void> Function(String entryId)? forkFromQuestion;
   final VoidCallback authorizationLost;
 
   @override
@@ -77,6 +85,12 @@ class _ConversationScreenState extends State<ConversationScreen>
   final _scroll = ScrollController();
   final _toolUpdates = ValueNotifier(0);
   final _queueUpdates = ValueNotifier(0);
+  final _trace = ExecutionTrace();
+  final _scaffold = GlobalKey<ScaffoldState>();
+  late final Future<Uint8List> Function(String)? _loadProjectImage =
+      widget.session.projectId == null ? null : _projectImage;
+  RuntimeSummary? _runtimeSummary;
+  int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
   StreamSubscription<WireEvent>? _live;
@@ -113,6 +127,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _draft.addListener(_draftUpdated);
     _submission.addListener(_submissionChanged);
     _scroll.addListener(_updateLatestShortcut);
+    unawaited(initializeReplyAutoRead());
     unawaited(_sync());
   }
 
@@ -139,6 +154,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     _scroll.dispose();
     _toolUpdates.dispose();
     _queueUpdates.dispose();
+    _trace.dispose();
+    stopAutoRead(sessionId: _id);
     super.dispose();
   }
 
@@ -151,6 +168,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         state == AppLifecycleState.paused) {
       if (!_active) return;
       _active = false;
+      _trace.interrupt();
+      stopAutoRead(sessionId: _id);
       _generation++;
       _retry?.cancel();
       _cancelLive();
@@ -227,7 +246,9 @@ class _ConversationScreenState extends State<ConversationScreen>
         if (!projection.running) _cancelRequested = false;
       });
       _reportSessionStatus();
+      _trace.replace(snapshot, messages: projection.messages);
       _toolUpdates.value++;
+      unawaited(_refreshRuntimeSummary());
       widget.previewChanged?.call(projection.latestPreview);
       if (openError != null) return;
       _live = widget.node
@@ -311,6 +332,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (!_current(generation)) return;
     if (event.seq case final seq? when seq <= projection.cursor) return;
     final nearEnd = !_awayFromLatest;
+    final live = _caughtUp && event.seq != null && event.seq! > _targetSeq;
     try {
       projection.apply(event);
     } on TranscriptResyncRequired catch (error) {
@@ -342,6 +364,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _cancelRequested = false;
       }
     });
+    _trace.observe(event, live: live);
     _reportSessionStatus();
     if (event.type.startsWith('tool_execution_')) {
       _toolUpdates.value++;
@@ -357,7 +380,16 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     if (event.type == 'message_end') {
       widget.previewChanged?.call(projection.latestPreview);
+      final reply = projection.justCompletedReply;
+      if (live &&
+          reply?.replyId != null &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          _scaffold.currentState?.isDrawerOpen != true) {
+        autoReadNewReply(_id, reply!.text, replyId: reply.replyId!);
+      }
     }
+    if (event.type == 'agent_settled') unawaited(_refreshRuntimeSummary());
     if (nearEnd) _scrollToEnd();
   }
 
@@ -390,6 +422,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       return;
     }
     _cancelLive();
+    _trace.interrupt();
     setState(() {
       _loading = false;
       _online = false;
@@ -653,6 +686,29 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
+  Future<void> _sendQueuedWhenIdle(String text) async {
+    if (!_canSend) throw const NodeException('会话当前无法开始新一轮。');
+    final submission = _submission;
+    final start = _transcript!.cursor;
+    submission
+      ..sending = true
+      ..cursor = start
+      ..unknown = false;
+    submission.refresh();
+    try {
+      await widget.node.prompt(_id, text);
+    } on NodeException catch (error) {
+      if (submission.cursor == start) {
+        submission.unknown = error.outcomeUnknown;
+        if (!error.outcomeUnknown) submission.cursor = null;
+      }
+      rethrow;
+    } finally {
+      submission.sending = false;
+      submission.refresh();
+    }
+  }
+
   bool get _canReviewQueue =>
       _submission.queueOutcomeUnknown && !_submission.sending && _caughtUp;
 
@@ -736,7 +792,20 @@ class _ConversationScreenState extends State<ConversationScreen>
       _actionError = null;
     });
     try {
-      await widget.node.abort(_id);
+      if (_access?.commands.contains('get_queue') == true) {
+        final recovery = await widget.node.abortWithQueueRecovery(_id);
+        final restored = recovery.prependTo(_submission.draft);
+        _submission._reclaimedImages.addAll(
+          recovery.messages.expand((message) => message.images),
+        );
+        _submission.changeDraft(restored);
+        if (_submission._reclaimedImages.isNotEmpty) {
+          await _restoreReclaimedImages();
+        }
+        if (mounted) _queueUpdates.value++;
+      } else {
+        await widget.node.abort(_id);
+      }
       if (mounted &&
           _transcript?.running == true &&
           _transcript?.settlementCount == settled) {
@@ -749,6 +818,44 @@ class _ConversationScreenState extends State<ConversationScreen>
     } finally {
       if (mounted) setState(() => _stopping = false);
     }
+  }
+
+  Future<void> _restoreReclaimedImages() async {
+    final submission = _submission;
+    if (submission._readingAttachments || submission._reclaimedImages.isEmpty) {
+      return;
+    }
+    final previousCount = submission._reclaimedImages.length;
+    await _loadAttachments(() async {
+      final attachments = <DraftAttachment>[];
+      final recovered = submission._reclaimedImages
+          .take(previousCount)
+          .toList();
+      for (final (index, image) in recovered.indexed) {
+        final extension = switch (image.mediaType) {
+          'image/png' => 'png',
+          'image/jpeg' => 'jpg',
+          _ => throw const FormatException('此设备无法将退回的图片加入附件。'),
+        };
+        if (image.data.length > 1398104) {
+          throw const FormatException('退回的图片超过单张图片 1 MiB 上限。');
+        }
+        final attachment = await DraftAttachment.fromBytes(
+          '退回的图片 ${index + 1}.$extension',
+          base64Decode(image.data),
+        );
+        if (attachment.mime != image.mediaType) {
+          throw const FormatException('退回的图片格式有误。');
+        }
+        attachments.add(attachment);
+      }
+      DraftAttachment.validateCount([
+        ...submission._attachments,
+        ...attachments,
+      ]);
+      submission._reclaimedImages.removeRange(0, previousCount);
+      return attachments;
+    });
   }
 
   Future<void> _respond(
@@ -924,6 +1031,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     messages: List.of(_transcript?.messages ?? const []),
     authorizationLost: widget.authorizationLost,
     openProjectLink: widget.openProjectLink,
+    forkFromQuestion: widget.forkFromQuestion,
   );
 
   Future<void> _showQueue() => showMessageQueue(
@@ -934,8 +1042,13 @@ class _ConversationScreenState extends State<ConversationScreen>
     canMutate: () =>
         mounted &&
         _caughtUp &&
+        !_stopping &&
+        !_cancelRequested &&
         !_submission.sending &&
-        !_submission.queueOutcomeUnknown,
+        !_submission.queueOutcomeUnknown &&
+        !_submission.unknown,
+    isRunning: () => _transcript?.running == true,
+    sendWhenIdle: _sendQueuedWhenIdle,
     authorizationLost: widget.authorizationLost,
     updates: _queueUpdates,
     restoreDraft: (text) {
@@ -945,12 +1058,72 @@ class _ConversationScreenState extends State<ConversationScreen>
     },
   );
 
+  bool get _hasRuntime => _access?.commands.contains('get_state') == true;
+
+  Future<void> _refreshRuntimeSummary() async {
+    if (!_hasRuntime) return;
+    final generation = _generation;
+    final revision = ++_runtimeRevision;
+    try {
+      final summary = await widget.node.runtimeSummary(_id);
+      if (_current(generation) && revision == _runtimeRevision) {
+        setState(() => _runtimeSummary = summary);
+      }
+    } on NodeException catch (error) {
+      if (_current(generation) && error.authorizationLost) {
+        widget.authorizationLost();
+      }
+    }
+  }
+
+  Future<void> _showRuntime() {
+    stopAutoRead(sessionId: _id);
+    return showRuntimePanel(
+      context,
+      node: widget.node,
+      sessionId: _id,
+      commands: _access?.commands ?? const {},
+      canWrite: () =>
+          mounted &&
+          _caughtUp &&
+          !_stopping &&
+          _transcript?.running == false &&
+          _transcript!.dialogs.isEmpty &&
+          !_submission.sending &&
+          _submission.cursor == null,
+      changed: () => unawaited(_refreshRuntimeSummary()),
+      lastCompactionSummary: _transcript?.latestCompactionSummary,
+      authorizationLost: widget.authorizationLost,
+    );
+  }
+
+  String get _runtimeLabel {
+    final summary = _runtimeSummary;
+    final usage = summary?.context['percent'];
+    return [
+      summary?.modelId ?? '运行时与上下文',
+      if (usage is num && usage.isFinite && usage >= 0 && usage <= 100)
+        '${usage.toStringAsFixed(0)}% 上下文',
+    ].join(' · ');
+  }
+
+  Future<Uint8List> _projectImage(String path) async {
+    try {
+      return await widget.node.projectImage(widget.session.projectId!, path);
+    } on NodeException catch (error) {
+      if (mounted && error.authorizationLost) widget.authorizationLost();
+      rethrow;
+    }
+  }
+
+  Future<void> _showTrace() => showExecutionTrace(context, _trace);
+
   Future<void> _showTools() async {
     await showWorkPanel<void>(
       context,
       title: '工具记录',
       builder: (context) => ListenableBuilder(
-        listenable: _toolUpdates,
+        listenable: Listenable.merge([_toolUpdates, _trace]),
         builder: (context, _) {
           final tools = _transcript!.messages.reversed.where(
             (entry) => entry.isTool,
@@ -959,7 +1132,11 @@ class _ConversationScreenState extends State<ConversationScreen>
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               for (final tool in tools.take(50))
-                ChatMessageTile(key: ValueKey(tool.id), message: tool),
+                ChatMessageTile(
+                  key: ValueKey(tool.id),
+                  message: tool,
+                  durationLabel: _trace.toolDurationLabel(tool.id),
+                ),
               if (tools.isEmpty)
                 const Padding(
                   padding: EdgeInsets.all(12),
@@ -1044,6 +1221,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                   : null) ??
               (pending ? (_submission.unknown ? '发送待核对' : '等待节点确认') : '已连接');
     return Scaffold(
+      key: _scaffold,
+      onDrawerChanged: (open) {
+        if (open) stopAutoRead(sessionId: _id);
+      },
       drawer: widget.drawer,
       appBar: AppBar(
         toolbarHeight: (titleHeight + statusHeight + 8).clamp(
@@ -1117,7 +1298,8 @@ class _ConversationScreenState extends State<ConversationScreen>
           if (compactActions ||
               widget.openProject != null ||
               hasQuestions ||
-              hasQueue)
+              hasQueue ||
+              _access != null)
             PopupMenuButton<VoidCallback>(
               tooltip: '会话操作',
               icon: const Icon(LucideIcons300.ellipsis, size: 19),
@@ -1141,6 +1323,13 @@ class _ConversationScreenState extends State<ConversationScreen>
                   ),
                 if (hasQueue)
                   PopupMenuItem(value: _showQueue, child: const Text('消息队列')),
+                if (_hasRuntime)
+                  PopupMenuItem(
+                    value: _showRuntime,
+                    child: const Text('运行时与上下文'),
+                  ),
+                if (transcript != null)
+                  PopupMenuItem(value: _showTrace, child: const Text('执行轨迹')),
                 if (compactActions)
                   PopupMenuItem(
                     value: _showTools,
@@ -1267,7 +1456,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             : const Text('会话记录暂时无法读取。'),
       );
     }
-    final messages = transcript.displayMessages;
+    final messages = transcript.displayRows;
     final hasMore = transcript.hasMore;
     if (messages.isEmpty && dialogs.isEmpty && !hasMore) {
       return const Center(child: Text('此会话暂无消息'));
@@ -1299,11 +1488,15 @@ class _ConversationScreenState extends State<ConversationScreen>
         }
         final position = index - (hasMore ? 1 : 0);
         if (position < messages.length) {
-          final message = messages[position];
+          final row = messages[position];
+          final message = row.message;
           return ChatMessageTile(
             key: ValueKey((message.role, message.id ?? position)),
             message: message,
             openProjectLink: widget.openProjectLink,
+            loadProjectImage: _loadProjectImage,
+            durationLabel: _trace.toolDurationLabel(message.id),
+            earlierTodoUpdates: row.previousTodoUpdates,
           );
         }
         final dialog = dialogs[position - messages.length];
@@ -1352,7 +1545,10 @@ class _ConversationScreenState extends State<ConversationScreen>
     const paperclip = Icon(LucideIcons300.paperclip, size: 19);
     final attach = IconButton(
       tooltip: '添加附件',
-      onPressed: _canAddAttachments || files.isNotEmpty
+      onPressed:
+          _canAddAttachments ||
+              files.isNotEmpty ||
+              _submission._reclaimedImages.isNotEmpty
           ? _showAttachments
           : null,
       icon: compact && files.isNotEmpty
@@ -1384,6 +1580,18 @@ class _ConversationScreenState extends State<ConversationScreen>
             mainAxisSize: MainAxisSize.min,
             children: [
               if (compact) attach,
+              if (!compact && _hasRuntime)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton(
+                    onPressed: _showRuntime,
+                    child: Text(
+                      _runtimeLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
               if (!compact && files.isNotEmpty)
                 SizedBox(
                   height: 48,
@@ -1579,6 +1787,13 @@ class _ConversationScreenState extends State<ConversationScreen>
               description: 'PNG、JPEG 或 UTF-8 文本文件',
               onPressed: _canAddAttachments ? _pickAttachments : null,
             ),
+            if (_submission._reclaimedImages.isNotEmpty)
+              WorkPanelAction(
+                icon: LucideIcons300.image,
+                label: '恢复 ${_submission._reclaimedImages.length} 张退回的图片',
+                description: '退回的图片保留在此会话，恢复后会加入草稿附件。',
+                onPressed: _canAddAttachments ? _restoreReclaimedImages : null,
+              ),
             if (_actionError case final error?)
               Padding(
                 padding: const EdgeInsets.all(8),
@@ -1653,25 +1868,35 @@ class _QuestionCardState extends State<_QuestionCard> {
   Widget build(BuildContext context) {
     final dialog = widget.dialog;
     final enabled = widget.enabled;
-    final typed = dialog.method == 'input' || dialog.method == 'editor';
+    final typed =
+        dialog.structured == null &&
+        (dialog.method == 'input' || dialog.method == 'editor');
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              dialog.title ?? '节点请求回答',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            if (dialog.message.isNotEmpty) ...[
+            if (dialog.structured?.header == null)
+              Text(
+                dialog.title ?? '节点请求回答',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            if (dialog.structured case final structured?)
+              StructuredQuestionFields(
+                dialog: structured,
+                enabled: enabled,
+                answer: widget.answer,
+              )
+            else if (dialog.message.isNotEmpty) ...[
               const SizedBox(height: 8),
               SelectableText(
                 dialog.message,
                 contextMenuBuilder: workEditableMenu,
               ),
             ],
-            if (dialog.method == 'unsupported') ...[
+            if (dialog.structured == null &&
+                dialog.method == 'unsupported') ...[
               const SizedBox(height: 8),
               const Text('请在电脑上处理此请求。'),
             ],
@@ -1706,13 +1931,14 @@ class _QuestionCardState extends State<_QuestionCard> {
                           },
                     child: const Text('提交回答'),
                   ),
-                for (final choice in dialog.choices)
-                  OutlinedButton(
-                    onPressed: !enabled
-                        ? null
-                        : () => widget.answer(choice.value),
-                    child: Text(choice.label),
-                  ),
+                if (dialog.structured == null)
+                  for (final choice in dialog.choices)
+                    OutlinedButton(
+                      onPressed: !enabled
+                          ? null
+                          : () => widget.answer(choice.value),
+                      child: Text(choice.label),
+                    ),
                 if (dialog.method == 'confirm') ...[
                   OutlinedButton(
                     onPressed: !enabled ? null : () => widget.answer(true),

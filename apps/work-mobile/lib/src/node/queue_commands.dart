@@ -34,7 +34,72 @@ class QueuedMessage {
 
 enum QueueCancellation { cancelled, alreadyCleared, alreadyConsumed }
 
+class ReclaimedQueueImage {
+  const ReclaimedQueueImage._(this.mediaType, this.data);
+
+  final String mediaType;
+  final String data;
+
+  factory ReclaimedQueueImage._fromJson(Json image) => ReclaimedQueueImage._(
+    _string(image['mediaType']),
+    _string(image['data']),
+  );
+}
+
+class ReclaimedQueueMessage {
+  const ReclaimedQueueMessage._(this.text, this.images);
+
+  final String text;
+  final List<ReclaimedQueueImage> images;
+
+  factory ReclaimedQueueMessage._fromJson(Json message) =>
+      ReclaimedQueueMessage._(
+        _string(message['text']),
+        _array(message['images'] ?? const [], (value) {
+          return ReclaimedQueueImage._fromJson(_object(value));
+        }),
+      );
+}
+
+/// Messages explicitly handed back by the node in this stop acknowledgement.
+/// A pending resume or a changed queue snapshot supplies no draft content.
+class QueueStopRecovery {
+  QueueStopRecovery._(Iterable<ReclaimedQueueMessage> messages)
+    : messages = List.unmodifiable(messages);
+
+  factory QueueStopRecovery._fromAbort(Json data) => QueueStopRecovery._([
+    for (final queue in ['steer', 'followUp'])
+      ..._array(data[queue] ?? const [], (value) {
+        return ReclaimedQueueMessage._fromJson(_object(value));
+      }),
+  ]);
+
+  final List<ReclaimedQueueMessage> messages;
+
+  String prependTo(String draft) => [
+    for (final message in messages)
+      if (message.text.isNotEmpty) message.text,
+    if (draft.isNotEmpty) draft,
+  ].join('\n\n');
+}
+
 extension WorkNodeQueueCommands on WorkNode {
+  /// Use in place of [WorkNode.abort] to receive the reclaimed messages once.
+  /// This acknowledges the stop request. Run settlement still arrives separately.
+  Future<QueueStopRecovery> abortWithQueueRecovery(String id) => _queueCommand(
+    id,
+    'abort',
+    const {},
+    mutation: true,
+    allowMissingData: true,
+    decode: (data) {
+      if (data['accepted'] == false || data['aborted'] == false) {
+        throw const NodeException('节点拒绝了停止操作。');
+      }
+      return QueueStopRecovery._fromAbort(data);
+    },
+  );
+
   Future<List<QueuedMessage>> getQueue(String id) => _queueCommand(
     id,
     'get_queue',
@@ -109,6 +174,7 @@ extension WorkNodeQueueCommands on WorkNode {
     Json fields, {
     required bool mutation,
     required T Function(Json) decode,
+    bool allowMissingData = false,
   }) => _request(
     'POST',
     _session(id, 'commands'),
@@ -122,7 +188,10 @@ extension WorkNodeQueueCommands on WorkNode {
       if (!_boolean(reply['success'])) {
         throw const NodeException('节点拒绝了队列操作。');
       }
-      return decode(_object(reply['data']));
+      final data = reply['data'];
+      return decode(
+        data == null && allowMissingData ? const {} : _object(data),
+      );
     },
   );
 }

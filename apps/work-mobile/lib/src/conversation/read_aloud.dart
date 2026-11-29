@@ -7,21 +7,99 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:markdown/markdown.dart' as md;
 
-/// A manual playback control for a completed assistant reply.
+import '../work_controls.dart';
+
+const _channel = MethodChannel('rpi_work/reply_read_aloud');
+typedef _ReplyIdentity = ({String sessionId, String replyId});
+
+final _playback = _ReplyPlayback();
+final _autoRead = _ReplyAutoRead();
+
+/// Loads the saved opt-in before the conversation begins handling live replies.
+Future<void> initializeReplyAutoRead() => _autoRead.load();
+
+/// Opens the shared preference and playback controls.
+Future<void> showReplyReadingSettings(BuildContext context) {
+  unawaited(initializeReplyAutoRead());
+  return showWorkPanel<void>(
+    context,
+    title: '回复朗读',
+    builder: (context) => ListenableBuilder(
+      listenable: Listenable.merge([_autoRead, _playback.owner]),
+      builder: (context, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SwitchListTile(
+            title: const Text('自动朗读新回复'),
+            subtitle: const Text('在当前会话中，新回复完成时自动朗读。'),
+            value: _autoRead.enabled == true,
+            onChanged: _autoRead.enabled == null || _autoRead.saving
+                ? null
+                : (enabled) => unawaited(_autoRead.save(enabled)),
+          ),
+          if (_autoRead.loading || _autoRead.saving)
+            const LinearProgressIndicator(),
+          if (_autoRead.feedback case final feedback?)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Semantics(liveRegion: true, child: Text(feedback)),
+            ),
+          if (_playback.owner.value != null)
+            FilledButton.icon(
+              onPressed: _playback.stop,
+              icon: const Icon(LucideIcons300.square),
+              label: const Text('停止朗读'),
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// Reads a live completion supplied by the selected, current conversation.
+/// The caller verifies route visibility and excludes loaded or replayed events.
+void autoReadNewReply(
+  String sessionId,
+  String text, {
+  required String replyId,
+}) {
+  final identity = (sessionId: sessionId, replyId: replyId);
+  _autoRead.read(identity, text);
+}
+
+/// Cancels automatic playback when its conversation is no longer current.
+void stopAutoRead({String? sessionId}) => _playback.stopAutoRead(sessionId);
+
+/// A playback control for a completed assistant reply. Supply both identifiers
+/// to share the stop control with auto-read for the same reply.
 class ReplyReadAloud extends StatefulWidget {
-  const ReplyReadAloud({super.key, required this.text});
+  const ReplyReadAloud({
+    super.key,
+    required this.text,
+    this.sessionId,
+    this.replyId,
+  }) : assert((sessionId == null) == (replyId == null));
 
   final String text;
+  final String? sessionId;
+  final String? replyId;
+
+  _ReplyIdentity? get _identity {
+    final sessionId = this.sessionId;
+    final replyId = this.replyId;
+    if (sessionId == null || replyId == null) return null;
+    return (sessionId: sessionId, replyId: replyId);
+  }
 
   @override
   State<ReplyReadAloud> createState() => _ReplyReadAloudState();
 }
 
-final _playback = _ReplyPlayback();
-
 class _ReplyReadAloudState extends State<ReplyReadAloud>
     with AutomaticKeepAliveClientMixin<ReplyReadAloud> {
-  Object _owner = Object();
+  Object _anonymousOwner = Object();
+  Object get _owner => widget._identity ?? _anonymousOwner;
 
   @override
   bool get wantKeepAlive => _playback.owner.value == _owner;
@@ -35,9 +113,10 @@ class _ReplyReadAloudState extends State<ReplyReadAloud>
   @override
   void didUpdateWidget(covariant ReplyReadAloud oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.text != oldWidget.text) {
-      _releaseReply();
-      _owner = Object();
+    if (widget.text != oldWidget.text ||
+        widget._identity != oldWidget._identity) {
+      _playback.releaseManualReply(oldWidget._identity ?? _anonymousOwner);
+      _anonymousOwner = Object();
       updateKeepAlive();
     }
   }
@@ -45,16 +124,8 @@ class _ReplyReadAloudState extends State<ReplyReadAloud>
   @override
   void dispose() {
     _playback.owner.removeListener(_playbackChanged);
-    _releaseReply();
+    _playback.releaseManualReply(_owner);
     super.dispose();
-  }
-
-  void _releaseReply() {
-    final owner = _owner;
-    // Notify the other controls after Flutter finishes updating this tree.
-    if (_playback.owner.value == owner) {
-      scheduleMicrotask(() => _playback.stopIfOwner(owner));
-    }
   }
 
   void _playbackChanged() {
@@ -82,26 +153,102 @@ class _ReplyReadAloudState extends State<ReplyReadAloud>
       _playback.stopIfOwner(owner);
       return;
     }
-    final feedback = await _playback.start(owner, widget.text);
-    if (feedback == null || !mounted || _owner != owner) return;
+    final text = widget.text;
+    final feedback = await _playback.start(owner, text);
+    if (feedback == null ||
+        !mounted ||
+        _owner != owner ||
+        widget.text != text) {
+      return;
+    }
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(SnackBar(content: Text(feedback)));
   }
 }
 
+class _ReplyAutoRead extends ChangeNotifier {
+  final _readReplies = <_ReplyIdentity>{};
+  Future<void>? _loading;
+  bool? enabled;
+  bool saving = false;
+  String? feedback;
+
+  bool get loading => _loading != null;
+
+  Future<void> load() {
+    if (enabled != null) return Future<void>.value();
+    return _loading ??= _load().whenComplete(() {
+      _loading = null;
+      notifyListeners();
+    });
+  }
+
+  Future<void> _load() async {
+    feedback = null;
+    try {
+      enabled =
+          await _channel.invokeMethod<bool>('getAutoReadEnabled') ?? false;
+    } on PlatformException {
+      feedback = '无法读取自动朗读设置。';
+    } on MissingPluginException {
+      feedback = '此设备暂不支持自动朗读。';
+    }
+  }
+
+  Future<void> save(bool value) async {
+    if (saving || enabled == null || enabled == value) return;
+    saving = true;
+    feedback = null;
+    if (!value) stopAutoRead();
+    notifyListeners();
+    try {
+      await _channel.invokeMethod<void>('setAutoReadEnabled', {
+        'enabled': value,
+      });
+      enabled = value;
+    } on PlatformException {
+      feedback = '无法保存自动朗读设置，请重试。';
+    } on MissingPluginException {
+      feedback = '此设备暂不支持自动朗读。';
+    } finally {
+      saving = false;
+      notifyListeners();
+    }
+  }
+
+  void read(_ReplyIdentity identity, String text) {
+    if (enabled != true ||
+        saving ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        !_readReplies.add(identity) ||
+        _playback.manualPlaying) {
+      return;
+    }
+    if (_readReplies.length > 512) _readReplies.remove(_readReplies.first);
+    unawaited(_playback.start(identity, text, automatic: true));
+  }
+}
+
 class _ReplyPlayback extends WidgetsBindingObserver {
-  static const _channel = MethodChannel('rpi_work/reply_read_aloud');
   final owner = ValueNotifier<Object?>(null);
   Object? _session;
+  bool _automatic = false;
 
-  Future<String?> start(Object request, String markdown) async {
+  bool get manualPlaying => _session != null && !_automatic;
+
+  Future<String?> start(
+    Object request,
+    String markdown, {
+    bool automatic = false,
+  }) async {
     final chunks = _speechChunks(markdown).iterator;
     if (!chunks.moveNext()) return '这条回复没有可朗读的正文。';
     if (owner.value case final previous?) stopIfOwner(previous);
 
     final session = Object();
     _session = session;
+    _automatic = automatic;
     WidgetsBinding.instance.addObserver(this);
     owner.value = request;
     var language = 'en-US';
@@ -133,16 +280,46 @@ class _ReplyPlayback extends WidgetsBindingObserver {
     return null;
   }
 
+  void releaseManualReply(Object request) {
+    final session = _session;
+    if (!manualPlaying || owner.value != request) return;
+    // Wait until Flutter finishes updating the tree before notifying controls.
+    scheduleMicrotask(() {
+      if (_session == session) stop();
+    });
+  }
+
+  void stopAutoRead(String? sessionId) {
+    final identity = owner.value;
+    if (_automatic &&
+        identity is _ReplyIdentity &&
+        (sessionId == null || identity.sessionId == sessionId)) {
+      // Route and session changes can occur during widget updates or disposal.
+      stop(deferNotification: true);
+    }
+  }
+
   void stopIfOwner(Object request) {
-    if (owner.value != request) return;
-    _clearOwner();
+    if (owner.value == request) stop();
+  }
+
+  void stop({bool deferNotification = false}) {
+    if (_session == null) return;
+    _clearOwner(deferNotification: deferNotification);
     unawaited(_stopNative());
   }
 
-  void _clearOwner() {
+  void _clearOwner({bool deferNotification = false}) {
     _session = null;
+    _automatic = false;
     WidgetsBinding.instance.removeObserver(this);
-    owner.value = null;
+    if (deferNotification) {
+      scheduleMicrotask(() {
+        if (_session == null) owner.value = null;
+      });
+    } else {
+      owner.value = null;
+    }
   }
 
   Future<void> _stopNative() async {
@@ -157,10 +334,11 @@ class _ReplyPlayback extends WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.hidden ||
+    if ((_automatic && state != AppLifecycleState.resumed) ||
+        state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      if (owner.value case final request?) stopIfOwner(request);
+      stop();
     }
   }
 }

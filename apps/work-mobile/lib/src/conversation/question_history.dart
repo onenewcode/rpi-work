@@ -13,6 +13,14 @@ import 'transcript.dart';
 const _questionPageSize = 10;
 const _contextPageSize = 48;
 
+/// Signals that [showQuestionHistory]'s fork callback was cancelled.
+class QuestionHistoryForkCancelled implements Exception {
+  const QuestionHistoryForkCancelled();
+}
+
+/// The fork callback completes normally after the new conversation is opened.
+/// Throw [QuestionHistoryForkCancelled] on cancellation and propagate failures
+/// to keep the selected question open.
 Future<void> showQuestionHistory(
   BuildContext context, {
   required WorkNode node,
@@ -21,6 +29,7 @@ Future<void> showQuestionHistory(
   required List<ChatMessage> messages,
   VoidCallback? authorizationLost,
   bool Function(String? href)? openProjectLink,
+  Future<void> Function(String entryId)? forkFromQuestion,
 }) {
   final loadedMessages = List<ChatMessage>.unmodifiable(messages);
   return Navigator.of(context).push<void>(
@@ -33,6 +42,7 @@ Future<void> showQuestionHistory(
         messages: loadedMessages,
         authorizationLost: authorizationLost,
         openProjectLink: openProjectLink,
+        forkFromQuestion: forkFromQuestion,
       ),
     ),
   );
@@ -46,6 +56,7 @@ class _QuestionHistory extends StatefulWidget {
     required this.messages,
     this.authorizationLost,
     this.openProjectLink,
+    this.forkFromQuestion,
   });
 
   final WorkNode node;
@@ -54,6 +65,7 @@ class _QuestionHistory extends StatefulWidget {
   final List<ChatMessage> messages;
   final VoidCallback? authorizationLost;
   final bool Function(String? href)? openProjectLink;
+  final Future<void> Function(String entryId)? forkFromQuestion;
 
   @override
   State<_QuestionHistory> createState() => _QuestionHistoryState();
@@ -69,6 +81,9 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
   HistoricalMessagePage? _window;
   List<ChatMessage> _rows = const [];
   int? _anchorIndex;
+  String? _forkEntryId;
+  bool _forking = false;
+  bool _forkFailed = false;
   int _loadedStart = 0;
   int _loadedEnd = 0;
   int _generation = 0;
@@ -121,6 +136,8 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
 
   void _loadWindow({String? anchor, String? before, String? after}) {
     _reading = true;
+    _forkEntryId = null;
+    _forkFailed = false;
     unawaited(
       _read(
         () => widget.node.historicalMessages(
@@ -146,6 +163,13 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
             (row) => anchor != null && row.role == 'user' && row.id == anchor,
           );
           _anchorIndex = index < 0 ? null : index;
+          if (index >= 0 &&
+              page.messages.any(
+                (message) =>
+                    message['entryId'] == anchor && message['role'] == 'user',
+              )) {
+            _forkEntryId = anchor;
+          }
         },
         retry: () => _loadWindow(anchor: anchor, before: before, after: after),
       ),
@@ -224,13 +248,40 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
     );
   }
 
+  Future<void> _forkQuestion(String entryId) async {
+    final fork = widget.forkFromQuestion;
+    if (fork == null || _forking || _forkEntryId != entryId) return;
+    final route = ModalRoute.of(context);
+    final navigator = route?.navigator;
+    if (route == null || navigator == null) return;
+
+    setState(() {
+      _forking = true;
+      _forkFailed = false;
+    });
+    try {
+      await fork(entryId);
+    } on QuestionHistoryForkCancelled {
+      return;
+    } catch (_) {
+      if (mounted && route.isActive) setState(() => _forkFailed = true);
+      return;
+    } finally {
+      if (mounted) setState(() => _forking = false);
+    }
+    if (mounted && route.isActive) navigator.removeRoute(route);
+  }
+
   void _returnToQuestions() {
+    if (_forking) return;
     ++_generation;
     setState(() {
       _reading = false;
       _window = null;
       _rows = const [];
       _anchorIndex = null;
+      _forkEntryId = null;
+      _forkFailed = false;
       _busy = false;
       _error = null;
       _retry = null;
@@ -258,7 +309,10 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
         leading: _reading ? BackButton(onPressed: _returnToQuestions) : null,
         title: Text(_reading ? '历史消息' : '提问历史'),
         actions: [
-          TextButton(onPressed: _returnToLatest, child: const Text('返回最新消息')),
+          TextButton(
+            onPressed: _forking ? null : _returnToLatest,
+            child: const Text('返回最新消息'),
+          ),
         ],
       ),
       body: SafeArea(
@@ -291,6 +345,15 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
                   ],
                 ),
               ),
+            if (_forkFailed)
+              Semantics(liveRegion: true, child: const Text('无法从此提问创建分支。')),
+            if (_reading && widget.forkFromQuestion != null)
+              if (_forkEntryId case final entryId?)
+                TextButton.icon(
+                  onPressed: _forking ? null : () => _forkQuestion(entryId),
+                  icon: const Icon(LucideIcons300.gitFork),
+                  label: const Text('从此提问创建分支'),
+                ),
             Expanded(child: _reading ? _buildWindow() : _buildQuestions()),
             if (_reading) _windowControls() else _questionControls(),
           ],
@@ -452,11 +515,11 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
             TextButton(
-              onPressed: _busy ? null : earlier,
+              onPressed: _busy || _forking ? null : earlier,
               child: Text(earlierLabel),
             ),
             TextButton(
-              onPressed: _busy ? null : later,
+              onPressed: _busy || _forking ? null : later,
               child: Text(laterLabel),
             ),
           ],
