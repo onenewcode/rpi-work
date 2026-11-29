@@ -5,9 +5,9 @@ const path = require('node:path');
 const test = require('node:test');
 const root = path.resolve(__dirname, '../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
-const source = read('apps/work-ui/src/features/settings/providers.rs');
-const settings = read('apps/work-ui/src/features/settings/mod.rs');
-const css = read('apps/work-ui/src/features/settings/providers.css');
+const source = read('apps/work-app/src/features/settings/providers.rs');
+const settings = read('apps/work-app/src/features/settings/mod.rs');
+const css = read('apps/work-app/src/features/settings/providers.css');
 const between = (a,b) => source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
 
 test('typed node-wide catalog reads on open, never creates hosts or probes URLs', () => {
@@ -26,7 +26,7 @@ test('entire state owner is keyed and live freshness guards every awaited result
   assert.match(source, /expected == current && current.online && ticket == latest/);
   assert.match(source, /online: \*live_online.peek\(\)/);
   assert.equal((source.match(/\.await;\s*if !is_fresh\(&expected, next\)/g)||[]).length,4);
-  const workspace = read('apps/work-ui/src/app/workspace.rs');
+  const workspace = read('apps/work-app/src/app/workspace.rs');
   assert.match(workspace,/SettingsPage \{[\s\S]*?connection_epoch: node_connection.epoch, online: matches!\(\*node_connection.phase.read\(\), connections::Phase::Online\)/);
 });
 test('CAS, intended readback, pending lock and explicit recovery instead of retry', () => {

@@ -1,6 +1,6 @@
 # 通过 HTTP 访问桌面节点
 
-> 本文记录历史 Dioxus 客户端的 HTTP 托管流程。当前入口及连接参数见 [GPUI 工作台](../../apps/work-gpui/README.md)。
+> 本文记录历史 Dioxus 客户端的 HTTP 托管流程。当前入口及连接参数见 [GPUI 工作台](../../apps/work-desktop/README.md)。
 
 ## 独立入口和后台运行
 

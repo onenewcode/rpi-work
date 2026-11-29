@@ -443,16 +443,20 @@ fn extract_binary(
                 .path()
                 .map_err(|error| error.to_string())?
                 .into_owned();
-            if !safe_archive_path(&path) {
+            // Official Unix releases are archived from `.` and include a root directory entry.
+            let entry_type = entry.header().entry_type();
+            let path = path.strip_prefix(".").unwrap_or(&path);
+            if path.as_os_str().is_empty() && entry_type.is_dir() {
+                continue;
+            }
+            if !safe_archive_path(path) {
                 return Err("rpi TAR 包含不安全路径".into());
             }
-            if entry.header().entry_type().is_symlink()
-                || entry.header().entry_type().is_hard_link()
-            {
+            if entry_type.is_symlink() || entry_type.is_hard_link() {
                 return Err("rpi TAR 包含链接".into());
             }
             if path.file_name().is_some_and(|name| name == expected) {
-                if found || !entry.header().entry_type().is_file() {
+                if found || !entry_type.is_file() {
                     return Err("rpi TAR 包含多个或无效的可执行文件".into());
                 }
                 copy_runtime(&mut entry, destination)?;

@@ -24,6 +24,26 @@ pub type NodeEventStream = Pin<Box<dyn futures_core::Stream<Item = Result<WireEv
 /// deliberately excluded. Futures and implementations need not be Send or Sync.
 /// New operations default to Unsupported to preserve existing five-method mocks.
 pub trait NodeApi {
+    fn portal_packages(&self, _query: super::PortalQuery) -> NodeFuture<'_, super::PortalCatalog> {
+        Box::pin(async {
+            Err(NodeError::new(
+                NodeErrorKind::Unsupported,
+                "portal discovery unavailable",
+            ))
+        })
+    }
+    fn portal_install<'a>(
+        &'a self,
+        _project: &'a str,
+        _request: super::PortalInstall,
+    ) -> NodeFuture<'a, super::PortalInstallReceipt> {
+        Box::pin(async {
+            Err(NodeError::new(
+                NodeErrorKind::Unsupported,
+                "portal installation unavailable",
+            ))
+        })
+    }
     fn provider_catalog(&self) -> NodeFuture<'_, super::ProviderCatalog> {
         Box::pin(async {
             Err(NodeError::new(

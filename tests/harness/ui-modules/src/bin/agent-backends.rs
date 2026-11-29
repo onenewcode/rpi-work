@@ -8,17 +8,17 @@ use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc};
 use work_client::{AgentBackendOption, AgentClient, AgentTransport, ClientError, EventStream, SessionAgentBinding};
 use work_core::{AgentDescriptor, CapabilitySet, TransportIdentity};
 
-#[path = "../../../../../apps/work-ui/src/shared/icons.rs"]
+#[path = "../../../../../apps/work-app/src/shared/icons.rs"]
 pub(crate) mod icons;
-#[path = "../../../../../apps/work-ui/src/shared/components.rs"]
+#[path = "../../../../../apps/work-app/src/shared/components.rs"]
 pub(crate) mod components;
-#[path = "../../../../../apps/work-ui/src/shared/state.rs"]
+#[path = "../../../../../apps/work-app/src/shared/state.rs"]
 pub(crate) mod state;
 mod shared { pub(crate) use crate::{components, state}; }
-#[path = "../../../../../apps/work-ui/src/features/conversation/execution_backend.rs"]
+#[path = "../../../../../apps/work-app/src/features/conversation/execution_backend.rs"]
 pub(crate) mod execution_backend;
 
-#[path = "../../../../../apps/work-ui/src/features/resources/session_config.rs"]
+#[path = "../../../../../apps/work-app/src/features/resources/session_config.rs"]
 mod session_config;
 mod features { pub(crate) mod conversation { pub(crate) use crate::execution_backend; } }
 
@@ -117,7 +117,7 @@ fn App() -> Element {
     }).collect::<Vec<_>>();
     let scope = session.read().clone().unwrap_or_default();
     rsx! {
-        style { {include_str!("../../../../../apps/work-ui/src/shared/theme/styles.css")} }
+        style { {include_str!("../../../../../apps/work-app/src/shared/theme/styles.css")} }
         style { {execution_backend::CSS} }
         style { "html,body {{overflow:auto}} main {{padding:12px;max-width:700px;margin:auto;min-width:0}} .fixture-controls {{display:flex;flex-wrap:wrap;gap:8px}} .fixture-controls button {{min-height:44px}} .fixture-menu {{margin-top:16px}} textarea,pre {{max-width:100%;box-sizing:border-box;overflow-wrap:anywhere;white-space:pre-wrap}}" }
         main {

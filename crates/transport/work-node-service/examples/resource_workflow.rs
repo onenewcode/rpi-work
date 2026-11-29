@@ -16,9 +16,12 @@ fn isolated_inputs() -> (PathBuf, PathBuf) {
         std::env::var_os("RPI_RESOURCE_NATIVE_BIN").expect("explicit trusted executable required"),
     );
     assert!(root.is_absolute() && native.is_absolute() && native.is_file());
+    let expected = std::env::var("RPI_RESOURCE_NATIVE_SHA256").unwrap_or_else(|_| {
+        "77a9f89d61aadab02f9799ac6cd69fb194258f7369f195d553e8733f29ded4dc".into()
+    });
     assert_eq!(
         format!("{:x}", Sha256::digest(std::fs::read(&native).unwrap())),
-        "77a9f89d61aadab02f9799ac6cd69fb194258f7369f195d553e8733f29ded4dc"
+        expected
     );
     let agent = PathBuf::from(
         std::env::var_os("RPI_CODING_AGENT_DIR").expect("isolated agent root required"),

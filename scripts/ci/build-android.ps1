@@ -30,7 +30,7 @@ $versionCode = $semver.Major * 1000000 + $semver.Minor * 1000 + $semver.Build
 if ($versionCode -le 0 -or $versionCode -gt 2100000000) { throw 'Android versionCode is out of range.' }
 $gradleRoot = Join-Path $metadata.target_directory 'dx/work-ui/release/android/app'
 Clear-WorkAndroidLegacyBrand -ResRoot (Join-Path $gradleRoot 'app/src/main/res')
-Push-Location (Join-Path $repoRoot 'apps/work-ui')
+Push-Location (Join-Path $repoRoot 'apps/work-app')
 try {
     & $DxPath build --android --release --target $Target --cargo-args=--locked
     if ($LASTEXITCODE -ne 0) { throw 'Dioxus Android APK build failed.' }

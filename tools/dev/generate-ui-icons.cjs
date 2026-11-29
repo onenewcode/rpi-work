@@ -63,5 +63,5 @@ function output(file, content) {
 }
 output('assets/icons/LICENSE', fs.readFileSync(path.join(source, 'LICENSE'), 'utf8'));
 output('assets/icons/lucide-catalog.json', JSON.stringify({ package: 'lucide-react', version: pkg.version, map, catalog }, null, 2) + '\n');
-output('apps/work-ui/src/shared/icons.rs', formattedRust.split(String.fromCharCode(13)).join(''));
+output('apps/work-app/src/shared/icons.rs', formattedRust.split(String.fromCharCode(13)).join(''));
 console.log(`PASS ${check ? 'checked' : 'generated'} ${Object.keys(map).length} semantic icons from pinned Lucide; fallback is circle-help`);

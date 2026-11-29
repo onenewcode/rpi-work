@@ -4,7 +4,7 @@
 
 [English README](README.en.md) · [下载最新版](https://github.com/pi-rust/rpi-work/releases/latest) · [全部版本](https://github.com/pi-rust/rpi-work/releases) · [构建状态](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [文档](#文档)
 
-最近发布的历史版本为 **RPI Work 0.1.22**。当前 GPUI 工作台从源码启动。
+当前正式版为 **RPI Work v0.1.27**，提供 GPUI 桌面安装包和 Flutter Android APK。
 
 > 本项目采用 [MIT License](LICENSE)。个人商业计划、官方服务和商业支持方案仍在规划中；MIT 授权本身允许商业使用，完整说明见[法律与商业状态](docs/legal/licensing.md)。
 
@@ -19,7 +19,7 @@ task desktop
 `task`、`task dev` 和 `task dev:desktop` 都指向同一原生窗口。未安装 Task 时可直接运行：
 
 ```bash
-cargo run --manifest-path apps/work-gpui/Cargo.toml
+cargo run --manifest-path apps/work-desktop/Cargo.toml
 ```
 
 默认打开标注「示例 · 未连接」的布局样例。连接已启动的 Work 节点以读取真实项目、会话和消息：
@@ -28,27 +28,27 @@ cargo run --manifest-path apps/work-gpui/Cargo.toml
 task desktop -- --connect http://127.0.0.1:13031
 ```
 
-需要认证时，在环境或 `.env.local` 中设置 `RPI_WORK_PASSWORD`。当前 GPUI 支持纯文本发送、实时回复与断线恢复。正式安装包仍在迁移。参见 [GPUI 构建说明](apps/work-gpui/README.md)。
+需要认证时，在环境或 `.env.local` 中设置 `RPI_WORK_PASSWORD`。当前 GPUI 支持纯文本发送、实时回复与断线恢复。参见 [GPUI 构建说明](apps/work-desktop/README.md)。
 
 ## 架构
 
-- [`apps/work-gpui`](apps/work-gpui)：原生桌面工作台，使用独立 Rust workspace。
+- [`apps/work-desktop`](apps/work-desktop)：原生桌面工作台，使用独立 Rust workspace。
 - Flutter 移动端支持 Android 和 iOS，通过扫码连接节点。参见 [移动端使用与构建](apps/work-mobile/README.md)。
 - `work-client` 与 `work-viewmodel`：共享客户端、会话投影、转写和主题契约。
 - `work-node-runtime`、`work-node-service` 与 `work-node-host`：节点数据所有权、Agent 执行和认证传输。
 - `work-cli`：独立 CLI 和无头节点入口。
 - `design/reui-message-layout/`：已确认的视觉和交互参考，详见[迁移记录](docs/design/confirmed-workbench-migration.md)。
 
-`apps/work-ui`（Dioxus）和 `apps/workbench-ui`（React/ReUI）已废弃，源码作为历史参考。已有桌面、Web 和 Android 安装包属于 Dioxus 版本。
+`apps/work-app`（Dioxus）和 `apps/workbench-ui`（React/ReUI）已废弃，源码作为历史参考。
 
 ## 开发检查
 
 推荐检查命令：
 
 ```bash
-cargo fmt --manifest-path apps/work-gpui/Cargo.toml -- --check
-cargo test --manifest-path apps/work-gpui/Cargo.toml
-cargo clippy --manifest-path apps/work-gpui/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path apps/work-desktop/Cargo.toml -- --check
+cargo test --manifest-path apps/work-desktop/Cargo.toml
+cargo clippy --manifest-path apps/work-desktop/Cargo.toml --all-targets -- -D warnings
 ```
 
 CLI 示例：
@@ -89,4 +89,4 @@ cargo run --locked -p work-cli -- watch SESSION_ID
 
 ## 历史发布
 
-[历史版本 v0.1.22](https://github.com/pi-rust/rpi-work/releases/tag/v0.1.22) 使用 Dioxus。GPUI 安装包与更新链路待迁移。
+[历史版本 v0.1.22](https://github.com/pi-rust/rpi-work/releases/tag/v0.1.22) 使用 Dioxus。

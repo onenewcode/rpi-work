@@ -1,6 +1,6 @@
 # GPUI 桌面原型
 
-> 状态：原型验证中（`apps/work-gpui`，独立 workspace）。目标不是替换现有 Dioxus 客户端，而是验证「共享 view model + 第二个原生渲染器」这条路是否成立，并量化剩余工作量。
+> 状态：原型验证中（`apps/work-desktop`，独立 workspace）。目标不是替换现有 Dioxus 客户端，而是验证「共享 view model + 第二个原生渲染器」这条路是否成立，并量化剩余工作量。
 
 ## 1. 目标与非目标
 
@@ -31,7 +31,7 @@ error: failed to select a version for `cocoa`.
 ## 3. 分层
 
 ```text
-apps/work-gpui              渲染层（本原型新增）
+apps/work-desktop              渲染层（本原型新增）
   ├─ shell.rs               根视图：窗口、布局、焦点
   ├─ store.rs               客户端状态：选中项、草稿、展开状态
   └─ source.rs              数据来源：fixture / work-client
@@ -49,7 +49,7 @@ crates/node/work-node-runtime 唯一 owner
 
 ## 4. 已落地的原型
 
-`apps/work-gpui`（独立 workspace，见 §2）当前状态：
+`apps/work-desktop`（独立 workspace，见 §2）当前状态：
 
 | 能力 | 状态 |
 | --- | --- |
@@ -154,7 +154,7 @@ first frame: 4 rows (2 transcript + 2 tools), 2 projects, 4 sessions, metrics in
 
 ## 12. 验证
 
-- `cargo build --manifest-path apps/work-gpui/Cargo.toml`
-- `cargo run --manifest-path apps/work-gpui/Cargo.toml`：窗口出现并渲染 fixture 工作台
+- `cargo build --manifest-path apps/work-desktop/Cargo.toml`
+- `cargo run --manifest-path apps/work-desktop/Cargo.toml`：窗口出现并渲染 fixture 工作台
 - 与 Web 版对照同一组 fixture 数据（`tests/fixtures/ui-fixture.cjs` 的会话/工具/指标）肉眼比对
 - 原型不进入 `cargo test --workspace`；结构检查 `node tools/review/check-structure.cjs` 仍覆盖仓库边界

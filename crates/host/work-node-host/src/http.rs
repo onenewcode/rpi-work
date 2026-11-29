@@ -16,8 +16,8 @@ mod address;
 mod configuration;
 #[path = "sharing_preference.rs"]
 mod preference;
-pub use work_http_component::WebAccess;
 use work_http_component::{Configuration, Configure};
+pub use work_http_component::{WebAccess, WebPort};
 
 /// Extension startup overrides; never serialize or log the password.
 #[derive(Default)]
@@ -46,6 +46,8 @@ pub struct Sharing {
     /// Static assets or an explicitly configured same-origin Web proxy.
     pub web_hosted: bool,
     pub web: WebAccess,
+    pub discovery_enabled: Option<bool>,
+    pub web_port: Option<WebPort>,
 }
 type QrIssuer = Arc<dyn Fn() -> Result<work_node_service::QrAuthorization, String> + Send + Sync>;
 struct OwnedSharing {
@@ -55,6 +57,9 @@ struct OwnedSharing {
     web_control: Option<SharingControl>,
     discovery: Option<MdnsState>,
     web_preference: PathBuf,
+    web_port_file: PathBuf,
+    discovery_preference: PathBuf,
+    startup_web_port: Option<u16>,
     preference: Option<PathBuf>,
     configuration_file: PathBuf,
     configuration: Configuration,
@@ -148,15 +153,51 @@ pub fn set_shared(enabled: bool) -> Result<Sharing, String> {
     preference::save(path, enabled)?;
     control.set_enabled(enabled);
     state.info.enabled = control.enabled();
+    update_discovery(&mut state);
+    Ok(state.info.clone())
+}
+fn update_discovery(state: &mut OwnedSharing) {
     state.info.warning.clear();
-    let sharing_enabled = state.info.enabled;
     if let Some(discovery) = state.discovery.as_mut()
-        && let Err(error) = discovery.set_enabled(sharing_enabled)
+        && let Err(error) =
+            discovery.set_enabled(state.info.enabled && state.info.discovery_enabled == Some(true))
     {
         state.info.warning = format!("局域网节点发现不可用：{error}");
     }
-    Ok(state.info.clone())
 }
+pub fn set_discovery_enabled(enabled: bool) -> Result<(), String> {
+    let mut state = SHARING
+        .get()
+        .ok_or("节点尚未准备好")?
+        .lock()
+        .map_err(|_| "共享状态不可用")?;
+    preference::save(&state.discovery_preference, enabled)?;
+    state.info.discovery_enabled = Some(enabled);
+    update_discovery(&mut state);
+    Ok(())
+}
+pub fn set_web_port(port: Option<u16>) -> Result<(), String> {
+    let mut state = SHARING
+        .get()
+        .ok_or("节点尚未准备好")?
+        .lock()
+        .map_err(|_| "Web 状态不可用")?;
+    let status = state.info.web_port.as_ref().ok_or("Web 端口不可配置")?;
+    if status.overridden {
+        return Err("Web 端口由 RPI_WORK_WEB_LISTEN_PORT 指定。".into());
+    }
+    if port == Some(0) {
+        return Err("请输入 1 到 65535 之间的端口。".into());
+    }
+    save_web_port(&state.web_port_file, port)?;
+    let restart_required = port != state.startup_web_port;
+    if let Some(status) = state.info.web_port.as_mut() {
+        status.configured = port;
+        status.restart_required = restart_required;
+    }
+    Ok(())
+}
+
 pub fn set_web_enabled(enabled: bool) -> Result<Sharing, String> {
     let mut state = SHARING
         .get()
@@ -191,6 +232,19 @@ pub(crate) fn start(
     data: &Path,
     options: &LaunchOverrides,
 ) -> Vec<HttpServer> {
+    let web_port_file = data.join("web-port.json");
+    let discovery_preference = data.join("discovery-sharing.json");
+    let discovery_pref = match std::fs::symlink_metadata(&discovery_preference) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        _ => preference::load(&discovery_preference),
+    };
+    let saved_web_port = read_web_port(&web_port_file);
+    let startup_web_port = saved_web_port.as_ref().copied().unwrap_or_default();
+    let mut web_port = WebPort {
+        configured: startup_web_port,
+        overridden: std::env::var_os("RPI_WORK_WEB_LISTEN_PORT").is_some(),
+        ..WebPort::default()
+    };
     let result = prepare(client, data, options);
     match result {
         Ok((servers, mut info, preference, configuration)) => {
@@ -210,10 +264,19 @@ pub(crate) fn start(
                 )
             });
             if let Some(state) = discovery.as_mut()
-                && let Err(error) = state.set_enabled(info.enabled)
+                && let Err(error) = state.set_enabled(info.enabled && discovery_pref == Ok(true))
             {
                 info.warning = format!("局域网节点发现不可用：{error}");
             }
+            if let Err(error) = &discovery_pref {
+                info.warning = error.clone();
+            }
+            info.discovery_enabled = Some(discovery_pref.unwrap_or(false));
+            web_port.listening = servers
+                .last()
+                .filter(|_| info.web.listening)
+                .map(|server| server.address().port());
+            info.web_port = Some(web_port);
             let _ = SHARING.set(Mutex::new(OwnedSharing {
                 issuer: servers
                     .first()
@@ -224,6 +287,9 @@ pub(crate) fn start(
                 web_control,
                 discovery,
                 web_preference: data.join("web-sharing.json"),
+                web_port_file,
+                discovery_preference,
+                startup_web_port,
                 preference: Some(preference),
                 configuration_file: data.join("http-component.json"),
                 configuration,
@@ -245,6 +311,9 @@ pub(crate) fn start(
                 web_control: None,
                 discovery: None,
                 web_preference: data.join("web-sharing.json"),
+                web_port_file,
+                discovery_preference,
+                startup_web_port,
                 issuer: None,
                 preference: None,
                 configuration_file: data.join("http-component.json"),
@@ -464,6 +533,7 @@ fn prepare(
             node_id,
             web_hosted,
             web,
+            ..Sharing::default()
         },
         preference_file,
         Configuration {
@@ -482,6 +552,33 @@ fn bundled_web_assets() -> Option<PathBuf> {
         .find(|path| path.join("index.html").is_file())
 }
 
+fn read_web_port(path: &Path) -> Result<Option<u16>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(metadata) if metadata.is_file() && metadata.len() <= 64 => {}
+        _ => return Err("无法读取 Web 端口设置".into()),
+    }
+    let bytes = std::fs::read(path).map_err(|_| "无法读取 Web 端口设置")?;
+    serde_json::from_slice::<Option<u16>>(&bytes)
+        .ok()
+        .filter(|port| *port != Some(0))
+        .ok_or_else(|| "Web 端口设置无效，请重新保存。".into())
+}
+
+fn save_web_port(path: &Path, port: Option<u16>) -> Result<(), String> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().ok_or("Web 设置目录不可用")?)
+        .map_err(|_| "无法保存 Web 端口")?;
+    temporary
+        .write_all(
+            port.map_or_else(|| "null".into(), |port| port.to_string())
+                .as_bytes(),
+        )
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|_| "无法保存 Web 端口")?;
+    temporary.persist(path).map_err(|_| "无法更新 Web 端口")?;
+    Ok(())
+}
+
 fn prepare_web(
     client: &NodeConnection,
     data: &Path,
@@ -489,10 +586,16 @@ fn prepare_web(
     digest: Option<[u8; 32]>,
     proxy_port: Option<u16>,
 ) -> Result<(HttpServer, work_http_component::WebAccess), String> {
+    let configured = if std::env::var_os("RPI_WORK_WEB_LISTEN_PORT").is_none() {
+        read_web_port(&data.join("web-port.json"))?
+    } else {
+        None
+    };
     let port = match std::env::var("RPI_WORK_WEB_LISTEN_PORT") {
         Ok(port) => port
             .parse::<u16>()
             .map_err(|_| "RPI_WORK_WEB_LISTEN_PORT 无效")?,
+        Err(_) if configured.is_some() => configured.unwrap(),
         Err(_) if config.bind.port() == 0 => 0,
         Err(_) => config
             .bind

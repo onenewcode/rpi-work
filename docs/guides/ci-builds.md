@@ -1,6 +1,6 @@
 # GitHub Actions 构建与发布
 
-**GPUI desktop and Rust checks** 在推送到 `main` 或 `master`、推送 `v*` 标签、提交 PR 或手动运行时触发。每个桌面 runner 使用 `apps/work-gpui/Cargo.lock` 构建当前提交，先执行格式检查、单测和严格 Clippy，再编译并打包 GPUI release。共享 Rust 检查在 Linux 上并行运行。 [工作流配置](../../.github/workflows/build.yml)
+**GPUI desktop and Rust checks** 在推送到 `main` 或 `master`、推送 `v*` 标签、提交 PR 或手动运行时触发。每个桌面 runner 使用 `apps/work-desktop/Cargo.lock` 构建当前提交，先执行格式检查、单测和严格 Clippy，再编译并打包 GPUI release。共享 Rust 检查在 Linux 上并行运行。 [工作流配置](../../.github/workflows/build.yml)
 
 | 平台 | Rust target | Runner | 制品 |
 | --- | --- | --- | --- |
@@ -11,7 +11,9 @@
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-2022` | `rpi-work-windows-x64` |
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | `rpi-work-windows-arm64` |
 
-在运行页面的 **Artifacts** 下载对应制品。制品保留 14 天，包含平台压缩包和 SHA-256 文件。macOS ZIP 包含临时签名的 `RPI Work.app`，Linux tar.gz 包含 `work-gpui`，Windows ZIP 包含 `work-gpui.exe`。打包时解包核对可执行文件的架构。 [GitHub Actions](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [本机编译说明](../../apps/work-gpui/README.md#构建与平台)
+源码构建生成 `work-desktop`（Windows 为 `work-desktop.exe`）。发布包沿用 `work-gpui`（Windows 为 `work-gpui.exe`），以兼容已安装版本的自动更新器。macOS ZIP 中的可执行文件位于临时签名的 `RPI Work.app` 内。
+
+在运行页面的 **Artifacts** 下载对应制品。制品保留 14 天，包含平台压缩包和 SHA-256 文件。打包时解包核对可执行文件的架构。 [GitHub Actions](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [本机编译说明](../../apps/work-desktop/README.md#构建与平台)
 
 ## Flutter Android APK
 
@@ -21,7 +23,7 @@ Android 客户端可在配对页右上角或「工作台设置 → 应用更新�
 
 ## 发布桌面版和 Android APK
 
-1. 更新 `apps/work-gpui/Cargo.toml`、同目录的 `Cargo.lock` 和发布说明。 [发布说明](../../apps/work-gpui/RELEASE.md)
+1. 更新 `apps/work-desktop/Cargo.toml`、同目录的 `Cargo.lock` 和发布说明。 [发布说明](../../apps/work-desktop/RELEASE.md)
 2. 在提交上创建并推送匹配的 `v<版本>` 标签。Android 构建从标签读取版本名，并按 `major × 1000000 + minor × 10000 + patch × 100 + 1` 生成递增的基础版本号，其中次版本和修订版本各支持两位数字。Flutter 为 ARM64 APK 追加固定的 `2000` 偏移。
 3. 六个桌面平台、Flutter Android 和共享 Rust 检查通过后，发布任务复验 SHA-256，再将桌面压缩包、`rpi-work-android-arm64.apk` 和校验文件上传到草稿 Release。附件核对通过后公开发布。APK 可在 Release 的 **Assets** 下直接下载。 [GitHub Releases](https://github.com/pi-rust/rpi-work/releases/latest)
 

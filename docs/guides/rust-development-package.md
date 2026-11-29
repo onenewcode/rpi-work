@@ -40,8 +40,8 @@ ZIP 为 14,405,693 字节，SHA256：
 在**目标项目目录**执行，使用经过独立核对的兼容原生 RPI：
 
 ```bash
-rpi resource install package rust-development --scope project --path /absolute/export/rust-development --version 1.0.0
-rpi resource inspect package rust-development --scope project
+rpi package install rust-development --scope project --path /absolute/export/rust-development --version 1.0.0
+rpi package inspect rust-development --scope project
 rpi --resource-config /absolute/export/selection.json
 ```
 

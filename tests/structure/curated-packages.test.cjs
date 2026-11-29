@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const test = require('node:test');
-const read = file => fs.readFileSync(`apps/work-ui/src/features/resources/${file}`, 'utf8');
+const read = file => fs.readFileSync(`apps/work-app/src/features/resources/${file}`, 'utf8');
 const center = read('center.rs');
 const workflow = read('workflow.rs');
 const packages = read('packages.rs');

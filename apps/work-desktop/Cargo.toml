@@ -1,0 +1,59 @@
+# Standalone workspace: gpui pins `cocoa = "=0.26.0"`, which cannot coexist with
+# the dioxus desktop stack (`cocoa ^0.26.1`) inside the product workspace.
+[workspace]
+
+[package]
+name = "work-desktop"
+version = "0.1.27"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+publish = false
+description = "Native GPUI workbench for RPI Work."
+
+# macOS with Command Line Tools only (no Xcode) cannot run `xcrun metal` at build
+# time, so this prototype compiles gpui shaders at runtime. Release builds should
+# use the default feature set and a full Xcode toolchain.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+keyring = { version = "3.6.3", features = ["apple-native"] }
+raw-window-handle = "0.6"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+gpui = "0.2.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rpi-extcore = { version = "=0.2.16", git = "https://github.com/pi-rust/rpi-extension", rev = "b26b7d2ac216fece915229d19145ac7ef8675426" }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "process", "rt-multi-thread", "sync", "time"] }
+unicode-segmentation = "1"
+work-client = { path = "../../crates/client/work-client" }
+work-core = { path = "../../crates/foundation/work-core" }
+work-host = { path = "../../crates/host/work-host" }
+work-update = { path = "../../crates/update/work-update" }
+work-viewmodel = { path = "../../crates/client/work-viewmodel" }
+
+[build-dependencies]
+cc = "1"
+
+[patch.crates-io]
+# GPUI's zed-async-tar still requires xattr 0.2, which uses libc::ENOATTR on Linux.
+xattr = { path = "compat/xattr" }

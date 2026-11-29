@@ -15,7 +15,7 @@ const LONG = '超长供应商模型名称-without-spaces-'.repeat(25);
 const SHORT = '请优化工作区布局，保留草稿 😀';
 const MULTILINE = Array.from({ length: 14 }, (_, i) => `${i + 1}. ${SHORT} 代码与长行仍可编辑。`).join('\n');
 const WIDTHS = [1440, 1920, 1024, 768, 390, 320];
-const css = file => fs.readFileSync(path.join(ROOT, 'apps/work-ui/src', file), 'utf8');
+const css = file => fs.readFileSync(path.join(ROOT, 'apps/work-app/src', file), 'utf8');
 const icon = '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor"/></svg>';
 async function sourceFixture(page) {
   // Keep the production order: theme surfaces, base layout, conversation, picker,

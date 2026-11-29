@@ -84,6 +84,9 @@ impl From<WorkspaceError> for ApiError {
                     error.raw_os_error()
                 ),
             ),
+            WorkspaceError::Local(LocalError::PortalUnavailable(message)) => {
+                Self(StatusCode::BAD_GATEWAY, message.into())
+            }
             WorkspaceError::Local(LocalError::InvalidInput(message)) => {
                 Self(StatusCode::BAD_REQUEST, message)
             }
@@ -451,6 +454,27 @@ async fn perform(
             )
             .await?
         ),
+        ("GET", ["portal", "packages"]) => {
+            let mut fields = serde_json::Map::new();
+            for (key, value) in &query {
+                let value = if matches!(key.as_str(), "page" | "perPage") {
+                    json!(value.parse::<u32>().map_err(|_| ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "invalid portal pagination".into()
+                    ))?)
+                } else {
+                    Value::String(value.clone())
+                };
+                fields.insert(key.clone(), value);
+            }
+            json!(
+                w.portal_packages(typed_body(&Value::Object(fields))?)
+                    .await?
+            )
+        }
+        ("POST", ["projects", id, "portal", "install"]) => {
+            json!(w.portal_install(id, typed_body(&body)?).await?)
+        }
         ("GET", ["projects", id, "packages"]) => json!(w.package_catalog(id).await?),
         ("POST", ["projects", id, "packages", "bundle"]) => {
             json!(w.package_bundle(id, typed_body(&body)?).await?)

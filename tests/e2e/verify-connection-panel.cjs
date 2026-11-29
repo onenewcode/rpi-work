@@ -7,7 +7,7 @@ const bundle = path.join(root, 'target/parity-connection-panel-web');
 const artifacts = path.join(root, 'target/connection-panel-review');
 
 function sourceContracts() {
-  for (const file of ['apps/work-ui/src/app/mobile_entry.rs', 'apps/work-ui/src/app/entry.rs', 'apps/work-ui/src/features/settings/devices.rs']) {
+  for (const file of ['apps/work-app/src/app/mobile_entry.rs', 'apps/work-app/src/app/entry.rs', 'apps/work-app/src/features/settings/devices.rs']) {
     const source = fs.readFileSync(path.join(root, file), 'utf8');
     assert(/ConnectionScreen\s*[{]/.test(source), `${file} must mount the complete shared screen`);
     assert(!/(ConnectionTabs|PasswordConnectionForm|ConnectionScanner)\s*[{]/.test(source), `${file} must not reassemble a separate screen`);

@@ -45,6 +45,7 @@ fn read_is_lazy_and_crud_is_native_single_file_cas() {
     let saved = change(&s, ProviderAction::Upsert { definition: def() }).unwrap();
     assert!(saved.requires_restart);
     assert_eq!(saved.catalog.providers[0].definition.as_ref(), Some(&def()));
+    assert!(!saved.catalog.providers[0].config_key_present);
     assert!(!s.root().unwrap().join("auth.json").exists());
     assert!(
         mutate(
@@ -92,6 +93,172 @@ fn read_is_lazy_and_crud_is_native_single_file_cas() {
     .unwrap();
     assert!(cleared.catalog.providers.is_empty());
 }
+#[test]
+fn upsert_with_key_writes_literal_config_and_redacts_the_receipt() {
+    let temp = tempdir();
+    let s = store(temp.path());
+    let root = s.root().unwrap();
+    std::fs::create_dir_all(root).unwrap();
+    let auth = b"{\n  \"isolated-gateway\": {\"type\": \"oauth\"}\n}\n";
+    std::fs::write(root.join("auth.json"), auth).unwrap();
+    let models = json!({"customRoot": 17, "providers": {"other": {"custom": true}}});
+    std::fs::write(
+        root.join("models.json"),
+        serde_json::to_vec(&models).unwrap(),
+    )
+    .unwrap();
+
+    let receipt = change(
+        &s,
+        ProviderAction::UpsertWithKey {
+            definition: def(),
+            key: "!atomic-fixture-key $VAR ${TEST_ONLY}".into(),
+        },
+    )
+    .unwrap();
+    assert!(receipt.requires_restart);
+    let entry = &receipt.catalog.providers[0];
+    assert_eq!(entry.definition.as_ref(), Some(&def()));
+    assert!(entry.config_key_present);
+    assert_eq!(entry.stored_credential, StoredCredential::OAuth);
+    assert!(catalog(&snapshot(&s).unwrap()).providers[0].config_key_present);
+    assert!(
+        !serde_json::to_string(&receipt)
+            .unwrap()
+            .contains("atomic-fixture-key")
+    );
+    assert!(!format!("{receipt:?}").contains("atomic-fixture-key"));
+    assert_eq!(std::fs::read(root.join("auth.json")).unwrap(), auth);
+
+    let saved = raw(&s, "models.json");
+    assert_eq!(saved["customRoot"], models["customRoot"]);
+    assert_eq!(saved["providers"]["other"], models["providers"]["other"]);
+    assert_eq!(
+        saved["providers"][&def().id]["apiKey"],
+        "$!atomic-fixture-key $$VAR $${TEST_ONLY}"
+    );
+}
+
+#[test]
+fn upsert_with_key_rejects_invalid_input_without_writes_or_key_echo() {
+    let temp = tempdir();
+    let s = store(temp.path());
+    for key in [
+        String::new(),
+        "invalid-fixture-key\n".into(),
+        "x".repeat(8193),
+    ] {
+        let error = change(
+            &s,
+            ProviderAction::UpsertWithKey {
+                definition: def(),
+                key: key.clone(),
+            },
+        )
+        .unwrap_err();
+        let set_error = change(&s, ProviderAction::SetKey { id: def().id, key }).unwrap_err();
+        assert_eq!(error.to_string(), set_error.to_string());
+        assert!(!format!("{error:?}").contains("invalid-fixture-key"));
+    }
+    let mut invalid = def();
+    invalid.base_url = "file:///invalid".into();
+    assert!(
+        change(
+            &s,
+            ProviderAction::UpsertWithKey {
+                definition: invalid,
+                key: "valid-fixture-key".into(),
+            },
+        )
+        .is_err()
+    );
+    assert!(!s.root().unwrap().exists());
+}
+
+#[test]
+fn upsert_with_key_preserves_both_files_at_storage_limits() {
+    let temp = tempdir();
+    let s = store(temp.path());
+    let root = s.root().unwrap();
+    let path = root.join("models.json");
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("auth.json"), b"{}\n").unwrap();
+    let providers: Map<_, _> = (0..MAX_PROVIDERS)
+        .map(|i| (format!("fixture-{i}"), json!({})))
+        .collect();
+    for (original, diagnostic) in [
+        (json!({"providers": providers}), "exceeds 1024 providers"),
+        (
+            json!({"padding": "p".repeat(LIMIT as usize - 64)}),
+            "exceeds 2 MiB",
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let error = change(
+            &s,
+            ProviderAction::UpsertWithKey {
+                definition: def(),
+                key: "size-limit-fixture-key".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(diagnostic));
+        assert!(!format!("{error:?}").contains("size-limit-fixture-key"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(root.join("auth.json")).unwrap(), b"{}\n");
+    }
+}
+
+#[test]
+fn upsert_with_key_uses_owner_scoped_cas_over_both_raw_files() {
+    let temp = tempdir();
+    let s = store(temp.path());
+    let mut second = store(temp.path());
+    second.salt = [42; 32];
+    let saved = change(
+        &s,
+        ProviderAction::UpsertWithKey {
+            definition: def(),
+            key: "initial-cas-fixture-key".into(),
+        },
+    )
+    .unwrap();
+    let root = s.root().unwrap();
+    let before = std::fs::read(root.join("models.json")).unwrap();
+    assert!(!root.join("auth.json").exists());
+
+    // Only the raw spelling of auth.json changes. The catalog still looks the same.
+    std::fs::write(root.join("auth.json"), b"{}").unwrap();
+    let old_revision = snapshot(&s).unwrap().revision;
+    std::fs::write(root.join("auth.json"), b"{}\n").unwrap();
+    let current = snapshot(&s).unwrap().revision;
+    let foreign = snapshot(&second).unwrap().revision;
+    assert_ne!(current, old_revision);
+    assert_ne!(current, foreign);
+
+    let mut definition = def();
+    definition.name = "Unsaved revision".into();
+    let action = ProviderAction::UpsertWithKey {
+        definition,
+        key: "unsaved-cas-fixture-key".into(),
+    };
+    for expected_revision in [saved.catalog.revision, old_revision, foreign] {
+        let error = mutate(
+            &s,
+            ProviderMutation {
+                expected_revision,
+                action: action.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("provider catalog changed"));
+        assert!(!format!("{error:?}").contains("unsaved-cas-fixture-key"));
+    }
+    assert_eq!(std::fs::read(root.join("models.json")).unwrap(), before);
+    assert_eq!(std::fs::read(root.join("auth.json")).unwrap(), b"{}\n");
+}
+
 #[test]
 fn edits_preserve_unrelated_fields_order_and_do_not_resolve_headers() {
     let temp = tempdir();
@@ -303,8 +470,19 @@ fn incompatible_optional_fields_are_readonly_and_never_overwritten() {
         std::fs::write(&path, &bytes).unwrap();
         let entry = catalog(&snapshot(&s).unwrap()).providers.remove(0);
         assert!(entry.definition.is_none());
-        assert!(change(&s, ProviderAction::Upsert { definition: def() }).is_err());
+        let plain_error = change(&s, ProviderAction::Upsert { definition: def() }).unwrap_err();
+        let keyed_error = change(
+            &s,
+            ProviderAction::UpsertWithKey {
+                definition: def(),
+                key: "conflict-fixture-key".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(plain_error.to_string(), keyed_error.to_string());
+        assert!(!format!("{keyed_error:?}").contains("conflict-fixture-key"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!s.root().unwrap().join("auth.json").exists());
         std::fs::write(&path, "{}").unwrap();
         change(&s, ProviderAction::Upsert { definition: def() }).unwrap();
     }

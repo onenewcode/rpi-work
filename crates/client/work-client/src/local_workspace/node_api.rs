@@ -2,6 +2,19 @@ use super::LocalWorkspace;
 use serde_json::Value;
 
 impl work_core::api::NodeApi for LocalWorkspace {
+    fn portal_packages(
+        &self,
+        query: work_core::api::PortalQuery,
+    ) -> work_core::api::NodeFuture<'_, work_core::api::PortalCatalog> {
+        work_core::api::NodeApi::portal_packages(self.owner.as_ref(), query)
+    }
+    fn portal_install<'a>(
+        &'a self,
+        project: &'a str,
+        request: work_core::api::PortalInstall,
+    ) -> work_core::api::NodeFuture<'a, work_core::api::PortalInstallReceipt> {
+        work_core::api::NodeApi::portal_install(self.owner.as_ref(), project, request)
+    }
     fn provider_catalog(&self) -> work_core::api::NodeFuture<'_, work_core::api::ProviderCatalog> {
         work_core::api::NodeApi::provider_catalog(self.owner.as_ref())
     }

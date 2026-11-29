@@ -1,0 +1,734 @@
+//! Register existing directories on the connected node.
+
+use gpui::{Context, Div, PathPromptOptions, Task, Window, div, prelude::*, px};
+use work_client::{Project, ProjectFolders, WorkspaceClient};
+use work_viewmodel::config_requests::bounded;
+
+use super::{Overlay, Shell, editor::Buffer, rejected};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Field {
+    #[default]
+    Name,
+    Path,
+}
+
+impl Field {
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Name => "my-project",
+            Self::Path => "目标节点上的已有目录路径",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Form {
+    pub(super) open: bool,
+    field: Field,
+    rename: Option<String>,
+    name: Buffer,
+    path: Buffer,
+    folders: Option<ProjectFolders>,
+    browsing: Option<Task<()>>,
+    registering: bool,
+    follow_registration: bool,
+    unverified: Option<Lookup>,
+    error: Option<String>,
+}
+
+impl Form {
+    fn field(&self, field: Field) -> &Buffer {
+        match field {
+            Field::Name => &self.name,
+            Field::Path => &self.path,
+        }
+    }
+
+    pub(super) fn buffer(&self) -> &Buffer {
+        self.field(self.field)
+    }
+
+    pub(super) fn buffer_mut(&mut self) -> &mut Buffer {
+        match self.field {
+            Field::Name => &mut self.name,
+            Field::Path => &mut self.path,
+        }
+    }
+
+    pub(super) fn placeholder(&self) -> &'static str {
+        self.field.placeholder()
+    }
+
+    fn editable(&self) -> bool {
+        !self.registering && self.unverified.is_none()
+    }
+
+    fn valid(&self) -> bool {
+        [(&self.name, 50), (&self.path, 300)]
+            .into_iter()
+            .all(|(field, limit)| {
+                field.can_send()
+                    && field.text.trim().chars().count() <= limit
+                    && !field.text.chars().any(char::is_control)
+            })
+    }
+}
+
+pub(crate) enum Registration {
+    Register { name: String, path: String },
+    Verify(Lookup),
+}
+
+#[derive(Clone)]
+pub(crate) struct Lookup {
+    id: Option<String>,
+    path: String,
+}
+
+pub(crate) enum ResultState {
+    Registered(Project),
+    Rejected(String),
+    Unverified(Lookup, String),
+}
+
+impl Registration {
+    pub(crate) async fn run(self, client: &WorkspaceClient) -> ResultState {
+        let lookup = match self {
+            Self::Register { name, path } => {
+                match bounded("添加项目", client.create_project(&name, Some(&path), false)).await
+                {
+                    Ok(project) if !project.id.is_empty() && !project.path.is_empty() => Lookup {
+                        id: Some(project.id),
+                        path: project.path,
+                    },
+                    Err(error) if rejected(&error) => {
+                        return ResultState::Rejected(error.to_string());
+                    }
+                    _ => Lookup { id: None, path },
+                }
+            }
+            Self::Verify(lookup) => lookup,
+        };
+        let canonical = if lookup.id.is_none() {
+            bounded("核对目录", client.project_folders(&lookup.path))
+                .await
+                .ok()
+                .map(|listing| listing.path)
+        } else {
+            None
+        };
+        match bounded("核对项目列表", client.projects()).await {
+            Ok(projects) => projects
+                .into_iter()
+                .find(|project| match lookup.id.as_ref() {
+                    Some(id) => project.id == *id && project.path == lookup.path,
+                    None => {
+                        project.path == lookup.path
+                            || Some(project.path.as_str()) == canonical.as_deref()
+                    }
+                })
+                .map_or_else(
+                    || ResultState::Unverified(lookup, "项目尚未出现在节点列表中。".into()),
+                    ResultState::Registered,
+                ),
+            Err(error) => ResultState::Unverified(lookup, error.to_string()),
+        }
+    }
+}
+
+pub(crate) async fn rename(
+    client: &WorkspaceClient,
+    id: &str,
+    name: &str,
+) -> Result<Project, String> {
+    match bounded("重命名项目", client.rename_project(id, name)).await {
+        Ok(project) if project.id == id && project.name == name => return Ok(project),
+        Err(error) if rejected(&error) => return Err(error.to_string()),
+        _ => {}
+    }
+    bounded("核对项目名称", client.projects())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|project| project.id == id && project.name == name)
+        .ok_or_else(|| "节点尚未确认项目的新名称。".into())
+}
+
+impl Shell {
+    pub(super) fn dismiss_project_form(&mut self) -> bool {
+        if !self.project_form.open {
+            return false;
+        }
+        self.project_form.open = false;
+        self.project_form.follow_registration = false;
+        self.project_form.browsing = None;
+        self.input_layout = None;
+        self.input_dragging = false;
+        true
+    }
+
+    pub(super) fn next_project_field(&mut self, cx: &mut Context<Self>) {
+        if self.project_form.editable() && self.project_form.rename.is_none() {
+            let field = if self.project_form.field == Field::Name {
+                Field::Path
+            } else {
+                Field::Name
+            };
+            self.select_project_field(field, cx);
+        }
+    }
+
+    fn select_project_field(&mut self, field: Field, cx: &mut Context<Self>) {
+        self.project_form.buffer_mut().finish_composition();
+        self.project_form.field = field;
+        self.input_layout = None;
+        self.input_dragging = false;
+        cx.notify();
+    }
+
+    fn choose_local_project_folder(&mut self, cx: &mut Context<Self>) {
+        let form = &self.project_form;
+        if !form.open
+            || !form.editable()
+            || form.browsing.is_some()
+            || !self.node.as_ref().is_some_and(|node| node.is_local())
+        {
+            return;
+        }
+        let path_revision = form.path.revision;
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择项目文件夹".into()),
+        });
+        self.project_form.browsing = Some(cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |shell, cx| {
+                let form = &mut shell.project_form;
+                form.browsing = None;
+                if !form.open || form.path.revision != path_revision {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            if let Some(text) = path.to_str() {
+                                form.path = Buffer::default();
+                                form.path.replace(None, text);
+                                if form.name.text.trim().is_empty()
+                                    && let Some(name) =
+                                        path.file_name().and_then(|name| name.to_str())
+                                {
+                                    form.name = Buffer::default();
+                                    form.name.replace(None, name);
+                                }
+                                form.error = None;
+                                shell.select_project_field(Field::Path, cx);
+                            } else {
+                                form.error = Some("所选目录的路径无法作为文本使用。".into());
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => form.error = Some("无法打开项目文件夹选择器。".into()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn browse_project_folders(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        self.project_form.error = None;
+        let request = node.project_folders(path);
+        self.project_form.browsing = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |shell, cx| {
+                let form = &mut shell.project_form;
+                form.browsing = None;
+                match result {
+                    Ok(Ok(listing)) => form.folders = Some(listing),
+                    Ok(Err(error)) => form.error = Some(error.to_string()),
+                    Err(error) => form.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn submit_project_form(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        let form = &mut self.project_form;
+        if !form.open || form.registering || form.browsing.is_some() {
+            return;
+        }
+        if let Some(id) = form.rename.clone() {
+            self.submit_project_rename(id, cx);
+            return;
+        }
+        let request = if let Some(lookup) = form.unverified.clone() {
+            Registration::Verify(lookup)
+        } else if form.valid() {
+            Registration::Register {
+                name: form.name.text.trim().into(),
+                path: form.path.text.trim().into(),
+            }
+        } else {
+            form.error = Some("请填写名称（最多 50 字）和已有目录路径（最多 300 字）。".into());
+            cx.notify();
+            return;
+        };
+        form.registering = true;
+        form.follow_registration = true;
+        form.error = None;
+        form.folders = None;
+        let navigation = self.navigation_revision;
+        let work = node.register_project(request);
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.project_form.registering = false;
+                match result {
+                    Ok(ResultState::Registered(project)) => {
+                        let index = shell
+                            .snapshot
+                            .projects
+                            .iter()
+                            .position(|item| item.id == project.id)
+                            .unwrap_or(shell.snapshot.projects.len());
+                        let follow = shell.project_form.follow_registration;
+                        shell.dismiss_project_form();
+                        shell.project_form = Form::default();
+                        if let Some(item) = shell.snapshot.projects.get_mut(index) {
+                            *item = project.into();
+                        } else {
+                            shell.snapshot.projects.push(project.into());
+                        }
+                        if follow && shell.navigation_revision == navigation {
+                            shell.reveal_project_navigation(index);
+                            shell.select_project(index, cx);
+                            if shell.overlay == Some(Overlay::Navigation) {
+                                shell.overlay = None;
+                            }
+                        }
+                    }
+                    Ok(ResultState::Rejected(message)) => shell.project_form.error = Some(message),
+                    Ok(ResultState::Unverified(lookup, message)) => {
+                        shell.project_form.unverified = Some(lookup);
+                        shell.project_form.error = Some(message);
+                    }
+                    Err(error) => {
+                        let form = &mut shell.project_form;
+                        form.unverified.get_or_insert_with(|| Lookup {
+                            id: None,
+                            path: form.path.text.trim().into(),
+                        });
+                        form.error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn open_project_rename(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_form.registering || self.project_form.unverified.is_some() {
+            self.open_project_form(window, cx);
+            return;
+        }
+        let project = &self.snapshot.projects[index];
+        let mut name = Buffer::default();
+        name.replace(None, &project.name);
+        name.select_all();
+        self.project_form = Form {
+            rename: Some(project.id.clone()),
+            name,
+            ..Form::default()
+        };
+        self.open_project_form(window, cx);
+    }
+
+    fn submit_project_rename(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(node) = &self.node else { return };
+        let form = &mut self.project_form;
+        if !form.name.can_send()
+            || form.name.text.trim().chars().count() > 50
+            || form.name.text.chars().any(char::is_control)
+        {
+            form.error = Some("请输入有效的项目名称（最多 50 字）。".into());
+            cx.notify();
+            return;
+        }
+        let name = form.name.text.trim().to_owned();
+        if self
+            .snapshot
+            .projects
+            .iter()
+            .any(|project| project.id == id && project.name == name)
+        {
+            self.dismiss_project_form();
+            self.project_form = Form::default();
+            cx.notify();
+            return;
+        }
+        let work = node.rename_project(id, name);
+        form.registering = true;
+        form.error = None;
+        cx.spawn(async move |this, cx| {
+            let result = work.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.project_form.registering = false;
+                match result {
+                    Ok(project) => {
+                        if let Some(item) = shell
+                            .snapshot
+                            .projects
+                            .iter_mut()
+                            .find(|item| item.id == project.id)
+                        {
+                            item.name = project.name;
+                        }
+                        shell.dismiss_project_form();
+                        shell.project_form = Form::default();
+                    }
+                    Err(error) => shell.project_form.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_resource_page();
+        if self.overlay == Some(Overlay::Navigation) {
+            self.dismiss_drawer(window);
+        }
+        self.project_menu = None;
+        self.close_session_filter_menu();
+        self.cancel_comment();
+        if let Some(draft) = self.drafts.get_mut(&self.draft_key()) {
+            draft.input.finish_composition();
+        }
+        self.project_form.open = true;
+        self.focus_composer(window);
+        self.input_layout = None;
+        cx.notify();
+    }
+
+    pub(super) fn add_project_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        self.navigation_tooltip(
+            self.navigation_control(self.icon_button("add-project", "plus", 28.0), true),
+            "添加项目",
+        )
+        .on_click(cx.listener(|shell, _, window: &mut Window, cx| {
+            if shell.project_form.rename.is_some() && !shell.project_form.registering {
+                shell.project_form = Form::default();
+            }
+            shell.open_project_form(window, cx);
+        }))
+    }
+
+    pub(super) fn render_project_form(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let form = &self.project_form;
+        let local = self.node.as_ref().is_some_and(|node| node.is_local());
+        let renaming = form.rename.is_some();
+        let heading = if renaming {
+            "重命名项目"
+        } else {
+            "添加项目"
+        };
+        let mut fields = Vec::new();
+        for (field, label) in [(Field::Name, "名称"), (Field::Path, "项目路径")] {
+            if renaming && field == Field::Path {
+                continue;
+            }
+            let buffer = form.field(field);
+            let active = form.editable() && form.field == field;
+            let value = if buffer.text.is_empty() {
+                field.placeholder()
+            } else {
+                &buffer.text
+            };
+            let field_box = div()
+                .id(label)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .justify_center()
+                .min_w_0()
+                .min_h(px(36.0))
+                .border_1()
+                .rounded(px(6.0))
+                .border_color(palette.strong_line)
+                .px(px(5.0))
+                .py(px(5.0))
+                .when(active, |field_box| field_box.child(self.input_element(cx)))
+                .when(!active, |field_box| {
+                    field_box
+                        .cursor(gpui::CursorStyle::IBeam)
+                        .child(
+                            self.text(
+                                value.to_owned(),
+                                13.0,
+                                if buffer.text.is_empty() {
+                                    palette.muted
+                                } else {
+                                    palette.text
+                                },
+                            )
+                            .line_height(px(24.0))
+                            .px_1()
+                            .truncate(),
+                        )
+                        .when(form.editable(), |field_box| {
+                            field_box.on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.select_project_field(field, cx);
+                                shell.focus_composer(window);
+                            }))
+                        })
+                });
+            fields.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.text(label, 13.0, palette.text))
+                    .child(div().flex().items_center().gap_2().child(field_box).when(
+                        field == Field::Path,
+                        |row| {
+                            let enabled = form.editable() && form.browsing.is_none();
+                            let path = buffer.text.trim().to_owned();
+                            row.child(
+                                self.dialog_button(
+                                    "browse-project-folders",
+                                    if local {
+                                        "选择文件夹"
+                                    } else {
+                                        "浏览节点目录"
+                                    },
+                                    enabled,
+                                    false,
+                                )
+                                .child(crate::icons::icon("folder", 14.0, palette.muted))
+                                .flex_row_reverse()
+                                .when(enabled, |button| {
+                                    button.on_click(cx.listener(move |shell, _, _, cx| {
+                                        if local {
+                                            shell.choose_local_project_folder(cx);
+                                        } else {
+                                            shell.browse_project_folders(path.clone(), cx);
+                                        }
+                                    }))
+                                }),
+                            )
+                        },
+                    )),
+            );
+        }
+        let close = cx.listener(|shell, _, _, cx| {
+            shell.dismiss_project_form();
+            cx.notify();
+        });
+        let label = if form.registering {
+            "正在核对…"
+        } else if form.unverified.is_some() {
+            "核对项目列表"
+        } else if renaming {
+            "保存名称"
+        } else {
+            "添加项目"
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::rgba(0x00000039))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .child(
+                div()
+                    .id("project-form")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w_full()
+                    .max_w(px(450.0))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .bg(palette.bg)
+                    .border_1()
+                    .border_color(palette.line)
+                    .rounded(px(12.0))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                self.text(heading, 15.0, palette.text)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                self.icon_button("close-add-project", "x", 30.0)
+                                    .h(px(30.0))
+                                    .on_click(close),
+                            ),
+                    )
+                    .when(!renaming, |dialog| {
+                        dialog.child(self.text(
+                            "将已有项目加入工作台，添加后即可开始对话。",
+                            12.0,
+                            palette.muted,
+                        ))
+                    })
+                    .children(fields.drain(..1))
+                    .when(!renaming, |dialog| {
+                        dialog.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(self.text("所属节点", 13.0, palette.text))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(34.0))
+                                        .px(px(9.0))
+                                        .border_1()
+                                        .border_color(palette.line)
+                                        .rounded(px(6.0))
+                                        .bg(palette.subtle)
+                                        .child(
+                                            self.text(
+                                                if local {
+                                                    "此电脑".into()
+                                                } else {
+                                                    self.snapshot.node.clone()
+                                                },
+                                                13.0,
+                                                palette.muted,
+                                            )
+                                            .truncate(),
+                                        ),
+                                ),
+                        )
+                    })
+                    .children(fields)
+                    .when(form.browsing.is_some(), |dialog| {
+                        dialog.child(self.text(
+                            if local {
+                                "正在选择文件夹…"
+                            } else {
+                                "正在读取节点目录…"
+                            },
+                            12.0,
+                            palette.muted,
+                        ))
+                    })
+                    .when_some(form.folders.as_ref(), |dialog, folders| {
+                        let path = folders.path.clone();
+                        dialog
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        self.text(path.clone(), 12.0, palette.muted)
+                                            .truncate()
+                                            .flex_1(),
+                                    )
+                                    .child(
+                                        self.button("use-project-folder", "使用此目录").on_click(
+                                            cx.listener(move |shell, _, _, cx| {
+                                                shell.project_form.path = Buffer::default();
+                                                shell.project_form.path.replace(None, &path);
+                                                shell.project_form.folders = None;
+                                                shell.select_project_field(Field::Path, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("project-folders")
+                                    .flex()
+                                    .flex_col()
+                                    .max_h(px(135.0))
+                                    .overflow_y_scroll()
+                                    .children(folders.folders.iter().enumerate().map(
+                                        |(index, folder)| {
+                                            let path = folder.path.clone();
+                                            self.button(
+                                                ("open-project-folder", index),
+                                                &folder.name,
+                                            )
+                                            .justify_start()
+                                            .on_click(
+                                                cx.listener(move |shell, _, _, cx| {
+                                                    shell.browse_project_folders(path.clone(), cx)
+                                                }),
+                                            )
+                                        },
+                                    )),
+                            )
+                    })
+                    .when(form.unverified.is_some(), |dialog| {
+                        dialog.child(self.text(
+                            "添加结果待确认。可重新核对节点列表。",
+                            12.0,
+                            palette.muted,
+                        ))
+                    })
+                    .when_some(form.error.as_ref(), |dialog, error| {
+                        dialog.child(self.text(error.clone(), 12.0, palette.danger))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                self.dialog_button("cancel-add-project", "取消", true, false)
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.dismiss_project_form();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child({
+                                let enabled = !form.registering && form.browsing.is_none();
+                                self.dialog_button("submit-add-project", label, enabled, true)
+                                    .when(enabled, |button| {
+                                        button.on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.submit_project_form(cx)
+                                        }))
+                                    })
+                            }),
+                    ),
+            )
+    }
+}

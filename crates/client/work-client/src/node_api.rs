@@ -12,6 +12,27 @@ use work_core::api::{
 };
 
 impl NodeApi for WorkspaceClient {
+    fn portal_packages(
+        &self,
+        query: work_core::api::PortalQuery,
+    ) -> NodeFuture<'_, work_core::api::PortalCatalog> {
+        match self {
+            Self::Remote(client) => NodeApi::portal_packages(client, query),
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => NodeApi::portal_packages(client.as_ref(), query),
+        }
+    }
+    fn portal_install<'a>(
+        &'a self,
+        project: &'a str,
+        request: work_core::api::PortalInstall,
+    ) -> NodeFuture<'a, work_core::api::PortalInstallReceipt> {
+        match self {
+            Self::Remote(client) => NodeApi::portal_install(client, project, request),
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => NodeApi::portal_install(client.as_ref(), project, request),
+        }
+    }
     fn provider_catalog(&self) -> work_core::api::NodeFuture<'_, work_core::api::ProviderCatalog> {
         match self {
             Self::Remote(client) => NodeApi::provider_catalog(client),
@@ -938,6 +959,27 @@ impl NodeApi for WorkspaceClient {
 }
 
 impl NodeApi for WorkClient {
+    fn portal_packages(
+        &self,
+        query: work_core::api::PortalQuery,
+    ) -> NodeFuture<'_, work_core::api::PortalCatalog> {
+        Box::pin(async move {
+            WorkClient::portal_packages(self, query)
+                .await
+                .map_err(node_error)
+        })
+    }
+    fn portal_install<'a>(
+        &'a self,
+        project: &'a str,
+        request: work_core::api::PortalInstall,
+    ) -> NodeFuture<'a, work_core::api::PortalInstallReceipt> {
+        Box::pin(async move {
+            WorkClient::portal_install(self, project, request)
+                .await
+                .map_err(node_error)
+        })
+    }
     fn provider_catalog(&self) -> work_core::api::NodeFuture<'_, work_core::api::ProviderCatalog> {
         Box::pin(async move { WorkClient::provider_catalog(self).await.map_err(node_error) })
     }

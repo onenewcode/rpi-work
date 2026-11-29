@@ -15,7 +15,7 @@
 | Codex Web | `chatgpt.com/codex`，云端 agent，**闭源** |
 | `app-server*` | 供 app / IDE 复用的 JSON-RPC 后端协议 |
 
-我们的产物是 **app 形态的工作台**（`apps/work-ui` 桌面/Android/Web，`design/reui-codex` Web 原型，`apps/work-gpui` 桌面原型），
+我们的产物是 **app 形态的工作台**（`apps/work-ui` 桌面/Android/Web，`design/reui-codex` Web 原型，`apps/work-desktop` 桌面原型），
 自有 agent 运行时是 `rpi`（`work-node-runtime` + ACP/RPC）。所以：
 
 - **界面形态** 对标 `codex app`（侧栏 + 会话 + 输入区 + 审批/工具面板），不是 TUI；
@@ -27,7 +27,7 @@
 
 图例：✅ 已具备 · 🟡 部分 · ❌ 缺失 · 🚫 明确不做
 
-| Codex 能力（来源） | `apps/work-ui`（产品） | `design/reui-codex`（Web 原型） | `apps/work-gpui`（GPUI 原型） |
+| Codex 能力（来源） | `apps/work-ui`（产品） | `design/reui-codex`（Web 原型） | `apps/work-desktop`（GPUI 原型） |
 | --- | --- | --- | --- |
 | 会话列表 / 新建 / 重命名（README） | ✅ | ✅ | 🟡 静态列表 |
 | 会话历史加载与分页（`resume`） | ✅ | ✅ 消息窗口 | ❌ |

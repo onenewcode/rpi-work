@@ -13,6 +13,7 @@ pub enum RuntimeSource {
     Path,
     Homebrew,
     Managed,
+    UserBin,
     CargoBin,
 }
 
@@ -116,23 +117,27 @@ pub fn resolve_runtime(
             source: RuntimeSource::Managed,
         };
     }
-    if let Some(path) = find_runtime_in_user_bins(name) {
-        return RuntimeLookup::Found {
-            path,
-            source: RuntimeSource::CargoBin,
-        };
-    }
-
     searched.extend(homebrew_runtime_paths(name));
     searched.push(work_runtime_path(name));
-    if let Some(path) = cargo_runtime_path(name) {
-        searched.push(path);
+    let local_bin = std::env::var_os("HOME")
+        .as_deref()
+        .and_then(|home| local_runtime_path(&filename, Path::new(home)));
+    for (path, source) in [
+        (local_bin, RuntimeSource::UserBin),
+        (cargo_runtime_path(name), RuntimeSource::CargoBin),
+    ] {
+        if let Some(path) = path {
+            if path.is_file() {
+                return RuntimeLookup::Found { path, source };
+            }
+            searched.push(path);
+        }
     }
     RuntimeLookup::NoRuntime { searched }
 }
 
 /// Explicit override, bundle sibling, PATH, Homebrew, optional Work runtime,
-/// then Cargo bin.
+/// then the per-user local and Cargo bin directories.
 #[must_use]
 pub fn find_runtime(
     name: &str,
@@ -220,24 +225,9 @@ fn find_runtime_in_work_bins(name: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-/// Look in the conventional per-user Cargo installation directory as a
-/// fallback for GUI launches that inherit a stale PATH from a desktop
-/// shortcut. The explicit override, application sibling, and PATH remain the
-/// authoritative lookup order; the installed Work runtime is checked before Cargo bin.
-fn find_runtime_in_user_bins(name: &str) -> Option<PathBuf> {
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|home| PathBuf::from(home).join(".cargo"))
-        })?;
-    find_runtime_in_cargo_home(name, &cargo_home)
-}
-
-fn find_runtime_in_cargo_home(name: &str, cargo_home: &Path) -> Option<PathBuf> {
-    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let candidate = cargo_home.join("bin").join(filename);
-    candidate.is_file().then_some(candidate)
+/// Finder launches can omit the user's shell PATH.
+fn local_runtime_path(filename: &str, home: &Path) -> Option<PathBuf> {
+    cfg!(target_os = "macos").then(|| home.join(".local/bin").join(filename))
 }
 
 /// The same lookup with an explicit PATH snapshot, for deterministic preparation.
@@ -265,17 +255,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cargo_user_bin_is_a_fallback_for_gui_launches() {
-        let directory = tempfile::tempdir().unwrap();
-        let cargo_home = directory.path().join("cargo");
-        let bin = cargo_home.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let runtime = bin.join(format!("rpi{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&runtime, "fixture").unwrap();
-        assert_eq!(
-            find_runtime_in_cargo_home("rpi", &cargo_home),
-            Some(runtime)
-        );
+    fn macos_gui_launches_check_the_user_local_bin() {
+        let home = Path::new("/Users/fixture");
+        let expected = cfg!(target_os = "macos").then(|| home.join(".local/bin/rpi"));
+        assert_eq!(local_runtime_path("rpi", home), expected);
     }
 
     #[test]

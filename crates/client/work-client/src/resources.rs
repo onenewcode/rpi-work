@@ -3,6 +3,37 @@ use crate::{ClientError, WorkClient, WorkspaceClient};
 use serde_json::{Value, json};
 
 impl WorkspaceClient {
+    pub async fn portal_packages(
+        &self,
+        query: work_core::api::PortalQuery,
+    ) -> Result<work_core::api::PortalCatalog, ClientError> {
+        match self {
+            Self::Remote(client) => client.portal_packages(query).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .portal_packages(query)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn portal_install(
+        &self,
+        project: &str,
+        request: work_core::api::PortalInstall,
+    ) -> Result<work_core::api::PortalInstallReceipt, ClientError> {
+        match self {
+            Self::Remote(client) => client.portal_install(project, request).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .portal_install(project, request)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     pub async fn native_catalog(
         &self,
         project: &str,
@@ -103,6 +134,39 @@ impl WorkClient {
     ) -> Result<work_core::api::NativeReceipt, ClientError> {
         self.post(
             &format!("api/v1/projects/{project}/packages/install"),
+            json!(request),
+        )
+        .await
+    }
+    /// Public discovery is performed by the same execution-node owner on all clients.
+    pub async fn portal_packages(
+        &self,
+        filters: work_core::api::PortalQuery,
+    ) -> Result<work_core::api::PortalCatalog, ClientError> {
+        let values = serde_json::to_value(filters)
+            .map_err(|_| ClientError::Protocol("invalid portal filters".into()))?;
+        let query = {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (key, value) in values
+                .as_object()
+                .ok_or_else(|| ClientError::Protocol("invalid portal filter object".into()))?
+            {
+                let text = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                serializer.append_pair(key, &text);
+            }
+            serializer.finish()
+        };
+        self.get(&format!("api/v1/portal/packages?{query}")).await
+    }
+    pub async fn portal_install(
+        &self,
+        project: &str,
+        request: work_core::api::PortalInstall,
+    ) -> Result<work_core::api::PortalInstallReceipt, ClientError> {
+        self.post(
+            &format!("api/v1/projects/{project}/portal/install"),
             json!(request),
         )
         .await

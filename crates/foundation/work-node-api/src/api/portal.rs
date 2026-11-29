@@ -1,0 +1,106 @@
+//! Public discovery metadata is not installation or execution authority.
+use serde::{Deserialize, Serialize};
+
+use super::{NativeKind, NativeReceipt, NativeScope};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortalQuery {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub category: String,
+    pub q: String,
+    pub sort: String,
+    pub lang: String,
+    pub page: u32,
+    pub per_page: u32,
+}
+impl Default for PortalQuery {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            category: String::new(),
+            q: String::new(),
+            sort: "name".into(),
+            lang: "zh".into(),
+            page: 1,
+            per_page: 24,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortalPackage {
+    pub name: String,
+    pub version: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub repository: String,
+    #[serde(default)]
+    pub build_mode: String,
+    #[serde(default)]
+    pub name_zh: String,
+    #[serde(default)]
+    pub name_en: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub description_zh: String,
+    #[serde(default)]
+    pub description_en: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub category: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortalMeta {
+    pub total: u64,
+    pub page: u32,
+    #[serde(alias = "per_page")]
+    pub per_page: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PortalCatalog {
+    pub items: Vec<PortalPackage>,
+    pub meta: PortalMeta,
+}
+
+/// An explicitly reviewed exact identity, never a shell command or URL to execute.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortalInstall {
+    pub name: String,
+    pub version: String,
+    pub repository: String,
+    pub scope: NativeScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<NativeKind>,
+    #[serde(default)]
+    pub trusted: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortalInstallReceipt {
+    pub native: NativeReceipt,
+    /// Acquisition receipt from the isolated upstream installer.
+    pub provenance: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepts_real_portal_snake_case_meta_and_camel_case_node_wire() {
+        let catalog: PortalCatalog = serde_json::from_value(serde_json::json!({
+            "items": [], "meta": {"total": 0, "page": 1, "per_page": 24}
+        }))
+        .unwrap();
+        assert_eq!(catalog.meta.per_page, 24);
+        let wire = serde_json::to_value(catalog).unwrap();
+        assert_eq!(wire["meta"]["perPage"], 24);
+        assert!(serde_json::from_value::<PortalCatalog>(wire).is_ok());
+    }
+}

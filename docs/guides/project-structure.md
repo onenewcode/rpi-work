@@ -2,7 +2,7 @@
 
 ```text
 apps/
-  work-ui/
+  work-app/
     android/             Android 权限与安装适配
     src/
       main.rs            程序入口
@@ -17,7 +17,7 @@ apps/
         observability/   用量、上下文与会话追踪
       shared/            公共组件、状态辅助和主题
   workbench-ui/         已确认工作台的React/ReUI源码和Web构建入口；Native/Android迁移未完成
-  work-gpui/             GPUI 桌面原型（独立 workspace，不进入安装包与根测试）
+  work-desktop/          GPUI 原生桌面应用（独立 workspace，有单独的构建和发布流程）
   work-cli/              节点诊断 CLI
 crates/
   foundation/
@@ -70,7 +70,7 @@ target/                  忽略的编译、下载、日志与临时验证数据
 
 ## 常用命令
 
-当前 UI 使用 `task desktop` 启动 [GPUI 工作台](../../apps/work-gpui/README.md)。下文的 Web 构建与热刷新是历史流程。
+当前 UI 使用 `task desktop` 启动 [GPUI 工作台](../../apps/work-desktop/README.md)。下文的 Web 构建与热刷新是历史流程。
 
 在仓库根目录运行：
 

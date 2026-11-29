@@ -4,7 +4,7 @@
 
 [中文 README](README.md) · [Latest release](https://github.com/pi-rust/rpi-work/releases/latest) · [All releases](https://github.com/pi-rust/rpi-work/releases) · [CI](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [Documentation](#documentation)
 
-The latest historical release is **RPI Work 0.1.22**. Run the current GPUI workbench from source.
+The current release is **RPI Work v0.1.27**, with GPUI desktop packages and a Flutter Android APK.
 
 > This project is released under the [MIT License](LICENSE). Commercial plans, official services, and paid support are still being planned; the MIT grant itself permits commercial use. See the [legal and commercial status](docs/legal/licensing.md) for details.
 
@@ -19,7 +19,7 @@ task desktop
 `task`, `task dev`, and `task dev:desktop` open the same native window. You can also launch directly with Cargo:
 
 ```bash
-cargo run --manifest-path apps/work-gpui/Cargo.toml
+cargo run --manifest-path apps/work-desktop/Cargo.toml
 ```
 
 The initial window contains a labeled, disconnected layout sample. To read projects, sessions, and messages from a running Work node:
@@ -28,27 +28,27 @@ The initial window contains a labeled, disconnected layout sample. To read proje
 task desktop -- --connect http://127.0.0.1:13031
 ```
 
-Set `RPI_WORK_PASSWORD` in the environment or `.env.local` when the node requires authentication. GPUI supports plain-text prompts, streamed replies, and session recovery. Release packages are still in development. See the [GPUI build notes](apps/work-gpui/README.md).
+Set `RPI_WORK_PASSWORD` in the environment or `.env.local` when the node requires authentication. GPUI supports plain-text prompts, streamed replies, and session recovery. See the [GPUI build notes](apps/work-desktop/README.md).
 
 ## Architecture
 
-- [`apps/work-gpui`](apps/work-gpui) is the native desktop UI in a standalone Rust workspace.
+- [`apps/work-desktop`](apps/work-desktop) is the native desktop UI in a standalone Rust workspace.
 - The Flutter client connects Android and iOS to a node using a one-time QR code. See the [mobile setup and build guide](apps/work-mobile/README.md).
 - `work-client` and `work-viewmodel` provide the shared protocol client, session projection, transcript presentation, and theme tokens.
 - `work-node-runtime`, `work-node-service`, and `work-node-host` own data, Agent execution, and authenticated transport.
 - `work-cli` provides the CLI and the headless node entry point.
 - `design/reui-message-layout/` is the visual and interaction reference. See the [migration record](docs/design/confirmed-workbench-migration.md).
 
-`apps/work-ui` (Dioxus) and `apps/workbench-ui` (React/ReUI) are deprecated and kept for reference. Existing desktop, Web, and Android packages belong to the Dioxus release.
+`apps/work-app` (Dioxus) and `apps/workbench-ui` (React/ReUI) are deprecated and kept for reference.
 
 ## Development checks
 
 Recommended checks:
 
 ```bash
-cargo fmt --manifest-path apps/work-gpui/Cargo.toml -- --check
-cargo test --manifest-path apps/work-gpui/Cargo.toml
-cargo clippy --manifest-path apps/work-gpui/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path apps/work-desktop/Cargo.toml -- --check
+cargo test --manifest-path apps/work-desktop/Cargo.toml
+cargo clippy --manifest-path apps/work-desktop/Cargo.toml --all-targets -- -D warnings
 ```
 
 CLI examples:
@@ -89,4 +89,4 @@ Issues, documentation improvements, and pull requests are welcome. Before submit
 
 ## Historical release
 
-[Version v0.1.22](https://github.com/pi-rust/rpi-work/releases/tag/v0.1.22) uses Dioxus. GPUI packaging and updates are pending.
+[Version v0.1.22](https://github.com/pi-rust/rpi-work/releases/tag/v0.1.22) uses Dioxus.

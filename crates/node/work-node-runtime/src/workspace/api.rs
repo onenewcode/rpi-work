@@ -15,6 +15,27 @@ use work_node_api::api::{
 };
 
 impl NodeApi for LocalWorkspace {
+    fn portal_packages(
+        &self,
+        query: work_node_api::api::PortalQuery,
+    ) -> NodeFuture<'_, work_node_api::api::PortalCatalog> {
+        Box::pin(async move {
+            LocalWorkspace::portal_packages(self, query)
+                .await
+                .map_err(node_error)
+        })
+    }
+    fn portal_install<'a>(
+        &'a self,
+        project: &'a str,
+        request: work_node_api::api::PortalInstall,
+    ) -> NodeFuture<'a, work_node_api::api::PortalInstallReceipt> {
+        Box::pin(async move {
+            LocalWorkspace::portal_install(self, project, request)
+                .await
+                .map_err(node_error)
+        })
+    }
     fn provider_catalog(
         &self,
     ) -> work_node_api::api::NodeFuture<'_, work_node_api::api::ProviderCatalog> {
@@ -723,6 +744,9 @@ fn node_error(error: WorkspaceError) -> NodeError {
                 error.raw_os_error()
             ),
         ),
+        WorkspaceError::Local(LocalError::PortalUnavailable(message)) => {
+            (Kind::Unavailable, message.into())
+        }
         WorkspaceError::Local(LocalError::InvalidInput(message)) => (Kind::InvalidInput, message),
         WorkspaceError::Local(LocalError::NotFound(_)) => (Kind::NotFound, "not found".into()),
         WorkspaceError::Local(LocalError::DuplicateProject(_)) => {

@@ -13,7 +13,7 @@ const window = {
   addEventListener: (name, fn) => listeners.set(name, fn),
   removeEventListener: name => listeners.delete(name),
 };
-vm.runInNewContext(fs.readFileSync('apps/work-ui/src/app/workspace_sync.js', 'utf8'), {
+vm.runInNewContext(fs.readFileSync('apps/work-app/src/app/workspace_sync.js', 'utf8'), {
   id: 1, window, document,
   dioxus: { send: value => sent.push(value) },
   clearTimeout: id => timers.delete(id),

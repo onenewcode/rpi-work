@@ -1,0 +1,1215 @@
+//! The connected node and credential-free nearby discovery.
+
+use gpui::{
+    App, ClipboardItem, Context, Div, FocusHandle, FontWeight, SharedString, Task, Window,
+    WindowHandle, div, prelude::*, px,
+};
+use work_client::DiscoveredNode;
+use work_viewmodel::connection::normalize_address;
+
+use super::Shell;
+use crate::data::Node;
+use crate::icons::icon;
+
+#[derive(Default)]
+pub(super) struct Panel {
+    connections: Option<ConnectionList>,
+    discovery: Option<Task<()>>,
+    nearby: Option<Result<Vec<DiscoveredNode>, ()>>,
+    copied: Option<String>,
+    local: Option<work_host::http::Sharing>,
+    local_pending: Option<Task<()>>,
+    local_error: Option<String>,
+    modal: Option<(Modal, FocusHandle)>,
+    port_notice: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionList {
+    Recent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modal {
+    Discovery,
+    Web,
+}
+
+struct OpenNode {
+    window: WindowHandle<Shell>,
+    local: bool,
+    address: Option<String>,
+    identity: Option<String>,
+}
+
+fn matches_node(
+    address: &str,
+    identity: Option<&str>,
+    other_address: Option<&str>,
+    other_identity: Option<&str>,
+) -> bool {
+    match (identity, other_identity) {
+        (Some(identity), Some(other)) => identity == other,
+        _ => other_address == Some(address),
+    }
+}
+
+fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
+    let mut nodes = cx
+        .windows()
+        .into_iter()
+        .filter(|handle| *handle != window.window_handle())
+        .filter_map(|handle| {
+            let window = handle.downcast::<Shell>()?;
+            let shell = window.read(cx).ok()?;
+            let local = shell.node.as_ref()?.is_local();
+            Some(OpenNode {
+                window,
+                local,
+                address: shell.collaboration_address(),
+                identity: shell.collaboration_identity().map(str::to_owned),
+            })
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_by(|a, b| (!a.local, &a.address).cmp(&(!b.local, &b.address)));
+    nodes
+}
+
+pub(super) fn activate_open_node(
+    address: &str,
+    identity: Option<&str>,
+    window: &Window,
+    cx: &mut App,
+) -> bool {
+    other_nodes(window, cx)
+        .into_iter()
+        .filter(|node| {
+            matches_node(
+                address,
+                identity,
+                node.address.as_deref(),
+                node.identity.as_deref(),
+            )
+        })
+        .any(|node| {
+            node.window
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        })
+}
+
+impl Shell {
+    pub(super) fn is_current_node(&self, address: &str, identity: Option<&str>) -> bool {
+        self.node.is_some()
+            && matches_node(
+                address,
+                identity,
+                self.collaboration_address().as_deref(),
+                self.collaboration_identity(),
+            )
+    }
+
+    pub(crate) fn collaboration_activated(&mut self, cx: &mut Context<Self>) {
+        if self.settings.open {
+            self.read_connection_history();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn refresh_local_sharing(
+        &mut self,
+        change: Option<(&'static str, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+            return;
+        };
+        if self.collaboration.local_pending.is_some() {
+            return;
+        }
+        self.collaboration.local_error = None;
+        let result = node.local_sharing(change);
+        self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
+            let result = result.await;
+            let _ = this.update(cx, |shell, cx| {
+                let initialize_port = shell.editing_web_port()
+                    && shell
+                        .collaboration
+                        .local
+                        .as_ref()
+                        .is_none_or(|sharing| sharing.web_port.is_none());
+                let panel = &mut shell.collaboration;
+                panel.local_pending = None;
+                match result {
+                    Ok((sharing, error)) => {
+                        if initialize_port
+                            && let Some(port) = sharing
+                                .web_port
+                                .as_ref()
+                                .and_then(|status| status.configured)
+                        {
+                            shell.search.buffer.replace(None, &port.to_string());
+                        }
+                        panel.local = Some(sharing);
+                        panel.local_error = error;
+                    }
+                    Err(error) => panel.local_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn collaboration_address(&self) -> Option<String> {
+        if self.node.as_ref()?.is_local() {
+            let sharing = self
+                .collaboration
+                .local
+                .as_ref()
+                .filter(|sharing| sharing.enabled)?;
+            normalize_address(&sharing.app_url, true).ok()
+        } else {
+            normalize_address(&self.snapshot.node, false).ok()
+        }
+    }
+
+    pub(super) fn collaboration_identity(&self) -> Option<&str> {
+        if self.node.as_ref()?.is_local() {
+            let identity = &self.collaboration.local.as_ref()?.node_id;
+            (!identity.is_empty() && !identity.chars().any(char::is_control))
+                .then_some(identity.as_str())
+        } else {
+            self.snapshot
+                .node_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+        }
+    }
+
+    pub(super) fn stop_nearby_discovery(&mut self) {
+        self.collaboration.discovery = None;
+        self.collaboration.nearby = None;
+    }
+
+    pub(super) fn web_access_summary(&self) -> &'static str {
+        match self.node.as_ref() {
+            None => self.tr(
+                "连接节点后查看 Web 访问状态。",
+                "Connect to a node to see its web access status.",
+            ),
+            Some(node) if !node.is_local() => self.tr(
+                "Web 访问由远程节点管理。",
+                "The remote node manages web access.",
+            ),
+            Some(_) if self.collaboration.local_pending.is_some() => {
+                self.tr("正在读取本机 Web 状态…", "Checking local web access…")
+            }
+            Some(_) => match &self.collaboration.local {
+                Some(sharing) if sharing.web.listening && sharing.web.enabled => {
+                    self.tr("本机 Web 访问已开启。", "Local web access is enabled.")
+                }
+                Some(sharing) if sharing.web.listening => self.tr(
+                    "本机 Web 入口可用，访问已关闭。",
+                    "The local web endpoint is ready and access is disabled.",
+                ),
+                Some(sharing) if !sharing.web.status.is_empty() => self.tr(
+                    "当前没有可用的本机 Web 入口。",
+                    "No local web endpoint is available.",
+                ),
+                _ => self.tr(
+                    "本机 Web 访问状态未知。",
+                    "Local web access status is unknown.",
+                ),
+            },
+        }
+    }
+
+    fn local_sharing_settings(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let panel = &self.collaboration;
+        let busy = panel.local_pending.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(self.collaboration_heading(
+                        self.tr("其他设备访问本机", "Access from Other Devices"),
+                    ))
+                    .child(
+                        self.collaboration_button(
+                            "refresh-local-sharing",
+                            if busy {
+                                self.tr("更新中…", "Updating…")
+                            } else {
+                                self.tr("刷新状态", "Refresh Status")
+                            },
+                        )
+                        .tab_stop(!busy)
+                        .when(busy, |button| button.opacity(0.6).cursor_default())
+                        .when(!busy, |button| {
+                            button.on_click(
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.refresh_local_sharing(None, cx)
+                                }),
+                            )
+                        }),
+                    ),
+            )
+            .when_some(panel.local.as_ref(), |body, sharing| {
+                body.child(
+                    self.divided_group()
+                        .child(self.local_access_row(
+                            self.tr("允许 RPI Work 连接", "Allow RPI Work Connections"),
+                            self.tr(
+                                "供其他 RPI Work 客户端连接这台电脑。",
+                                "Let other RPI Work clients connect to this computer.",
+                            ),
+                            if sharing.listening {
+                                ""
+                            } else {
+                                &sharing.status
+                            },
+                            "node.sharing.write",
+                            sharing.listening.then_some(sharing.enabled),
+                            cx,
+                        ))
+                        .when(!sharing.warning.is_empty(), |group| {
+                            group.child(self.text(sharing.warning.clone(), 12.0, palette.danger))
+                        })
+                        .when(sharing.listening && sharing.enabled, |group| {
+                            group.child(self.app_entry(cx))
+                        }),
+                )
+            })
+            .when(
+                panel.local.is_none() && !busy && panel.local_error.is_none(),
+                |body| {
+                    body.child(self.text(
+                        self.tr(
+                            "尚未读取本机访问状态。",
+                            "Local access status has not been checked.",
+                        ),
+                        13.0,
+                        palette.muted,
+                    ))
+                },
+            )
+            .when_some(panel.local_error.as_ref(), |body, error| {
+                body.child(self.text(error.clone(), 13.0, palette.danger))
+            })
+    }
+
+    fn divided_group(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(self.palette.line)
+            .pt_3()
+            .pb_1()
+    }
+
+    fn web_entry(&self, url: &str, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let Ok(address) = normalize_address(url, false) else {
+            return self.text(
+                self.tr("尚无可用的网页地址。", "No web address is available yet."),
+                12.0,
+                palette.muted,
+            );
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().flex().child(self.node_address(&address).flex_1()))
+            .when(normalize_address(&address, true).is_err(), |group| {
+                group.child(self.text(
+                    self.tr(
+                        "此网页地址仅供本机访问。",
+                        "This web address is only accessible on this computer.",
+                    ),
+                    12.0,
+                    palette.muted,
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.copy_node_address(
+                        "copy-web",
+                        self.tr("复制网页地址", "Copy Web Address"),
+                        &address,
+                        cx,
+                    ))
+                    .child(
+                        self.collaboration_button("open-web", self.tr("打开网页", "Open Web Page"))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&address))),
+                    ),
+            )
+    }
+
+    fn local_access_row(
+        &self,
+        label: &str,
+        description: &str,
+        status: &str,
+        capability: &'static str,
+        enabled: Option<bool>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette;
+        let busy = self.collaboration.local_pending.is_some();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        self.text(label.to_owned(), 14.0, palette.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(self.text(
+                        match enabled {
+                            Some(true) => format!("{} · {description}", self.tr("已开启", "On")),
+                            Some(false) => format!("{} · {description}", self.tr("已关闭", "Off")),
+                            None => self.tr("入口未就绪", "Endpoint unavailable").into(),
+                        },
+                        12.0,
+                        palette.muted,
+                    ))
+                    .when(!status.is_empty(), |column| {
+                        column.child(self.text(status.to_owned(), 12.0, palette.danger))
+                    }),
+            )
+            .when_some(enabled, |row, enabled| {
+                row.child(
+                    self.button(
+                        capability,
+                        if enabled {
+                            self.tr("关闭", "Turn Off")
+                        } else {
+                            self.tr("开启", "Turn On")
+                        },
+                    )
+                    .border_1()
+                    .border_color(palette.line)
+                    .tab_index(0)
+                    .tab_stop(!busy)
+                    .focus(|button| button.bg(palette.hover))
+                    .when(busy, |button| button.opacity(0.6))
+                    .when(!busy, |button| {
+                        button.on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.refresh_local_sharing(Some((capability, !enabled)), cx)
+                        }))
+                    }),
+                )
+            })
+    }
+
+    fn refresh_nearby_nodes(&mut self, cx: &mut Context<Self>) {
+        if self.collaboration.discovery.is_some() {
+            return;
+        }
+        self.collaboration.copied = None;
+        let read = cx
+            .background_executor()
+            .spawn(async { Node::discover_nearby() });
+        self.collaboration.discovery = Some(cx.spawn(async move |this, cx| {
+            let result = read.await.map_err(|_| ());
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.discovery = None;
+                shell.collaboration.nearby = Some(result);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn editing_web_port(&self) -> bool {
+        self.collaboration
+            .modal
+            .as_ref()
+            .is_some_and(|(modal, _)| *modal == Modal::Web)
+    }
+
+    fn open_collaboration_modal(
+        &mut self,
+        modal: Modal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = cx.focus_handle();
+        scope.focus(window);
+        self.search.clear();
+        self.collaboration.port_notice = None;
+        self.collaboration.modal = Some((modal, scope));
+        match modal {
+            Modal::Discovery => self.refresh_nearby_nodes(cx),
+            Modal::Web => {
+                if let Some(port) = self
+                    .collaboration
+                    .local
+                    .as_ref()
+                    .and_then(|sharing| sharing.web_port.as_ref())
+                    .and_then(|port| port.configured)
+                {
+                    self.search.buffer.replace(None, &port.to_string());
+                }
+                self.refresh_local_sharing(None, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reset_collaboration_modal(&mut self) {
+        self.collaboration.modal = None;
+        self.stop_nearby_discovery();
+    }
+
+    pub(super) fn close_collaboration_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.collaboration.modal.is_none() {
+            return false;
+        }
+        self.reset_collaboration_modal();
+        self.search.clear();
+        self.focus_settings_title(window);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn collaboration_modal_focus(&self) -> Option<&FocusHandle> {
+        self.collaboration.modal.as_ref().map(|(_, scope)| scope)
+    }
+
+    pub(super) fn discovery_settings_control(&self, cx: &mut Context<Self>) -> Div {
+        let panel = &self.collaboration;
+        let enabled = panel
+            .local
+            .as_ref()
+            .and_then(|sharing| sharing.discovery_enabled);
+        div().child(
+            self.setting_switch("allow-node-discovery", enabled == Some(true))
+                .when(
+                    enabled.is_none() || panel.local_pending.is_some(),
+                    |button| button.opacity(0.5).tab_stop(false),
+                )
+                .when_some(
+                    enabled.filter(|_| panel.local_pending.is_none()),
+                    |button, enabled| {
+                        button.on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.refresh_local_sharing(
+                                Some(("node.discovery.write", !enabled)),
+                                cx,
+                            );
+                        }))
+                    },
+                ),
+        )
+    }
+
+    pub(super) fn web_settings_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.collaboration_button("web-access-settings", self.tr("设置", "Settings"))
+            .on_click(cx.listener(|shell, _, window, cx| {
+                shell.open_collaboration_modal(Modal::Web, window, cx)
+            }))
+    }
+
+    pub(super) fn save_web_port(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+            return;
+        };
+        if self.collaboration.local_pending.is_some() || !self.search.buffer.is_committed() {
+            return;
+        }
+        if self
+            .collaboration
+            .local
+            .as_ref()
+            .and_then(|sharing| sharing.web_port.as_ref())
+            .is_none_or(|status| status.overridden)
+        {
+            return;
+        }
+        let draft = self.search.buffer.text.trim();
+        let port = if draft.is_empty() {
+            None
+        } else if let Ok(port @ 1..=65535) = draft.parse::<u16>() {
+            Some(port)
+        } else {
+            self.collaboration.port_notice = Some(
+                self.tr(
+                    "请输入 1 到 65535 之间的端口。",
+                    "Enter a port between 1 and 65535.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+        self.collaboration.port_notice = None;
+        self.collaboration.local_error = None;
+        let result = node.configure_web_port(port);
+        self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
+            let result = result.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.local_pending = None;
+                match result {
+                    Ok((sharing, error)) => {
+                        shell.collaboration.port_notice = if error.is_none()
+                            && sharing
+                                .web_port
+                                .as_ref()
+                                .is_some_and(|status| status.configured == port)
+                        {
+                            Some(shell.tr("端口设置已保存。", "Port settings saved.").into())
+                        } else {
+                            error.or_else(|| {
+                                Some(
+                                    shell
+                                        .tr(
+                                            "无法确认端口保存结果。",
+                                            "Could not verify the saved port.",
+                                        )
+                                        .into(),
+                                )
+                            })
+                        };
+                        shell.collaboration.local = Some(sharing);
+                    }
+                    Err(error) => shell.collaboration.port_notice = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn collaboration_modal(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let (modal, scope) = self.collaboration.modal.as_ref()?;
+        let (title, body) = match modal {
+            Modal::Discovery => (
+                self.tr("节点发现", "Node Discovery"),
+                self.nearby_connections(cx),
+            ),
+            Modal::Web => (
+                self.tr("Web 访问", "Web Access"),
+                self.web_settings_body(cx),
+            ),
+        };
+        Some(self.settings_modal(
+            "collaboration-modal",
+            title,
+            scope,
+            height,
+            body,
+            Self::close_collaboration_modal,
+            cx,
+        ))
+    }
+
+    fn web_settings_body(&self, cx: &mut Context<Self>) -> Div {
+        let panel = &self.collaboration;
+        let palette = self.palette;
+        let body = div().flex().flex_col().gap_3().child(self.text(
+            self.web_access_summary(),
+            13.0,
+            palette.muted,
+        ));
+        let Some(sharing) = panel
+            .local
+            .as_ref()
+            .filter(|_| self.node.as_ref().is_some_and(Node::is_local))
+        else {
+            return body;
+        };
+        body.child(self.local_access_row(
+            self.tr("允许浏览器访问", "Allow Browser Access"),
+            self.tr(
+                "使用独立网页地址访问这台电脑。",
+                "Access this computer at its separate web address.",
+            ),
+            if sharing.web.listening {
+                ""
+            } else {
+                &sharing.web.status
+            },
+            "node.web.write",
+            sharing.web.listening.then_some(sharing.web.enabled),
+            cx,
+        ))
+        .when(sharing.web.listening && sharing.web.enabled, |body| {
+            body.child(self.web_entry(&sharing.web.url, cx))
+        })
+        .when_some(sharing.web_port.as_ref(), |body, state| {
+            let editable = !state.overridden;
+            body.child(self.text(self.tr("监听端口", "Listening Port"), 14.0, palette.text))
+                .when_some(state.listening, |body, port| {
+                    body.child(self.text(
+                        format!("{} {port}", self.tr("当前端口", "Current port")),
+                        12.0,
+                        palette.muted,
+                    ))
+                })
+                .when(state.restart_required, |body| {
+                    body.child(self.text(
+                        self.tr(
+                            "端口将在下次启动本机节点时生效。",
+                            "The new port takes effect the next time the local node starts.",
+                        ),
+                        12.0,
+                        palette.muted,
+                    ))
+                })
+                .when(!editable, |body| {
+                    body.child(self.text(
+                        self.tr(
+                            "端口由环境变量指定。",
+                            "The port is set by an environment variable.",
+                        ),
+                        12.0,
+                        palette.muted,
+                    ))
+                })
+                .when(editable, |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(34.0))
+                                    .px_2()
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(palette.line)
+                                    .child(self.search_input_element(cx)),
+                            )
+                            .child(
+                                self.dialog_button(
+                                    "save-web-port",
+                                    self.tr("保存端口", "Save Port"),
+                                    panel.local_pending.is_none(),
+                                    true,
+                                )
+                                .tab_index(0)
+                                .when(
+                                    panel.local_pending.is_none(),
+                                    |button| {
+                                        button.on_click(
+                                            cx.listener(|shell, _, _, cx| shell.save_web_port(cx)),
+                                        )
+                                    },
+                                ),
+                            ),
+                    )
+                })
+        })
+        .when_some(
+            panel.port_notice.as_ref().or(panel.local_error.as_ref()),
+            |body, notice| body.child(self.text(notice.clone(), 12.0, palette.text)),
+        )
+    }
+
+    pub(super) fn collaboration_settings(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if self.node_connection.open {
+            return self.node_connection_form(cx);
+        }
+        let windows = other_nodes(window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.current_node_card(windows, cx))
+            .child(self.outgoing_connections(cx))
+            .when(self.node.as_ref().is_some_and(Node::is_local), |body| {
+                body.child(self.local_sharing_settings(cx))
+            })
+    }
+
+    fn current_node_card(&self, windows: Vec<OpenNode>, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let local = self.node.as_ref().is_some_and(Node::is_local);
+        let (title, glyph) = match &self.node {
+            Some(_) if local => (self.tr("这台电脑", "This Computer"), "laptop"),
+            Some(_) => (self.tr("远程节点", "Remote Node"), "workspace"),
+            None => (self.tr("未连接", "Disconnected"), "workspace"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(palette.line)
+            .bg(palette.subtle)
+            .child(self.collaboration_heading(self.tr("当前节点", "Current Node")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(glyph, 18.0, palette.muted).flex_none())
+                    .child(self.text(title, 14.0, palette.text)),
+            )
+            .when(!local, |body| {
+                body.when_some(self.collaboration_address(), |body, address| {
+                    body.child(div().flex().child(self.node_address(&address).flex_1()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(self.copy_node_address(
+                                    "copy-current",
+                                    self.tr("复制节点地址", "Copy Node Address"),
+                                    &address,
+                                    cx,
+                                )),
+                        )
+                })
+            })
+            .when(!windows.is_empty(), |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .mt_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(palette.line)
+                        .child(self.text(self.tr("其他窗口", "Other Windows"), 12.0, palette.muted))
+                        .children(windows.into_iter().map(|node| {
+                            let target = node.window;
+                            let handle: gpui::AnyWindowHandle = target.into();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .py_1()
+                                .child(div().flex_1().min_w_0().child(if node.local {
+                                    self.text(
+                                        self.tr("这台电脑", "This Computer"),
+                                        13.0,
+                                        palette.text,
+                                    )
+                                } else {
+                                    self.node_address(
+                                        node.address
+                                            .as_deref()
+                                            .unwrap_or(self.tr("远程节点", "Remote Node")),
+                                    )
+                                }))
+                                .child(
+                                    self.collaboration_button(
+                                        SharedString::from(format!(
+                                            "switch-node-{:?}",
+                                            handle.window_id()
+                                        )),
+                                        self.tr("切换窗口", "Switch Window"),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, window, cx| {
+                                            window.defer(cx, move |_, cx| {
+                                                let _ = target.update(cx, |_, window, _| {
+                                                    window.activate_window()
+                                                });
+                                            });
+                                        },
+                                    )),
+                                )
+                        })),
+                )
+            })
+    }
+
+    fn outgoing_connections(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let notice = self.node_connection_notice();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.collaboration_heading(self.tr("连接其他节点", "Connect to Another Node")))
+            .child(self.text(
+                self.tr(
+                    "在新窗口打开节点，继续保留当前工作。",
+                    "Open a node in a new window and keep your current work open.",
+                ),
+                12.0,
+                palette.muted,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        self.dialog_button(
+                            "manual-node-address",
+                            self.tr("输入地址", "Enter Address"),
+                            true,
+                            true,
+                        )
+                        .tab_index(0)
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.show_node_connection(None, window, cx)
+                        })),
+                    )
+                    .when(cfg!(target_os = "macos"), |row| {
+                        #[cfg(target_os = "macos")]
+                        let row =
+                            row.child(
+                                self.collaboration_button(
+                                    "scan-node-address",
+                                    self.tr("从二维码图片连接", "Connect from a QR Image"),
+                                )
+                                .on_click(cx.listener(
+                                    |shell, _, window, cx| shell.choose_node_qr(window, cx),
+                                )),
+                            );
+                        row
+                    })
+                    .child(
+                        self.collaboration_button(
+                            "nearby-nodes",
+                            self.tr("节点发现", "Node Discovery"),
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.open_collaboration_modal(Modal::Discovery, window, cx)
+                        })),
+                    )
+                    .child(self.connection_list_button(
+                        "recent-connections",
+                        self.tr("最近连接", "Recent Connections"),
+                        ConnectionList::Recent,
+                        cx,
+                    )),
+            )
+            .when_some(notice, |body, notice| {
+                body.child(self.text(notice.to_owned(), 13.0, palette.muted))
+            })
+            .when(
+                self.collaboration.connections == Some(ConnectionList::Recent),
+                |body| body.child(self.recent_connections(cx)),
+            )
+    }
+
+    fn connection_list_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        list: ConnectionList,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let active = self.collaboration.connections == Some(list);
+        self.collaboration_button(id, label)
+            .gap_1()
+            .when(active, |button| button.bg(self.palette.hover))
+            .child(icon(
+                if active {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                12.0,
+                self.palette.muted,
+            ))
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.collaboration.connections =
+                    (shell.collaboration.connections != Some(list)).then_some(list);
+                cx.notify();
+            }))
+    }
+
+    fn nearby_connections(&self, cx: &Context<Self>) -> Div {
+        let loading = self.collaboration.discovery.is_some();
+        self.divided_group()
+            .when(!loading, |group| {
+                group.child(
+                    div().flex().justify_end().child(
+                        self.collaboration_button(
+                            "refresh-nearby-nodes",
+                            self.tr("重新查找", "Refresh"),
+                        )
+                        .on_click(cx.listener(|shell, _, _, cx| shell.refresh_nearby_nodes(cx))),
+                    ),
+                )
+            })
+            .child(self.nearby_nodes(cx))
+    }
+
+    fn recent_connections(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let recent = &self.node_connection.history.recent;
+        self.divided_group()
+            .when(!recent.is_empty(), |body| {
+                body.child(
+                    div().flex().justify_end().child(
+                        self.collaboration_button(
+                            "clear-node-history",
+                            self.tr("清除记录", "Clear History"),
+                        )
+                        .on_click(
+                            cx.listener(|shell, _, _, cx| shell.clear_connection_history(cx)),
+                        ),
+                    ),
+                )
+            })
+            .when(recent.is_empty(), |body| {
+                body.child(self.text(
+                    self.tr("暂无远程连接记录。", "No recent remote connections."),
+                    12.0,
+                    palette.muted,
+                ))
+            })
+            .children(self.node_connection.history.recent.iter().map(|address| {
+                let current = self.is_current_node(address, None);
+                self.connection_row(
+                    address,
+                    None,
+                    current.then_some(self.tr("当前窗口", "Current Window")),
+                    "connect-recent",
+                    cx,
+                )
+            }))
+    }
+
+    fn nearby_nodes(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let status = if self.collaboration.discovery.is_some() {
+            self.tr(
+                "正在查找此设备同一局域网中的节点…",
+                "Looking for nodes on this local network…",
+            )
+        } else {
+            match &self.collaboration.nearby {
+                Some(Ok(nodes)) => {
+                    let mut rows = nodes
+                        .iter()
+                        .filter_map(|node| {
+                            let address = normalize_address(&node.endpoint, false).ok()?;
+                            let identity = node.probe.node_id();
+                            if self.is_current_node(&address, Some(identity)) {
+                                return None;
+                            }
+                            let detail = if node.probe.auth.required {
+                                self.tr("需要节点密码", "Node password required")
+                            } else {
+                                self.tr("无需登录", "No login required")
+                            };
+                            Some(self.connection_row(
+                                &address,
+                                Some(identity),
+                                Some(detail),
+                                "connect-nearby",
+                                cx,
+                            ))
+                        })
+                        .peekable();
+                    if rows.peek().is_some() {
+                        return div().children(rows);
+                    }
+                    self.tr(
+                        "未发现其他节点。可以直接输入地址。",
+                        "No other nodes found. You can enter an address directly.",
+                    )
+                }
+                Some(Err(())) => self.tr(
+                    "局域网发现失败。可以刷新重试或直接输入地址。",
+                    "Discovery failed. Refresh to retry or enter an address directly.",
+                ),
+                None => self.tr(
+                    "刷新以查找同一局域网中发布的节点。",
+                    "Refresh to look for nodes on this local network.",
+                ),
+            }
+        };
+        div().child(self.text(status, 12.0, palette.muted))
+    }
+
+    fn connection_row(
+        &self,
+        address: &str,
+        identity: Option<&str>,
+        detail: Option<&str>,
+        kind: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .border_t_1()
+            .border_color(palette.line)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.node_address(address))
+                    .when_some(detail, |text, detail| {
+                        text.child(self.text(detail.to_owned(), 12.0, palette.muted))
+                    }),
+            )
+            .when(!self.is_current_node(address, identity), |row| {
+                let target = (address.to_owned(), identity.map(str::to_owned));
+                row.child(
+                    self.collaboration_button(
+                        SharedString::from(format!("{kind}-{address}")),
+                        self.tr("连接", "Connect"),
+                    )
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.close_collaboration_modal(window, cx);
+                        shell.show_node_connection(Some(target.clone()), window, cx)
+                    })),
+                )
+            })
+    }
+
+    fn app_entry(&self, cx: &Context<Self>) -> Div {
+        let address = self.collaboration_address();
+        let can_authorize = cfg!(target_os = "macos") && self.collaboration_identity().is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(address.as_deref(), |body, address| {
+                body.child(div().flex().child(self.node_address(address).flex_1()))
+            })
+            .when(address.is_none(), |body| {
+                body.child(self.text(
+                    if can_authorize {
+                        self.tr("暂无可分享的地址。签发授权时可填写对方能访问的节点地址。", "No shareable address is available. Enter a reachable address when issuing an authorization.")
+                    } else {
+                        self.tr("暂无可分享的节点地址。", "No shareable node address is available.")
+                    },
+                    12.0,
+                    self.palette.muted,
+                ))
+            })
+            .when(address.is_some() || can_authorize, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when_some(address.as_deref(), |row, address| {
+                            row.child(self.copy_node_address(
+                                "copy-app",
+                                self.tr("复制节点地址", "Copy Node Address"),
+                                address,
+                                cx,
+                            ))
+                        })
+                        .when(can_authorize, |row| {
+                            row.child(
+                                self.collaboration_button("authorize-device", self.tr("一次性授权", "One-Time Authorization"))
+                                    .track_focus(&self.node_share.trigger)
+                                    .on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.show_node_share(window, cx)
+                                    })),
+                            )
+                        }),
+                )
+            })
+    }
+
+    fn collaboration_heading(&self, title: &'static str) -> Div {
+        self.text(title, 14.0, self.palette.text)
+            .font_weight(FontWeight::SEMIBOLD)
+    }
+
+    fn collaboration_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &'static str,
+    ) -> gpui::Stateful<Div> {
+        self.button(id, label)
+            .border_1()
+            .border_color(self.palette.line)
+            .tab_index(0)
+            .focus(|button| button.border_color(self.palette.strong_line))
+            .flex_none()
+    }
+
+    fn node_address(&self, address: &str) -> Div {
+        self.text(address.to_owned(), 12.0, self.palette.text)
+            .font_family("Menlo")
+            .min_w_0()
+            .truncate()
+    }
+
+    fn copy_node_address(
+        &self,
+        kind: &'static str,
+        label: &'static str,
+        address: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let copied = self.collaboration.copied.as_deref() == Some(kind);
+        let address = address.to_owned();
+        self.collaboration_button(
+            kind,
+            if copied {
+                self.tr("已复制", "Copied")
+            } else {
+                label
+            },
+        )
+        .on_click(cx.listener(move |shell, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+            shell.collaboration.copied = Some(kind.into());
+            cx.notify();
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_node;
+
+    #[test]
+    fn verified_identity_joins_aliases_and_distinguishes_reassigned_addresses() {
+        let address = "http://computer:13031";
+        assert!(matches_node(
+            address,
+            Some("a"),
+            Some("https://proxy"),
+            Some("a")
+        ));
+        assert!(!matches_node(address, Some("a"), Some(address), Some("b")));
+        assert!(matches_node(address, None, Some(address), Some("a")));
+        assert!(!matches_node(
+            address,
+            None,
+            Some("https://proxy"),
+            Some("a")
+        ));
+    }
+}

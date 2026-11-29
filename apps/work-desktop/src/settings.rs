@@ -1,0 +1,3288 @@
+//! Device preferences and the workbench settings dialog.
+
+#[path = "settings/file.rs"]
+mod file;
+
+use std::{io, path::PathBuf, time::Duration};
+
+use gpui::{
+    AnyElement, ClipboardItem, Context, Div, ElementId, FocusHandle, FontWeight, ScrollHandle,
+    Task, Window, WindowAppearance, WindowControlArea, div, img, point, prelude::*, px,
+};
+use serde_json::{Value, json};
+use work_core::api::NativeKind;
+
+use self::file::SettingsFile;
+use super::{
+    InstallFeedback, Shell,
+    editor::{Buffer, Layout},
+    feature_entries::{self, Entry, Visibility},
+};
+use crate::{
+    icons::icon,
+    theme::Palette,
+    updates::{Status as UpdateStatus, Updates, VERSION},
+};
+
+const ABOUT_REPOSITORIES: [(&str, &str, &str, &str); 3] = [
+    (
+        "work-repo",
+        "RPI Work 仓库",
+        "RPI Work Repository",
+        "https://github.com/pi-rust/rpi-work",
+    ),
+    (
+        "host-repo",
+        "RPI 宿主",
+        "RPI Host",
+        "https://github.com/bigfish1913/pi-rust",
+    ),
+    (
+        "extensions-repo",
+        "RPI 扩展",
+        "RPI Extensions",
+        "https://github.com/pi-rust/rpi-extension",
+    ),
+];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ColorMode {
+    System,
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Locale {
+    #[default]
+    ZhCn,
+    EnUs,
+}
+
+impl Locale {
+    const OPTIONS: [Self; 2] = [Self::ZhCn, Self::EnUs];
+
+    const fn id(self) -> &'static str {
+        self.text("zh-CN", "en-US")
+    }
+
+    const fn name(self) -> &'static str {
+        self.text("简体中文", "English")
+    }
+
+    pub(super) const fn text(self, chinese: &'static str, english: &'static str) -> &'static str {
+        match self {
+            Self::ZhCn => chinese,
+            Self::EnUs => english,
+        }
+    }
+}
+
+pub(super) struct Preferences {
+    pub(super) locale: Locale,
+    color: ColorMode,
+    theme: String,
+    pub(super) classic: bool,
+    large_text: bool,
+    pub(super) compact: bool,
+    pub(super) expand_tool_activity: bool,
+    pub(super) code_numbers: bool,
+    pub(super) show_context: bool,
+    automatic_updates: bool,
+    pub(super) detached_review: bool,
+    pub(super) notify_finish: bool,
+    pub(super) navigation: super::navigation::Preferences,
+    pub(super) entries: Visibility,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            locale: Locale::default(),
+            color: ColorMode::default(),
+            theme: "codex".into(),
+            classic: false,
+            large_text: false,
+            compact: false,
+            expand_tool_activity: false,
+            code_numbers: true,
+            show_context: true,
+            automatic_updates: true,
+            detached_review: false,
+            notify_finish: false,
+            navigation: super::navigation::Preferences::default(),
+            entries: Visibility::default(),
+        }
+    }
+}
+
+impl Preferences {
+    fn path() -> Option<PathBuf> {
+        work_viewmodel::connection::native_path()
+            .map(|path| path.with_file_name("gpui-settings.json"))
+    }
+
+    fn from_value(value: &Value) -> Self {
+        let default = Self::default();
+        Self {
+            locale: Locale::OPTIONS
+                .into_iter()
+                .find(|locale| value["locale"].as_str() == Some(locale.id()))
+                .unwrap_or_default(),
+            color: match value["color"].as_str() {
+                Some("system") => ColorMode::System,
+                Some("dark") => ColorMode::Dark,
+                _ => ColorMode::Light,
+            },
+            theme: value["theme"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or(default.theme),
+            classic: value["classic"].as_bool().unwrap_or(default.classic),
+            large_text: value["largeText"].as_bool().unwrap_or(default.large_text),
+            compact: value["compact"].as_bool().unwrap_or(default.compact),
+            expand_tool_activity: value["expandToolActivity"].as_bool().unwrap_or_default(),
+            code_numbers: value["codeNumbers"]
+                .as_bool()
+                .unwrap_or(default.code_numbers),
+            show_context: value["showContext"]
+                .as_bool()
+                .unwrap_or(default.show_context),
+            automatic_updates: value["automaticUpdates"]
+                .as_bool()
+                .unwrap_or(default.automatic_updates),
+            detached_review: value["detachedReview"]
+                .as_bool()
+                .unwrap_or(default.detached_review),
+            notify_finish: value["notifyFinish"].as_bool().unwrap_or_default(),
+            navigation: super::navigation::Preferences::load(&value["navigation"]),
+            entries: Visibility::load(&value["featureEntries"]),
+        }
+    }
+
+    fn value(&self) -> Value {
+        json!({
+            "locale": self.locale.id(),
+            "color": match self.color { ColorMode::System => "system", ColorMode::Light => "light", ColorMode::Dark => "dark" },
+            "theme": self.theme,
+            "classic": self.classic,
+            "largeText": self.large_text,
+            "compact": self.compact,
+            "expandToolActivity": self.expand_tool_activity,
+            "codeNumbers": self.code_numbers,
+            "showContext": self.show_context,
+            "automaticUpdates": self.automatic_updates,
+            "detachedReview": self.detached_review,
+            "notifyFinish": self.notify_finish,
+            "navigation": self.navigation.value(),
+            "featureEntries": self.entries.value(),
+        })
+    }
+
+    pub(super) fn font_size(&self) -> f32 {
+        if self.large_text { 18.0 } else { 16.0 }
+    }
+
+    pub(super) fn line_height(&self) -> f32 {
+        self.font_size() * if self.compact { 1.55 } else { 1.65 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    General,
+    Appearance,
+    Notifications,
+    Configuration,
+    Shortcuts,
+    Archives,
+    Skills,
+    ResourceCatalog,
+    FeatureEntries,
+    ChatIntegrations,
+    Collaboration,
+    Advanced,
+    About,
+}
+
+type SectionLink = (Section, &'static str, &'static str);
+type SectionGroup = ((&'static str, &'static str), &'static [SectionLink]);
+
+impl Section {
+    const NAVIGATION: [SectionGroup; 3] = [
+        (
+            ("应用", "App"),
+            &[
+                (Self::General, "settings-general", "settings"),
+                (Self::Appearance, "settings-appearance", "appearance"),
+                (Self::Notifications, "settings-notifications", "bell"),
+                (Self::Configuration, "settings-configuration", "code-xml"),
+                (Self::Shortcuts, "settings-shortcuts", "keyboard"),
+                (
+                    Self::Collaboration,
+                    "settings-collaboration",
+                    "laptop-phone",
+                ),
+                (Self::Advanced, "settings-advanced", "file-text"),
+            ],
+        ),
+        (
+            ("数据与隐私", "Data & Privacy"),
+            &[(Self::Archives, "settings-archives", "archive-box")],
+        ),
+        (
+            ("集成", "Integrations"),
+            &[
+                (Self::Skills, "settings-skills", "list-checks"),
+                (Self::ResourceCatalog, "settings-resource-catalog", "blocks"),
+                (Self::FeatureEntries, "settings-feature-entries", "settings"),
+                (
+                    Self::ChatIntegrations,
+                    "settings-chat-integrations",
+                    "message-circle",
+                ),
+                (Self::About, "settings-about", "info"),
+            ],
+        ),
+    ];
+
+    fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::General => locale.text("常规", "General"),
+            Self::Appearance => locale.text("外观", "Appearance"),
+            Self::Notifications => locale.text("通知", "Notifications"),
+            Self::Configuration => locale.text("供应商管理", "Provider Management"),
+            Self::Shortcuts => locale.text("键盘快捷键", "Keyboard Shortcuts"),
+            Self::Archives => locale.text("已归档的聊天", "Archived Chats"),
+            Self::Skills => locale.text("技能", "Skills"),
+            Self::ResourceCatalog => locale.text("资源目录", "Resource Catalog"),
+            Self::FeatureEntries => locale.text("扩展功能入口", "Extension Feature Visibility"),
+            Self::ChatIntegrations => locale.text("接入聊天软件", "Chat Integrations"),
+            Self::Collaboration => locale.text("工作协同", "Collaboration"),
+            Self::Advanced => locale.text("高级", "Advanced"),
+            Self::About => locale.text("关于", "About"),
+        }
+    }
+
+    fn visible(self, entries: &feature_entries::Visibility) -> bool {
+        match self {
+            Self::Skills => false,
+            Self::ChatIntegrations => entries.shows(Entry::Chat),
+            _ => true,
+        }
+    }
+
+    fn search_terms(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Notifications => "notification",
+            Self::Configuration => "配置 configuration 供应商 模型 API 密钥 Base URL provider key",
+            Self::Shortcuts => "快捷键 shortcut keyboard",
+            Self::Archives => "归档 恢复 archive",
+            Self::Skills => "skill",
+            Self::ResourceCatalog => "技能 扩展 软件包 skill extension package",
+            Self::FeatureEntries => {
+                "目标模式 goal 功能开关 菜单 Host 模式 共享宿主 持久化 area Agent native-host"
+            }
+            Self::ChatIntegrations => "飞书 企业微信 机器人 feishu lark wecom im-message",
+            Self::Collaboration => "节点 地址 局域网 连接 分享 二维码 node connection",
+            Self::Advanced => "高级设置 advanced",
+            Self::About => "RPI Work 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor",
+        }
+    }
+
+    fn resource_kinds(self) -> &'static [NativeKind] {
+        match self {
+            Self::Skills => &[NativeKind::Skill],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Language,
+    Context,
+    ProjectGrouping,
+    Color,
+    Theme,
+    CollaborationShortcut,
+    NearbyDiscovery,
+    WebEntry,
+    Layout,
+    FontSize,
+    Density,
+    ToolActivity,
+    CodeNumbers,
+    NotifyFinish,
+    SettingsFile,
+    AppUpdate,
+}
+
+impl Field {
+    const ALL: [Self; 16] = [
+        Self::Language,
+        Self::Context,
+        Self::ProjectGrouping,
+        Self::Color,
+        Self::Theme,
+        Self::CollaborationShortcut,
+        Self::NearbyDiscovery,
+        Self::WebEntry,
+        Self::Layout,
+        Self::FontSize,
+        Self::Density,
+        Self::ToolActivity,
+        Self::CodeNumbers,
+        Self::NotifyFinish,
+        Self::SettingsFile,
+        Self::AppUpdate,
+    ];
+
+    fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Language => locale.text("界面语言", "Display language"),
+            Self::Context => locale.text("显示上下文窗口使用情况", "Show context window usage"),
+            Self::ProjectGrouping => locale.text("项目列表显示", "Project list layout"),
+            Self::Color => locale.text("颜色模式", "Color mode"),
+            Self::Theme => locale.text("主题方案", "Theme"),
+            Self::CollaborationShortcut => Entry::Collaboration.label(locale),
+            Self::NearbyDiscovery => locale.text("可以被发现", "Allow Discovery"),
+            Self::WebEntry => locale.text("Web 访问", "Web Access"),
+            Self::Layout => locale.text("消息布局", "Message layout"),
+            Self::FontSize => locale.text("消息字号", "Message font size"),
+            Self::Density => locale.text("阅读密度", "Reading density"),
+            Self::ToolActivity => locale.text("工具活动展示", "Tool activity"),
+            Self::CodeNumbers => locale.text("代码行号", "Code line numbers"),
+            Self::NotifyFinish => locale.text("任务结果与审批提醒", "Task and approval alerts"),
+            Self::SettingsFile => locale.text("设置文件", "Settings file"),
+            Self::AppUpdate => locale.text("应用更新", "App updates"),
+        }
+    }
+
+    fn section(self) -> Section {
+        match self {
+            Self::Language | Self::Context | Self::ProjectGrouping => Section::General,
+            Self::AppUpdate => Section::About,
+            Self::SettingsFile => Section::Advanced,
+            Self::NotifyFinish => Section::Notifications,
+            Self::NearbyDiscovery | Self::WebEntry => Section::Collaboration,
+            Self::Color
+            | Self::Theme
+            | Self::CollaborationShortcut
+            | Self::Layout
+            | Self::FontSize
+            | Self::Density
+            | Self::ToolActivity
+            | Self::CodeNumbers => Section::Appearance,
+        }
+    }
+
+    fn description(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Language => locale.text(
+                "选择桌面工作台的显示语言。",
+                "Choose the display language for the desktop workbench.",
+            ),
+            Self::Context => locale.text(
+                "在输入框下方显示当前会话的上下文用量。",
+                "Show context usage for the current session below the message composer.",
+            ),
+            Self::ProjectGrouping => locale.text(
+                "调整侧栏项目列表的排列方式。",
+                "Choose how projects are arranged in the sidebar.",
+            ),
+            Self::Color => locale.text(
+                "跟随系统时，工作台会随系统外观自动切换。",
+                "Follow the system appearance or select a fixed color mode.",
+            ),
+            Self::Theme => locale.text(
+                "选中的配色会立即应用到整个工作台。",
+                "Apply a color theme across the workbench.",
+            ),
+            Self::CollaborationShortcut => locale.text(
+                "在桌面侧栏和窄窗导航中显示工作协同快捷入口。",
+                "Show the Collaboration shortcut in the sidebar and compact navigation.",
+            ),
+            Self::NearbyDiscovery => locale.text(
+                "开启应用共享时，允许同一局域网中的设备发现本机节点。",
+                "Let devices on the same local network discover this node while app sharing is enabled.",
+            ),
+            Self::WebEntry => locale.text(
+                "管理浏览器访问权限、监听端口和连接地址。",
+                "Manage browser access, the listening port, and the connection address.",
+            ),
+            Self::Layout => locale.text(
+                "在适合长文阅读的布局与经典聊天布局间切换。",
+                "Switch between a reading layout and a classic chat layout.",
+            ),
+            Self::FontSize => locale.text(
+                "调整聊天正文的字号。",
+                "Adjust the font size of chat messages.",
+            ),
+            Self::Density => {
+                locale.text("调整消息的行距。", "Adjust the line spacing of messages.")
+            }
+            Self::ToolActivity => locale.text(
+                "按组显示摘要，或逐条展开思考过程、工具参数和结果。",
+                "Show grouped summaries or expand reasoning, tool arguments, and results.",
+            ),
+            Self::CodeNumbers => locale.text(
+                "在聊天的代码块中显示行号。",
+                "Show line numbers in chat code blocks.",
+            ),
+            Self::NotifyFinish => locale.text(
+                "在工作台内显示任务完成、失败或停止的提示。",
+                "Show workbench alerts when a task completes, fails, or stops.",
+            ),
+            Self::SettingsFile => locale.text(
+                "在工作台内编辑本机设置，保存后立即生效。",
+                "Edit local settings in the workbench. Changes apply when saved.",
+            ),
+            Self::AppUpdate => locale.text(
+                "后台检查并下载稳定版更新，重启前由你确认。",
+                "Check for and download stable updates. Confirm before restarting.",
+            ),
+        }
+    }
+
+    fn search_terms(self) -> &'static str {
+        match self {
+            Self::Language => "语言 多语言 language locale 简体中文 English zh-CN en-US",
+            Self::Context => "上下文 context",
+            Self::ProjectGrouping => "项目 分组 平铺 project",
+            Self::Color => "跟随系统 浅色 深色 暗色 黑暗 夜间 dark light system",
+            Self::Theme => "配色 色板 theme",
+            Self::CollaborationShortcut => "侧栏 工作协作 shortcut sidebar",
+            Self::NearbyDiscovery => "发现附近节点 附近节点 局域网发现 nearby discovery",
+            Self::WebEntry => "外部访问入口 浏览器访问 external access browser",
+            Self::Layout => "经典 阅读 layout",
+            Self::FontSize => "字体 文字 大小 font size",
+            Self::Density => "行距 舒适 紧凑 density",
+            Self::ToolActivity => "思考 工具调用 分组摘要 全部展开 tool activity",
+            Self::CodeNumbers => "代码块 line numbers",
+            Self::NotifyFinish => "通知 提醒 完成 失败 停止 notification",
+            Self::SettingsFile => {
+                "自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json"
+            }
+            Self::AppUpdate => "自动更新 检查 下载 安装 重启 版本 update version",
+        }
+    }
+
+    fn first_control(self) -> ElementId {
+        match self {
+            Self::Language => ("settings-locale", 0usize).into(),
+            Self::Context => "settings-context".into(),
+            Self::ProjectGrouping => "settings-projects-grouped".into(),
+            Self::Color => "settings-system".into(),
+            Self::Theme => ("settings-preset", 0usize).into(),
+            Self::CollaborationShortcut => Entry::Collaboration.key().into(),
+            Self::NearbyDiscovery => Entry::Discovery.key().into(),
+            Self::WebEntry => Entry::Web.key().into(),
+            Self::Layout => ("settings-layout", 0usize).into(),
+            Self::FontSize => ("settings-font-size", 0usize).into(),
+            Self::Density => ("settings-density", 0usize).into(),
+            Self::ToolActivity => ("settings-tool-activity", 0usize).into(),
+            Self::CodeNumbers => "settings-code-numbers".into(),
+            Self::NotifyFinish => "settings-notify-finish".into(),
+            Self::SettingsFile => "settings-edit-json".into(),
+            Self::AppUpdate => "settings-check-update".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Destination {
+    section: Section,
+    field: Option<Field>,
+}
+
+fn search_destinations(query: &str) -> Vec<Destination> {
+    let query = query.to_lowercase();
+    let matches = |labels: [&str; 2], terms: &str| {
+        let [chinese, english] = labels.map(str::to_lowercase);
+        let terms = terms.to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| chinese.contains(word) || english.contains(word) || terms.contains(word))
+    };
+    let mut results = Vec::new();
+    let sections = Section::NAVIGATION
+        .into_iter()
+        .flat_map(|(_, links)| links.iter().map(|&(section, _, _)| section));
+    for section in sections {
+        if matches(
+            Locale::OPTIONS.map(|locale| section.label(locale)),
+            section.search_terms(),
+        ) {
+            results.push(Destination {
+                section,
+                field: None,
+            });
+        }
+        results.extend(Field::ALL.into_iter().filter_map(|field| {
+            (field.section() == section
+                && (matches(
+                    Locale::OPTIONS.map(|locale| field.label(locale)),
+                    field.search_terms(),
+                ) || (field == Field::Theme
+                    && Palette::presets()
+                        .iter()
+                        .any(|(id, name)| matches([name, ""], id)))))
+            .then_some(Destination {
+                section,
+                field: Some(field),
+            })
+        }));
+    }
+    let exact = |labels: [&str; 2]| labels.iter().any(|label| label.to_lowercase() == query);
+    results.sort_by_key(|destination| match destination.field {
+        Some(field) if exact(Locale::OPTIONS.map(|locale| field.label(locale))) => 0,
+        None if exact(Locale::OPTIONS.map(|locale| destination.section.label(locale))) => 0,
+        Some(_) => 1,
+        None => 2,
+    });
+    results
+}
+
+struct SettingsRow(Option<Field>, AnyElement);
+
+#[derive(Default)]
+enum SaveStatus {
+    #[default]
+    Idle,
+    Saved,
+    Reloaded,
+    Failed,
+}
+
+struct JsonDraft {
+    original: String,
+    status: Option<io::Result<()>>,
+}
+
+pub(super) struct Panel {
+    pub(super) open: bool,
+    pub(super) json_open: bool,
+    pub(super) json_focus: FocusHandle,
+    pub(super) json_input: Buffer,
+    pub(super) json_layout: Option<Layout>,
+    json_draft: Option<JsonDraft>,
+    section: Section,
+    dialog_focus: FocusHandle,
+    end_focus: FocusHandle,
+    close_focus: FocusHandle,
+    compact: bool,
+    form_open: bool,
+    browse: bool,
+    browse_focus: FocusHandle,
+    navigation_focus: Vec<(Section, usize, FocusHandle)>,
+    navigation_container: FocusHandle,
+    navigation_scroll: ScrollHandle,
+    search_focus: Vec<FocusHandle>,
+    search_results: Vec<Destination>,
+    search_scroll: ScrollHandle,
+    last_query: String,
+    last_entry_visibility: (bool, bool),
+    title_focus: FocusHandle,
+    content_focus: FocusHandle,
+    row_focus: Vec<(Field, FocusHandle)>,
+    focus_rows: Vec<(usize, FocusHandle)>,
+    target: Option<Field>,
+    target_focus: FocusHandle,
+    reveal: bool,
+    content_scroll: ScrollHandle,
+    save_status: SaveStatus,
+    file: SettingsFile,
+    _file_watcher: Option<Task<()>>,
+    file_open_error: Option<String>,
+    appearance_dirty: bool,
+}
+
+impl Panel {
+    pub(super) fn new(cx: &Context<Shell>) -> (Self, Preferences) {
+        let (file, preferences) = SettingsFile::load(Preferences::path());
+        let watcher = file.path.clone().map(|path| {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |shell, cx| {
+                loop {
+                    executor.timer(Duration::from_secs(1)).await;
+                    let Ok(revision) = shell.update(cx, |shell, _| shell.settings.file.revision)
+                    else {
+                        break;
+                    };
+                    let path = path.clone();
+                    let read = executor
+                        .spawn(async move { SettingsFile::read(&path) })
+                        .await;
+                    if shell
+                        .update(cx, |shell, cx| {
+                            if shell.settings.file.revision == revision {
+                                shell.reload_settings_file(read, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        let panel = Self {
+            open: false,
+            json_open: false,
+            json_focus: cx.focus_handle(),
+            json_input: Buffer::default(),
+            json_layout: None,
+            json_draft: None,
+            section: Section::General,
+            dialog_focus: cx.focus_handle(),
+            end_focus: cx.focus_handle(),
+            close_focus: cx.focus_handle().tab_stop(true),
+            compact: false,
+            form_open: false,
+            browse: false,
+            browse_focus: cx.focus_handle().tab_stop(true),
+            navigation_focus: Section::NAVIGATION
+                .into_iter()
+                .flat_map(|(_, links)| std::iter::once(None).chain(links.iter().map(Some)))
+                .enumerate()
+                .filter_map(|(index, link)| {
+                    link.map(|(section, _, _)| (*section, index, cx.focus_handle().tab_stop(true)))
+                })
+                .collect(),
+            navigation_container: cx.focus_handle(),
+            navigation_scroll: ScrollHandle::new(),
+            search_focus: Vec::new(),
+            search_results: Vec::new(),
+            search_scroll: ScrollHandle::new(),
+            last_query: String::new(),
+            last_entry_visibility: (
+                preferences.entries.shows(Entry::Chat),
+                preferences.entries.shows(Entry::RpiHost),
+            ),
+            title_focus: cx.focus_handle(),
+            content_focus: cx.focus_handle(),
+            row_focus: Field::ALL.map(|field| (field, cx.focus_handle())).into(),
+            focus_rows: Vec::new(),
+            target: None,
+            target_focus: cx.focus_handle().tab_stop(true),
+            reveal: false,
+            content_scroll: ScrollHandle::new(),
+            save_status: SaveStatus::Idle,
+            file,
+            _file_watcher: watcher,
+            file_open_error: None,
+            appearance_dirty: false,
+        };
+        (panel, preferences)
+    }
+
+    fn update_search(
+        &mut self,
+        query: &str,
+        entries: &feature_entries::Visibility,
+        cx: &Context<Shell>,
+    ) {
+        let visibility = (entries.shows(Entry::Chat), entries.shows(Entry::RpiHost));
+        if self.last_query == query && self.last_entry_visibility == visibility {
+            return;
+        }
+        self.last_query = query.to_owned();
+        self.last_entry_visibility = visibility;
+        self.search_results = if query.is_empty() {
+            Vec::new()
+        } else {
+            search_destinations(query)
+                .into_iter()
+                .filter(|result| result.section.visible(entries))
+                .collect()
+        };
+        self.search_focus
+            .resize_with(self.search_results.len(), || {
+                cx.focus_handle().tab_stop(true)
+            });
+        self.search_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    fn reveal_section(&self) {
+        if let Some((_, index, _)) = self
+            .navigation_focus
+            .iter()
+            .find(|(section, _, _)| *section == self.section)
+        {
+            self.navigation_scroll.scroll_to_item(*index);
+        }
+    }
+
+    fn tab(&self, backwards: bool, window: &mut Window, cx: &Context<Shell>) {
+        if backwards {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if !self.dialog_focus.contains_focused(window, cx) {
+            if backwards {
+                // Start just after the dialog's last visible control.
+                self.end_focus.focus(window);
+                window.focus_prev();
+            } else if self.dialog_focus.contains(&self.browse_focus, window) {
+                self.browse_focus.focus(window);
+            } else {
+                self.close_focus.focus(window);
+            }
+        }
+        self.reveal_focus(window, cx);
+    }
+
+    fn reveal_focus(&self, window: &Window, cx: &Context<Shell>) {
+        if let Some(index) = self
+            .search_focus
+            .iter()
+            .position(|focus| focus.is_focused(window))
+        {
+            self.search_scroll.scroll_to_item(index);
+        } else if let Some((_, index, _)) = self
+            .navigation_focus
+            .iter()
+            .find(|(_, _, focus)| focus.is_focused(window))
+        {
+            self.navigation_scroll.scroll_to_item(*index);
+        } else if let Some((index, _)) = self
+            .focus_rows
+            .iter()
+            .find(|(_, focus)| focus.contains_focused(window, cx))
+        {
+            self.content_scroll.scroll_to_item(*index);
+        }
+    }
+}
+
+impl Shell {
+    pub(crate) fn automatic_updates(&self) -> bool {
+        self.preferences.automatic_updates
+    }
+
+    pub(super) fn apply_appearance(&mut self, appearance: WindowAppearance, force: bool) {
+        let dark = match self.preferences.color {
+            ColorMode::System => matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+            ColorMode::Light => false,
+            ColorMode::Dark => true,
+        };
+        let dirty = std::mem::take(&mut self.settings.appearance_dirty);
+        if force || dirty || self.dark != dark {
+            self.dark = dark;
+            self.palette =
+                Palette::from_preset(&self.preferences.theme, dark, self.preferences.compact);
+        }
+    }
+
+    pub(super) fn save_preferences(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.save_device_preferences();
+        self.apply_appearance(window.appearance(), true);
+        cx.notify();
+    }
+
+    pub(super) fn save_device_preferences(&mut self) {
+        self.settings.save_status = match self.settings.file.save(&mut self.preferences) {
+            Ok(()) => {
+                self.device_preferences_changed();
+                if self.settings.open {
+                    SaveStatus::Saved
+                } else {
+                    SaveStatus::Idle
+                }
+            }
+            Err(_) => SaveStatus::Failed,
+        };
+    }
+
+    fn reload_settings_file(
+        &mut self,
+        read: std::io::Result<Option<Vec<u8>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let git_enabled = self.preferences.entries.shows(Entry::Git);
+        if !self.settings.file.reload(read, &mut self.preferences) {
+            return;
+        }
+        if self.settings.file.problem.is_none() {
+            self.device_preferences_changed();
+            if git_enabled != self.preferences.entries.shows(Entry::Git) {
+                self.reset_project_files(cx);
+            }
+            Updates::set_automatic(self.preferences.automatic_updates, cx);
+            if !self.settings.file.has_pending_changes(&self.preferences) {
+                self.settings.save_status = if self.settings.open {
+                    SaveStatus::Reloaded
+                } else {
+                    SaveStatus::Idle
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    fn device_preferences_changed(&mut self) {
+        self.settings.appearance_dirty = true;
+        if !self.preferences.notify_finish {
+            self.finish_notice = None;
+            self.clear_session_alert();
+        }
+        self.apply_feature_visibility();
+    }
+
+    pub(super) fn edit_settings_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.section = Section::Advanced;
+        if !self.settings.open {
+            self.open_settings(window, cx);
+        }
+        if !self.settings.open {
+            return;
+        }
+        let has_draft = self
+            .settings
+            .json_draft
+            .as_ref()
+            .is_some_and(|draft| draft.original != self.settings.json_input.text);
+        if !has_draft && let Err(error) = self.load_json_draft() {
+            self.settings.file_open_error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.settings.file_open_error = None;
+        self.settings.json_open = true;
+        self.show_settings_form();
+        self.settings.json_focus.focus(window);
+        cx.notify();
+    }
+
+    fn load_json_draft(&mut self) -> io::Result<()> {
+        let path = self.settings.file.open(&self.preferences)?;
+        let bytes = SettingsFile::read(&path)?.ok_or(io::ErrorKind::NotFound)?;
+        let original = String::from_utf8(bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "设置文件必须使用 UTF-8 编码。")
+        })?;
+        let mut input = Buffer::default();
+        input.text.clone_from(&original);
+        self.settings.json_input = input;
+        self.settings.json_layout = None;
+        self.settings.json_draft = Some(JsonDraft {
+            original,
+            status: None,
+        });
+        Ok(())
+    }
+
+    fn save_settings_json(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.settings.json_open || !self.settings.json_input.is_committed() {
+            return;
+        }
+        let Some(draft) = &mut self.settings.json_draft else {
+            return;
+        };
+        let text = &self.settings.json_input.text;
+        if draft.original == *text {
+            return;
+        }
+        let result = self
+            .settings
+            .file
+            .save_text(draft.original.as_bytes(), text.as_bytes());
+        let written = result.is_ok().then(|| text.as_bytes().to_vec());
+        draft.status = Some(result);
+        if let Some(bytes) = written {
+            draft.original.clone_from(text);
+            self.reload_settings_file(Ok(Some(bytes)), cx);
+            self.apply_appearance(window.appearance(), true);
+        }
+        cx.notify();
+    }
+
+    fn close_settings_json(&mut self) {
+        self.settings.json_open = false;
+        self.settings.json_input.finish_composition();
+        self.settings.json_layout = None;
+        self.input_dragging = false;
+    }
+
+    pub(super) fn open_feature_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.navigation_keyboard_enabled() {
+            return;
+        }
+        self.dismiss_drawer(window);
+        self.settings.section = Section::FeatureEntries;
+        self.open_settings(window, cx);
+        self.settings.browse = false;
+        self.focus_settings_title(window);
+        cx.notify();
+    }
+
+    fn read_feature_status(&mut self, cx: &mut Context<Self>) {
+        self.read_rpi_host_preferences(cx);
+        if self.preferences.entries.shows(Entry::Goal) {
+            self.read_resource_catalog(cx);
+        }
+    }
+
+    fn read_collaboration_status(&mut self, cx: &mut Context<Self>) {
+        self.refresh_local_sharing(None, cx);
+        self.read_resource_catalog(cx);
+    }
+
+    pub(super) fn open_collaboration_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.section = Section::Collaboration;
+        self.open_settings(window, cx);
+        self.settings.browse = false;
+        self.focus_settings_title(window);
+        cx.notify();
+    }
+
+    pub(crate) fn open_connection_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_collaboration_settings(window, cx);
+        self.show_node_connection(None, window, cx);
+    }
+
+    pub(super) fn open_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.section = Section::Configuration;
+        self.settings
+            .content_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.open_settings(window, cx);
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.open || !self.navigation_keyboard_enabled() {
+            return;
+        }
+        self.close_sidebar_display();
+        self.close_resource_page();
+        self.project_menu = None;
+        self.close_session_filter_menu();
+        self.welcome_project_picker = false;
+        if let Some(draft) = self.drafts.get_mut(&self.draft_key()) {
+            draft.input.finish_composition();
+        }
+        self.composer_config.close_menu();
+        self.input_dragging = false;
+        self.browser.restore_composer_focus();
+        self.settings.open = true;
+        self.settings
+            .content_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.settings.reveal_section();
+        if self.settings.section == Section::Archives {
+            self.read_session_management_capabilities(cx);
+        }
+        if self.settings.section == Section::Collaboration {
+            self.read_connection_history();
+            self.read_collaboration_status(cx);
+        }
+        if !self.settings.section.resource_kinds().is_empty() {
+            self.read_resource_catalog(cx);
+        }
+        if self.settings.section == Section::Configuration {
+            self.read_provider_catalog(cx);
+        }
+        if self.settings.section == Section::FeatureEntries {
+            self.read_feature_status(cx);
+        }
+        if self.settings.section == Section::ChatIntegrations {
+            self.read_chat_integrations(cx);
+        }
+        self.settings.compact = window.viewport_size().width <= px(super::COMPACT_NAVIGATION_WIDTH);
+        if self.settings.compact {
+            self.settings.browse_focus.focus(window);
+        } else {
+            self.search.focus.focus(window);
+        }
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_node_connection();
+        self.reset_node_share();
+        self.reset_collaboration_modal();
+        self.reset_rpi_host_modal();
+        self.reset_resource_catalog();
+        self.provider_settings.leave();
+        self.chat_integrations = Default::default();
+        self.settings.open = false;
+        self.settings.browse = false;
+        self.settings.target = None;
+        self.settings.reveal = false;
+        self.close_settings_json();
+        self.settings.file_open_error = None;
+        if matches!(
+            self.settings.save_status,
+            SaveStatus::Saved | SaveStatus::Reloaded
+        ) {
+            self.settings.save_status = SaveStatus::Idle;
+        }
+        self.search.clear();
+        self.input_dragging = false;
+        self.focus_composer(window);
+        cx.notify();
+    }
+
+    fn select_settings_destination(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if destination.section == Section::ResourceCatalog {
+            window.prevent_default();
+            self.close_settings(window, cx);
+            self.open_resource_page(window, cx);
+            return;
+        }
+        if self.settings.section != destination.section {
+            self.clear_resource_detail();
+        }
+        let panel = &mut self.settings;
+        panel.section = destination.section;
+        panel.target = destination.field;
+        panel.reveal = true;
+        panel.browse = false;
+        panel.reveal_section();
+        panel.content_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.search.clear();
+        if destination.section == Section::Archives {
+            self.read_session_management_capabilities(cx);
+        }
+        if destination.section == Section::Collaboration {
+            self.read_connection_history();
+            self.read_collaboration_status(cx);
+        }
+        if !destination.section.resource_kinds().is_empty() {
+            self.read_resource_catalog(cx);
+        }
+        if destination.section == Section::FeatureEntries {
+            self.read_feature_status(cx);
+        } else if destination.section == Section::ChatIntegrations {
+            self.read_chat_integrations(cx);
+        } else if destination.section != Section::Collaboration
+            && destination.section.resource_kinds().is_empty()
+        {
+            self.reset_resource_catalog();
+        }
+        if destination.section != Section::ChatIntegrations {
+            self.chat_integrations = Default::default();
+        }
+        if destination.section == Section::Configuration {
+            self.read_provider_catalog(cx);
+        } else {
+            self.provider_settings.leave();
+        }
+        // Finish dispatching the result's key release before focusing a writable control.
+        window.prevent_default();
+        cx.on_next_frame(window, move |shell, window, _| {
+            let panel = &shell.settings;
+            if panel.open
+                && panel.section == destination.section
+                && panel.target == destination.field
+            {
+                if destination.field.is_some() {
+                    panel.target_focus.focus(window);
+                } else {
+                    panel.title_focus.focus(window);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn show_settings_form(&mut self) {
+        self.settings.browse = false;
+        self.settings.target = None;
+        self.settings.reveal = false;
+        self.settings
+            .content_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+    }
+
+    pub(super) fn focus_settings_title(&self, window: &mut Window) {
+        self.settings.title_focus.focus(window);
+    }
+
+    pub(super) fn activate_settings_search(
+        &mut self,
+        select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.search.buffer.text.trim();
+        if query.is_empty() || !self.search.buffer.is_committed() {
+            return;
+        }
+        self.settings
+            .update_search(query, &self.preferences.entries, cx);
+        if let Some(&first) = self.settings.search_results.first() {
+            if select {
+                self.select_settings_destination(first, window, cx);
+            } else {
+                self.settings.search_focus[0].focus(window);
+                self.settings.search_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_settings_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.browse = !self.settings.browse;
+        if self.settings.browse {
+            self.settings.reveal_section();
+            self.search.focus.focus(window);
+        } else {
+            self.search.clear();
+            self.settings.browse_focus.focus(window);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn tr(&self, chinese: &'static str, english: &'static str) -> &'static str {
+        self.preferences.locale.text(chinese, english)
+    }
+
+    fn settings_navigation(
+        &self,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.palette;
+        let section = self.settings.section;
+        let provider_modal = self.provider_settings.editing()
+            || self.collaboration_modal_focus().is_some()
+            || self.rpi_host_modal_focus().is_some();
+        let query = if provider_modal {
+            ""
+        } else {
+            self.search.buffer.text.trim()
+        };
+        let mut list = div()
+            .id("settings-navigation-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        if query.is_empty() {
+            list = list.track_scroll(&self.settings.navigation_scroll);
+            let mut focus = self.settings.navigation_focus.iter();
+            for (index, ((chinese, english), links)) in Section::NAVIGATION.into_iter().enumerate()
+            {
+                list = list.child(
+                    self.text(self.tr(chinese, english), 12.0, palette.muted)
+                        .px_2()
+                        .pb_1()
+                        .when(index > 0, |heading| heading.pt_3()),
+                );
+                list = list.children(links.iter().copied().zip(focus.by_ref()).map(
+                    |((tab, id, shape), (_, _, focus))| {
+                        if !tab.visible(&self.preferences.entries) {
+                            return div().into_any_element();
+                        }
+                        self.setting_navigation_button(id)
+                            .track_focus(focus)
+                            .when(section == tab, |button| button.bg(palette.hover))
+                            .child(icon(
+                                shape,
+                                16.0,
+                                if section == tab {
+                                    palette.text
+                                } else {
+                                    palette.muted
+                                },
+                            ))
+                            .child(
+                                self.text(tab.label(self.preferences.locale), 13.0, palette.text)
+                                    .when(section == tab, |label| {
+                                        label.font_weight(FontWeight::SEMIBOLD)
+                                    }),
+                            )
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.select_settings_destination(
+                                    Destination {
+                                        section: tab,
+                                        field: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                    },
+                ));
+            }
+        } else {
+            list = list.track_scroll(&self.settings.search_scroll);
+            if self.settings.search_results.is_empty() {
+                list = list.child(
+                    self.text(
+                        self.tr(
+                            "未找到设置。试试搜索‘字体’或‘节点’。",
+                            "No settings found. Try searching for ‘font’ or ‘node’.",
+                        ),
+                        13.0,
+                        palette.muted,
+                    )
+                    .px_2()
+                    .py_3(),
+                );
+            }
+            list = list.children(
+                self.settings
+                    .search_results
+                    .iter()
+                    .copied()
+                    .zip(&self.settings.search_focus)
+                    .enumerate()
+                    .map(|(index, (destination, focus))| {
+                        let locale = self.preferences.locale;
+                        let title = destination
+                            .field
+                            .map_or(destination.section.label(locale), |field| {
+                                field.label(locale)
+                            });
+                        self.setting_navigation_button(("settings-match", index))
+                            .min_h(px(if destination.field.is_some() {
+                                48.0
+                            } else {
+                                36.0
+                            }))
+                            .track_focus(focus)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .child(self.text(title, 13.0, palette.text))
+                                    .when(destination.field.is_some(), |label| {
+                                        label.child(self.text(
+                                            destination.section.label(locale),
+                                            11.0,
+                                            palette.muted,
+                                        ))
+                                    }),
+                            )
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.select_settings_destination(destination, window, cx);
+                            }))
+                    }),
+            );
+        }
+        div()
+            .id("settings-navigation")
+            .track_focus(&self.settings.navigation_container)
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_h_0()
+            .gap_2()
+            .child(
+                div()
+                    .id("settings-search")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .h(px(if compact { 36.0 } else { 32.0 }))
+                    .flex_none()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.line)
+                    .when(self.search.focus.is_focused(window), |field| {
+                        field.border_color(palette.strong_line)
+                    })
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|shell, _, window, _| shell.search.focus.focus(window)),
+                    )
+                    .child(icon("search", 15.0, palette.muted))
+                    .when(provider_modal, |field| {
+                        field.child(self.text(
+                            self.tr("搜索设置", "Search settings"),
+                            13.0,
+                            palette.muted,
+                        ))
+                    })
+                    .when(!provider_modal, |field| {
+                        field.child(self.search_input_element(cx))
+                    })
+                    .when(
+                        !provider_modal && !self.search.buffer.text.is_empty(),
+                        |field| {
+                            field.child(
+                                self.navigation_tooltip(
+                                    self.icon_button("settings-search-clear", "x", 28.0)
+                                        .tab_index(0)
+                                        .focus(|button| button.bg(palette.hover))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.search.clear();
+                                            shell.search.focus.focus(window);
+                                            cx.notify();
+                                        })),
+                                    self.tr("清除搜索", "Clear search"),
+                                ),
+                            )
+                        },
+                    ),
+            )
+            .child(list)
+    }
+
+    fn setting_navigation_button(&self, id: impl Into<ElementId>) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        self.button_frame(id)
+            .hover(move |style| style.bg(palette.subtle))
+            .w_full()
+            .h(px(if self.settings.compact { 44.0 } else { 32.0 }))
+            .gap_2()
+            .justify_start()
+            .tab_index(0)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|button| button.border_color(palette.strong_line))
+    }
+
+    fn about_settings(&self) -> impl IntoElement {
+        let palette = self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .children(ABOUT_REPOSITORIES.map(|(id, chinese, english, url)| {
+                self.button_frame(id)
+                    .gap_1()
+                    .px_0()
+                    .tab_index(0)
+                    .hover(move |link| link.bg(palette.hover))
+                    .focus(|link| link.bg(palette.hover))
+                    .child(self.text(self.tr(chinese, english), 14.0, palette.info))
+                    .child(icon("arrow-up-right", 14.0, palette.info))
+                    .on_click(move |_, _, cx| cx.open_url(url))
+            }))
+            .child(
+                self.dialog_button(
+                    "open-donation-page",
+                    self.tr("前往捐赠页面", "Donate"),
+                    true,
+                    true,
+                )
+                .mt_3()
+                .px_4()
+                .h(px(40.0))
+                .tab_index(0)
+                .child(icon("arrow-up-right", 15.0, self.palette.bg))
+                .on_click(|_, _, cx| cx.open_url(super::DONATION_URL)),
+            )
+    }
+
+    fn settings_form_open(&self) -> bool {
+        self.settings.json_open || self.node_connection.open || self.chat_integrations.editing()
+    }
+
+    fn dismiss_settings_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.json_open {
+            self.close_settings_json();
+            self.focus_settings_title(window);
+            cx.notify();
+        } else if self.node_connection.open {
+            self.cancel_node_connection(window, cx);
+        } else if self.chat_integrations.editing() {
+            self.cancel_chat_edit(window, cx);
+        }
+    }
+
+    fn settings_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "s" if self.settings.json_open
+                && super::primary_modifier(key.modifiers)
+                && !key.modifiers.alt
+                && !key.modifiers.shift =>
+            {
+                if !event.is_held {
+                    self.save_settings_json(window, cx);
+                }
+            }
+            "escape" => {
+                if (self.settings.json_focus.is_focused(window)
+                    || self.search.focus.is_focused(window)
+                    || self
+                        .provider_settings
+                        .focused_definition_field(window)
+                        .is_some()
+                    || (self.node_share.open && self.node_share.input.focus.is_focused(window))
+                    || (self.node_connection.open
+                        && self.node_connection.credential.focus.is_focused(window)))
+                    && self.focused_input_is_marked(window)
+                {
+                    return;
+                }
+                if self.node_share.open {
+                    self.close_node_share(window, cx);
+                } else if self.provider_settings.editing() {
+                    self.cancel_provider_edit(window, cx);
+                } else if self.close_collaboration_modal(window, cx)
+                    || self.close_rpi_host_modal(window, cx)
+                {
+                    // Focus is restored by the modal close handler.
+                } else if self.settings_form_open() {
+                    self.dismiss_settings_form(window, cx);
+                } else if !self.search.buffer.text.is_empty() {
+                    self.search.clear();
+                    self.search.focus.focus(window);
+                    cx.notify();
+                } else if self.settings.compact && self.settings.browse {
+                    self.toggle_settings_browse(window, cx);
+                } else {
+                    self.close_settings(window, cx);
+                }
+            }
+            "tab" if !key.modifiers.platform && !key.modifiers.control && !key.modifiers.alt => {
+                let modal_focus = if self.node_share.open {
+                    Some(&self.node_share.scope)
+                } else {
+                    self.provider_settings
+                        .modal_focus
+                        .as_ref()
+                        .or_else(|| self.collaboration_modal_focus())
+                        .or_else(|| self.rpi_host_modal_focus())
+                };
+                if let Some(scope) = modal_focus {
+                    let initial = window.focused(cx);
+                    loop {
+                        if key.modifiers.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        if scope.contains_focused(window, cx) || window.focused(cx) == initial {
+                            break;
+                        }
+                    }
+                } else {
+                    self.settings.tab(key.modifiers.shift, window, cx);
+                }
+                cx.notify();
+            }
+            "up" | "down" if !key.modifiers.modified() => {
+                let Some(index) = self
+                    .settings
+                    .search_focus
+                    .iter()
+                    .position(|focus| focus.is_focused(window))
+                else {
+                    return;
+                };
+                let next = if key.key == "up" {
+                    index.checked_sub(1)
+                } else {
+                    Some(index + 1)
+                };
+                if let Some(focus) = next.and_then(|index| self.settings.search_focus.get(index)) {
+                    focus.focus(window);
+                    self.settings.reveal_focus(window, cx);
+                } else if next.is_none() {
+                    self.search.focus.focus(window);
+                }
+                cx.notify();
+            }
+            "pageup" | "pagedown"
+                if !key.modifiers.modified()
+                    && !self.search.focus.is_focused(window)
+                    && self.settings.content_focus.contains_focused(window, cx) =>
+            {
+                let scroll = &self.settings.content_scroll;
+                let direction = if key.key == "pageup" { 1.0 } else { -1.0 };
+                scroll.set_offset(point(
+                    px(0.0),
+                    scroll.offset().y + scroll.bounds().size.height * direction * 0.9,
+                ));
+                cx.notify();
+            }
+            _ => return,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    pub(super) fn settings_dialog(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.palette;
+        let compact = width <= super::COMPACT_NAVIGATION_WIDTH;
+        let section = self.settings.section;
+        let connection_form = self.node_connection.open;
+        let form_open = self.settings_form_open();
+        if self.settings.form_open != form_open {
+            self.settings.form_open = form_open;
+            self.settings
+                .content_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        let stacked = compact || form_open;
+        let title = if connection_form {
+            self.tr("连接节点", "Connect to Node")
+        } else {
+            section.label(self.preferences.locale)
+        };
+        if self.settings.compact != compact {
+            self.settings.compact = compact;
+            if compact {
+                self.settings.browse = !form_open
+                    && self
+                        .settings
+                        .navigation_container
+                        .contains_focused(window, cx);
+            } else if self.settings.browse_focus.is_focused(window) {
+                cx.on_next_frame(window, |shell, window, _| {
+                    if shell.settings.open && !shell.settings.compact {
+                        shell.search.focus.focus(window);
+                    }
+                });
+            }
+        }
+        let browse = compact && self.settings.browse && !form_open;
+        let title_in_header = stacked && !browse;
+        let query = if form_open
+            || self.provider_settings.editing()
+            || self.collaboration_modal_focus().is_some()
+            || self.rpi_host_modal_focus().is_some()
+        {
+            ""
+        } else {
+            self.search.buffer.text.trim()
+        };
+        self.settings
+            .update_search(query, &self.preferences.entries, cx);
+        let dialog_width = if connection_form {
+            (width - 32.0).clamp(0.0, 500.0)
+        } else {
+            width
+        };
+        let titlebar_height = if cfg!(target_os = "macos") { 38.0 } else { 0.0 };
+        let content_width = if connection_form { 500.0 } else { 720.0 };
+        let surface = if !connection_form && self.dark && self.preferences.theme == "codex" {
+            palette.titlebar
+        } else {
+            palette.bg
+        };
+        let json_open = self.settings.json_open;
+        let rows = if json_open || browse {
+            Vec::new()
+        } else {
+            match section {
+                Section::General => self.general_settings(cx),
+                Section::Appearance => self.appearance_settings(cx),
+                Section::Notifications => self.notification_settings(cx),
+                Section::Shortcuts => self.shortcut_settings(),
+                Section::Configuration => vec![SettingsRow(
+                    None,
+                    self.provider_settings(cx).into_any_element(),
+                )],
+                Section::Advanced => vec![self.settings_file_row(cx)],
+                Section::Skills => vec![SettingsRow(
+                    None,
+                    self.resource_settings(section.resource_kinds(), cx)
+                        .into_any_element(),
+                )],
+                Section::ResourceCatalog => Vec::new(),
+                Section::FeatureEntries => vec![SettingsRow(
+                    None,
+                    self.feature_entry_settings(cx).into_any_element(),
+                )],
+                Section::ChatIntegrations => vec![SettingsRow(
+                    None,
+                    self.chat_integration_settings(cx).into_any_element(),
+                )],
+                Section::Collaboration => self.collaboration_settings_rows(window, cx),
+                Section::Archives => vec![SettingsRow(
+                    None,
+                    self.archive_settings(&self.settings.title_focus, cx)
+                        .into_any_element(),
+                )],
+                Section::About => vec![
+                    self.update_setting(cx),
+                    SettingsRow(None, self.about_settings().into_any_element()),
+                ],
+            }
+        };
+        self.settings.focus_rows.clear();
+        let target = if std::mem::take(&mut self.settings.reveal) {
+            self.settings.target
+        } else {
+            None
+        };
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, SettingsRow(field, row))| {
+                let mut wrapper = div()
+                    .id(("settings-field", index))
+                    .w_full()
+                    .max_w(px(content_width))
+                    .flex_none();
+                if let Some((_, focus)) = self
+                    .settings
+                    .row_focus
+                    .iter()
+                    .find(|(candidate, _)| Some(*candidate) == field)
+                {
+                    if target == field {
+                        self.settings.content_scroll.scroll_to_item(index + 1);
+                    }
+                    self.settings.focus_rows.push((index + 1, focus.clone()));
+                    wrapper = wrapper.track_focus(focus).tab_stop(false);
+                }
+                wrapper.child(row)
+            })
+            .collect::<Vec<_>>();
+        let close_size = if compact { 44.0 } else { 30.0 };
+        let nav = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h_0()
+            .gap_2()
+            .p_3()
+            .bg(palette.side)
+            .when(!connection_form, |nav| nav.pt(px(titlebar_height + 12.0)))
+            .when(browse, |nav| nav.flex_1())
+            .when(!stacked, |nav| {
+                nav.w(px((width * 0.205).clamp(218.0, 320.0)))
+                    .border_r_1()
+                    .border_color(palette.line)
+            })
+            .when(stacked && !browse, |nav| {
+                nav.border_b_1().border_color(palette.line)
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(close_size))
+                    .when(stacked, |bar| bar.pr(px(close_size + 8.0)))
+                    .child(
+                        self.text(
+                            if title_in_header {
+                                title
+                            } else {
+                                self.tr("设置", "Settings")
+                            },
+                            if title_in_header { 18.0 } else { 16.0 },
+                            palette.text,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .pl_2(),
+                    )
+                    .when(form_open && !connection_form, |bar| {
+                        bar.child(
+                            self.button(
+                                "settings-form-back",
+                                self.tr("返回设置", "Back to Settings"),
+                            )
+                            .ml_auto()
+                            .h(px(close_size))
+                            .tab_index(0)
+                            .focus(|button| button.bg(palette.hover))
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| {
+                                    shell.dismiss_settings_form(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(compact && !form_open, |bar| {
+                        bar.child(
+                            self.button(
+                                "settings-browse",
+                                if browse {
+                                    self.tr("返回当前页", "Back to Current Page")
+                                } else {
+                                    self.tr("浏览分类", "Browse Categories")
+                                },
+                            )
+                            .ml_auto()
+                            .h(px(44.0))
+                            .gap_2()
+                            .track_focus(&self.settings.browse_focus)
+                            .tab_index(0)
+                            .focus(|button| button.bg(palette.hover))
+                            .child(icon(
+                                if browse {
+                                    "chevron-right"
+                                } else {
+                                    "chevron-down"
+                                },
+                                14.0,
+                                palette.muted,
+                            ))
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| shell.toggle_settings_browse(window, cx),
+                            )),
+                        )
+                    }),
+            )
+            .when(!form_open && (!compact || browse), |nav| {
+                nav.child(self.settings_navigation(compact, window, cx))
+            });
+        let content_title = div()
+            .id("settings-title")
+            .track_focus(&self.settings.title_focus)
+            .tab_index(0)
+            .tab_stop(false)
+            .w_full()
+            .max_w(px(content_width))
+            .flex_none()
+            .when(!title_in_header && section != Section::About, |title| {
+                title.mb_6().child(
+                    self.text(section.label(self.preferences.locale), 28.0, palette.text)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+            })
+            .when(section == Section::About, |title| {
+                title
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .mb_4()
+                    .child(img("branding/rpi-256.png").size(px(84.0)).flex_none())
+                    .child(
+                        self.text("RPI Work", 22.0, palette.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(self.text(
+                        self.tr(
+                            "RPI Work 是基于 rpi 的开源 AI 编程工作台，支持在本机或远程节点上运行与管理编程会话。",
+                            "RPI Work is an open-source AI coding workspace built on rpi. Run and manage coding sessions locally or on a remote node.",
+                        ),
+                        14.0,
+                        palette.muted,
+                    ))
+            })
+            .when(section == Section::Configuration && !form_open, |title| {
+                title.when_some(self.node.as_ref(), |title, node| {
+                    let description = if node.is_local() {
+                        self.tr("管理这台电脑上的节点使用的模型供应商。", "Manage model providers used by this computer’s node.")
+                    } else {
+                        self.tr("管理当前远程节点使用的模型供应商。", "Manage model providers used by the current remote node.")
+                    };
+                    title.mb_6().child(
+                        self.text(description, 13.0, palette.muted)
+                            .when(!title_in_header, |text| text.mt_1()),
+                    )
+                })
+            });
+        div()
+            .id("settings-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .when(connection_form, |scrim| {
+                scrim.bg(gpui::rgba(if self.dark { 0x00000070 } else { 0x00000030 }))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .capture_key_down(cx.listener(Self::settings_key))
+            .child(
+                div()
+                    .id("settings-dialog")
+                    .relative()
+                    .track_focus(&self.settings.dialog_focus)
+                    .tab_group()
+                    .flex()
+                    .when(stacked, |dialog| dialog.flex_col())
+                    .w(px(dialog_width))
+                    .when(connection_form, |dialog| {
+                        dialog.max_h(px((height - 32.0).max(0.0)))
+                    })
+                    .when(!connection_form, |dialog| dialog.h(px(height)))
+                    .overflow_hidden()
+                    .bg(surface)
+                    .when(connection_form, |dialog| {
+                        dialog
+                            .rounded(px(20.0))
+                            .border_1()
+                            .border_color(palette.line)
+                            .shadow_lg()
+                    })
+                    .when(json_open, |dialog| {
+                        dialog.child(self.settings_json_editor(titlebar_height, compact, cx))
+                    })
+                    .when(!json_open, |dialog| dialog.child(nav))
+                    .when(!json_open && !browse, |dialog| {
+                        dialog.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .when(!connection_form, |body| body.flex_1())
+                                .min_h_0()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id(("settings-content", section as usize))
+                                        .track_focus(&self.settings.content_focus)
+                                        .when(!connection_form, |content| content.flex_1())
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.settings.content_scroll)
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .when(section == Section::About, |content| {
+                                            content.items_start()
+                                        })
+                                        .px(px(if connection_form || compact {
+                                            18.0
+                                        } else {
+                                            28.0
+                                        }))
+                                        .pb(px(if connection_form { 16.0 } else { 28.0 }))
+                                        .pt(px(if connection_form {
+                                            16.0
+                                        } else if stacked {
+                                            20.0
+                                        } else {
+                                            titlebar_height + 28.0
+                                        }))
+                                        .child(content_title)
+                                        .children(rows),
+                                )
+                                .when(!form_open, |body| {
+                                    body.children(self.settings_save_status(cx))
+                                }),
+                        )
+                    })
+                    .when(!connection_form && titlebar_height > 0.0, |dialog| {
+                        dialog.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(76.0))
+                                .right(px(if stacked { 0.0 } else { 50.0 }))
+                                .h(px(titlebar_height))
+                                .window_control_area(WindowControlArea::Drag),
+                        )
+                    })
+                    .when(!json_open, |dialog| {
+                        dialog.child(
+                            self.navigation_tooltip(
+                                self.icon_button("settings-close", "x", close_size)
+                                    .absolute()
+                                    .top(px(if stacked && !connection_form {
+                                        titlebar_height + 12.0
+                                    } else {
+                                        12.0
+                                    }))
+                                    .right_3()
+                                    .h(px(close_size))
+                                    .track_focus(&self.settings.close_focus)
+                                    .tab_index(0)
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .focus(|button| button.border_color(palette.strong_line))
+                                    .on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.close_settings(window, cx)
+                                    })),
+                                self.tr("关闭设置", "Close Settings"),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("settings-tab-end")
+                            .track_focus(&self.settings.end_focus)
+                            .size(px(0.0)),
+                    ),
+            )
+            .when(self.node_share.open, |scrim| {
+                scrim.child(self.node_share_dialog(cx))
+            })
+            .children(self.provider_modal(height, cx))
+            .children(self.collaboration_modal(height, cx))
+            .children(self.rpi_host_modal(height, cx))
+    }
+
+    pub(super) fn settings_modal(
+        &self,
+        id: &'static str,
+        title: &str,
+        scope: &FocusHandle,
+        height: f32,
+        content: Div,
+        close: fn(&mut Self, &mut Window, &mut Context<Self>) -> bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette;
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::rgba(if self.dark { 0x00000070 } else { 0x00000030 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(scope)
+                    .tab_group()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .max_h(px((height - 32.0).max(0.0)))
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded(px(16.0))
+                    .border_1()
+                    .border_color(palette.line)
+                    .bg(palette.bg)
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_4()
+                            .flex_none()
+                            .child(
+                                self.text(title.to_owned(), 17.0, palette.text)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1(),
+                            )
+                            .child(
+                                self.dialog_button(
+                                    "close-settings-modal",
+                                    self.tr("关闭", "Close"),
+                                    true,
+                                    false,
+                                )
+                                .tab_index(0)
+                                .on_click(cx.listener(
+                                    move |shell, _, window, cx| {
+                                        close(shell, window, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-modal-content")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_4()
+                            .pb_4()
+                            .child(content),
+                    ),
+            )
+    }
+
+    fn settings_save_status(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let palette = self.palette;
+        let retry = matches!(self.settings.save_status, SaveStatus::Failed);
+        let (message, color, success) = if let Some(problem) = &self.settings.file.problem {
+            (
+                format!("设置文件读取失败。{problem}"),
+                palette.danger,
+                false,
+            )
+        } else if let Some(error) = &self.settings.file_open_error {
+            (format!("无法打开设置文件。{error}"), palette.danger, false)
+        } else {
+            match self.settings.save_status {
+                SaveStatus::Idle => return None,
+                SaveStatus::Saved => (
+                    self.tr("已保存到本机", "Saved on this device").into(),
+                    palette.success,
+                    true,
+                ),
+                SaveStatus::Reloaded => (
+                    self.tr(
+                        "已应用设置文件的更改",
+                        "Applied changes from the settings file",
+                    )
+                    .into(),
+                    palette.success,
+                    true,
+                ),
+                SaveStatus::Failed => (
+                    self.tr(
+                        "设置已应用，本机保存失败。",
+                        "Settings applied. Saving to this device failed.",
+                    )
+                    .into(),
+                    palette.danger,
+                    false,
+                ),
+            }
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .min_h(px(44.0))
+                .border_t_1()
+                .border_color(palette.line)
+                .bg(palette.side)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .when(success, |status| status.child(icon("check", 14.0, color)))
+                        .child(self.text(message, 12.0, color)),
+                )
+                .when(retry, |status| {
+                    status.child(
+                        self.setting_choice(
+                            "settings-save-retry",
+                            self.tr("重试保存", "Retry Save"),
+                            false,
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.save_preferences(window, cx);
+                            if matches!(shell.settings.save_status, SaveStatus::Saved) {
+                                shell.settings.title_focus.focus(window);
+                            }
+                        })),
+                    )
+                }),
+        )
+    }
+
+    fn language_setting(&self, cx: &mut Context<Self>) -> SettingsRow {
+        self.settings_row(
+            Field::Language,
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(
+                    Locale::OPTIONS
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, locale)| {
+                            let selected = self.preferences.locale == locale;
+                            self.setting_choice(("settings-locale", index), locale.name(), selected)
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    if shell.preferences.locale != locale {
+                                        shell.preferences.locale = locale;
+                                        shell.save_device_preferences();
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                ),
+        )
+    }
+
+    fn general_settings(&self, cx: &mut Context<Self>) -> Vec<SettingsRow> {
+        vec![
+            self.language_setting(cx),
+            self.settings_heading(self.tr("聊天", "Chat"), true),
+            self.settings_row(
+                Field::Context,
+                self.setting_switch("settings-context", self.preferences.show_context)
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.preferences.show_context = !shell.preferences.show_context;
+                        shell.save_device_preferences();
+                        cx.notify();
+                    })),
+            ),
+            self.settings_heading(self.tr("工作区", "Workspace"), true),
+            self.settings_row(
+                Field::ProjectGrouping,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(super::navigation::Layout::ALL.map(|layout| {
+                        self.setting_option(
+                            layout.settings_id(),
+                            layout.label(self.preferences.locale),
+                            self.preferences.navigation.layout == layout,
+                            82.0,
+                        )
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.set_sidebar_layout(layout, cx);
+                        }))
+                    })),
+            ),
+        ]
+    }
+
+    fn update_setting(&self, cx: &mut Context<Self>) -> SettingsRow {
+        let update = cx.global::<Updates>();
+        let (message, feedback) = match &update.status {
+            UpdateStatus::Idle if !update.enabled => (
+                self.tr(
+                    "请通过发布页更新此构建。",
+                    "Update this build from the releases page.",
+                )
+                .into(),
+                None,
+            ),
+            UpdateStatus::Idle => (
+                self.tr("尚未检查更新。", "No update check yet.").into(),
+                None,
+            ),
+            UpdateStatus::Checking => (
+                self.tr("正在检查更新…", "Checking for updates…").into(),
+                Some(InstallFeedback::Working),
+            ),
+            UpdateStatus::Current => (
+                self.tr("已是最新版本。", "You’re on the latest version.")
+                    .into(),
+                None,
+            ),
+            UpdateStatus::Available(release) => {
+                (format!("可更新至 v{}。", release.manifest.version), None)
+            }
+            UpdateStatus::Downloading { version, percent } => (
+                UpdateStatus::download_message(version, *percent),
+                Some(InstallFeedback::Working),
+            ),
+            UpdateStatus::Ready { version, .. } => match &update.install_problem {
+                Some(problem) => (
+                    format!("安装失败：{problem}"),
+                    Some(InstallFeedback::Failed),
+                ),
+                None => (format!("v{version} 已下载并通过校验，可重启安装。"), None),
+            },
+            UpdateStatus::Installing => (
+                self.tr("正在准备安装并重启…", "Preparing to install and restart…")
+                    .into(),
+                Some(InstallFeedback::Working),
+            ),
+            UpdateStatus::Installed => (
+                self.tr("更新安装成功。", "Update installed.").into(),
+                Some(InstallFeedback::Success),
+            ),
+            UpdateStatus::Failed(problem) => (problem.clone(), Some(InstallFeedback::Failed)),
+        };
+        let status = match feedback {
+            Some(feedback) => self.install_feedback("settings-update-status", message, feedback),
+            None => self.text(message, 13.0, self.palette.muted),
+        };
+        let progress = match &update.status {
+            UpdateStatus::Downloading { percent, .. } => Some(*percent),
+            _ => None,
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when(update.enabled, |actions| {
+                actions.child(
+                    self.setting_choice("settings-check-update", self.tr("检查更新", "Check for Updates"), false)
+                        .when(
+                            !update.busy() && !matches!(update.status, UpdateStatus::Ready { .. }),
+                            |button| button.on_click(cx.listener(|_, _, _, cx| Updates::check(false, cx))),
+                        )
+                        .when(update.busy() || matches!(update.status, UpdateStatus::Ready { .. }), |button| {
+                            button.opacity(0.5).tab_stop(false)
+                        }),
+                )
+            })
+            .when(matches!(update.status, UpdateStatus::Available(_)), |actions| {
+                actions.child(self.setting_choice("settings-download-update", self.tr("下载更新", "Download Update"), true)
+                    .on_click(cx.listener(|_, _, _, cx| Updates::download(cx))))
+            })
+            .when(matches!(update.status, UpdateStatus::Ready { .. }), |actions| {
+                actions.child(self.setting_choice("settings-install-update", self.tr("重启并安装", "Restart and Install"), true)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        let answer = window.prompt(
+                            gpui::PromptLevel::Warning,
+                            shell.tr("重启并安装更新？", "Restart and install the update?"),
+                            Some(shell.tr("重启会关闭所有工作台窗口。请先发送或保存草稿，并等待正在运行的任务结束。", "Restarting will close all workbench windows. Send or save drafts and wait for running tasks to finish.")),
+                            &[
+                                gpui::PromptButton::ok(shell.tr("重启并安装", "Restart and Install")),
+                                gpui::PromptButton::cancel(shell.tr("稍后", "Later")),
+                            ],
+                            cx,
+                        );
+                        cx.spawn(async move |_, cx| {
+                            if answer.await == Ok(0) {
+                                let _ = cx.update(Updates::install);
+                            }
+                        }).detach();
+                    })))
+            })
+            .child(self.setting_choice("settings-update-releases", self.tr("发布记录", "Release Notes"), false)
+                .on_click(cx.listener(|_, _, _, cx| cx.open_url(work_update::RELEASES_URL))));
+        self.settings_row(
+            Field::AppUpdate,
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.text(format!("当前版本 v{VERSION}"), 13.0, self.palette.text))
+                .child(status)
+                .when_some(progress, |control, percent| {
+                    control.child(self.install_progress_bar(percent))
+                })
+                .when(update.enabled, |control| {
+                    control.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.text(
+                                self.tr(
+                                    "自动检查和下载更新",
+                                    "Check for and download updates automatically",
+                                ),
+                                13.0,
+                                self.palette.text,
+                            ))
+                            .child(
+                                self.setting_switch(
+                                    "settings-automatic-updates",
+                                    self.preferences.automatic_updates,
+                                )
+                                .on_click(cx.listener(
+                                    |shell, _, _, cx| {
+                                        shell.preferences.automatic_updates =
+                                            !shell.preferences.automatic_updates;
+                                        shell.save_device_preferences();
+                                        Updates::set_automatic(
+                                            shell.preferences.automatic_updates,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                })
+                .child(actions),
+        )
+    }
+
+    pub(super) fn update_notice(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if self.settings.open || !self.navigation_keyboard_enabled() {
+            return None;
+        }
+        let update = cx.global::<Updates>();
+        let (label, feedback) = match &update.status {
+            UpdateStatus::Downloading { version, percent } => (
+                UpdateStatus::download_message(version, *percent),
+                InstallFeedback::Working,
+            ),
+            UpdateStatus::Installing => (
+                self.tr("正在准备安装并重启…", "Preparing to install and restart…")
+                    .into(),
+                InstallFeedback::Working,
+            ),
+            UpdateStatus::Ready { .. } if update.install_problem.is_some() => (
+                self.tr(
+                    "应用更新失败 · 查看详情",
+                    "App update failed · View details",
+                )
+                .into(),
+                InstallFeedback::Failed,
+            ),
+            UpdateStatus::Ready { version, .. } => (
+                format!("v{version} 已下载 · 查看更新"),
+                InstallFeedback::Success,
+            ),
+            UpdateStatus::Installed => (
+                format!("更新安装成功 · v{VERSION}"),
+                InstallFeedback::Success,
+            ),
+            UpdateStatus::Failed(_)
+                if std::env::var_os(work_update::native::gpui::RESULT_ENV).is_some() =>
+            {
+                (
+                    self.tr(
+                        "应用更新失败 · 查看详情",
+                        "App update failed · View details",
+                    )
+                    .into(),
+                    InstallFeedback::Failed,
+                )
+            }
+            _ => return None,
+        };
+        Some(
+            self.setting_choice("workbench-update", "", false)
+                .child(self.install_feedback("workbench-update-status", label, feedback))
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_settings(window, cx);
+                    shell.select_settings_destination(
+                        Destination {
+                            section: Field::AppUpdate.section(),
+                            field: Some(Field::AppUpdate),
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        )
+    }
+
+    pub(super) fn apply_feature_visibility(&mut self) {
+        if !self.settings.section.visible(&self.preferences.entries) {
+            self.chat_integrations = Default::default();
+            self.search.clear();
+            self.settings.section = Section::FeatureEntries;
+        }
+    }
+
+    fn feature_entry_settings(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.text(
+                self.tr("入口开关保存在本机。节点共享和 Web 访问权限在「工作协同」中管理。", "Visibility preferences are saved on this device. Manage node sharing and web access in Collaboration."),
+                13.0,
+                palette.muted,
+            ))
+            .children(Entry::ALL.into_iter().filter_map(|entry| {
+                let detail = match entry {
+                    Entry::Goal => self.tr("在侧栏显示目标模式的检查和安装入口。", "Show Goal Mode setup in the sidebar."),
+                    Entry::Collaboration | Entry::Discovery | Entry::Web | Entry::RpiHost => return None,
+                    Entry::Chat => self.tr("在设置中显示飞书和企业微信机器人配置。", "Show Feishu and WeCom bot configuration in Settings."),
+                    Entry::Git => self.tr("在本机项目的变更面板中显示 Git 快捷操作。", "Show Git actions in the Changes panel of local projects."),
+                };
+                let visible = self.preferences.entries.shows(entry);
+                let row = div()
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .pt_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        self.text(entry.label(self.preferences.locale), 14.0, palette.text)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(self.text(detail, 12.0, palette.muted).mt_1()),
+                            )
+                            .child(
+                                self.setting_switch(entry.key(), visible)
+                                    .flex_none()
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.preferences.entries.toggle(entry);
+                                        shell.apply_feature_visibility();
+                                        if entry == Entry::Git {
+                                            shell.reset_project_files(cx);
+                                        }
+                                        shell.save_device_preferences();
+                                        if entry == Entry::Goal && shell.preferences.entries.shows(entry)
+                                        {
+                                            shell.read_feature_status(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(visible && entry == Entry::Goal, |row| {
+                        row.child(self.goal_entry_status(cx))
+                    });
+                Some(row)
+            }))
+            .child(self.rpi_host_settings(cx))
+            .child(
+                div().child(
+                    self.setting_choice("feature-status-refresh", self.tr("重新检查依赖", "Recheck Dependencies"), false)
+                        .on_click(cx.listener(|shell, _, _, cx| shell.read_feature_status(cx))),
+                ),
+            )
+    }
+
+    fn collaboration_settings_rows(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<SettingsRow> {
+        let mut rows = vec![SettingsRow(
+            None,
+            self.collaboration_settings(window, cx).into_any_element(),
+        )];
+        if self.node_connection.open {
+            return rows;
+        }
+        rows.extend([
+            self.settings_heading(self.tr("本机访问", "Local Access"), true),
+            self.settings_row(Field::NearbyDiscovery, self.discovery_settings_control(cx)),
+            self.settings_row(Field::WebEntry, self.web_settings_control(cx)),
+        ]);
+        rows
+    }
+
+    fn goal_entry_status(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let installed = self.confirmed_extension(feature_entries::GOAL_PACKAGE);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .mt_2()
+            .child(self.text(
+                format!(
+                    "{} · {}",
+                    feature_entries::GOAL_PACKAGE,
+                    self.extension_status(feature_entries::GOAL_PACKAGE)
+                ),
+                13.0,
+                palette.text,
+            ))
+            .child(self.text(
+                if installed {
+                    self.tr("在执行节点重新启动 rpi，确认会话已加载扩展，再输入 /goal status。", "Restart rpi on the execution node, confirm the session loaded the extension, then run /goal status.")
+                } else {
+                    self.tr("在当前节点安装 rpi-goal，完成后重新检查依赖。", "Install rpi-goal on the current node, then recheck dependencies.")
+                },
+                12.0,
+                palette.muted,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(!installed, |row| {
+                        row.child(
+                            self.setting_choice("goal-copy-install", self.tr("复制安装命令", "Copy Install Command"), false)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        feature_entries::GOAL_INSTALL.into(),
+                                    ));
+                                })),
+                        )
+                    })
+                    .child(
+                        self.setting_choice(
+                            "goal-guide",
+                            if installed {
+                                self.tr("目标模式用法", "Goal Mode Guide")
+                            } else {
+                                self.tr("安装说明", "Installation Guide")
+                            },
+                            false,
+                        )
+                        .on_click(|_, _, cx| cx.open_url(feature_entries::GOAL_GUIDE)),
+                    ),
+            )
+    }
+
+    fn settings_json_editor(
+        &self,
+        titlebar_height: f32,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.palette;
+        let draft = self.settings.json_draft.as_ref();
+        let dirty = draft.is_some_and(|draft| draft.original != self.settings.json_input.text);
+        let can_save = dirty && self.settings.json_input.is_committed();
+        let status = draft.and_then(|draft| draft.status.as_ref());
+        let error = status.and_then(|status| status.as_ref().err());
+        let conflict = error.is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists);
+        let saved = !dirty && status.is_some_and(Result::is_ok);
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
+        let back = self
+            .button("settings-json-back", "")
+            .gap_1()
+            .px_2()
+            .tab_index(0)
+            .focus(|button| button.bg(palette.hover))
+            .child(icon("chevron-left", 14.0, palette.muted))
+            .child(self.text(self.tr("高级", "Advanced"), 12.0, palette.muted))
+            .on_click(cx.listener(|shell, _, window, cx| shell.dismiss_settings_form(window, cx)));
+        let close = self.navigation_tooltip(
+            self.icon_button("settings-json-close", "x", 32.0)
+                .track_focus(&self.settings.close_focus)
+                .tab_index(0)
+                .focus(|button| button.bg(palette.hover))
+                .on_click(cx.listener(|shell, _, window, cx| shell.close_settings(window, cx))),
+            self.tr("关闭设置", "Close Settings"),
+        );
+        let save = self.navigation_tooltip(
+            self.dialog_button(
+                "settings-json-save",
+                self.tr("保存", "Save"),
+                can_save,
+                can_save,
+            )
+            .h(px(34.0))
+            .px_3()
+            .when(!can_save, |button| button.border_color(palette.line))
+            .when(can_save, |button| {
+                button
+                    .tab_index(0)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.save_settings_json(window, cx);
+                    }))
+            }),
+            format!("保存设置 {shortcut}"),
+        );
+        let gutter = if compact { 16.0 } else { 40.0 };
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .justify_center()
+            .px(px(gutter))
+            .pt(px(titlebar_height + 10.0))
+            .pb(px(if compact { 16.0 } else { 28.0 }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(1000.0))
+                    .min_w_0()
+                    .min_h_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(back)
+                            .child(icon("chevron-right", 12.0, palette.muted))
+                            .child(
+                                self.text(
+                                    self.tr("编辑配置", "Edit Configuration"),
+                                    15.0,
+                                    palette.text,
+                                )
+                                .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(div().flex_1())
+                            .child(close),
+                    )
+                    .child(
+                        div()
+                            .id("settings-json-editor")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(palette.line)
+                            .bg(palette.bg)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_none()
+                                    .gap_2()
+                                    .h(px(40.0))
+                                    .px_3()
+                                    .bg(palette.side)
+                                    .border_b_1()
+                                    .border_color(palette.line)
+                                    .child(icon("file-text", 15.0, palette.muted))
+                                    .child(
+                                        self.navigation_tooltip(
+                                            div().id("settings-json-path").min_w_0().child(
+                                                self.text("gpui-settings.json", 12.0, palette.text)
+                                                    .font_family(super::rich_text::CODE_FONT)
+                                                    .truncate(),
+                                            ),
+                                            self.settings.file.path.as_ref().map_or_else(
+                                                || "gpui-settings.json".to_owned(),
+                                                |path| path.display().to_string(),
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .py_2()
+                                    .child(self.settings_json_input(cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .bg(palette.side)
+                                    .border_t_1()
+                                    .border_color(palette.line)
+                                    .when_some(error, |footer, error| {
+                                        footer.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_3()
+                                                .py_2()
+                                                .border_b_1()
+                                                .border_color(palette.line)
+                                                .child(self.text(
+                                                    error.to_string(),
+                                                    12.0,
+                                                    palette.danger,
+                                                ))
+                                                .when(conflict, |notice| {
+                                                    notice.child(
+                                                        self.setting_choice(
+                                                            "settings-json-reload",
+                                                            self.tr(
+                                                                "放弃草稿并重新载入",
+                                                                "Discard Draft and Reload",
+                                                            ),
+                                                            false,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |shell, _, window, cx| {
+                                                                if let Err(error) =
+                                                                    shell.load_json_draft()
+                                                                    && let Some(draft) = &mut shell
+                                                                        .settings
+                                                                        .json_draft
+                                                                {
+                                                                    draft.status = Some(Err(error));
+                                                                }
+                                                                shell
+                                                                    .settings
+                                                                    .json_focus
+                                                                    .focus(window);
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_h(px(50.0))
+                                            .px_3()
+                                            .py_1()
+                                            .when(saved, |bar| {
+                                                bar.child(icon("check", 14.0, palette.success))
+                                            })
+                                            .when(saved, |bar| {
+                                                bar.child(self.text(
+                                                    self.tr("已保存并应用", "Saved and Applied"),
+                                                    12.0,
+                                                    palette.success,
+                                                ))
+                                            })
+                                            .when(dirty, |bar| {
+                                                bar.child(self.text(
+                                                    self.tr("未保存的更改", "Unsaved Changes"),
+                                                    12.0,
+                                                    palette.muted,
+                                                ))
+                                            })
+                                            .child(div().flex_1())
+                                            .child(
+                                                self.text(shortcut, 11.0, palette.muted)
+                                                    .px_1()
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(palette.line),
+                                            )
+                                            .child(save),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn settings_file_row(&self, cx: &mut Context<Self>) -> SettingsRow {
+        let control = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .when_some(self.settings.file.path.clone(), |control, path| {
+                control
+                    .child(
+                        self.setting_choice(
+                            "settings-edit-json",
+                            self.tr("编辑设置 JSON", "Edit Settings JSON"),
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|shell, _, window, cx| {
+                                shell.edit_settings_file(window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        self.navigation_tooltip(
+                            self.setting_choice(
+                                "settings-copy-json-path",
+                                self.tr("复制路径", "Copy Path"),
+                                false,
+                            )
+                            .on_click(cx.listener({
+                                let path = path.to_string_lossy().into_owned();
+                                move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                                }
+                            })),
+                            path.to_string_lossy().into_owned(),
+                        ),
+                    )
+            })
+            .when(self.settings.file.path.is_none(), |control| {
+                control.child(self.text(
+                    self.tr(
+                        "本机设置目录不可用。",
+                        "The local settings directory is unavailable.",
+                    ),
+                    12.0,
+                    self.palette.muted,
+                ))
+            });
+        self.settings_row(Field::SettingsFile, control)
+    }
+
+    fn appearance_settings(&self, cx: &mut Context<Self>) -> Vec<SettingsRow> {
+        let mut rows = vec![
+            self.settings_heading(self.tr("主题", "Theme"), false),
+            self.settings_row(
+                Field::Color,
+                div().flex().flex_wrap().gap_1().children(
+                    [
+                        (
+                            "settings-system",
+                            self.tr("跟随系统", "System"),
+                            ColorMode::System,
+                        ),
+                        ("settings-light", self.tr("浅色", "Light"), ColorMode::Light),
+                        ("settings-dark", self.tr("深色", "Dark"), ColorMode::Dark),
+                    ]
+                    .map(|(id, label, color)| {
+                        self.setting_option(id, label, self.preferences.color == color, 68.0)
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.preferences.color = color;
+                                shell.save_preferences(window, cx);
+                            }))
+                    }),
+                ),
+            ),
+            self.settings_row(Field::Theme, self.theme_choices(cx)),
+            self.settings_heading(self.tr("菜单与侧栏", "Menu and Sidebar"), true),
+            self.settings_row(
+                Field::CollaborationShortcut,
+                self.setting_switch(
+                    Entry::Collaboration.key(),
+                    self.preferences.entries.shows(Entry::Collaboration),
+                )
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.preferences.entries.toggle(Entry::Collaboration);
+                    shell.save_device_preferences();
+                    cx.notify();
+                })),
+            ),
+            self.settings_heading(self.tr("字体与阅读", "Typography and Reading"), true),
+        ];
+        rows.extend(
+            [
+                (
+                    "settings-layout",
+                    Field::Layout,
+                    self.tr("阅读", "Reading"),
+                    self.tr("经典", "Classic"),
+                    56.0,
+                    self.preferences.classic,
+                    (|p: &mut Preferences, v| p.classic = v) as fn(&mut Preferences, bool),
+                ),
+                (
+                    "settings-font-size",
+                    Field::FontSize,
+                    "16 px",
+                    "18 px",
+                    56.0,
+                    self.preferences.large_text,
+                    |p, v| p.large_text = v,
+                ),
+                (
+                    "settings-density",
+                    Field::Density,
+                    self.tr("舒适", "Comfortable"),
+                    self.tr("紧凑", "Compact"),
+                    56.0,
+                    self.preferences.compact,
+                    |p, v| p.compact = v,
+                ),
+                (
+                    "settings-tool-activity",
+                    Field::ToolActivity,
+                    self.tr("分组摘要", "Grouped"),
+                    self.tr("全部展开", "Expanded"),
+                    84.0,
+                    self.preferences.expand_tool_activity,
+                    |p, v| p.expand_tool_activity = v,
+                ),
+            ]
+            .map(|(id, title, first, second, width, active, apply)| {
+                self.settings_row(
+                    title,
+                    div().flex().flex_wrap().gap_1().children(
+                        [(first, false), (second, true)].map(|(label, value)| {
+                            self.setting_option(
+                                (id, usize::from(value)),
+                                label,
+                                value == active,
+                                width,
+                            )
+                            .on_click(cx.listener(
+                                move |shell, _, window, cx| {
+                                    apply(&mut shell.preferences, value);
+                                    shell.save_preferences(window, cx);
+                                },
+                            ))
+                        }),
+                    ),
+                )
+            }),
+        );
+        rows.push(
+            self.settings_row(
+                Field::CodeNumbers,
+                self.setting_switch("settings-code-numbers", self.preferences.code_numbers)
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.preferences.code_numbers = !shell.preferences.code_numbers;
+                        shell.save_device_preferences();
+                        cx.notify();
+                    })),
+            ),
+        );
+        rows
+    }
+
+    fn theme_choices(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(
+                Palette::presets()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (id, label))| {
+                        let preview =
+                            Palette::from_preset(&id, self.dark, self.preferences.compact);
+                        let selected = self.preferences.theme == id;
+                        self.setting_choice(("settings-preset", index), "", selected)
+                            .w(px(if self.settings.compact { 140.0 } else { 104.0 }))
+                            .h(px(62.0))
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .w_full()
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .bg(preview.bg)
+                                    .border_1()
+                                    .border_color(preview.line)
+                                    .child(div().flex().gap_1().children(
+                                        [preview.side, preview.keyword, preview.text].map(
+                                            |color| div().size(px(9.0)).rounded_full().bg(color),
+                                        ),
+                                    ))
+                                    .when(selected, |swatch| {
+                                        swatch.child(icon("check", 13.0, preview.text))
+                                    }),
+                            )
+                            .child(self.text(label, 12.0, palette.text))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.preferences.theme.clone_from(&id);
+                                shell.save_preferences(window, cx);
+                            }))
+                    }),
+            )
+    }
+
+    fn shortcut_settings(&self) -> Vec<SettingsRow> {
+        let palette = self.palette;
+        let shortcuts: [(&str, &[&str]); 7] = [
+            (
+                self.tr("关闭对话框或抽屉", "Close the dialog or drawer"),
+                &["Esc"],
+            ),
+            (
+                self.tr("移至下一个控件", "Move to the next control"),
+                &["Tab"],
+            ),
+            (
+                self.tr("移至上一个控件", "Move to the previous control"),
+                &["Shift", "Tab"],
+            ),
+            (self.tr("发送消息", "Send message"), &["Enter"]),
+            (
+                self.tr("消息换行", "Insert a line break"),
+                &["Shift", "Enter"],
+            ),
+            (
+                self.tr(
+                    "定位首个设置搜索结果",
+                    "Focus the first settings search result",
+                ),
+                &["Enter"],
+            ),
+            (
+                self.tr("浏览设置搜索结果", "Browse settings search results"),
+                &["↑", "↓"],
+            ),
+        ];
+        super::WorkbenchShortcut::BINDINGS
+            .into_iter()
+            .map(|(_, key, shift, (chinese, english))| {
+                let keys = [
+                    super::PRIMARY_MODIFIER_LABEL,
+                    if shift { "Shift" } else { "" },
+                    key,
+                ];
+                (
+                    self.tr(chinese, english),
+                    keys.into_iter()
+                        .filter(|key| !key.is_empty())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .chain(
+                shortcuts
+                    .into_iter()
+                    .map(|(label, keys)| (label, keys.to_vec())),
+            )
+            .map(|(label, keys)| {
+                SettingsRow(
+                    None,
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .min_h(px(46.0))
+                        .border_t_1()
+                        .border_color(palette.line)
+                        .child(self.text(label, 13.0, palette.text))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap_1()
+                                .children(keys.iter().map(|key| {
+                                    self.text(*key, 12.0, palette.text)
+                                        .min_w(px(23.0))
+                                        .px_1()
+                                        .text_center()
+                                        .rounded(px(4.0))
+                                        .bg(palette.subtle)
+                                        .border_1()
+                                        .border_color(palette.line)
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn notification_settings(&self, cx: &mut Context<Self>) -> Vec<SettingsRow> {
+        vec![
+            self.settings_heading(self.tr("工作台提示", "Workbench Alerts"), false),
+            self.settings_row(
+                Field::NotifyFinish,
+                self.setting_switch("settings-notify-finish", self.preferences.notify_finish)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.preferences.notify_finish = !shell.preferences.notify_finish;
+                        if !shell.preferences.notify_finish {
+                            shell.finish_notice = None;
+                            shell.clear_session_alert();
+                        }
+                        shell.save_preferences(window, cx);
+                    })),
+            ),
+        ]
+    }
+
+    fn settings_heading(&self, label: &'static str, after_group: bool) -> SettingsRow {
+        SettingsRow(
+            None,
+            self.text(label, 15.0, self.palette.text)
+                .font_weight(FontWeight::SEMIBOLD)
+                .mb_3()
+                .when(after_group, |heading| heading.mt_7())
+                .into_any_element(),
+        )
+    }
+
+    fn settings_row(&self, field: Field, control: impl IntoElement) -> SettingsRow {
+        let stacked = matches!(field, Field::Theme | Field::AppUpdate)
+            || (self.settings.compact
+                && field != Field::Context
+                && field != Field::CodeNumbers
+                && field != Field::CollaborationShortcut
+                && field != Field::NearbyDiscovery
+                && field != Field::WebEntry
+                && field != Field::NotifyFinish);
+        SettingsRow(
+            Some(field),
+            div()
+                .flex()
+                .gap_3()
+                .min_h(px(64.0))
+                .py_3()
+                .border_t_1()
+                .border_color(self.palette.line)
+                .when(stacked, |row| row.flex_col().items_start())
+                .when(!stacked, |row| row.items_center().justify_between())
+                .child(
+                    div()
+                        .when(!stacked, |label| label.flex_1())
+                        .min_w_0()
+                        .child(
+                            self.text(
+                                field.label(self.preferences.locale),
+                                14.0,
+                                self.palette.text,
+                            )
+                            .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(
+                            self.text(
+                                field.description(self.preferences.locale),
+                                12.0,
+                                self.palette.muted,
+                            )
+                            .mt_1(),
+                        ),
+                )
+                .child(
+                    div()
+                        .when(stacked, |control| control.w_full())
+                        .when(!stacked, |control| control.flex_none())
+                        .child(control),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn setting_switch(&self, id: &'static str, enabled: bool) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        self.setting_choice(id, "", false)
+            .border_color(gpui::transparent_black())
+            .gap_2()
+            .child(self.text(
+                if enabled {
+                    self.tr("开启", "On")
+                } else {
+                    self.tr("关闭", "Off")
+                },
+                12.0,
+                palette.muted,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w(px(34.0))
+                    .h(px(20.0))
+                    .px(px(2.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if enabled {
+                        palette.text
+                    } else {
+                        palette.strong_line
+                    })
+                    .bg(if enabled { palette.text } else { palette.hover })
+                    .when(enabled, |track| track.justify_end())
+                    .child(div().size(px(14.0)).rounded_full().bg(palette.bg)),
+            )
+    }
+
+    fn setting_option(
+        &self,
+        id: impl Into<ElementId>,
+        label: &str,
+        selected: bool,
+        width: f32,
+    ) -> gpui::Stateful<Div> {
+        self.setting_choice(id, label, selected)
+            .when(!self.settings.compact, |button| button.w(px(width)))
+    }
+
+    pub(super) fn setting_choice(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        selected: bool,
+    ) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        let id = id.into();
+        let target = self
+            .settings
+            .target
+            .is_some_and(|field| field.first_control() == id);
+        self.button(id, "")
+            .when(!label.is_empty(), |button| {
+                button.child(self.text(label.to_owned(), 13.0, palette.text))
+            })
+            .when(target, |button| {
+                button.track_focus(&self.settings.target_focus)
+            })
+            .h(px(if self.settings.compact { 44.0 } else { 34.0 }))
+            .gap_1()
+            .tab_index(0)
+            .border_1()
+            .border_color(palette.line)
+            .when(selected, |button| {
+                button
+                    .bg(palette.hover)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .border_color(palette.muted)
+            })
+            .focus(|button| button.border_color(palette.text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_search_matches_aliases_and_prioritizes_exact_names() {
+        let cases = [
+            ("语言", Section::General, Some(Field::Language)),
+            ("LANGUAGE", Section::General, Some(Field::Language)),
+            ("locale", Section::General, Some(Field::Language)),
+            ("简体中文", Section::General, Some(Field::Language)),
+            ("English", Section::General, Some(Field::Language)),
+            ("通知", Section::Notifications, None),
+            ("FONT SIZE", Section::Appearance, Some(Field::FontSize)),
+            ("海湾蓝", Section::Appearance, Some(Field::Theme)),
+            ("REDDIT", Section::Appearance, Some(Field::Theme)),
+            ("API KEY", Section::Configuration, None),
+            ("供应商管理", Section::Configuration, None),
+            ("Provider Management", Section::Configuration, None),
+            ("资源目录", Section::ResourceCatalog, None),
+            ("Resource Catalog", Section::ResourceCatalog, None),
+            ("扩展功能入口", Section::FeatureEntries, None),
+            ("功能入口", Section::FeatureEntries, None),
+            (
+                "Extension Feature Visibility",
+                Section::FeatureEntries,
+                None,
+            ),
+            (
+                "工作协同快捷入口",
+                Section::Appearance,
+                Some(Field::CollaborationShortcut),
+            ),
+            (
+                "Collaboration Shortcut",
+                Section::Appearance,
+                Some(Field::CollaborationShortcut),
+            ),
+            (
+                "发现附近节点",
+                Section::Collaboration,
+                Some(Field::NearbyDiscovery),
+            ),
+            (
+                "外部访问入口",
+                Section::Collaboration,
+                Some(Field::WebEntry),
+            ),
+            ("代码行号", Section::Appearance, Some(Field::CodeNumbers)),
+            ("全部展开", Section::Appearance, Some(Field::ToolActivity)),
+            ("高级设置", Section::Advanced, None),
+            (
+                "SETTINGS JSON",
+                Section::Advanced,
+                Some(Field::SettingsFile),
+            ),
+            (
+                "gpui-settings.json",
+                Section::Advanced,
+                Some(Field::SettingsFile),
+            ),
+            ("自动更新", Section::About, Some(Field::AppUpdate)),
+            ("App updates", Section::About, Some(Field::AppUpdate)),
+            ("飞书", Section::ChatIntegrations, None),
+            ("wecom", Section::ChatIntegrations, None),
+            ("native-host", Section::FeatureEntries, None),
+            ("关于", Section::About, None),
+            ("ABOUT", Section::About, None),
+            ("捐赠", Section::About, None),
+        ];
+        for (query, section, field) in cases {
+            let results = search_destinations(query);
+            assert!(
+                results
+                    .first()
+                    .is_some_and(|result| { result.section == section && result.field == field }),
+                "unexpected first result for {query}"
+            );
+        }
+        for query in ["font missingword", "代码审查", "审查结果呈现方式", "review"] {
+            assert!(
+                search_destinations(query).is_empty(),
+                "unexpected result for {query}"
+            );
+        }
+    }
+}

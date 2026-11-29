@@ -425,17 +425,24 @@ fn launch(plan: &InstallPlan, helper: &Path, error: Option<&str>) -> Result<(), 
         .map_err(|error| format!("无法重新启动 RPI Work：{error}"))
 }
 
+pub fn previous_install_succeeded() -> bool {
+    // Already released helpers set the cleanup path on relaunch and RESULT_ENV on failure.
+    std::env::var_os(RESULT_ENV).is_none() && previous_helper().is_some()
+}
+
 pub fn cleanup_previous_helper() {
-    let Some(path) = std::env::var_os(CLEANUP_ENV).map(PathBuf::from) else {
-        return;
-    };
-    if path.parent() != update_cache().ok().as_deref() || !has_prefix(&path, HELPER_PREFIX) {
-        return;
-    }
-    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+    if let Some(path) = previous_helper() {
         let _ = fs::remove_file(path.join(HELPER));
         let _ = fs::remove_dir(path);
     }
+}
+
+fn previous_helper() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os(CLEANUP_ENV)?);
+    (path.parent() == update_cache().ok().as_deref()
+        && has_prefix(&path, HELPER_PREFIX)
+        && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()))
+    .then_some(path)
 }
 
 fn has_prefix(path: &Path, prefix: &str) -> bool {

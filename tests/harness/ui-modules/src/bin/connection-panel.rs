@@ -1,15 +1,15 @@
 //! Test-only host of the complete production screen. Adapters are synthetic.
 #![allow(dead_code, unused_imports)]
 use dioxus::prelude::*;
-#[path = "../../../../../apps/work-ui/src/shared/components.rs"]
+#[path = "../../../../../apps/work-app/src/shared/components.rs"]
 pub(crate) mod components;
-#[path = "../../../../../apps/work-ui/src/shared/icons.rs"]
+#[path = "../../../../../apps/work-app/src/shared/icons.rs"]
 pub(crate) mod icons;
 mod shared {
     pub(crate) use crate::components;
     pub(crate) use crate::icons;
 }
-#[path = "../../../../../apps/work-ui/src/features/settings/connection_panel.rs"]
+#[path = "../../../../../apps/work-app/src/features/settings/connection_panel.rs"]
 mod connection_panel;
 use connection_panel::ConnectionScreen;
 
@@ -46,15 +46,15 @@ fn App() -> Element {
         });
     });
     rsx! {
-        style { {include_str!("../../../../../apps/work-ui/src/shared/theme/styles.css")} }
+        style { {include_str!("../../../../../apps/work-app/src/shared/theme/styles.css")} }
         style { {concat!(
-            include_str!("../../../../../apps/work-ui/src/shared/theme/themes.css"),
-            include_str!("../../../../../apps/work-ui/src/shared/theme/codex.css"),
-            include_str!("../../../../../apps/work-ui/src/shared/theme/codex-components.css"),
-            include_str!("../../../../../apps/work-ui/src/shared/theme/theme-design.css"),
-            include_str!("../../../../../apps/work-ui/src/shared/theme/tool-presentation.css")
+            include_str!("../../../../../apps/work-app/src/shared/theme/themes.css"),
+            include_str!("../../../../../apps/work-app/src/shared/theme/codex.css"),
+            include_str!("../../../../../apps/work-app/src/shared/theme/codex-components.css"),
+            include_str!("../../../../../apps/work-app/src/shared/theme/theme-design.css"),
+            include_str!("../../../../../apps/work-app/src/shared/theme/tool-presentation.css")
         )} }
-        style { {include_str!("../../../../../apps/work-ui/src/app/entry.css")} }
+        style { {include_str!("../../../../../apps/work-app/src/app/entry.css")} }
         nav { aria_label: "Synthetic review controls",
             button { onclick: move |_| { let value = !busy(); busy.set(value); }, "Review busy" }
             button { onclick: move |_| { let value = if error.read().is_empty() { "测试连接错误" } else { "" }; error.set(value.into()); }, "Review error" }

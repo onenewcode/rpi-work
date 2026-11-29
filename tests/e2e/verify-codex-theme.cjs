@@ -145,7 +145,7 @@ const url = process.env.WORK_UI_URL || 'http://127.0.0.1:14182/app/';
     pass('existing saved Reddit/dark/compact choice is not silently replaced');
 
     const fallback = await browser.newPage();
-    await fallback.setContent(`<style>${fs.readFileSync('apps/work-ui/src/shared/theme/codex.css','utf8')}</style>`);
+    await fallback.setContent(`<style>${fs.readFileSync('apps/work-app/src/shared/theme/codex.css','utf8')}</style>`);
     assert.equal(await fallback.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()), '#ffffff');
     await fallback.evaluate(() => { document.documentElement.dataset.theme='codex'; document.documentElement.dataset.mode='system'; });
     await fallback.emulateMedia({ colorScheme: 'dark' });

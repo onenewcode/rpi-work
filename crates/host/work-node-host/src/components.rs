@@ -21,6 +21,8 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             web: s.web,
             configuration,
             restart_required,
+            discovery_enabled: s.discovery_enabled,
+            web_port: s.web_port,
         }
     }
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -28,6 +30,12 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
     }
     fn set_web_enabled(&self, enabled: bool) -> Result<(), String> {
         crate::http::set_web_enabled(enabled).map(|_| ())
+    }
+    fn set_discovery_enabled(&self, enabled: bool) -> Result<(), String> {
+        crate::http::set_discovery_enabled(enabled)
+    }
+    fn set_web_port(&self, port: Option<u16>) -> Result<(), String> {
+        crate::http::set_web_port(port)
     }
     fn configure(&self, request: work_http_component::Configure) -> Result<(), String> {
         crate::http::configure(request)

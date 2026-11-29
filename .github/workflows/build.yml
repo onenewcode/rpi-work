@@ -56,7 +56,7 @@ jobs:
             machine: '0xaa64'
     defaults:
       run:
-        working-directory: apps/work-gpui
+        working-directory: apps/work-desktop
     env:
       GPUI_TARGET: ${{ matrix.target }}
       GPUI_PACKAGE: rpi-work-${{ matrix.package }}
@@ -90,7 +90,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/work-gpui -> target
+          workspaces: apps/work-desktop -> target
           shared-key: gpui-${{ matrix.target }}
           cache-on-failure: true
       - run: cargo fmt -- --check
@@ -108,12 +108,12 @@ jobs:
           dist=target/ci-dist
           app="$RUNNER_TEMP/RPI Work.app"
           archive="$GPUI_PACKAGE.zip"
-          bash ./apps/work-gpui/bundle-macos.sh "apps/work-gpui/target/$GPUI_TARGET/release/work-gpui" "$app"
+          bash ./apps/work-desktop/bundle-macos.sh "apps/work-desktop/target/$GPUI_TARGET/release/work-desktop" "$app"
           mkdir -p "$dist"
           ditto -c -k --sequesterRsrc --keepParent "$app" "$dist/$archive"
           cd "$dist"
           unzip -tq "$archive"
-          extracted=$(mktemp -d "$RUNNER_TEMP/work-gpui-verify.XXXXXXXX")
+          extracted=$(mktemp -d "$RUNNER_TEMP/work-desktop-verify.XXXXXXXX")
           ditto -x -k "$archive" "$extracted"
           codesign --verify --strict "$extracted/RPI Work.app"
           test "$(lipo -archs "$extracted/RPI Work.app/Contents/MacOS/work-gpui")" = "$GPUI_MACHINE"
@@ -128,8 +128,11 @@ jobs:
           dist=target/ci-dist
           archive="$GPUI_PACKAGE.tar.gz"
           mkdir -p "$dist"
-          tar -czf "$dist/$archive" -C "apps/work-gpui/target/$GPUI_TARGET/release" work-gpui
-          extracted=$(mktemp -d "$RUNNER_TEMP/work-gpui-verify.XXXXXXXX")
+          package_dir=$(mktemp -d "$RUNNER_TEMP/work-desktop-package.XXXXXXXX")
+          # Keep the executable name expected by already-installed auto-updaters.
+          install -m 0755 "apps/work-desktop/target/$GPUI_TARGET/release/work-desktop" "$package_dir/work-gpui"
+          tar -czf "$dist/$archive" -C "$package_dir" work-gpui
+          extracted=$(mktemp -d "$RUNNER_TEMP/work-desktop-verify.XXXXXXXX")
           tar -xzf "$dist/$archive" -C "$extracted"
           test -x "$extracted/work-gpui"
           machine=$(readelf -h "$extracted/work-gpui" | awk -F ': *' '$1 ~ /Machine$/ { print $2 }')
@@ -144,10 +147,14 @@ jobs:
         run: |
           $dist = 'target/ci-dist'
           $archive = "$env:GPUI_PACKAGE.zip"
-          $exe = "apps/work-gpui/target/$env:GPUI_TARGET/release/work-gpui.exe"
-          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $binary = "apps/work-desktop/target/$env:GPUI_TARGET/release/work-desktop.exe"
+          $packageDir = Join-Path $env:RUNNER_TEMP "work-desktop-package-$env:GPUI_TARGET"
+          New-Item -ItemType Directory -Path $dist, $packageDir -Force | Out-Null
+          # Keep the executable name expected by already-installed auto-updaters.
+          $exe = Join-Path $packageDir 'work-gpui.exe'
+          Copy-Item -LiteralPath $binary -Destination $exe
           Compress-Archive -LiteralPath $exe -DestinationPath "$dist/$archive"
-          $extracted = Join-Path $env:RUNNER_TEMP 'work-gpui-verify'
+          $extracted = Join-Path $env:RUNNER_TEMP 'work-desktop-verify'
           Expand-Archive -LiteralPath "$dist/$archive" -DestinationPath $extracted
           $bytes = Get-Content -LiteralPath "$extracted/work-gpui.exe" -AsByteStream -Raw
           $header = [BitConverter]::ToInt32($bytes, 60)
@@ -291,7 +298,7 @@ jobs:
         run: |
           python3 ./scripts/ci/create-update-manifest.py --gpui \
             --artifacts target/release-assets --output target/release-upload \
-            --tag "$GITHUB_REF_NAME" --notes apps/work-gpui/RELEASE.md
+            --tag "$GITHUB_REF_NAME" --notes apps/work-desktop/RELEASE.md
       - name: Verify the Android release checksum
         working-directory: target/release-assets
         run: |
@@ -321,7 +328,7 @@ jobs:
             }
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "RPI Work $tag" --notes-file ../../apps/work-gpui/RELEASE.md
+              --title "RPI Work $tag" --notes-file ../../apps/work-desktop/RELEASE.md
           fi
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
           uploaded_assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \

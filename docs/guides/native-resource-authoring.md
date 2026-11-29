@@ -6,11 +6,22 @@ This guide describes the **formal Work implementation**, not the inert design pr
 
 `work-core::api::NodeApi` → existing `work-node-runtime::workspace::LocalWorkspace` → reviewed `rpi-extcore`/native Service. Local clients call the same owner directly; authenticated HTTP is an adapter. NodeApi remains object-safe and non-Send. Node authorizes projects, local source roots and opaque references and stores authoring/provenance records. Native/core alone own installation, host lifecycle, exact configuration, revision CAS, operation recovery, history, admission and run settlement.
 
-The current `rpi-extcore =0.2.11` dependency is pinned to `https://github.com/pi-rust/rpi-package`, revision `1e3c9551a054fe3bb6f2ef905429268bc4a7e5bd`. Cargo.lock records the same immutable Git source for the related core crates. No adjacent checkout/path fallback or machine-global Cargo override is required.
+The native session and resource lifecycle APIs are provided by `rpi-extcore`, pinned to an immutable revision in Cargo.toml and Cargo.lock. Work reads `--resource-capabilities` and prefers the scoped snapshot commands `rpi package`, `rpi skill` and `rpi extension`, including on hosts that advertise both command layouts. Each catalog merges the three native lists for that scope. Local installs, updates and reinstalls pass `--path`. Recovery uses `rpi package recover --scope project|global`. Hosts that advertise only the legacy `resource` command continue to use it.
+
+`--package-only` controls discovery when an RPI session starts. The current exact-startup contract rejects it in combination with `--resource-config`.
+
+Run published package installs and updates directly in the host CLI. A path selects a local snapshot.
+
+```sh
+rpi package install demo
+rpi package install demo --path ../bundle --scope project
+rpi package update demo --scope global
+rpi package remove demo --scope global
+```
 
 ## Formal entry points
 
-- **Resources → Native resources**: catalog and native inspect/install/update/reinstall/remove/recover, project/global scope. The [curated Package discovery panel](curated-packages.md) adds bundled data-only Package/Skill preview, local JSON download, verified node acquisition and explicit native installation; it is not an online market or arbitrary-URL importer. Inert design resources remain below, explicitly distinct.
+- **Resources → Native resources**: catalog and native inspect/install/update/reinstall/remove/recover, project/global scope. The [curated Package discovery panel](curated-packages.md) adds bundled data-only Package/Skill preview, local JSON download, verified node acquisition and explicit native installation; it is not an online market or arbitrary-URL importer. The separate [online portal catalog](portal-resources.md) now bridges exact prebuilt, single-library extensions through isolated upstream acquisition into the same native manager. Inert design resources remain below, explicitly distinct.
 - **Conversation → Resources**: main Package, explicit persistent instruction mappings, independent Skills/extensions, tools default/only/none, supplementary text; submit revision-CAS apply, reread, retry original ID, or explicitly supersede a safely blocked intent.
 - **Meta Agent → Node authoring**: create Package/Skill/extension source draft, save revision/digest, static validation, create immutable real test session, execute real test, inspect settlement evidence, publish an immutable local version. The collapsed historical designer is memory-only and inert; it is not native testing or installation.
 - **Developer conversation** starts an ordinary exact session using the shipped developer Package. Its native write/edit tools operate on the same displayed draft source files.
@@ -73,6 +84,6 @@ cargo build --locked -p work-node-service --example resource_workflow
 python tests/e2e/native-resource-workflow.py
 ```
 
-The acceptance host verifies the authorized native binary SHA-256 and requires isolated agent/session/project/provider roots. It binds ephemeral loopback HTTP; the model fixture is also loopback-only, uses no credentials and records actual native model requests. It exercises shipped first-turn load, developer native write of managed draft files, stale CAS safety, native in-use refusal/release, real immutable test and settlement-gated publication, published reuse with tools none, independent same-project sessions, idempotent/stale apply and same-ID owner restart/history/drafts. An optional `WORK_CDE_BROWSER_SCRIPT` can use its exported context against the actual formal bundle, never a fake native transport.
+The acceptance host verifies the authorized native binary SHA-256 (set `RPI_RESOURCE_NATIVE_SHA256` when using a different reviewed binary) and requires isolated agent/session/project/provider roots. It binds ephemeral loopback HTTP; the model fixture is also loopback-only, uses no credentials and records actual native model requests. It exercises shipped first-turn load, developer native write of managed draft files, stale CAS safety, native in-use refusal/release, real immutable test and settlement-gated publication, published reuse with tools none, independent same-project sessions, idempotent/stale apply and same-ID owner restart/history/drafts. An optional `WORK_CDE_BROWSER_SCRIPT` can use its exported context against the actual formal bundle, never a fake native transport.
 
 Formal build: `tools/dev/build-ui-web.ps1 -DebugBuild -OutputRoot <owned-build>/ui`; generated same-origin assets are `<owned-build>/ui/parity-web-server`. OutputRoot keeps generated bytes outside the source checkout; the existing default paths remain unchanged. Android checks use the existing shared NDK wrapper (`scripts/ci/check-android.ps1`) for both client and mobile UI. Browser screenshots/logs/results are local evidence, not production source or a substitute for real native tests.

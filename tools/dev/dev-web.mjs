@@ -46,7 +46,7 @@ const sourceExtensions = new Set(['.rs', '.css', '.toml', '.txt', '.js', '.html'
 const gzipCache = new Map();
 const compressibleExtensions = new Set(['.wasm', '.js', '.css', '.html', '.json']);
 const sourceTargets = [
-  path.join(repoRoot, 'apps', 'work-ui'),
+  path.join(repoRoot, 'apps', 'work-app'),
   path.join(repoRoot, 'assets'),
   path.join(repoRoot, 'crates', 'client', 'work-client'),
   path.join(repoRoot, 'crates', 'foundation', 'work-core'),

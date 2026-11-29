@@ -51,7 +51,7 @@ flowchart TB
 
 ## 启动与生命周期
 
-以下 Dioxus、Web 和 Android 入口为历史记录。当前唯一 UI 的启动方式见 [GPUI 工作台](../../apps/work-gpui/README.md)。
+以下 Dioxus、Web 和 Android 入口为历史记录。当前唯一 UI 的启动方式见 [GPUI 工作台](../../apps/work-desktop/README.md)。
 
 | 入口 | 行为 |
 | --- | --- |

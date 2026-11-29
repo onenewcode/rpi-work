@@ -1,5 +1,8 @@
 use super::LocalWorkspace;
-use crate::{ClientError, Diff, FileContent, FileListing, GitStatus, Project, ProjectFolders};
+use crate::{
+    ClientError, Diff, FileContent, FileListing, GitCommitDraft, GitStatus, Project,
+    ProjectFolders, ProjectGit, ProjectGitAction,
+};
 use std::path::Path;
 
 impl LocalWorkspace {
@@ -66,6 +69,32 @@ impl LocalWorkspace {
     ) -> Result<crate::ProjectImage, ClientError> {
         self.owner.image(project_id, path).await.map_err(Into::into)
     }
+    pub async fn project_git(&self, project_id: &str) -> Result<ProjectGit, ClientError> {
+        self.owner.project_git(project_id).await.map_err(Into::into)
+    }
+
+    pub async fn project_git_action(
+        &self,
+        project_id: &str,
+        action: ProjectGitAction,
+    ) -> Result<ProjectGit, ClientError> {
+        self.owner
+            .project_git_action(project_id, action)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn project_git_draft(
+        &self,
+        project_id: &str,
+        model: Option<(String, String)>,
+    ) -> Result<GitCommitDraft, ClientError> {
+        self.owner
+            .project_git_draft(project_id, model)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn git_status(&self, project_id: &str) -> Result<GitStatus, ClientError> {
         self.owner.git_status(project_id).await.map_err(Into::into)
     }

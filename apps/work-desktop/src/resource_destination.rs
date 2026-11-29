@@ -1,0 +1,358 @@
+//! Installation targets are independent of the workspace currently being viewed.
+use gpui::{Context, Div, SharedString, Task, Window, div, prelude::*, px};
+use work_client::{Project, WorkspaceClient};
+use work_core::api::{NativeCatalog, NativeScope};
+
+use super::Shell;
+
+pub(super) struct Destination {
+    nodes: Vec<NodeChoice>,
+    node: usize,
+    projects: Option<Result<Vec<Project>, ()>>,
+    project: Option<String>,
+    catalog: Option<Result<NativeCatalog, ()>>,
+    pending: Option<Task<()>>,
+    choosing: Option<Field>,
+}
+
+struct NodeChoice {
+    key: String,
+    label: String,
+    client: WorkspaceClient,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Node,
+    Project,
+}
+
+pub(super) struct Selected<'a> {
+    pub(super) node: &'a str,
+    pub(super) project: &'a str,
+    pub(super) client: &'a WorkspaceClient,
+    pub(super) catalog: &'a NativeCatalog,
+    node_label: &'a str,
+    project_label: &'a str,
+}
+
+impl Selected<'_> {
+    pub(super) fn label(&self, scope: NativeScope) -> String {
+        let scope = match scope {
+            NativeScope::Project => self.project_label,
+            NativeScope::Global => "节点全局",
+        };
+        format!("{} / {scope}", self.node_label)
+    }
+}
+
+impl Destination {
+    fn selected_project(&self) -> Option<&Project> {
+        let id = self.project.as_ref()?;
+        self.projects
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|project| &project.id == id)
+    }
+
+    pub(super) fn selected(&self) -> Option<Selected<'_>> {
+        let node = &self.nodes[self.node];
+        let project = self.selected_project()?;
+        Some(Selected {
+            node: &node.key,
+            project: &project.id,
+            client: &node.client,
+            catalog: self.catalog.as_ref()?.as_ref().ok()?,
+            node_label: &node.label,
+            project_label: &project.name,
+        })
+    }
+}
+
+fn node_choice(shell: &Shell) -> Option<NodeChoice> {
+    Some(NodeChoice {
+        key: shell.navigation_node_key(),
+        label: shell.navigation_node_label(),
+        client: shell.node.as_ref()?.resource_client(),
+    })
+}
+
+impl Shell {
+    pub(super) fn begin_resource_destination(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(current) = node_choice(self) else {
+            return;
+        };
+        let mut nodes = vec![current];
+        for handle in cx.windows() {
+            if handle == window.window_handle() {
+                continue;
+            }
+            let Some(choice) = handle
+                .downcast::<Shell>()
+                .and_then(|handle| handle.read(cx).ok())
+                .and_then(node_choice)
+            else {
+                continue;
+            };
+            if !nodes.iter().any(|node| node.key == choice.key) {
+                nodes.push(choice);
+            }
+        }
+        if !nodes.iter().any(|node| node.key == "local")
+            && let Some(client) = work_host::client()
+        {
+            nodes.push(NodeChoice {
+                key: "local".into(),
+                label: self.tr("此电脑", "This Computer").into(),
+                client,
+            });
+        }
+        let preferred = self
+            .project
+            .and_then(|index| self.snapshot.projects.get(index))
+            .map(|project| project.id.clone());
+        self.resource_settings.destination = Some(Destination {
+            nodes,
+            node: 0,
+            projects: None,
+            project: preferred,
+            catalog: None,
+            pending: None,
+            choosing: None,
+        });
+        self.read_destination_projects(cx);
+    }
+
+    fn read_destination_projects(&mut self, cx: &mut Context<Self>) {
+        let (Some(runtime), Some(destination)) =
+            (&self.node, &mut self.resource_settings.destination)
+        else {
+            return;
+        };
+        destination.projects = None;
+        destination.catalog = None;
+        let read =
+            runtime.read_install_projects(destination.nodes[destination.node].client.clone());
+        destination.pending = Some(cx.spawn(async move |this, cx| {
+            let result = read.await.ok().and_then(Result::ok).ok_or(());
+            let _ = this.update(cx, |shell, cx| {
+                let Some(destination) = &mut shell.resource_settings.destination else {
+                    return;
+                };
+                destination.pending = None;
+                destination.projects = Some(result);
+                if destination.selected_project().is_some() {
+                    shell.read_destination_catalog(cx);
+                } else {
+                    destination.project = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn read_destination_catalog(&mut self, cx: &mut Context<Self>) {
+        let (Some(runtime), Some(destination)) =
+            (&self.node, &mut self.resource_settings.destination)
+        else {
+            return;
+        };
+        let Some(project) = destination.selected_project() else {
+            return;
+        };
+        let node = &destination.nodes[destination.node];
+        let read = runtime.read_install_catalog(node.client.clone(), project.id.clone());
+        destination.catalog = None;
+        destination.pending = Some(cx.spawn(async move |this, cx| {
+            let result = read.await.ok().and_then(Result::ok).ok_or(());
+            let _ = this.update(cx, |shell, cx| {
+                let Some(destination) = &mut shell.resource_settings.destination else {
+                    return;
+                };
+                destination.pending = None;
+                destination.catalog = Some(result);
+                shell.reconcile_destination_catalog();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn resource_destination(&self, cx: &Context<Self>) -> Option<Div> {
+        let destination = self.resource_settings.destination.as_ref()?;
+        let palette = self.palette;
+        let node = &destination.nodes[destination.node];
+        let project = destination.selected_project();
+        let open = destination.choosing;
+        let projects = destination
+            .projects
+            .as_ref()
+            .and_then(|result| result.as_ref().ok());
+        let status = match (&destination.projects, &destination.catalog) {
+            (None, _) => Some(("正在读取节点项目…", None)),
+            (Some(Err(())), _) => Some(("无法读取节点项目。", Some(Field::Node))),
+            (Some(Ok(projects)), _) if projects.is_empty() => Some(("此节点还没有项目。", None)),
+            (_, Some(Err(()))) => Some(("无法读取所选项目的资源目录。", Some(Field::Project))),
+            (_, None) if project.is_some() => Some(("正在检查目标资源目录…", None)),
+            _ => None,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .max_w(px(620.0))
+                .child(self.destination_field(
+                    "节点",
+                    "install-target-node",
+                    &node.label,
+                    Field::Node,
+                    cx,
+                ))
+                .when(open == Some(Field::Node), |body| {
+                    body.child(div().flex().flex_wrap().gap_2().children(
+                        destination.nodes.iter().enumerate().map(|(index, node)| {
+                            self.destination_choice(
+                                SharedString::from(format!("install-node-{index}")),
+                                &node.label,
+                                index == destination.node,
+                            )
+                            .on_click(cx.listener(
+                                move |shell, _, _, cx| {
+                                    let Some(destination) =
+                                        &mut shell.resource_settings.destination
+                                    else {
+                                        return;
+                                    };
+                                    destination.choosing = None;
+                                    if destination.node != index {
+                                        destination.node = index;
+                                        destination.project = None;
+                                        shell.clear_destination_error();
+                                        shell.read_destination_projects(cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ))
+                })
+                .child(self.destination_field(
+                    "项目",
+                    "install-target-project",
+                    project.map_or("选择项目", |project| &project.name),
+                    Field::Project,
+                    cx,
+                ))
+                .when(open == Some(Field::Project), |body| {
+                    body.children(projects.map(|projects| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(projects.iter().map(|project| {
+                                let id = project.id.clone();
+                                self.destination_choice(
+                                    SharedString::from(format!("install-project-{id}")),
+                                    &project.name,
+                                    destination.project.as_ref() == Some(&id),
+                                )
+                                .on_click(cx.listener(
+                                    move |shell, _, _, cx| {
+                                        let Some(destination) =
+                                            &mut shell.resource_settings.destination
+                                        else {
+                                            return;
+                                        };
+                                        destination.choosing = None;
+                                        if destination.project.as_ref() != Some(&id) {
+                                            destination.project = Some(id.clone());
+                                            shell.clear_destination_error();
+                                            shell.read_destination_catalog(cx);
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }))
+                    }))
+                })
+                .when_some(status, |body, (message, retry)| {
+                    body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.text(message, 13.0, palette.muted))
+                            .when_some(retry, |row, field| {
+                                row.child(
+                                    self.destination_choice(
+                                        "install-destination-retry".into(),
+                                        "重试",
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |shell, _, _, cx| match field {
+                                            Field::Node => shell.read_destination_projects(cx),
+                                            Field::Project => shell.read_destination_catalog(cx),
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                }),
+        )
+    }
+
+    fn destination_choice(
+        &self,
+        id: SharedString,
+        label: &str,
+        selected: bool,
+    ) -> gpui::Stateful<Div> {
+        self.button(id, label)
+            .h(px(34.0))
+            .tab_index(0)
+            .border_1()
+            .border_color(self.palette.line)
+            .focus(|button| button.border_color(self.palette.strong_line))
+            .when(selected, |button| {
+                button
+                    .bg(self.palette.subtle)
+                    .border_color(self.palette.strong_line)
+            })
+    }
+
+    fn destination_field(
+        &self,
+        label: &str,
+        id: &'static str,
+        value: &str,
+        field: Field,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                self.text(label.to_owned(), 13.0, self.palette.text)
+                    .w(px(100.0))
+                    .flex_none(),
+            )
+            .child(
+                self.destination_choice(id.into(), value, false)
+                    .gap_2()
+                    .child(crate::icons::icon("chevron-down", 12.0, self.palette.muted))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(destination) = &mut shell.resource_settings.destination {
+                            destination.choosing =
+                                (destination.choosing != Some(field)).then_some(field);
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+}

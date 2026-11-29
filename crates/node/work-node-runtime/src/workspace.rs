@@ -37,7 +37,10 @@ mod configuration;
 mod directory;
 mod migration;
 pub mod operations;
+mod package_cli;
 mod packages;
+mod portal;
+mod project_git;
 mod providers;
 mod resources;
 use migration::{load_aliases, migrate_registries};
@@ -62,6 +65,9 @@ pub enum LocalError {
     Service { kind: ReplyKind, message: String },
     #[error("native operation is unsupported: {0}")]
     Unsupported(String),
+    /// Controlled public diagnostic, never upstream stderr or credentials.
+    #[error("portal operation unavailable: {0}")]
+    PortalUnavailable(&'static str),
     #[error("local workspace has been shut down")]
     Shutdown,
     #[error("local workspace state lock was poisoned")]
@@ -114,6 +120,7 @@ struct Inner {
     session_dir: Option<PathBuf>,
     agents: Arc<agents::Manager>,
     authoring: tokio::sync::Mutex<()>,
+    resource_workers: Arc<tokio::sync::Semaphore>,
     packages: tokio::sync::Mutex<()>,
     providers: providers::Store,
     remote_operations: operations::RemoteOperations,
@@ -276,6 +283,7 @@ impl LocalWorkspace {
                         .map_err(LocalError::Initialization)?,
                     agents: Arc::new(agents::Manager::new(&data)?),
                     authoring: tokio::sync::Mutex::new(()),
+                    resource_workers: Arc::new(tokio::sync::Semaphore::new(4)),
                     packages: tokio::sync::Mutex::new(()),
                     providers: providers::Store::new()?,
                     remote_operations: operations::RemoteOperations::new().map_err(|_| {

@@ -142,7 +142,7 @@ Treat network/MCP destinations and all external content as untrusted; do not cop
         'skills':skill_records + [{'name':'rust-development', 'source':'generated-local-router'}],
         'excludedExtensions':excluded, 'exclusionReason':'Transport/UI adapters, voice, messaging and telemetry are not development tools. Duplicate versioned aliases are not copied.',
         'notBundled':['credentials','auth.json','models.json','global settings','session history','Rust compiler/SDK binaries','Cargo caches','external codegraph CLI or MCP servers'],
-        'nativePackageFormat':'directory snapshot installed by rpi resource install, not a PackageBundle JSON'})
+        'nativePackageFormat':'directory snapshot installed by rpi package install --path'})
     selection = {'version':1, 'main_package':{'name':NAME,'scope':'project','instructions':['prompts/system.md']}, 'tools':{'mode':'default'}}
     dump(output/'selection.json', selection)
     # Checksums live outside the package tree; this is transport data, not native registration metadata.

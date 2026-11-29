@@ -18,7 +18,7 @@ const near = (a, b, label) => assert(Math.abs(a - b) <= 1, `${label}: ${a} != ${
   fixture.setMessages([
     { entryId: 'clarity-user', role: 'user', content: '重新设计工作台界面，要好看、清晰，也要保留现有功能。' },
     { entryId: 'clarity-answer', role: 'assistant', content: [{ type: 'text', text: '已梳理现有功能，下面是这次界面调整的重点。\n\n## 把工作台，留给真正重要的事。\n\n**更专注的对话**　过程按需展开，模型、思考等级与能力就近配置。\n\n```javascript\n' + CODE + '\n```\n\n| 一 | 二 | 三 | 四 | 五 | 六 | 七 | 八 |\n|---|---|---|---|---|---|---|---|\n| 保留 | 表格 | 内容 | 横向 | 滚动 | 不挤 | 页面 | 边界 |' }] },
-    { entryId: 'clarity-tools', role: 'assistant', content: [{ type: 'toolCall', id: 'clarity-read', name: 'read', arguments: { path: 'apps/work-ui/src/app/workspace.rs' } }, { type: 'toolCall', id: 'clarity-check', name: 'bash', arguments: { command: 'cargo check -p work-ui --locked', timeout: 120 } }] },
+    { entryId: 'clarity-tools', role: 'assistant', content: [{ type: 'toolCall', id: 'clarity-read', name: 'read', arguments: { path: 'apps/work-app/src/app/workspace.rs' } }, { type: 'toolCall', id: 'clarity-check', name: 'bash', arguments: { command: 'cargo check -p work-ui --locked', timeout: 120 } }] },
     { entryId: 'clarity-read-result', role: 'toolResult', toolCallId: 'clarity-read', content: [{ type: 'text', text: 'Isolated fixture file contents.' }] },
     { entryId: 'clarity-check-result', role: 'toolResult', toolCallId: 'clarity-check', isError: true, content: [{ type: 'text', text: 'error: isolated fixture check failure' }] },
   ]);

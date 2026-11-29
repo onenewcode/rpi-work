@@ -35,7 +35,7 @@ GPUI_ARTIFACTS = {
 
 def create(root: Path, tag: str, notes: str, key_pem: str, output: Path, *, gpui: bool = False) -> dict:
     repo = Path(__file__).resolve().parents[2]
-    app = "work-gpui" if gpui else "work-ui"
+    app = "work-desktop" if gpui else "work-app"
     version = tomllib.loads((repo / "apps" / app / "Cargo.toml").read_text())["package"]["version"]
     if tag != f"v{version}":
         raise ValueError(f"Release tag must match the {app} package version")

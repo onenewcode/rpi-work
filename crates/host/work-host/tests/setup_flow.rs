@@ -36,10 +36,16 @@ fn child(mode: &str) {
             "RPI_SETUP_FIXTURE_MARKER",
             directory.path().join("probe-location"),
         );
-    if mode == "missing" {
+    if matches!(mode, "missing" | "cancel-download") {
         command
             .env_remove("RPI_WORK_RPI_BIN")
             .env("PATH", directory.path());
+    }
+    if mode == "cancel-download" {
+        command
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
     }
     if mode == "download" {
         command.env_remove("RPI_WORK_RPI_BIN");
@@ -69,6 +75,11 @@ fn child(mode: &str) {
 #[test]
 fn missing_runtime_waits_for_an_explicit_choice() {
     child("missing");
+}
+
+#[test]
+fn automatic_install_is_cancellable_after_local_lookup_misses() {
+    child("cancel-download");
 }
 
 #[test]
@@ -132,7 +143,7 @@ fn setup_worker() {
         .unwrap();
     runtime.block_on(async {
         let setup = DesktopSetup::new();
-        if mode == "missing" {
+        if matches!(mode.as_str(), "missing" | "cancel-download") {
             let application = std::env::current_exe().unwrap();
             // The desktop lookup can still find a Homebrew or bundle-sibling runtime.
             if work_node_runtime::desktop::find_runtime("rpi", None, application.parent().unwrap())
@@ -142,6 +153,16 @@ fn setup_worker() {
                 return;
             }
             let installation = work_update::native::rpi_runtime::install_dir().unwrap();
+            if mode == "cancel-download" {
+                setup.begin(Selection::AutomaticInstall);
+                wait(&setup, Phase::Resolving).await;
+                setup.cancel();
+                wait(&setup, Phase::Cancelled).await;
+                assert!(work_host::client().is_none());
+                assert!(!installation.join("selection.json").exists());
+                setup.shutdown();
+                return;
+            }
             for _ in 0..2 {
                 setup.begin(Selection::Automatic);
                 wait(&setup, Phase::NeedsRuntime).await;
@@ -154,13 +175,13 @@ fn setup_worker() {
             return;
         }
         if mode == "repair" {
-            setup.begin(Selection::Automatic);
+            setup.begin(Selection::AutomaticInstall);
             wait(&setup, Phase::Failed).await;
             assert!(setup.snapshot().message.contains("missing-rpi"));
             assert!(work_host::client().is_none());
         }
         setup.begin(if mode == "download" {
-            Selection::Managed
+            Selection::AutomaticInstall
         } else {
             Selection::File(executable.clone())
         });

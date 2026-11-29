@@ -85,6 +85,12 @@ pub enum ProviderAction {
     Upsert {
         definition: ProviderDefinition,
     },
+    /// Saves the definition and an explicit API key in the same config write.
+    /// The catalog confirms the key through `config_key_present`.
+    UpsertWithKey {
+        definition: ProviderDefinition,
+        key: String,
+    },
     /// Removes the custom definition only. Stored credentials remain visible and
     /// must be cleared explicitly; deleting an override does not uninstall builtins.
     RemoveConfig {
@@ -107,4 +113,34 @@ pub enum ProviderAction {
 pub struct ProviderReceipt {
     pub catalog: ProviderCatalog,
     pub requires_restart: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProviderAction;
+    use serde_json::json;
+
+    #[test]
+    fn upsert_actions_have_distinct_wire_formats() {
+        let definition = json!({
+            "id": "example",
+            "name": "Example",
+            "api": "openai-completions",
+            "baseUrl": "https://example.invalid/v1",
+            "models": []
+        });
+        let plain = json!({"type": "upsert", "definition": definition});
+        let keyed = json!({
+            "type": "upsertWithKey",
+            "definition": definition,
+            "key": "wire-fixture-key"
+        });
+        for source in [plain, keyed.clone()] {
+            let action: ProviderAction = serde_json::from_value(source.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), source);
+        }
+        let mut invalid = keyed;
+        invalid["type"] = json!("upsert");
+        assert!(serde_json::from_value::<ProviderAction>(invalid).is_err());
+    }
 }

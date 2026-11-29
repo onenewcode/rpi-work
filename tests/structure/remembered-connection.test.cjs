@@ -3,13 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { test } = require('node:test');
 const source = file => fs.readFileSync(file, 'utf8');
-const entry = source('apps/work-ui/src/app/mobile_entry.rs');
-const kotlin = source('apps/work-ui/android/MainActivity.kt');
-const bridge = source('apps/work-ui/src/app/connection_memory_android.rs');
+const entry = source('apps/work-app/src/app/mobile_entry.rs');
+const kotlin = source('apps/work-app/android/MainActivity.kt');
+const bridge = source('apps/work-app/src/app/connection_memory_android.rs');
 const storage = kotlin.slice(kotlin.indexOf('    // Only the non-sensitive root address'), kotlin.indexOf('    @Suppress("DEPRECATION")'));
 
 test('native credential storage uses authenticated encryption, non-exportable key and no backups', () => {
-  assert.match(source('apps/work-ui/android/AndroidManifest.xml'), /android:allowBackup="false"/);
+  assert.match(source('apps/work-app/android/AndroidManifest.xml'), /android:allowBackup="false"/);
   for (const text of ['AndroidKeyStore', 'AES/GCM/NoPadding', 'setKeySize(256)', 'setRandomizedEncryptionRequired(true)', 'noBackupFilesDir', 'AtomicFile', 'GCMParameterSpec(128', 'check(cipher.iv.size == 12)', 'cipher.updateAAD(rememberedAad())', 'plain?.fill(0)']) assert(storage.includes(text), text);
   assert.doesNotMatch(storage, /SharedPreferences|localStorage|Log\.|println\(|error\.message|exception\.message/);
   assert.match(storage, /fields == setOf\("version", "address", "nodeId", "session"\)/);
@@ -49,6 +49,6 @@ test('forget deletes before navigation; cancellation invalidates old requests wi
   assert(cancel.includes('epoch.set(epoch.get().wrapping_add(1))'));
   assert(cancel.includes('old.cancel()'));
   assert(!cancel.includes('secure_store::clear'));
-  assert(source('apps/work-ui/src/features/settings/connection_panel.rs').includes('"忘记已保存的电脑"'));
-  assert(source('apps/work-ui/src/features/settings/devices.rs').includes('control.forget'));
+  assert(source('apps/work-app/src/features/settings/connection_panel.rs').includes('"忘记已保存的电脑"'));
+  assert(source('apps/work-app/src/features/settings/devices.rs').includes('control.forget'));
 });

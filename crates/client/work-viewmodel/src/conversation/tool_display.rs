@@ -94,6 +94,14 @@ pub fn is_shell(name: &str) -> bool {
     shell_name(&normalized_name(name))
 }
 
+pub fn is_list(name: &str) -> bool {
+    list_name(&normalized_name(name))
+}
+
+pub fn is_search(name: &str) -> bool {
+    search_name(&normalized_name(name))
+}
+
 pub fn icon(name: &str) -> &'static str {
     let name = normalized_name(name);
     if shell_name(&name) {

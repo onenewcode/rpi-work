@@ -231,6 +231,48 @@ async fn interrupted_download_cleans_staging_and_can_be_retried() {
 }
 
 #[test]
+fn tar_extraction_accepts_release_root_and_rejects_parent_traversal() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::new(Vec::new(), String::new(), false);
+    let mut metadata = release(&server, &[]);
+    metadata.target = "aarch64-apple-darwin".into();
+    let path = root.path().join("archive.tar.gz");
+    let binary = b"fixture runtime";
+    for (name, accepted) in [
+        (format!("./{}", runtime_filename()), true),
+        (format!("./../{}", runtime_filename()), false),
+    ] {
+        let encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut archive = tar::Builder::new(encoder);
+        let mut directory = tar::Header::new_ustar();
+        directory.set_entry_type(tar::EntryType::Directory);
+        directory.set_size(0);
+        directory.set_path(".").unwrap();
+        directory.set_cksum();
+        archive.append(&directory, &[][..]).unwrap();
+        let mut executable = tar::Header::new_ustar();
+        executable.set_size(u64::try_from(binary.len()).unwrap());
+        // Preserve the literal prefix written by the release packaging command.
+        executable.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        executable.set_cksum();
+        archive.append(&executable, &binary[..]).unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        let result = extract_binary(&path, output.as_file_mut(), &metadata);
+        if accepted {
+            result.unwrap();
+            assert_eq!(fs::read(output.path()).unwrap(), binary);
+        } else {
+            assert!(result.unwrap_err().contains("不安全路径"));
+            assert_eq!(output.as_file().metadata().unwrap().len(), 0);
+        }
+    }
+}
+
+#[test]
 fn extraction_rejects_escaping_paths_and_never_writes_outside_staging() {
     let root = tempfile::tempdir().unwrap();
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));

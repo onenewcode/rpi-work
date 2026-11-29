@@ -28,6 +28,8 @@ impl work_http_component::RemoteAccessOwner for SharingOwner {
             web: work_http_component::WebAccess::default(),
             configuration: None,
             restart_required: false,
+            discovery_enabled: None,
+            web_port: None,
         }
     }
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {

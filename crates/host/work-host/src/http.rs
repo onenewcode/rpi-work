@@ -25,6 +25,10 @@ struct SharingView {
     web_hosted: bool,
     #[serde(default)]
     web: work_node_host::http::WebAccess,
+    #[serde(default)]
+    discovery_enabled: Option<bool>,
+    #[serde(default)]
+    web_port: Option<work_node_host::http::WebPort>,
 }
 /// Compatibility projection for pairing. Policy lives in the extension.
 pub async fn sharing() -> Sharing {
@@ -61,6 +65,8 @@ pub async fn sharing() -> Sharing {
         node_id: snapshot.node_id,
         web_hosted: snapshot.web_hosted,
         web: snapshot.web,
+        discovery_enabled: snapshot.discovery_enabled,
+        web_port: snapshot.web_port,
         ..Sharing::default()
     }
 }

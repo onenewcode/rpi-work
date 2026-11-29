@@ -38,6 +38,7 @@ pub struct Status {
     pub version: Option<String>,
     pub received: u64,
     pub total: u64,
+    pub installed: bool,
     pub can_install: bool,
 }
 
@@ -59,6 +60,7 @@ impl Status {
 #[derive(Clone, Debug)]
 pub enum Selection {
     Automatic,
+    AutomaticInstall,
     Managed,
     File(PathBuf),
 }
@@ -181,11 +183,19 @@ impl DesktopSetup {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             control.cancel = None;
             match result {
-                Ok(guard) if !control.closed => {
+                Ok((guard, installed)) if !control.closed => {
                     control.guard = Some(guard);
-                    setup.update(Phase::Ready, "本机运行环境已就绪");
+                    let mut status = setup.snapshot();
+                    status.phase = Phase::Ready;
+                    status.installed = installed;
+                    status.message = if installed {
+                        "rpi 安装成功，本机运行环境已就绪。".into()
+                    } else {
+                        "本机运行环境已就绪".into()
+                    };
+                    setup.status.send_replace(status);
                 }
-                Ok(guard) => {
+                Ok((guard, _)) => {
                     drop(control);
                     guard.shutdown();
                 }
@@ -246,9 +256,23 @@ impl DesktopSetup {
         &self,
         selection: Selection,
         mut cancel: watch::Receiver<bool>,
-    ) -> Result<crate::LocalGuard, Failure> {
+    ) -> Result<(crate::LocalGuard, bool), Failure> {
         let mut prepared = None;
-        let path = if matches!(selection, Selection::Managed) {
+        let local = match resolve(&selection).map_err(Failure::runtime)? {
+            None if matches!(
+                selection,
+                Selection::Automatic | Selection::AutomaticInstall
+            ) =>
+            {
+                find_with_system_command(&mut cancel).await?
+            }
+            result => result,
+        };
+        let path = if let Some(path) = local {
+            path
+        } else if matches!(selection, Selection::Managed | Selection::AutomaticInstall) {
+            ensure_running(&cancel)?;
+            self.update(Phase::Resolving, "正在获取 rpi 安装包信息…");
             let mut retry = 0u32;
             loop {
                 ensure_running(&cancel)?;
@@ -279,9 +303,7 @@ impl DesktopSetup {
                 }
             }
         } else {
-            resolve(&selection)
-                .map_err(Failure::runtime)?
-                .ok_or_else(Failure::missing_runtime)?
+            return Err(Failure::missing_runtime());
         };
         ensure_running(&cancel)?;
         let path = std::fs::canonicalize(path)
@@ -309,6 +331,7 @@ impl DesktopSetup {
             ensure_running(&cancel)?;
             self.update(Phase::Starting, "正在启动本机工作空间…");
         }
+        let prepared_install = prepared.is_some();
         let path = if let Some(runtime) = prepared {
             runtime.activate().map_err(Failure::runtime)?
         } else {
@@ -324,13 +347,13 @@ impl DesktopSetup {
             ..Default::default()
         })
         .map_err(Failure::from_startup)?;
-        if !matches!(selection, Selection::Automatic) {
+        if prepared_install || matches!(selection, Selection::File(_)) {
             // Failure to save a preference must never discard a live owner.
             if let Err(error) = save_preference(&path) {
                 eprintln!("Unable to save rpi selection: {error}");
             }
         }
-        Ok(guard)
+        Ok((guard, prepared_install))
     }
 
     fn install_progress(&self, event: RuntimeInstallProgress, retry: u32) {
@@ -411,7 +434,7 @@ fn resolve(selection: &Selection) -> Result<Option<PathBuf>, String> {
         }
         Selection::File(path) => Some(path.clone()),
         Selection::Managed => return Ok(None),
-        Selection::Automatic => {
+        Selection::Automatic | Selection::AutomaticInstall => {
             let explicit = std::env::var_os("RPI_WORK_RPI_BIN").map(PathBuf::from);
             let saved = preference_path()
                 .ok()
@@ -441,6 +464,69 @@ fn resolve(selection: &Selection) -> Result<Option<PathBuf>, String> {
         }
     })
     .transpose()
+}
+
+async fn find_with_system_command(
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<PathBuf>, Failure> {
+    ensure_running(cancel)?;
+    #[cfg(target_os = "macos")]
+    let (mut command, absent_code) = {
+        let mut command = Command::new("/usr/bin/whereis");
+        // The system's whereis also invokes manpath, even in binary-only mode.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
+                .into_iter()
+                .chain(std::env::split_paths(&path)),
+        )
+        .map_err(|error| Failure::runtime(format!("无法查找 rpi：{error}")))?;
+        command.args(["-b", "-q", "rpi"]).env("PATH", path);
+        (command, None)
+    };
+    #[cfg(windows)]
+    let (mut command, absent_code) = {
+        let system = std::env::var_os("SystemRoot")
+            .ok_or_else(|| Failure::runtime("无法找到 Windows 系统目录。".into()))?;
+        let mut command = Command::new(PathBuf::from(system).join("System32/where.exe"));
+        command.arg("$PATH:rpi.exe");
+        (command, Some(1))
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let (mut command, absent_code) = {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "command -v rpi"]);
+        (command, Some(1))
+    };
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(Failure::cancelled()),
+        result = tokio::time::timeout(Duration::from_secs(5), command.output()) => {
+            result.map_err(|_| Failure::runtime("系统查找 rpi 超时。".into()))?
+                .map_err(|error| Failure::runtime(format!("无法运行系统命令查找 rpi：{error}")))?
+        }
+    };
+    let reported_absence = absent_code.is_some_and(|code| output.status.code() == Some(code));
+    if !output.status.success() && !reported_absence {
+        return Err(Failure::runtime(format!(
+            "系统查找 rpi 失败：{}",
+            output.status
+        )));
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|_| Failure::runtime("系统命令返回的 rpi 路径无法读取。".into()))?;
+    if let Some(path) = stdout
+        .lines()
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute() && path.is_file())
+    {
+        return Ok(Some(path));
+    }
+    if stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    Err(Failure::runtime("系统命令返回的 rpi 路径不可用。".into()))
 }
 
 fn probe_command(path: &Path, directory: &Path) -> Command {

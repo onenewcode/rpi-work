@@ -2,9 +2,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const test = require('node:test');
-const ui = fs.readFileSync('apps/work-ui/src/app/workspace.rs', 'utf8');
-const backend = fs.readFileSync('apps/work-ui/src/features/conversation/execution_backend.rs', 'utf8');
-const css = fs.readFileSync('apps/work-ui/src/features/conversation/execution_backend.css', 'utf8');
+const ui = fs.readFileSync('apps/work-app/src/app/workspace.rs', 'utf8');
+const backend = fs.readFileSync('apps/work-app/src/features/conversation/execution_backend.rs', 'utf8');
+const css = fs.readFileSync('apps/work-app/src/features/conversation/execution_backend.css', 'utf8');
 test('execution backend entry lives in the session header, never the composer', () => {
   const header = ui.slice(ui.indexOf('header { class: if workspace_page'), ui.indexOf('if *show_project_form.read()'));
   assert.match(header, /if workspace_page \{\s*execution_backend::BackendSwitcher/);

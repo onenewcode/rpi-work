@@ -17,6 +17,7 @@ use work_node_api::api::{
 };
 
 const LIMIT: u64 = 2 * 1024 * 1024;
+const MAX_PROVIDERS: usize = 1024;
 pub(super) struct Store {
     root: Option<PathBuf>,
     salt: [u8; 32],
@@ -200,8 +201,8 @@ fn snapshot(store: &Store) -> Result<Snapshot, WorkspaceError> {
     let auth = document(auth_bytes.as_deref())?;
     if models
         .get("providers")
-        .is_some_and(|p| !p.is_object() || p.as_object().is_some_and(|p| p.len() > 1024))
-        || auth.as_object().is_some_and(|p| p.len() > 1024)
+        .is_some_and(|p| p.as_object().is_none_or(|p| p.len() > MAX_PROVIDERS))
+        || auth.as_object().is_some_and(|p| p.len() > MAX_PROVIDERS)
     {
         return Err(storage());
     }
@@ -424,9 +425,22 @@ fn literal(key: &str) -> String {
         .strip_prefix('!')
         .map_or_else(|| escaped.clone(), |s| format!("$!{s}"))
 }
+fn validate_key(id: &str, key: &str) -> Result<(), WorkspaceError> {
+    if id_ok(id) && !key.is_empty() && text_ok(key, 8192) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "invalid provider identity or empty/oversized/control-character API key",
+        ))
+    }
+}
 fn check_action(action: &ProviderAction) -> Result<(), WorkspaceError> {
     match action {
         ProviderAction::Upsert { definition } => validate(definition),
+        ProviderAction::UpsertWithKey { definition, key } => {
+            validate(definition)?;
+            validate_key(&definition.id, key)
+        }
         ProviderAction::RemoveConfig { id } | ProviderAction::ClearCredential { id, .. } => {
             if id_ok(id) {
                 Ok(())
@@ -434,15 +448,7 @@ fn check_action(action: &ProviderAction) -> Result<(), WorkspaceError> {
                 Err(invalid("invalid provider identity"))
             }
         }
-        ProviderAction::SetKey { id, key } => {
-            if id_ok(id) && !key.is_empty() && text_ok(key, 8192) {
-                Ok(())
-            } else {
-                Err(invalid(
-                    "invalid provider identity or empty/oversized/control-character API key",
-                ))
-            }
-        }
+        ProviderAction::SetKey { id, key } => validate_key(id, key),
     }
 }
 fn private_options() -> OpenOptions {
@@ -528,35 +534,46 @@ fn mutate(store: &Store, request: ProviderMutation) -> Result<ProviderReceipt, W
     }
     let mut models = before.models.clone();
     let mut auth = before.auth.clone();
-    let name = match request.action {
-        ProviderAction::Upsert { definition } => {
+    let name = match &request.action {
+        ProviderAction::Upsert { definition }
+        | ProviderAction::UpsertWithKey { definition, .. } => {
             if models.get("providers").is_none() {
                 models["providers"] = json!({});
             }
-            let old = models["providers"].get(&definition.id);
+            let providers = models["providers"]
+                .as_object_mut()
+                .expect("providers object");
+            let old = providers.get(&definition.id);
             if old.is_some_and(|v| project_definition(&definition.id, v).is_none()) {
                 return Err(conflict(
                     "existing provider definition cannot be safely projected; keep original bytes and edit on the node or explicitly delete before recreating",
                 ));
             }
-            models["providers"][&definition.id] = merge_definition(old, &definition);
+            let mut merged = merge_definition(old, definition);
+            if let ProviderAction::UpsertWithKey { key, .. } = &request.action {
+                if old.is_none() && providers.len() >= MAX_PROVIDERS {
+                    return Err(invalid("provider document exceeds 1024 providers"));
+                }
+                merged["apiKey"] = json!(literal(key));
+            }
+            providers.insert(definition.id.clone(), merged);
             "models.json"
         }
         ProviderAction::RemoveConfig { id } => {
             if let Some(p) = models.get_mut("providers").and_then(Value::as_object_mut) {
-                p.remove(&id);
+                p.remove(id);
             }
             "models.json"
         }
         ProviderAction::SetKey { id, key } => {
-            auth[&id] = json!({"type":"api_key","key":literal(&key)});
+            auth[id] = json!({"type":"api_key","key":literal(key)});
             "auth.json"
         }
         ProviderAction::ClearCredential {
             id,
             location: CredentialLocation::Stored,
         } => {
-            auth.as_object_mut().expect("auth object").remove(&id);
+            auth.as_object_mut().expect("auth object").remove(id);
             "auth.json"
         }
         ProviderAction::ClearCredential {
@@ -565,7 +582,7 @@ fn mutate(store: &Store, request: ProviderMutation) -> Result<ProviderReceipt, W
         } => {
             if let Some(p) = models
                 .get_mut("providers")
-                .and_then(|v| v.get_mut(&id))
+                .and_then(|v| v.get_mut(id))
                 .and_then(Value::as_object_mut)
             {
                 p.remove("apiKey");

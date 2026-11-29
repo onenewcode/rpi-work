@@ -82,6 +82,18 @@ pub struct Snapshot {
     pub configuration: Option<Configuration>,
     #[serde(default)]
     pub restart_required: bool,
+    #[serde(default)]
+    pub discovery_enabled: Option<bool>,
+    #[serde(default)]
+    pub web_port: Option<WebPort>,
+}
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPort {
+    pub configured: Option<u16>,
+    pub listening: Option<u16>,
+    pub overridden: bool,
+    pub restart_required: bool,
 }
 #[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,6 +140,12 @@ pub trait RemoteAccessOwner: Send + Sync {
     fn set_web_enabled(&self, _enabled: bool) -> Result<(), String> {
         Err("当前节点尚未提供独立 Web 访问控制，请升级节点。".into())
     }
+    fn set_discovery_enabled(&self, _enabled: bool) -> Result<(), String> {
+        Err("节点不支持设置发现权限。".into())
+    }
+    fn set_web_port(&self, _port: Option<u16>) -> Result<(), String> {
+        Err("节点不支持设置 Web 端口。".into())
+    }
     fn configure(&self, _request: Configure) -> Result<(), String> {
         Err("Configuration is unavailable".into())
     }
@@ -144,6 +162,39 @@ pub fn register(
     let authorize = owner.clone();
     let configure = owner.clone();
     let web = owner.clone();
+    let discovery = owner.clone();
+    host.register_capability(
+        "node.discovery.write",
+        true,
+        std::sync::Arc::new(move |args, _| {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Set {
+                enabled: bool,
+            }
+            let request: Set =
+                serde_json::from_value(args).map_err(|_| "Expected enabled boolean")?;
+            discovery.set_discovery_enabled(request.enabled)?;
+            Ok(serde_json::Value::Null)
+        }),
+    )?;
+    let web_port = owner.clone();
+    host.register_capability(
+        "node.web.port",
+        true,
+        std::sync::Arc::new(move |args, _| {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Set {
+                port: serde_json::Value,
+            }
+            let request: Set = serde_json::from_value(args).map_err(|_| "Expected port")?;
+            let port = serde_json::from_value::<Option<u16>>(request.port)
+                .map_err(|_| "无效的 Web 端口")?;
+            web_port.set_web_port(port)?;
+            Ok(serde_json::Value::Null)
+        }),
+    )?;
     host.register_capability(
         "node.web.write",
         true,

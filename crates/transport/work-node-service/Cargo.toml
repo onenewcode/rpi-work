@@ -17,7 +17,7 @@ pedantic = "warn"
 
 [dependencies]
 work-http-runtime = { path = "../work-http-runtime", version = "0.1.0" }
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "query"] }
 tower-http = { version = "0.6", features = ["compression-br", "compression-gzip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs"] }
 work-node-runtime = { path = "../../node/work-node-runtime", version = "0.1.0" }
@@ -30,6 +30,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 url = "2"
 
 [dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls", "stream"] }
 work-client = { path = "../../client/work-client" }
 work-component-api = { path = "../../components/work-component-api" }
 work-http-component = { path = "../../components/work-http-component" }
@@ -37,7 +38,6 @@ work-core = { path = "../../foundation/work-core" }
 tempfile = "3"
 socket2 = "0.6"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls", "stream"] }
 sha2 = "0.10"
 
 [[bin]]

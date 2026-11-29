@@ -9,6 +9,8 @@ use work_core::{ConnectionState, RunPhase, RunProjection};
 
 use crate::config_requests::{CatalogAccess, ConfigField};
 
+pub const UNSETTLED_REASON: &str = "运行尚未结算";
+
 /// Client-local request bookkeeping; none of these flags declares a run phase.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PendingRequests {
@@ -117,7 +119,7 @@ pub fn controls(observed: &SessionObservation<'_>) -> SessionControls {
     } else if pending.submitting {
         "正在等待节点受理"
     } else if busy {
-        "运行尚未结算"
+        UNSETTLED_REASON
     } else if observed.has_dialogs {
         "请先回答当前会话的待处理请求"
     } else if !capability("prompt") || !command("prompt") {

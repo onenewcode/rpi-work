@@ -26,7 +26,7 @@
 - [`examples/extension-demo/`](../../examples/extension-demo)：独立 Cargo workspace，真实 `cdylib` 与锁文件，不依赖邻接仓库。
 - [`tools/dev/extension-demo.mjs`](../../tools/dev/extension-demo.mjs)：隔离安装、RPC 驱动、本地模型 fixture、loopback 开发适配器与清理。
 - [`tests/harness/ui-modules/src/extension_demo.rs`](../../tests/harness/ui-modules/src/extension_demo.rs)：测试专用 Dioxus 页面。
-- [`apps/work-ui/src/features/extensions/mod.rs`](../../apps/work-ui/src/features/extensions/mod.rs)：复用的宿主纯数据 widget 渲染器。
+- [`apps/work-app/src/features/extensions/mod.rs`](../../apps/work-app/src/features/extensions/mod.rs)：复用的宿主纯数据 widget 渲染器。
 - [`tests/modules/verify-extension-demo.cjs`](../../tests/modules/verify-extension-demo.cjs)：实际宿主 + DLL + 浏览器回归，不是模拟工具事件的 fixture。
 
 链路如下：

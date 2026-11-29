@@ -21,7 +21,7 @@ tasks:
     dir: '{{.TASKFILE_DIR}}'
     dotenv: ['{{.TASKFILE_DIR}}/.env.local']
     cmds:
-      - cargo run --manifest-path apps/work-gpui/Cargo.toml -- {{.CLI_ARGS}}
+      - cargo run --manifest-path apps/work-desktop/Cargo.toml -- {{.CLI_ARGS}}
 
   node:
     desc: 启动独立 HTTP 节点（13030；不是桌面工作空间）

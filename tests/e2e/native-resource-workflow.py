@@ -9,7 +9,8 @@ assert 'rpi-cde-build' in str(BUILD) and BUILD.is_absolute()
 ROOT = BUILD / ('acceptance-' + str(time.time_ns())); ROOT.mkdir(parents=True)
 BIN = pathlib.Path(os.environ['RPI_RESOURCE_NATIVE_BIN']); HOST = pathlib.Path(os.environ['WORK_CDE_HOST'])
 assert BIN.is_absolute() and HOST.is_absolute()
-assert hashlib.sha256(BIN.read_bytes()).hexdigest() == '77a9f89d61aadab02f9799ac6cd69fb194258f7369f195d553e8733f29ded4dc'
+expected_digest = os.environ.get('RPI_RESOURCE_NATIVE_SHA256', '77a9f89d61aadab02f9799ac6cd69fb194258f7369f195d553e8733f29ded4dc')
+assert hashlib.sha256(BIN.read_bytes()).hexdigest() == expected_digest
 requests, checks = [], []
 succeeded, failure = False, None
 busy_entered, busy_release = threading.Event(), threading.Event()
@@ -73,7 +74,33 @@ try:
     api('auth',{'password':'loopback-cde-only'})
     api(f'projects/{project}/authoring',{'action':'read'},expected=401,anonymous=True)
     api(f'projects/{project}/authoring',{'action':'read'},expected=403,headers={'Origin':'https://foreign.invalid'})
-    baseid=api('sessions',{'projectId':project})['sessionId']; st=state(baseid)
+    catalog_path = f'projects/{project}/native-resources'
+    source = pathlib.Path(info['project']) / 'snapshot-fixture'
+    (source / 'prompts').mkdir(parents=True)
+    prompt = source / 'prompts' / 'snapshot.md'
+    prompt.write_text('First snapshot', encoding='utf8')
+    install = api(catalog_path, {'operation':'install','kind':'package','scope':'global',
+        'name':'snapshot-fixture','source':str(source),'version':'1','trusted':True})
+    assert install['success'] and install['observation']['data']['outcome']=='installed', install
+    def global_snapshot():
+        return next(resource for resource in api(catalog_path)['resources']
+            if resource['kind']=='package' and resource['scope']=='global' and resource['name']=='snapshot-fixture')
+    first = global_snapshot()
+    inspect = api(catalog_path, {'operation':'inspect','reference':first['reference']})
+    assert inspect['success'] and inspect['observation']['data']['resources'][0]['version']=='1', inspect
+    prompt.write_text('Second snapshot', encoding='utf8')
+    updated = api(catalog_path, {'operation':'update','reference':first['reference'],
+        'source':str(source),'version':'2','trusted':True})
+    assert updated['success'] and updated['observation']['data']['outcome']=='replaced', updated
+    second = global_snapshot()
+    assert second['facts']['version']=='2' and second['reference']!=first['reference'], second
+    removed = api(catalog_path, {'operation':'remove','reference':second['reference']})
+    assert removed['success'] and removed['observation']['data']['outcome']=='removed', removed
+    assert all(resource['name']!='snapshot-fixture' for resource in api(catalog_path)['resources'])
+    recovered = api(catalog_path, {'operation':'recover','scope':'global'})
+    assert recovered['success'] and recovered['observation']['data']['outcome']=='unchanged', recovered
+    passed('global snapshot installs, lists, inspects, updates, removes and recovers through Work')
+    baseid=api(f'projects/{project}/resource-sessions',{'developer':False,'selection':None})['sessionId']; st=state(baseid)
     assert st['readiness']=='verified' and st['executable'] is True,st
     assert st['configuration']['revision']==1 and st['actual']['loadedSkills']
     api(f'sessions/{baseid}/commands',{'type':'prompt','message':'CDE_BASE_FIRST_TURN'})
@@ -152,6 +179,12 @@ try:
     skill=next(d for d in author({'action':'publish','id':skill['id'],'revision':skill['revision'],'digest':skill['digest'],'test_id':skilltest['id'],'version':'1.0.0'})['drafts'] if d['id']=='cde-skill')
     release()
     catalog=api(f'projects/{project}/native-resources');tested_skill=next(r['reference'] for r in catalog['resources'] if r['name']=='cde-skill')
+    api(catalog_path, {'operation':'remove','reference':tested_skill}, expected=409)
+    test_session = skilltest['sessionId']
+    rebound = api(f'sessions/{test_session}/resources', {'expectedRevision':1,
+        'operationId':'detach-test-skill','target':selected})
+    assert rebound['status']=='applied', rebound
+    release()
     removed=api(f'projects/{project}/native-resources',{'operation':'remove','reference':tested_skill});assert removed['success'],removed
     receipt=api(f'projects/{project}/native-resources',{'operation':'install','scope':'project','kind':'skill','name':'cde-skill','source':skill['releases'][-1]['source'],'version':'1.0.0','trusted':True});assert receipt['success'],receipt
     catalog=api(f'projects/{project}/native-resources');skillref=next(r['reference'] for r in catalog['resources'] if r['name']=='cde-skill')

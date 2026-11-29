@@ -1,11 +1,11 @@
 #![allow(dead_code, unused_imports)]
 use dioxus::prelude::*;
-#[path = "../../../../apps/work-ui/src/app/mod.rs"]
+#[path = "../../../../apps/work-app/src/app/mod.rs"]
 mod app;
 mod extension_demo;
-#[path = "../../../../apps/work-ui/src/features/mod.rs"]
+#[path = "../../../../apps/work-app/src/features/mod.rs"]
 mod features;
-#[path = "../../../../apps/work-ui/src/shared/mod.rs"]
+#[path = "../../../../apps/work-app/src/shared/mod.rs"]
 mod shared;
 use features::{
     conversation::{composer_extras, message_queue, scroll_follow, timeline as conversation},
@@ -41,7 +41,7 @@ fn App() -> Element {
         });
     });
     rsx! {
-        style { {include_str!("../../../../apps/work-ui/src/shared/theme/styles.css")} }
+        style { {include_str!("../../../../apps/work-app/src/shared/theme/styles.css")} }
         style { {appearance::STYLESHEETS} }
         style { "{resource_styles}" }
         style { {"html,body { overflow:auto; } .module-nav {display:flex;padding:10px;gap:15px;flex-wrap:wrap} .module-notice,.module-quote {padding:10px;overflow-wrap:anywhere;white-space:pre-wrap;max-width:100%}"} }

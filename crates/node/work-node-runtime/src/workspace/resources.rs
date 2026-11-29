@@ -8,7 +8,10 @@ use rpi_extcore::resources::{
     ApplyResourcesRequest, MainPackage, NativeBinding, ResourceError, ResourceErrorKind,
     ResourceHistoryCursor, ResourceHistoryRequest, ResourceObservation, ResourceOperation,
     ResourceOperationStatus, ResourceScope, ResourceSelection, ResourceTools,
-    local::{LocalResourceOperation, LocalResourceRequest, ResourceKind, capabilities},
+    local::{
+        LocalResourceOperation, LocalResourceRequest, LocalResourceResult, ResourceKind,
+        capabilities,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +21,8 @@ use work_node_api::api::{
     NativeReadiness, NativeReceipt, NativeReference, NativeReleaseBlock, NativeReleaseReport,
     NativeResource, NativeScope, NativeSelection, NativeSessionResources, NativeTools,
 };
+
+mod legacy_extensions;
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -37,9 +42,27 @@ fn resource_reference(
         facts["recordedDigest"],
         facts["path"]
     ]);
+    let identity = if let Some(package) = facts["uninstallPackage"].as_str() {
+        json!([
+            identity,
+            package,
+            facts["version"],
+            facts["observed"]["sha256"]
+        ])
+    } else {
+        identity
+    };
     Ok(digest(
         &serde_json::to_vec(&identity).map_err(LocalError::from)?,
     ))
+}
+
+fn extension_scope_busy(result: &LocalResourceResult) -> bool {
+    !result.success
+        && (result.observation["data"]["outcome"] == "inUse"
+            || result.observation["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("resource scope is in use")))
 }
 
 fn selection_references(selection: &ResourceSelection, resource: &NativeResource) -> bool {
@@ -273,12 +296,16 @@ impl LocalWorkspace {
         let mut resources = Vec::new();
         let mut diagnostics = Vec::new();
         for &s in scopes {
-            let receipt = service
-                .manage_resources(LocalResourceRequest {
-                    project_id: project.clone(),
-                    scope: scope(s),
-                    operation: LocalResourceOperation::List,
-                })
+            let mut receipt = self
+                .manage_local_resource(
+                    service,
+                    LocalResourceRequest {
+                        project_id: project.clone(),
+                        scope: scope(s),
+                        operation: LocalResourceOperation::List,
+                    },
+                    Some(&profile),
+                )
                 .await
                 .map_err(resource_error)?;
             if !receipt.success {
@@ -291,22 +318,25 @@ impl LocalWorkspace {
                 diagnostics.push(receipt.diagnostics);
             }
             let items = receipt.observation["data"]["resources"]
-                .as_array()
+                .as_array_mut()
                 .ok_or_else(|| invalid("invalid native catalog resources"))?;
-            for facts in items {
+            if s == NativeScope::Global {
+                legacy_extensions::add_uninstall_packages(items);
+            }
+            for facts in std::mem::take(items) {
                 let k: NativeKind =
                     serde_json::from_value(facts["kind"].clone()).map_err(LocalError::from)?;
                 let name = facts["name"]
                     .as_str()
                     .ok_or_else(|| invalid("invalid installed name"))?
                     .to_owned();
-                let reference = resource_reference(&project, s, k, &name, facts)?;
+                let reference = resource_reference(&project, s, k, &name, &facts)?;
                 resources.push(NativeResource {
                     reference,
                     scope: s,
                     kind: k,
                     name,
-                    facts: facts.clone(),
+                    facts,
                 });
             }
         }
@@ -411,22 +441,31 @@ impl LocalWorkspace {
         let catalog = self.catalog_for(&service).await?;
         let (s, operation) = match request {
             NativeManagement::Recover { scope: s } => (s, LocalResourceOperation::Recover),
-            NativeManagement::Inspect { ref reference }
-            | NativeManagement::Remove { ref reference } => {
+            NativeManagement::Inspect { ref reference } => {
                 let r = Self::resolve(&catalog, reference, None)?;
-                let op = if matches!(request, NativeManagement::Inspect { .. }) {
+                (
+                    r.scope,
                     LocalResourceOperation::Inspect {
                         kind: kind(r.kind),
                         name: r.name.clone(),
-                    }
-                } else {
-                    self.check_resource_references(project, r)?;
+                    },
+                )
+            }
+            NativeManagement::Remove { ref reference } => {
+                let r = Self::resolve(&catalog, reference, None)?;
+                self.check_resource_references(project, r)?;
+                if r.kind == NativeKind::Extension && r.facts["installed"] == true {
+                    return self
+                        .remove_installed_extension(project, &service, &catalog, r)
+                        .await;
+                }
+                (
+                    r.scope,
                     LocalResourceOperation::Remove {
                         kind: kind(r.kind),
                         name: r.name.clone(),
-                    }
-                };
-                (r.scope, op)
+                    },
+                )
             }
             NativeManagement::Install {
                 scope: s,
@@ -495,22 +534,16 @@ impl LocalWorkspace {
                 (r.scope, op)
             }
         };
-        self.execute_resource_management(&service, project, s, operation)
-            .await
-    }
-    async fn execute_resource_management(
-        &self,
-        service: &Service,
-        project: &str,
-        scope_id: NativeScope,
-        operation: LocalResourceOperation,
-    ) -> Result<NativeReceipt, WorkspaceError> {
-        let result = service
-            .manage_resources(LocalResourceRequest {
-                project_id: project.into(),
-                scope: scope(scope_id),
-                operation,
-            })
+        let result = self
+            .manage_local_resource(
+                &service,
+                LocalResourceRequest {
+                    project_id: project.into(),
+                    scope: scope(s),
+                    operation,
+                },
+                Some(&catalog.profile),
+            )
             .await
             .map_err(resource_error)?;
         Ok(NativeReceipt {
@@ -519,6 +552,62 @@ impl LocalWorkspace {
             diagnostics: result.diagnostics,
         })
     }
+    async fn remove_installed_extension(
+        &self,
+        project: &str,
+        service: &Service,
+        catalog: &NativeCatalog,
+        resource: &NativeResource,
+    ) -> Result<NativeReceipt, WorkspaceError> {
+        let legacy_package = if resource.facts["ownership"] == "legacy-native" {
+            Some(self.legacy_uninstall_package(project, catalog, resource)?)
+        } else {
+            None
+        };
+        let run = async || {
+            if let Some(package) = legacy_package {
+                return legacy_extensions::uninstall(service, resource, package).await;
+            }
+            self.manage_local_resource(
+                service,
+                LocalResourceRequest {
+                    project_id: project.into(),
+                    scope: scope(resource.scope),
+                    operation: LocalResourceOperation::Remove {
+                        kind: ResourceKind::Extension,
+                        name: resource.name.clone(),
+                    },
+                },
+                Some(&catalog.profile),
+            )
+            .await
+        };
+        let mut result = run().await.map_err(resource_error)?;
+        if extension_scope_busy(&result) {
+            // The native CLI holds the exclusive store lease during removal. Only
+            // retire idle Work hosts after the CLI has reported a lease conflict.
+            let release = self.release_resource_hosts(project, resource.scope).await?;
+            if release.blocked.is_empty() && !release.released.is_empty() {
+                result = run().await.unwrap_or_else(|_| LocalResourceResult {
+                    success: false,
+                    observation: json!({"data": {"outcome": "unconfirmed"}}),
+                    diagnostics: String::new(),
+                });
+            }
+            if !release.released.is_empty() {
+                result.observation["releasedSessions"] = json!(release.released);
+            }
+        }
+        if extension_scope_busy(&result) {
+            result.observation["data"] = json!({"outcome": "inUse"});
+        }
+        Ok(NativeReceipt {
+            success: result.success,
+            observation: result.observation,
+            diagnostics: result.diagnostics,
+        })
+    }
+
     fn check_resource_references(
         &self,
         project: &str,
@@ -943,6 +1032,14 @@ impl LocalWorkspace {
     ) -> Result<NativeReleaseReport, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         self.project_root(project)?;
+        self.release_resource_hosts(project, s).await
+    }
+
+    async fn release_resource_hosts(
+        &self,
+        project: &str,
+        s: NativeScope,
+    ) -> Result<NativeReleaseReport, WorkspaceError> {
         let services: Vec<_> = if s == NativeScope::Global {
             // Independent core owners cannot provide a batch transaction. Report
             // partial release truthfully; active/Ask/queued owners refuse in core.
@@ -1029,17 +1126,21 @@ impl LocalWorkspace {
             let pid = workspace::Project::new(&service.config.project)
                 .map_err(LocalError::from)?
                 .id;
-            let result = service
-                .manage_resources(LocalResourceRequest {
-                    project_id: pid,
-                    scope: ResourceScope::Project,
-                    operation: LocalResourceOperation::Install {
-                        kind: ResourceKind::Package,
-                        name: name.into(),
-                        source,
-                        version: Some("1.0.0".into()),
+            let result = self
+                .manage_local_resource(
+                    service,
+                    LocalResourceRequest {
+                        project_id: pid,
+                        scope: ResourceScope::Project,
+                        operation: LocalResourceOperation::Install {
+                            kind: ResourceKind::Package,
+                            name: name.into(),
+                            source,
+                            version: Some("1.0.0".into()),
+                        },
                     },
-                })
+                    Some(&catalog.profile),
+                )
                 .await
                 .map_err(resource_error)?;
             if !result.success {

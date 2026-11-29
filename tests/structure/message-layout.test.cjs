@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('../support/browser.cjs');
-const root = path.resolve(__dirname, '../../apps/work-ui/src');
+const root = path.resolve(__dirname, '../../apps/work-app/src');
 const css = [
   'shared/theme/themes.css', 'shared/theme/codex.css', 'shared/theme/styles.css',
   'shared/theme/theme-design.css', 'shared/theme/codex-components.css',

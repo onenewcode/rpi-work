@@ -1,6 +1,6 @@
 # 节点连接交互
 
-> 本文的桌面、Web 和移动端操作属于历史客户端。当前入口及连接参数见 [GPUI 工作台](../../apps/work-gpui/README.md)。
+> 本文的桌面、Web 和移动端操作属于历史客户端。当前入口及连接参数见 [GPUI 工作台](../../apps/work-desktop/README.md)。
 
 ## 设计约束与当前实现
 

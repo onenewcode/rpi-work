@@ -20,20 +20,21 @@ fn creation_catalog_fixture() -> bool {
         [flag] if flag == "--help" => "--resource-capabilities".to_owned(),
         [flag] if flag == "--resource-capabilities" => json!({
             "version":1,"type":"resource_capabilities","loadedFacts":false,
-            "management":{"version":1,"command":"resource","operations":["list"],
-                "scopes":["project","global"],"kinds":[],"explicitScopeRequired":true,
-                "build":false,"network":false}
+            "management":{"version":1,"operations":["list"],
+                "commands":{"package":"package","skill":"skill","extension":"extension"},
+                "scopes":["project","global"],"kinds":["package","skill","extension"],
+                "explicitScopeRequired":true,"localSnapshotsOnly":true,"build":false,"network":false}
         })
         .to_string(),
         [command, operation, flag, scope]
-            if command == "resource"
+            if matches!(command.as_str(), "package" | "skill" | "extension")
                 && operation == "list"
                 && flag == "--scope"
                 && matches!(scope.as_str(), "project" | "global") =>
         {
             json!({
                 "version":1,"success":true,"operation":"list","scope":scope,
-                "kind":null,"name":null,"data":{"resources":[]}
+                "kind":command,"name":null,"data":{"resources":[]}
             })
             .to_string()
         }

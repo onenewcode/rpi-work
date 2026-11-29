@@ -46,6 +46,7 @@ mod message_page;
 mod message_queries;
 mod node_api;
 mod node_probe;
+mod project_git;
 mod prompt_content;
 mod providers;
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,7 +64,9 @@ pub use message_queries::{
     MessageSummary, MessageSummaryPage, MessageSummaryQuery, MessageWindowPage, MessageWindowQuery,
 };
 pub use node_probe::NodeProbe;
-pub use work_core::api::{SessionAccess, SessionConfiguration};
+pub use work_core::api::{
+    GitCommit, GitCommitDraft, ProjectGit, ProjectGitAction, SessionAccess, SessionConfiguration,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod native_runtime;
 #[cfg(not(target_arch = "wasm32"))]

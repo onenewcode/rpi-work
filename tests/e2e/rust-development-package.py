@@ -113,7 +113,7 @@ def main():
     checks = []
     def passed(label): checks.append(label);print('PASS '+label,flush=True)
     def manage(*cmd):
-        r = subprocess.run([str(native),'resource',*cmd],cwd=project,env=env,capture_output=True,text=True,encoding='utf8',timeout=60)
+        r = subprocess.run([str(native),'package',*cmd],cwd=project,env=env,capture_output=True,text=True,encoding='utf8',timeout=60)
         assert r.returncode==0,(r.stdout,r.stderr)
         data = json.loads(r.stdout);assert data['success'],data
         return data
@@ -123,12 +123,12 @@ def main():
     try:
         for record in json.loads((export/'checksums.json').read_text(encoding='utf8')):
             assert hashlib.sha256((source/record['path']).read_bytes()).hexdigest()==record['sha256'],record['path']
-        receipt = manage('install','package','rust-development','--scope','project','--path',str(source),'--version','1.0.0')
+        receipt = manage('install','rust-development','--scope','project','--path',str(source),'--version','1.0.0')
         dump(root/'install.json',receipt)
         assert receipt['data']['outcome']=='installed'
         for record in json.loads((export/'checksums.json').read_text(encoding='utf8')):
             assert hashlib.sha256((installed/record['path']).read_bytes()).hexdigest()==record['sha256'],record['path']
-        inspection = manage('inspect','package','rust-development','--scope','project')
+        inspection = manage('inspect','rust-development','--scope','project')
         dump(root/'inspect.json',inspection)
         passed('canonical directory imported by native resource manager; copied inventory verified')
         selection = json.loads((export/'selection.json').read_text(encoding='utf8'))

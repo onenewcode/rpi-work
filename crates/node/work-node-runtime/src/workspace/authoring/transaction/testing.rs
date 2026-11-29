@@ -113,21 +113,25 @@ impl Transaction<'_> {
     }
     async fn install_test(&self, test: &PreparedTest) -> Result<ResourceSelection, WorkspaceError> {
         let result = self
-            .service
-            .manage_resources(LocalResourceRequest {
-                project_id: self.project.into(),
-                scope: ResourceScope::Project,
-                operation: LocalResourceOperation::Install {
-                    kind: match test.kind {
-                        NativeKind::Package => ResourceKind::Package,
-                        NativeKind::Skill => ResourceKind::Skill,
-                        NativeKind::Extension => ResourceKind::Extension,
+            .owner
+            .manage_local_resource(
+                &self.service,
+                LocalResourceRequest {
+                    project_id: self.project.into(),
+                    scope: ResourceScope::Project,
+                    operation: LocalResourceOperation::Install {
+                        kind: match test.kind {
+                            NativeKind::Package => ResourceKind::Package,
+                            NativeKind::Skill => ResourceKind::Skill,
+                            NativeKind::Extension => ResourceKind::Extension,
+                        },
+                        name: test.name.clone(),
+                        source: test.snapshot.clone(),
+                        version: Some(test.digest.clone()),
                     },
-                    name: test.name.clone(),
-                    source: test.snapshot.clone(),
-                    version: Some(test.digest.clone()),
                 },
-            })
+                None,
+            )
             .await
             .map_err(resource_error)?;
         immutable(
