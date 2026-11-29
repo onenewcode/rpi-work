@@ -39,8 +39,6 @@ task desktop -- --connect http://127.0.0.1:13031
 - `work-cli`：独立 CLI 和无头节点入口。
 - `design/reui-message-layout/`：已确认的视觉和交互参考，详见[迁移记录](docs/design/confirmed-workbench-migration.md)。
 
-`apps/work-app`（Dioxus）和 `apps/workbench-ui`（React/ReUI）已废弃，源码作为历史参考。
-
 ## 开发检查
 
 推荐检查命令：

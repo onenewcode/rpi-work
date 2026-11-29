@@ -499,17 +499,7 @@ fn write_one(
     let _ = std::fs::remove_file(stage);
     result
 }
-fn mutate(store: &Store, request: ProviderMutation) -> Result<ProviderReceipt, WorkspaceError> {
-    check_action(&request.action)?;
-    if request.expected_revision.len() != 64 {
-        return Err(invalid(
-            "provider revision required; refresh before editing",
-        ));
-    }
-    let initial = snapshot(store)?;
-    if initial.revision != request.expected_revision {
-        return Err(conflict("provider catalog changed; refresh before editing"));
-    }
+fn lock_provider_files(store: &Store) -> Result<File, WorkspaceError> {
     let root = store.root()?;
     plain_directory(root, true).map_err(|_| storage())?;
     let lock_path = root.join(".rpi-work-provider.lock");
@@ -528,6 +518,21 @@ fn mutate(store: &Store, request: ProviderMutation) -> Result<ProviderReceipt, W
     let lock = options.open(&lock_path).map_err(|_| storage())?;
     lock.try_lock_exclusive()
         .map_err(|_| conflict("provider configuration is busy"))?;
+    Ok(lock)
+}
+
+fn mutate(store: &Store, request: &ProviderMutation) -> Result<ProviderReceipt, WorkspaceError> {
+    check_action(&request.action)?;
+    if request.expected_revision.len() != 64 {
+        return Err(invalid(
+            "provider revision required; refresh before editing",
+        ));
+    }
+    let initial = snapshot(store)?;
+    if initial.revision != request.expected_revision {
+        return Err(conflict("provider catalog changed; refresh before editing"));
+    }
+    let _lock = lock_provider_files(store)?;
     let before = snapshot(store)?;
     if before.revision != request.expected_revision {
         return Err(conflict("provider catalog changed; refresh before editing"));
@@ -629,7 +634,7 @@ impl LocalWorkspace {
         &self,
         request: ProviderMutation,
     ) -> Result<ProviderReceipt, WorkspaceError> {
-        self.provider_io(move |s| mutate(s, request)).await
+        self.provider_io(move |s| mutate(s, &request)).await
     }
     pub async fn provider_release_hosts(&self) -> Result<NativeReleaseReport, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;

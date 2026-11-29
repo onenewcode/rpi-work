@@ -26,7 +26,7 @@ for (const file of [...files(path.join(root, 'tools')), ...files(path.join(root,
     imports++;
   }
 }
-for (const file of files(path.join(root, 'apps/work-app/src')).filter(file => file.endsWith('.rs'))) {
+for (const file of files(path.join(root, 'apps/work-desktop/src')).filter(file => file.endsWith('.rs'))) {
   const text = fs.readFileSync(file, 'utf8');
   for (const match of text.matchAll(/include_(?:str|bytes)!\("([^"]+)"\)/g)) {
     const target = path.resolve(path.dirname(file), match[1]);

@@ -423,6 +423,7 @@ impl LocalWorkspace {
         }
         Ok(catalog)
     }
+    #[allow(clippy::too_many_lines)]
     pub async fn portal_install(
         &self,
         project: &str,

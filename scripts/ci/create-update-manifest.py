@@ -11,18 +11,6 @@ import subprocess
 import tempfile
 import tomllib
 
-TARGETS = {
-    "x86_64-pc-windows-msvc": "zip",
-    "aarch64-pc-windows-msvc": "zip",
-    "x86_64-apple-darwin": "tar.gz",
-    "aarch64-apple-darwin": "tar.gz",
-    "x86_64-unknown-linux-gnu": "tar.gz",
-    "aarch64-unknown-linux-gnu": "tar.gz",
-    "aarch64-linux-android": "apk",
-    "wasm32-unknown-unknown": "zip",
-}
-
-
 GPUI_ARTIFACTS = {
     "x86_64-pc-windows-msvc": "rpi-work-windows-x64.zip",
     "aarch64-pc-windows-msvc": "rpi-work-windows-arm64.zip",
@@ -33,22 +21,17 @@ GPUI_ARTIFACTS = {
 }
 
 
-def create(root: Path, tag: str, notes: str, key_pem: str, output: Path, *, gpui: bool = False) -> dict:
+def create(root: Path, tag: str, notes: str, key_pem: str, output: Path) -> dict:
     repo = Path(__file__).resolve().parents[2]
-    app = "work-desktop" if gpui else "work-app"
-    version = tomllib.loads((repo / "apps" / app / "Cargo.toml").read_text())["package"]["version"]
+    version = tomllib.loads((repo / "apps" / "work-desktop" / "Cargo.toml").read_text())["package"]["version"]
     if tag != f"v{version}":
-        raise ValueError(f"Release tag must match the {app} package version")
-    if gpui and not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+        raise ValueError("Release tag must match the work-desktop package version")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
         raise ValueError("GPUI updates require a stable version")
 
-    packages = GPUI_ARTIFACTS if gpui else {
-        target: f"rpi-work-{version}-{target}.{extension}"
-        for target, extension in TARGETS.items()
-    }
     output.mkdir(parents=True, exist_ok=True)
     artifacts = {}
-    for target, name in packages.items():
+    for target, name in GPUI_ARTIFACTS.items():
         matches = list(root.rglob(name))
         if len(matches) != 1:
             raise ValueError(f"Expected exactly one {name}, found {len(matches)}")
@@ -59,20 +42,16 @@ def create(root: Path, tag: str, notes: str, key_pem: str, output: Path, *, gpui
         with source.open("rb") as package:
             digest = hashlib.file_digest(package, "sha256").hexdigest()
         checksum = source.with_name(name + ".sha256").read_text()
-        if gpui:
-            checksum_matches = checksum.rstrip("\n") == f"{digest}  {name}"
-        else:
-            checksum_matches = checksum.split()[:1] == [digest]
-        if not checksum_matches:
+        if checksum.rstrip("\n") != f"{digest}  {name}":
             raise ValueError(f"Checksum mismatch: {name}")
         artifacts[target] = {"name": name, "size": size, "sha256": digest}
         shutil.copyfile(source, output / name)
         (output / (name + ".sha256")).write_text(f"{digest}  {name}\n", encoding="ascii")
     manifest = {"schema": 1, "version": version, "notes": notes, "artifacts": artifacts}
-    manifest_name = "gpui-update.json" if gpui else "update.json"
+    manifest_name = "gpui-update.json"
     document = output / manifest_name
     encoded = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    if gpui and len(encoded) > 256 * 1024:
+    if len(encoded) > 256 * 1024:
         raise ValueError("GPUI update manifest exceeds the client size limit")
     document.write_bytes(encoded)
     with tempfile.TemporaryDirectory(prefix="rpi-update-sign-") as tmp:
@@ -95,13 +74,11 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--notes", type=Path, required=True)
-    parser.add_argument("--gpui", action="store_true", help="sign the GPUI desktop packages")
     args = parser.parse_args()
     private_key = os.environ.get("UPDATE_SIGNING_KEY", "")
     if not private_key:
         raise SystemExit("UPDATE_SIGNING_KEY secret is required; unsigned releases are not published")
     manifest = create(
         args.artifacts, args.tag, args.notes.read_text(encoding="utf-8"), private_key, args.output,
-        gpui=args.gpui,
     )
     print(f"Verified and signed {len(manifest['artifacts'])} platform packages for {args.tag}")

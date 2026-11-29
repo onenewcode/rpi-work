@@ -23,5 +23,3 @@ Thumbs.db
 design/clarity-workbench/screenshots/
 
 # Workbench production/test build output (never shipped together)
-/apps/workbench-ui/dist/
-/apps/workbench-ui/dist-fixture/

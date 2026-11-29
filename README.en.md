@@ -39,8 +39,6 @@ Set `RPI_WORK_PASSWORD` in the environment or `.env.local` when the node require
 - `work-cli` provides the CLI and the headless node entry point.
 - `design/reui-message-layout/` is the visual and interaction reference. See the [migration record](docs/design/confirmed-workbench-migration.md).
 
-`apps/work-app` (Dioxus) and `apps/workbench-ui` (React/ReUI) are deprecated and kept for reference.
-
 ## Development checks
 
 Recommended checks:

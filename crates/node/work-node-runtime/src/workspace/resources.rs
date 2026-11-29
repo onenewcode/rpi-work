@@ -432,6 +432,7 @@ impl LocalWorkspace {
         })?
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn manage_resource(
         &self,
         project: &str,

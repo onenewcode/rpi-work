@@ -29,12 +29,11 @@ impl LocalWorkspace {
         let bin = service.config.rpi_bin.clone();
         let cwd = service.config.project.clone();
         let discovered;
-        let profile = match profile {
-            Some(profile) => profile,
-            None => {
-                discovered = capabilities(bin.clone(), cwd.clone()).await?.profile;
-                &discovered
-            }
+        let profile = if let Some(profile) = profile {
+            profile
+        } else {
+            discovered = capabilities(bin.clone(), cwd.clone()).await?.profile;
+            &discovered
         };
         let management = &profile["management"];
         // Hosts can advertise both command layouts during the transition.
@@ -127,11 +126,12 @@ struct SnapshotCommand {
     version: Option<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn commands(
     management: &Value,
     request: &LocalResourceRequest,
 ) -> ResourceResult<Vec<SnapshotCommand>> {
-    use LocalResourceOperation::*;
+    use LocalResourceOperation::{Inspect, Install, List, Recover, Reinstall, Remove, Update};
     let (operation, identity, source) = match &request.operation {
         List => ("list", None, None),
         Recover => ("recover", None, None),
@@ -364,6 +364,7 @@ fn read_output(file: &mut File, limit: u64) -> ResourceResult<Vec<u8>> {
     Ok(bytes)
 }
 
+#[allow(clippy::needless_pass_by_value)] // Adapter for Result::map_err.
 fn io_error(error: std::io::Error) -> ResourceError {
     unavailable(error.to_string())
 }

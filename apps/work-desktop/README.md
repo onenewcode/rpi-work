@@ -162,7 +162,7 @@ macOS 右栏的「＋」打开内嵌浏览器标签。输入 HTTP(S) 地址后�
 
 ## 构建与平台
 
-GPUI 0.2.2 与旧 Dioxus 的 `cocoa` 版本要求冲突，本应用使用独立 Cargo workspace。macOS 通过 `runtime_shaders` 在运行时编译着色器，可使用 Command Line Tools。Linux 在 Ubuntu 24.04 上构建，运行时需要支持 Vulkan 的图形驱动。Windows release 使用 Windows SDK 的 `fxc.exe` 编译着色器。各平台和架构的下载入口见 [GitHub 桌面编译](../../docs/guides/ci-builds.md)。
+桌面应用使用独立的 Cargo workspace 和锁文件。macOS 通过 `runtime_shaders` 在运行时编译着色器，可使用 Command Line Tools。Linux 在 Ubuntu 24.04 上构建，运行时需要支持 Vulkan 的图形驱动。Windows release 使用 Windows SDK 的 `fxc.exe` 编译着色器。各平台和架构的下载入口见 [GitHub 桌面编译](../../docs/guides/ci-builds.md)。
 
 ```bash
 cargo fmt --manifest-path apps/work-desktop/Cargo.toml -- --check

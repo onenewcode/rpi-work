@@ -616,8 +616,7 @@ impl Shell {
             ),
         };
         Some(self.settings_modal(
-            "collaboration-modal",
-            title,
+            ("collaboration-modal", title),
             scope,
             height,
             body,

@@ -8,7 +8,7 @@ use super::repository::Repository;
 use super::{LocalError, LocalWorkspace, ProjectGit, ProjectGitAction, WorkspaceError};
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     root: PathBuf,
     owner: LocalWorkspace,
     id: String,
@@ -27,7 +27,7 @@ impl Fixture {
             .unwrap();
         let project = owner.register_project("Git project", &root).unwrap();
         Self {
-            _directory: directory,
+            directory,
             root,
             owner,
             id: project.id,
@@ -64,7 +64,7 @@ async fn unborn_branch_and_commit_applies_only_the_validated_index_tree() {
     let initial = fixture.state().await;
     assert_eq!(initial.branch.as_deref(), Some("main"));
     assert_eq!(initial.staged, 0);
-    assert!(initial.commits.is_empty());
+    assert_eq!(initial.commits.len(), 0);
     assert!(!fixture.root.join(".git/index").exists());
     let branch = fixture
         .action(ProjectGitAction::Branch {
@@ -80,7 +80,7 @@ async fn unborn_branch_and_commit_applies_only_the_validated_index_tree() {
     fs::write(&path, "unstaged working copy\n").unwrap();
     let index = fixture.root.join(".git/index");
     let index_before = fs::read(&index).unwrap();
-    let (old_tree, patch) = Repository::open(&fixture.root)
+    let (old_tree, staged_diff) = Repository::open(&fixture.root)
         .await
         .unwrap()
         .staged_patch()
@@ -90,8 +90,8 @@ async fn unborn_branch_and_commit_applies_only_the_validated_index_tree() {
         fixture.state().await.index_tree.as_deref(),
         Some(old_tree.as_str())
     );
-    assert!(patch.contains("+first staged revision"));
-    assert!(!patch.contains("unstaged working copy"));
+    assert!(staged_diff.contains("+first staged revision"));
+    assert!(!staged_diff.contains("unstaged working copy"));
     assert_eq!(fs::read(&index).unwrap(), index_before);
     assert!(
         !fixture
@@ -113,7 +113,7 @@ async fn unborn_branch_and_commit_applies_only_the_validated_index_tree() {
         .unwrap_err();
     assert!(error.to_string().contains("staged changes have changed"));
     let staged = fixture.state().await;
-    assert!(staged.commits.is_empty());
+    assert_eq!(staged.commits.len(), 0);
     assert_eq!(staged.staged, 1);
     let committed = fixture
         .action(ProjectGitAction::Commit {
@@ -201,8 +201,8 @@ async fn pulls_only_current_upstream_and_refuses_divergence_with_rebase_configur
         .git(&["commit", "--allow-empty", "-m", "Initial"])
         .await;
     assert!(fixture.action(ProjectGitAction::Pull).await.is_err());
-    let remote = fixture._directory.path().join("remote.git");
-    let peer = fixture._directory.path().join("peer");
+    let remote = fixture.directory.path().join("remote.git");
+    let peer = fixture.directory.path().join("peer");
     fixture
         .git(&[
             "init",

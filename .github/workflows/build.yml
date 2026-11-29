@@ -250,12 +250,11 @@ jobs:
           node --test tests/structure/check-structure.test.cjs
           node tools/review/check-structure.cjs
           node tools/review/check-node-boundaries.cjs
-      - name: Install Linux desktop dependencies
+      - name: Install Rust build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev lld
+            build-essential pkg-config libssl-dev lld
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -296,7 +295,7 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
-          python3 ./scripts/ci/create-update-manifest.py --gpui \
+          python3 ./scripts/ci/create-update-manifest.py \
             --artifacts target/release-assets --output target/release-upload \
             --tag "$GITHUB_REF_NAME" --notes apps/work-desktop/RELEASE.md
       - name: Verify the Android release checksum

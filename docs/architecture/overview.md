@@ -1,17 +1,17 @@
 # RPI Work 架构总览
 
-本文按 2026-11-07 的源码说明系统组成。源码能力、已发布版本和正在运行的应用分别判断；迁移经过与某次测试成绩放在归档或审查记录中。
+本文说明 GPUI 桌面端、Flutter 移动端和共享 Rust 节点的组成。迁移与历史验收记录见归档。
 
 ## 系统职责
 
-Work 是节点宿主和多端工作台。节点拥有项目、会话和执行生命周期；客户端负责访问、交互与状态投影。桌面默认同时承担宿主与客户端角色，Web 和 Android 原生 App 访问已有节点，CLI 可以连接节点或以前台方式托管节点。
+Work 是节点宿主和多端工作台。节点拥有项目、会话和执行生命周期；客户端负责访问、交互与状态投影。桌面默认同时承担宿主与客户端角色，Flutter Android 和 iOS 客户端访问已有节点，CLI 可以连接节点或以前台方式托管节点。
 
 rpi 提供 Agent 执行与原生资源能力。`rpi-http` 仍是独立的兼容 HTTP/SSE 服务；`rpi-http-extension` 使用既有 rpi 插件 ABI 提供入口，但它不是 Work 的实时传输实现。Work 自己的多项目 owner、节点协议、共享策略和面板留在本仓库：HTTP 负责认证、资源与控制请求，`/api/v1/realtime` WebSocket 负责会话命令、mutation、订阅和事件。安装 rpi HTTP 扩展不等于具备 Work 节点协议；Work 启动也不依赖该扩展。
 
 ```mermaid
 flowchart TB
-  Desktop[桌面 Dioxus UI] --> Client[work-client / WorkspaceClient]
-  Remote[Web / Android / 远程桌面 / CLI] --> Network[Work HTTP / WebSocket]
+  Desktop[GPUI 桌面端] --> Client[work-client / WorkspaceClient]
+  Remote[Flutter / 远程桌面 / CLI] --> Network[Work HTTP / WebSocket]
   Client -->|本机进程内| Owner[work-node-runtime / LocalWorkspace]
   Client -->|远程| Network
   Network --> Owner
@@ -27,38 +27,39 @@ flowchart TB
 
 ## 物理模块与依赖方向
 
-工作区包含 14 个成员，全部为 Work 私有包。实现位置与兼容导出名称如下：
+根 Cargo workspace 包含 13 个 Work 私有包。GPUI 桌面应用使用独立 workspace。实现位置与兼容导出名称如下：
 
 | 模块 | 实际职责 | 依赖边界 |
 | --- | --- | --- |
 | `work-node-api` | 节点 DTO、typed `NodeApi`、会话能力/配置、资源和 realtime 契约 | 不依赖 UI、网络或执行宿主 |
 | `work-core` | 运行状态投影、事件规范化、惰性扩展设计；重导出节点契约 | 依赖 `work-node-api`、组件契约；不持有 owner |
-| `work-node-runtime` | 唯一 workspace owner、项目/文件/Git、Service、RPC/ACP、资源/源码服务和远程操作回执 | 不依赖 `work-client`、Dioxus 或 HTTP listener |
+| `work-node-runtime` | 唯一 workspace owner、项目/文件/Git、Service、RPC/ACP、资源/源码服务和远程操作回执 | 不依赖 `work-client`、界面工具包或 HTTP listener |
 | `work-http-runtime` | HTTP 认证、Host/Origin、共享代次、二维码授权 | Work 的网络安全辅助层 |
 | `work-node-service` | 将已有 owner 适配为 HTTP/WebSocket，按配置托管 Web assets | 依赖 runtime/API/HTTP 辅助层，不依赖客户端 |
 | `work-node-host` | 数据锁、owner 初始化、HTTP 配置、内置组件绑定及协作退出 | 组合 runtime、service 和组件；无 GUI 依赖 |
 | `work-client` | `WorkspaceClient` 本地/远程适配，认证、传输、快照恢复与客户端投影 | 原生本地 adapter 直接依赖 `work-node-runtime`；Web/Android 不托管 owner |
-| `work-viewmodel` | 渲染器无关的展示逻辑：转写排序、工具摘要、主题 token、历史分页与短请求期限 | 不依赖 Dioxus、DOM、CSS 或任何窗口工具包；只依赖 `work-client`/`work-core` 与序列化 |
+| `work-viewmodel` | 渲染器无关的展示逻辑：转写排序、工具摘要、主题 token、历史分页与短请求期限 | 不依赖 DOM、CSS 或窗口工具包；只依赖 `work-client`/`work-core` 与序列化 |
 | `work-host` | 面向应用的宿主门面，将已有 owner 包装为本地客户端 | 组合 `work-node-host` 与 `work-client` |
 | `work-component-api` | Bundle、校验、目录、能力授权和隔离面板通信桥 | 独立于 rpi 原生插件 ABI |
 | `work-http-component` | 远程访问专用界面和动作契约 | 宿主绑定真实能力，通用 UI 负责安装和挂载 |
 | `work-update` | 签名更新发现、校验和平台安装 | 与 Agent/组件包分发分开 |
-| `apps/work-ui` / `apps/work-cli` | 共享 Dioxus 界面 / 节点命令与前台宿主 | UI 不直接持有或启动 Agent |
+| `apps/work-desktop` / `apps/work-mobile` | GPUI 桌面端 / Flutter 移动端 | Agent 由节点管理 |
+| `apps/work-cli` | 节点命令与前台宿主 | 复用共享 Rust 节点与客户端 |
 
 `work-core::api` 重导出 `work-node-api` 契约；权威实现位于 `work-node-runtime`。`NodeApi` 是进程内 object-safe 应用端口，future/事件流不强制 `Send`；它不是网络协议或授权凭据。HTTP handler 适配已有 owner，不能因此假定所有操作均通过 trait 动态分发。
 
-当前 `rpi-extcore` 锁定 Git revision `1e3c9551a054fe3bb6f2ef905429268bc4a7e5bd`，manifest 版本为 `=0.2.11`。该 revision 的内容不能用 crates.io 同版本号替换；构建不依赖相邻仓库或本机路径覆盖。依赖细节见[资源与源码服务](resources.md)。
+当前 `rpi-extcore` 锁定 Git revision `b26b7d2ac216fece915229d19145ac7ef8675426`，manifest 版本为 `=0.2.16`。该 revision 的内容不能用 crates.io 同版本号替换；构建不依赖相邻仓库或本机路径覆盖。依赖细节见[资源与源码服务](resources.md)。
 
 ## 启动与生命周期
 
-以下 Dioxus、Web 和 Android 入口为历史记录。当前唯一 UI 的启动方式见 [GPUI 工作台](../../apps/work-desktop/README.md)。
+启动和连接方式见 [GPUI 工作台](../../apps/work-desktop/README.md)与 [Flutter 移动端](../../apps/work-mobile/README.md)。
 
 | 入口 | 行为 |
 | --- | --- |
-| 默认 `work-ui` / `task desktop` | 创建本机 owner，桌面直接访问；尝试附加共享网络入口 |
-| `work-cli serve` / `work-ui --headless` | 同一宿主工厂、数据目录和锁；要求显式非空密码，HTTP 启动失败即清理退出 |
-| `work-ui --connect ORIGIN` | 纯客户端，不获取本机锁；连接失败也不回退创建 owner |
-| Web / Android App / 普通 CLI 命令 | 访问目标节点，不在客户端创建执行宿主 |
+| `task desktop` | 启动桌面工作台和本机节点设置 |
+| `work-cli serve` | 启动前台节点，使用共享宿主工厂、数据目录和锁 |
+| `task desktop -- --connect ORIGIN` | 桌面直接连接已有节点 |
+| Flutter 移动端 / 普通 CLI 命令 | 访问目标节点，不在客户端创建执行宿主 |
 | 显式 RPC/ACP CLI 诊断 | 直接使用节点 runtime 的显式诊断路径，不是默认工作台启动方式 |
 
 每进程仅接受一次本机宿主启动尝试。`LocalGuard` 保留数据锁，退出顺序是：停止网络接收并 drain 在途操作 → 停止 workspace children → 释放 HTTP executor → 释放锁。超时或清理失败保留所有权至清理完成或进程退出。切换节点、页面离开、网络断流和关闭共享均不停止 owner 任务。
@@ -93,10 +94,9 @@ UI 使用 `WorkspaceClient` / typed 应用方法；执行与配置能力来自�
 
 ## 开发、分发与验证
 
-- `task dev`：release WASM + 无头 `work-cli`，默认直接托管 `13031`，有内容哈希资源和压缩；不热更新。
-- `task dev:desktop`：桌面 owner + `14180` debug Web 构建监听/刷新，API 代理到 `13031`。
+- `task dev` 和 `task dev:desktop` 均启动 GPUI 桌面应用。
 - `task node`：显式独立 `rpi-http` 服务（默认 `13030`），需要其源码，不是 Work owner 的启动前置。
 
-桌面发布包含 `work-ui`、`work-cli` 和说明文件；Work 更新使用自己的签名清单。rpi HTTP 扩展独立分发，不打包进 Work。组件 Bundle 的内容摘要不是发布者签名。
+桌面发布包含 GPUI 应用包和签名更新清单。Android 发布提供 Flutter ARM64 APK。rpi HTTP 扩展独立分发，不打包进 Work。组件 Bundle 的内容摘要不是发布者签名。
 
 [项目结构](../guides/project-structure.md)列出开发入口；[测试指南](../guides/testing-artifacts.md)区分结构检查、单元测试、隔离 owner、浏览器、真实 Agent 和设备验收。历史测试成绩不自动覆盖新源码。本次文档核查范围与剩余架构限制见[审查记录](../reviews/architecture-review-2026-11-07.md)。

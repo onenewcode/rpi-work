@@ -48,7 +48,8 @@ Explicit CLI rpc/acp diagnostics → AgentClient → separate native Agent
   HTTP configuration and ordered shutdown. `work-host` re-exports application
   entry points and wraps the same owner as a `WorkspaceClient::Local`.
 - `work-update`: signed release discovery and platform update operations.
-- `apps/work-ui`: shared Dioxus desktop/Web/Android UI and platform entry gates.
+- `apps/work-desktop`: GPUI desktop workspace.
+- `apps/work-mobile`: Flutter Android and iOS client.
   `apps/work-cli` defaults to typed existing-node operations, with foreground
   hosting and explicitly selected native diagnostics.
 
@@ -455,13 +456,12 @@ specific checks. Ordinary fixture tests do not require real model calls.
 ## Shared host and CLI lanes
 
 `work-host` owns GUI-independent startup, HTTP configuration and ordered cleanup.
-`work-cli serve` and `work-ui --headless` call the same foreground host, lock and
-workspace factory. The CLI binary has no Dioxus/WebView dependency. Headless
+`work-cli serve` uses the shared foreground host, lock and workspace factory. Headless
 requires an explicit nonempty HTTP password; HTTP startup failure is fatal.
 Ctrl+C, Unix SIGTERM, or explicitly enabled stdin EOF supervise shutdown;
 there is no remote shutdown API. System-service installation is not implemented.
 
-`work-ui --connect ORIGIN` (or explicit remote `RPI_WORK_NODE_URL`) starts only a
+`work-desktop --connect ORIGIN` starts only a
 client. It never acquires the local data lock or silently creates an owner after
 connection failure. Default owning GUI mode still uses its in-process facade.
 

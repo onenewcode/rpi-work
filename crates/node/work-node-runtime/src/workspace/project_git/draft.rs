@@ -52,8 +52,9 @@ impl LocalWorkspace {
         let mut child = command
             .spawn()
             .map_err(|_| git_error("Could not start rpi to draft a commit message"))?;
-        let mut stdin = child.stdin.take().expect("piped rpi stdin");
-        let stdout = child.stdout.take().expect("piped rpi stdout");
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(git_error("Could not open pipes for the commit draft"));
+        };
         let (status, stdout, ()) = tokio::time::timeout(Duration::from_secs(90), async {
             tokio::try_join!(child.wait(), read_bounded(stdout, 16 * 1024), async move {
                 stdin.write_all(prompt.as_bytes()).await?;

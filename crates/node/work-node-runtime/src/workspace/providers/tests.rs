@@ -26,7 +26,7 @@ fn change(s: &Store, action: ProviderAction) -> Result<ProviderReceipt, Workspac
     let expected_revision = snapshot(s)?.revision;
     mutate(
         s,
-        ProviderMutation {
+        &ProviderMutation {
             expected_revision,
             action,
         },
@@ -50,7 +50,7 @@ fn read_is_lazy_and_crud_is_native_single_file_cas() {
     assert!(
         mutate(
             &s,
-            ProviderMutation {
+            &ProviderMutation {
                 expected_revision: first.revision,
                 action: ProviderAction::RemoveConfig { id: def().id }
             }
@@ -189,7 +189,7 @@ fn upsert_with_key_preserves_both_files_at_storage_limits() {
     for (original, diagnostic) in [
         (json!({"providers": providers}), "exceeds 1024 providers"),
         (
-            json!({"padding": "p".repeat(LIMIT as usize - 64)}),
+            json!({"padding": "p".repeat(usize::try_from(LIMIT).unwrap() - 64)}),
             "exceeds 2 MiB",
         ),
     ] {
@@ -246,7 +246,7 @@ fn upsert_with_key_uses_owner_scoped_cas_over_both_raw_files() {
     for expected_revision in [saved.catalog.revision, old_revision, foreign] {
         let error = mutate(
             &s,
-            ProviderMutation {
+            &ProviderMutation {
                 expected_revision,
                 action: action.clone(),
             },
@@ -333,7 +333,7 @@ fn invalid_input_and_external_changes_preserve_all_bytes() {
     std::fs::write(&path, bytes).unwrap();
     let error = mutate(
         &s,
-        ProviderMutation {
+        &ProviderMutation {
             expected_revision: before.revision.clone(),
             action: ProviderAction::RemoveConfig { id: def().id },
         },
@@ -345,7 +345,7 @@ fn invalid_input_and_external_changes_preserve_all_bytes() {
     assert!(
         mutate(
             &s,
-            ProviderMutation {
+            &ProviderMutation {
                 expected_revision: before.revision,
                 action: ProviderAction::RemoveConfig { id: def().id }
             }

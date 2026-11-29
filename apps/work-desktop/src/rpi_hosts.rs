@@ -413,8 +413,10 @@ impl Shell {
             )
             .child(self.rpi_host_areas(cx));
         Some(self.settings_modal(
-            "rpi-host-advanced-modal",
-            self.tr("Host 高级配置", "Advanced Host Configuration"),
+            (
+                "rpi-host-advanced-modal",
+                self.tr("Host 高级配置", "Advanced Host Configuration"),
+            ),
             scope,
             height,
             body,

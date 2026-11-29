@@ -47,7 +47,7 @@
 
 会话、目标、草稿、队列、暂存标记、偏好与计划任务保存在当前浏览器的本地存储。刷新会中断正在运行或待审批的演示轮次，保留的队列可以手动继续。浏览器标签历史、会话前进后退和终端历史限于本次打开页面。
 
-实际网页在受限 iframe 中展示。对于限制嵌入的网站，使用「在新窗口打开」。附件记录文件名，`@` 引用记录相对路径。终端输出、模型回复、审阅结论和连接状态由本地逻辑生成。真实模型推理、持续执行并验收目标、写入磁盘、Git 与 Worktree 操作、SSH、MCP 连接和按时调度均需接入运行服务。工作台可对接仓库现有节点客户端。开源 Codex 提供运行时和协议参考。[RPI 节点客户端](../../apps/workbench-ui/src/lib/node.ts) · [openai/codex](https://github.com/openai/codex)
+实际网页在受限 iframe 中展示。对于限制嵌入的网站，使用「在新窗口打开」。附件记录文件名，`@` 引用记录相对路径。终端输出、模型回复、审阅结论和连接状态由本地逻辑生成。真实模型推理、持续执行并验收目标、写入磁盘、Git 与 Worktree 操作、SSH、MCP 连接和按时调度均需接入运行服务。工作台可对接仓库现有节点客户端。开源 Codex 提供运行时和协议参考。[RPI 节点客户端](https://github.com/pi-rust/rpi-work/tree/8c57933a73c5313ddca618ff1a93eec6fc34d695/apps/workbench-ui/src/lib/node.ts) · [openai/codex](https://github.com/openai/codex)
 
 ## 本地验证
 

@@ -1928,14 +1928,14 @@ impl Shell {
 
     pub(super) fn settings_modal(
         &self,
-        id: &'static str,
-        title: &str,
+        heading: (&'static str, &str),
         scope: &FocusHandle,
         height: f32,
         content: Div,
         close: fn(&mut Self, &mut Window, &mut Context<Self>) -> bool,
         cx: &Context<Self>,
     ) -> Div {
+        let (id, title) = heading;
         let palette = self.palette;
         div()
             .absolute()

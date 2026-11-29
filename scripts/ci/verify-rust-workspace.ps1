@@ -10,8 +10,10 @@ try {
         @{ Name = 'fmt'; Arguments = @('fmt', '--all', '--', '--check') },
         @{ Name = 'test'; Arguments = @('test', '--workspace', '--locked') },
         @{ Name = 'clippy-native'; Arguments = @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings') },
-        @{ Name = 'clippy-wasm'; Arguments = @('clippy', '-p', 'work-ui', '--target', 'wasm32-unknown-unknown', '--all-targets', '--locked', '--', '-D', 'warnings') },
-        @{ Name = 'build-native'; Arguments = @('build', '--locked', '-p', 'work-ui', '-p', 'work-cli') }
+        @{ Name = 'build-native'; Arguments = @('build', '--locked', '-p', 'work-cli') },
+        @{ Name = 'fmt-desktop'; Arguments = @('fmt', '--manifest-path', 'apps/work-desktop/Cargo.toml', '--', '--check') },
+        @{ Name = 'test-desktop'; Arguments = @('test', '--manifest-path', 'apps/work-desktop/Cargo.toml', '--locked') },
+        @{ Name = 'clippy-desktop'; Arguments = @('clippy', '--manifest-path', 'apps/work-desktop/Cargo.toml', '--all-targets', '--locked', '--', '-D', 'warnings') }
     )
     $results = @()
     foreach ($check in $checks) {

@@ -1,5 +1,4 @@
-# Standalone workspace: gpui pins `cocoa = "=0.26.0"`, which cannot coexist with
-# the dioxus desktop stack (`cocoa ^0.26.1`) inside the product workspace.
+# Keep desktop builds and release packaging in a standalone Cargo workspace.
 [workspace]
 
 [package]

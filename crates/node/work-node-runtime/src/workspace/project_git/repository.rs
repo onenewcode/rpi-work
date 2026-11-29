@@ -66,7 +66,7 @@ impl<'a> Repository<'a> {
         Ok(Self {
             root,
             index: PathBuf::from(index),
-            objects: (*objects).to_owned(),
+            objects: (*objects).clone(),
         })
     }
 
@@ -85,7 +85,7 @@ impl<'a> Repository<'a> {
                 OUTPUT_LIMIT,
             )
             .await?;
-        let staged = names.iter().filter(|&&byte| byte == 0).count();
+        let staged = names.split(|&byte| byte == 0).count() - 1;
         let index_tree = if snapshot.has_conflicts().await? {
             None
         } else {
