@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 
 import '../node/work_node.dart';
+import 'tool_icons.dart';
 import 'transcript.dart';
 
 enum ExecutionDurationSource { recorded, localObservation }
@@ -67,13 +68,12 @@ class ExecutionTrace extends ChangeNotifier {
     if (messages != null) {
       for (final message in messages) {
         if (!message.isTool || _identity(message.id) == null) continue;
-        _tools
-                .putIfAbsent(
-                  message.id!,
-                  () => _Tool(_name(message.toolName) ?? '工具'),
-                )
-                .status ??=
-            message.toolStatus;
+        final tool = _tools.putIfAbsent(
+          message.id!,
+          () => _Tool(_name(message.toolName) ?? '工具'),
+        );
+        tool.icon = message.toolIcon;
+        tool.status ??= message.toolStatus;
         _boundTools();
       }
     }
@@ -261,7 +261,11 @@ class ExecutionTrace extends ChangeNotifier {
   _Tool _getTool(String id, Json data) {
     final name = _name(data['toolName']) ?? _name(data['name']);
     final tool = _tools.remove(id) ?? _Tool('工具');
-    tool.name = name ?? tool.name;
+    final arguments = data['arguments'] ?? data['args'];
+    if ((name != null && name != tool.name) || arguments != null) {
+      tool.name = name ?? tool.name;
+      tool.icon = toolKindIcon(tool.name, arguments);
+    }
     _tools[id] = tool;
     _boundTools();
     return tool;
@@ -295,9 +299,10 @@ class _Run {
 }
 
 class _Tool {
-  _Tool(this.name);
+  _Tool(this.name) : icon = toolKindIcon(name, null);
 
   String name;
+  IconData icon;
   String? status;
   bool started = false;
   Duration? startedAt;
@@ -388,6 +393,10 @@ Future<void> showExecutionTrace(BuildContext context, ExecutionTrace trace) =>
                     for (final tool in trace._tools.values.toList().reversed)
                       _TraceRow(
                         title: tool.name,
+                        leading: ToolStatusIcon(
+                          kind: tool.icon,
+                          status: tool.status,
+                        ),
                         status: switch (tool.status) {
                           'Completed' => '已完成',
                           'Failed' => '失败',
@@ -418,9 +427,15 @@ class _SectionTitle extends StatelessWidget {
 }
 
 class _TraceRow extends StatelessWidget {
-  const _TraceRow({required this.title, this.status, required this.duration});
+  const _TraceRow({
+    required this.title,
+    this.status,
+    required this.duration,
+    this.leading,
+  });
 
   final String title;
+  final Widget? leading;
   final String? status;
   final ExecutionDuration? duration;
 
@@ -428,6 +443,7 @@ class _TraceRow extends StatelessWidget {
   Widget build(BuildContext context) => ListTile(
     contentPadding: EdgeInsets.zero,
     dense: true,
+    leading: leading,
     title: Text(title),
     subtitle: Text([?status, duration?.label ?? '耗时不可用'].join(' · ')),
   );

@@ -1,9 +1,7 @@
 part of 'transcript.dart';
 
-String _structuredToolName(ChatMessage message) => (message.toolName ?? '')
-    .trim()
-    .toLowerCase()
-    .replaceFirst(RegExp(r'^functions\.'), '');
+String _structuredToolName(ChatMessage message) =>
+    normalizeToolName(message.toolName);
 
 bool _toolWaiting(ChatMessage message) =>
     message.toolStatus == 'Running' || message.toolStatus == 'Pending';
@@ -29,9 +27,7 @@ String? structuredToolSummary(ChatMessage message) =>
         final task? => '委派任务 · ${_toolSummaryLine(task.task)}',
         null => null,
       },
-      final name when _shellTools.contains(name) => switch (_shellCommand(
-        message,
-      )) {
+      final name when isShellTool(name) => switch (_shellCommand(message)) {
         final command? => '命令 · ${_toolSummaryLine(command)}',
         null => null,
       },
@@ -57,7 +53,7 @@ Widget? structuredToolDetails(ChatMessage message, ThemeData theme) {
       final task? => _delegationDetails(message, task, theme),
       null => null,
     },
-    _ when _shellTools.contains(name) => switch (_shellCommand(message)) {
+    _ when isShellTool(name) => switch (_shellCommand(message)) {
       final command? => _shellDetails(message, command, theme),
       null => null,
     },
@@ -646,17 +642,6 @@ Widget _delegationDetails(
       ),
   ]);
 }
-
-const _shellTools = {
-  'bash',
-  'shell',
-  'sh',
-  'zsh',
-  'run_command',
-  'exec',
-  'powershell',
-  'pwsh',
-};
 
 String? _shellCommand(ChatMessage message) {
   final input = _decodeToolJson(

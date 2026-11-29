@@ -16,6 +16,7 @@ import '../work_theme.dart';
 import 'chat_previews.dart';
 import 'live_questions.dart';
 import 'read_aloud.dart';
+import 'tool_icons.dart';
 
 part 'structured_tools.dart';
 
@@ -472,6 +473,7 @@ class ChatMessage {
   final Object? rawToolResult;
   final String? toolError;
   bool get isTool => role == 'tool';
+  IconData get toolIcon => toolKindIcon(toolName, rawToolArguments);
 
   String get toolStatusLabel => switch (toolStatus) {
     'Failed' => '失败',
@@ -645,10 +647,9 @@ class ChatMessageTile extends StatelessWidget {
         iconColor: colors.onSurfaceVariant,
         collapsedIconColor: colors.onSurfaceVariant,
         backgroundColor: colors.surfaceContainerLow,
-        leading: Icon(
-          LucideIcons300.terminal,
-          size: 15,
-          color: colors.onSurfaceVariant,
+        leading: ToolStatusIcon(
+          kind: message.toolIcon,
+          status: message.toolStatus,
         ),
         title: Text(
           message.toolName ?? '工具',
@@ -679,6 +680,10 @@ class ChatMessageTile extends StatelessWidget {
                 for (final (index, update) in earlierTodoUpdates.indexed)
                   ExpansionTile(
                     key: ValueKey(update.id),
+                    leading: ToolStatusIcon(
+                      kind: update.toolIcon,
+                      status: update.toolStatus,
+                    ),
                     tilePadding: const EdgeInsetsDirectional.only(start: 10),
                     title: Text(
                       '第 ${index + 1} 次 · ${structuredToolSummary(update) ?? update.toolStatusLabel}',

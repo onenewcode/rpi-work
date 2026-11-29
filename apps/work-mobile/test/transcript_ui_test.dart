@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:work_mobile/src/conversation/transcript.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 import 'package:work_mobile/src/work_theme.dart';
@@ -100,6 +101,58 @@ Iterable<TextSpan> _spans(InlineSpan span) sync* {
 }
 
 void main() {
+  testWidgets('tool cards show Web category and status icons', (tester) async {
+    const cases = <(String, IconData)>[
+      ('functions.READ_FILE', LucideIcons300.fileText),
+      ('apply_patch', LucideIcons300.pencil),
+      ('bash', LucideIcons300.terminal),
+      ('functions.todo', LucideIcons300.listChecks),
+      ('ask_user', LucideIcons300.messageCircleQuestionMark),
+      ('delegate_task', LucideIcons300.network),
+      ('webfetch', LucideIcons300.globe),
+      ('rg', LucideIcons300.search),
+      ('custom_tool', LucideIcons300.wrench),
+    ];
+    final transcript = _snapshot(
+      messages: [
+        for (final (name, _) in cases)
+          {'role': 'toolResult', 'toolCallId': name, 'toolName': name},
+        {
+          'role': 'toolResult',
+          'toolCallId': 'skill',
+          'toolName': 'read',
+          'arguments': {'path': 'skills/flutter/SKILL.md'},
+        },
+        {
+          'role': 'toolResult',
+          'toolCallId': 'failed',
+          'toolName': 'read',
+          'isError': true,
+        },
+      ],
+    )..apply(_tool('start', 1, {'toolName': 'shell'}));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: Column(
+              children: [
+                for (final message in transcript.messages)
+                  ChatMessageTile(message: message),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    for (final (_, icon) in cases) {
+      expect(find.byIcon(icon), findsOneWidget);
+    }
+    expect(find.byIcon(LucideIcons300.bookOpen), findsOneWidget);
+    expect(find.byIcon(LucideIcons300.circleAlert), findsOneWidget);
+    expect(find.byIcon(LucideIcons300.loaderCircle), findsOneWidget);
+  });
+
   testWidgets('069 user text stays literal and end-aligned', (tester) async {
     const prompt = '# 原样显示 **星号**';
     await _render(tester, _snapshot(messages: [_user(prompt)]));
