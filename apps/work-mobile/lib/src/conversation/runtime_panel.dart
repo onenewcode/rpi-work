@@ -32,21 +32,40 @@ Future<void> showRuntimePanel(
   VoidCallback? changed,
   String? lastCompactionSummary,
   RuntimePicker? picker,
-}) => Navigator.of(context).push<void>(
-  MaterialPageRoute<void>(
-    fullscreenDialog: true,
-    builder: (_) => _RuntimePanel(
-      node: node,
-      sessionId: sessionId,
-      commands: Set.unmodifiable(commands),
-      canWrite: canWrite,
-      authorizationLost: authorizationLost,
-      changed: changed,
-      lastCompactionSummary: lastCompactionSummary,
-      picker: picker,
+}) async {
+  final panel = _RuntimePanel(
+    node: node,
+    sessionId: sessionId,
+    commands: Set.unmodifiable(commands),
+    canWrite: canWrite,
+    authorizationLost: authorizationLost,
+    changed: changed,
+    lastCompactionSummary: lastCompactionSummary,
+    picker: picker,
+  );
+  if (picker == null) {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(fullscreenDialog: true, builder: (_) => panel),
+    );
+    return;
+  }
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    constraints: const BoxConstraints(maxWidth: 560),
+    builder: (context) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        top: false,
+        child: FractionallySizedBox(
+          heightFactor: picker == RuntimePicker.model ? 0.66 : 0.56,
+          child: panel,
+        ),
+      ),
     ),
-  ),
-);
+  );
+}
 
 class _RuntimePanel extends StatefulWidget {
   const _RuntimePanel({
@@ -421,73 +440,75 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     final count = picker == RuntimePicker.model
         ? _models?.length
         : _levels?.length;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(picker.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-        actions: [
-          IconButton(
-            tooltip: '刷新',
-            icon: const Icon(Icons.refresh),
-            onPressed: _reading || _writing || _expired ? null : _refresh,
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 560),
-            child: Column(
-              children: [
-                if (_reading || _writing) const LinearProgressIndicator(),
-                if (!_reading &&
-                    _errors.isEmpty &&
-                    count != null &&
-                    count > 0 &&
-                    !enabled &&
-                    !_writing)
-                  const ListTile(title: Text('会话当前无法切换，请在空闲时重试。')),
-                if (_notice case final notice?) ListTile(title: Text(notice)),
-                Expanded(
-                  child: _errors.isNotEmpty
-                      ? ListView(
-                          children: [
-                            for (final entry in _errors.entries)
-                              ListTile(
-                                title: Text(entry.key),
-                                subtitle: Text(entry.value),
-                              ),
-                          ],
-                        )
-                      : switch (picker) {
-                          RuntimePicker.model
-                              when _models?.isNotEmpty == true =>
-                            _RuntimeChoices<RuntimeModel>(
-                              options: _models!,
-                              label: (item) => item.name,
-                              detail: _modelDetail,
-                              selected: _isCurrentModel,
-                              search: true,
-                              choose: enabled ? _setModel : null,
-                            ),
-                          RuntimePicker.thinking
-                              when _levels?.isNotEmpty == true =>
-                            _RuntimeChoices<String>(
-                              options: _levels!,
-                              label: runtimeThinkingLabel,
-                              selected: _isCurrentLevel,
-                              choose: enabled ? _setLevel : null,
-                            ),
-                          _ =>
-                            _reading
-                                ? const SizedBox.shrink()
-                                : const Center(child: Text('节点未提供可选项。')),
-                        },
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsetsDirectional.only(start: 16, end: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  picker.title,
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-              ],
-            ),
+              ),
+              IconButton(
+                tooltip: '刷新',
+                icon: const Icon(Icons.refresh),
+                onPressed: _reading || _writing || _expired ? null : _refresh,
+              ),
+              IconButton(
+                tooltip: '关闭',
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(context),
+              ),
+            ],
           ),
         ),
-      ),
+        if (_reading || _writing) const LinearProgressIndicator(),
+        if (!_reading &&
+            _errors.isEmpty &&
+            count != null &&
+            count > 0 &&
+            !enabled &&
+            !_writing)
+          const ListTile(title: Text('会话当前无法切换，请在空闲时重试。')),
+        if (_notice case final notice?) ListTile(title: Text(notice)),
+        Expanded(
+          child: _errors.isNotEmpty
+              ? ListView(
+                  children: [
+                    for (final entry in _errors.entries)
+                      ListTile(
+                        title: Text(entry.key),
+                        subtitle: Text(entry.value),
+                      ),
+                  ],
+                )
+              : switch (picker) {
+                  RuntimePicker.model when _models?.isNotEmpty == true =>
+                    _RuntimeChoices<RuntimeModel>(
+                      options: _models!,
+                      label: (item) => item.name,
+                      detail: _modelDetail,
+                      selected: _isCurrentModel,
+                      search: true,
+                      choose: enabled ? _setModel : null,
+                    ),
+                  RuntimePicker.thinking when _levels?.isNotEmpty == true =>
+                    _RuntimeChoices<String>(
+                      options: _levels!,
+                      label: runtimeThinkingLabel,
+                      selected: _isCurrentLevel,
+                      choose: enabled ? _setLevel : null,
+                    ),
+                  _ =>
+                    _reading
+                        ? const SizedBox.shrink()
+                        : const Center(child: Text('节点未提供可选项。')),
+                },
+        ),
+      ],
     );
   }
 
@@ -769,41 +790,77 @@ String runtimeThinkingLabel(String level) => switch (level) {
 };
 
 class RuntimeUsage {
-  RuntimeUsage(RuntimeSummary summary)
-    : tokens = _number(summary.context, ['tokens']),
-      window = _number(summary.context, ['window']),
-      threshold = _number(summary.context, ['threshold']) {
-    final reportedPercent = _number(summary.context, ['percent']);
-    percent = reportedPercent != null && reportedPercent <= 100
-        ? reportedPercent
-        : null;
+  RuntimeUsage(
+    RuntimeSummary? summary, {
+    Iterable<Json> recentReplies = const [],
+  }) : tokens = _number(summary?.context ?? const {}, ['tokens']),
+       window = _number(summary?.context ?? const {}, ['window']),
+       threshold = _number(summary?.context ?? const {}, ['threshold']) {
+    final reportedPercent = _number(summary?.context ?? const {}, ['percent']);
+    percent =
+        reportedPercent ??
+        (tokens != null && window != null && window! > 0
+            ? tokens! / window! * 100
+            : null);
 
-    final stats = summary.stats;
-    final nativeInput = _number(stats, [
-      'inputTokens',
-      'input_tokens',
-      'input',
-    ]);
-    final read = _number(stats, [
+    var stats = summary?.stats ?? const <String, Object?>{};
+    const inputKeys = ['inputTokens', 'input_tokens', 'input', 'promptTokens'];
+    const outputKeys = [
+      'outputTokens',
+      'output_tokens',
+      'output',
+      'completionTokens',
+    ];
+    const readKeys = [
       'cachedTokens',
       'cacheReadTokens',
       'cache_read_tokens',
       'cacheRead',
       'cache_read',
-    ]);
-    final written = _number(stats, [
+    ];
+    const writeKeys = [
       'cacheWriteTokens',
       'cache_write_tokens',
       'cacheWrite',
       'cache_write',
-    ]);
+    ];
+    const totalKeys = ['totalTokens', 'total_tokens'];
+    const uncachedKeys = ['uncachedTokens', 'uncached_tokens'];
+    final usageKeys = [
+      inputKeys,
+      outputKeys,
+      readKeys,
+      writeKeys,
+      totalKeys,
+      uncachedKeys,
+    ];
+    bool hasUsage(Json data) =>
+        usageKeys.any((keys) => (_number(data, keys) ?? 0) > 0);
+    final reportedCacheName = stats['cacheName'] ?? stats['cache_name'];
+    if (!hasUsage(stats)) {
+      // Some nodes report usage only on assistant messages.
+      for (final reply in recentReplies) {
+        if (!hasUsage(reply)) continue;
+        stats = {
+          ...reply,
+          'cacheReadTokens': _number(reply, readKeys) ?? 0,
+          'cacheWriteTokens': _number(reply, writeKeys) ?? 0,
+        };
+        break;
+      }
+    }
+    final nativeInput = _number(stats, inputKeys);
+    final read = _number(stats, readKeys);
+    final written = _number(stats, writeKeys);
     final uncached =
-        _number(stats, ['uncachedTokens', 'uncached_tokens']) ??
-        (nativeInput != null && written != null ? nativeInput + written : null);
-    final input = uncached != null && read != null ? uncached + read : null;
-    final total = _number(stats, ['totalTokens', 'total_tokens']);
+        _number(stats, uncachedKeys) ??
+        (nativeInput != null && (read != null || written != null)
+            ? nativeInput + (written ?? 0)
+            : null);
+    final input = uncached == null ? nativeInput : uncached + (read ?? 0);
+    final total = _number(stats, totalKeys);
     final output =
-        _number(stats, ['outputTokens', 'output_tokens', 'output']) ??
+        _number(stats, outputKeys) ??
         (total != null && input != null && total >= input
             ? total - input
             : null);
@@ -813,6 +870,8 @@ class RuntimeUsage {
         : input != null && read != null && input > 0 && read <= input
         ? read / input * 100
         : null;
+    final name = stats['cacheName'] ?? stats['cache_name'] ?? reportedCacheName;
+    cacheName = name is String && name.trim().isNotEmpty ? name.trim() : null;
     this.nativeInput = nativeInput;
     this.read = read;
     this.written = written;
@@ -832,6 +891,7 @@ class RuntimeUsage {
   late final num? written;
   late final num? total;
   late final num? cachePercent;
+  late final String? cacheName;
 }
 
 class _RuntimeUsage extends StatelessWidget {
@@ -845,8 +905,10 @@ class _RuntimeUsage extends StatelessWidget {
     final RuntimeUsage(:tokens, :window, :threshold, :percent, :cachePercent) =
         usage;
     final fields = {
-      '输入（含缓存）': usage.input,
-      if (usage.input == null) '输入（节点计数）': usage.nativeInput,
+      if (usage.read != null || usage.written != null)
+        '输入（含缓存）': usage.input
+      else
+        '输入（节点计数）': usage.nativeInput,
       '输出': usage.output,
       '缓存读取': usage.read,
       '缓存写入': usage.written,

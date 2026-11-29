@@ -1,51 +1,29 @@
 package com.pirust.rpiwork
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
+import android.media.AudioAttributes
+import android.media.MediaDataSource
+import android.media.MediaPlayer
 import io.flutter.plugin.common.MethodChannel
-import java.util.Locale
 
 internal class ReplySpeech(context: Context, private val channel: MethodChannel) {
-    private val appContext = context.applicationContext
-    private val preferences = appContext.getSharedPreferences("reply_read_aloud", Context.MODE_PRIVATE)
-    private val main = Handler(Looper.getMainLooper())
-    private var engine: TextToSpeech? = null
-    private var ready = false
+    private val preferences = context.applicationContext.getSharedPreferences("reply_read_aloud", Context.MODE_PRIVATE)
     private var foreground = false
-    private var nextId = 0L
-    private var pending: Utterance? = null
+    private var pending: Playback? = null
 
-    private data class Utterance(
-        val id: String,
-        val text: String,
-        val locale: Locale,
-        val result: MethodChannel.Result,
-    )
+    private data class Playback(val player: MediaPlayer, val result: MethodChannel.Result)
 
     init {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
-                "speak" -> {
-                    val text = call.argument<String>("text")
-                    val language = call.argument<String>("language")
-                    if (text.isNullOrBlank() || text.length > TextToSpeech.getMaxSpeechInputLength() ||
-                        (language != "zh-CN" && language != "en-US")
-                    ) {
-                        result.error("invalid_utterance", null, null)
+                "play" -> {
+                    val audio = call.arguments as? ByteArray
+                    if (audio == null || audio.isEmpty() || audio.size > 2 * 1024 * 1024) {
+                        result.error("invalid_audio", null, null)
                     } else if (!foreground) {
                         result.success(false)
                     } else {
-                        cancel()
-                        pending = Utterance((++nextId).toString(), text, Locale.forLanguageTag(language), result)
-                        if (engine == null) {
-                            // Post even when an unavailable engine reports failure from its constructor.
-                            engine = TextToSpeech(appContext) { status -> main.post { initialized(status) } }
-                        } else if (ready) {
-                            speak()
-                        }
+                        play(audio, result)
                     }
                 }
                 "stop" -> {
@@ -75,78 +53,59 @@ internal class ReplySpeech(context: Context, private val channel: MethodChannel)
     fun close() {
         channel.setMethodCallHandler(null)
         setForeground(false)
-        engine?.shutdown()
-        engine = null
-        ready = false
     }
 
-    private fun initialized(status: Int) {
-        val tts = engine ?: return
-        if (status != TextToSpeech.SUCCESS || tts.setOnUtteranceProgressListener(listener) != TextToSpeech.SUCCESS) {
-            engine = null
-            tts.shutdown()
-            val request = pending ?: return
-            pending = null
-            request.result.error("engine_unavailable", null, null)
-            return
-        }
-        ready = true
-        speak()
-    }
-
-    private val listener = object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String) = Unit
-
-        override fun onDone(utteranceId: String) {
-            complete(utteranceId, finished = true)
-        }
-
-        @Deprecated("Legacy text-to-speech engine callback")
-        override fun onError(utteranceId: String) {
-            complete(utteranceId, error = "speech_failed")
-        }
-
-        override fun onError(utteranceId: String, errorCode: Int) {
-            val error = if (errorCode == TextToSpeech.ERROR_NOT_INSTALLED_YET) "voice_unavailable" else "speech_failed"
-            complete(utteranceId, error = error)
-        }
-
-        override fun onStop(utteranceId: String, interrupted: Boolean) {
-            complete(utteranceId)
-        }
-    }
-
-    private fun speak() {
-        val request = pending ?: return
-        val tts = engine ?: return
-        // Use an installed voice so reply text can be spoken without a network voice.
-        val voice = tts.voices.orEmpty()
-            .filter {
-                it.locale.language == request.locale.language &&
-                    !it.isNetworkConnectionRequired &&
-                    TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features.orEmpty()
+    private fun play(audio: ByteArray, result: MethodChannel.Result) {
+        cancel()
+        val player = MediaPlayer()
+        pending = Playback(player, result)
+        try {
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            player.setDataSource(object : MediaDataSource() {
+                override fun getSize(): Long = audio.size.toLong()
+                override fun close() = Unit
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                    if (size == 0) return 0
+                    if (position < 0 || position >= audio.size) return -1
+                    val start = position.toInt()
+                    val count = minOf(size, audio.size - start)
+                    audio.copyInto(buffer, offset, start, start + count)
+                    return count
+                }
+            })
+            player.setOnPreparedListener {
+                if (pending?.player === it) {
+                    try {
+                        it.start()
+                    } catch (_: IllegalStateException) {
+                        finish(it, failed = true)
+                    }
+                }
             }
-            .maxWithOrNull(compareBy({ it.locale.country == request.locale.country }, { it.quality }))
-        val error = when {
-            voice == null || tts.setVoice(voice) != TextToSpeech.SUCCESS -> "voice_unavailable"
-            tts.speak(request.text, TextToSpeech.QUEUE_FLUSH, null, request.id) != TextToSpeech.SUCCESS -> "speech_failed"
-            else -> return
+            player.setOnCompletionListener { finish(it, completed = true) }
+            player.setOnErrorListener { failed, _, _ ->
+                finish(failed, failed = true)
+                true
+            }
+            player.prepareAsync()
+        } catch (_: Exception) {
+            finish(player, failed = true)
         }
-        complete(request.id, error = error)
     }
 
-    private fun complete(id: String, finished: Boolean = false, error: String? = null) {
-        main.post {
-            val request = pending?.takeIf { it.id == id } ?: return@post
-            pending = null
-            if (error == null) request.result.success(finished) else request.result.error(error, null, null)
-        }
+    private fun finish(player: MediaPlayer, completed: Boolean = false, failed: Boolean = false) {
+        val request = pending?.takeIf { it.player === player } ?: return
+        pending = null
+        player.release()
+        if (failed) request.result.error("playback_failed", null, null) else request.result.success(completed)
     }
 
     private fun cancel() {
-        val request = pending ?: return
-        pending = null
-        if (ready) engine?.stop()
-        request.result.success(false)
+        pending?.let { finish(it.player) }
     }
 }

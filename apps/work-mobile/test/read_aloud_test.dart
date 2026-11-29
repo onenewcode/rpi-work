@@ -5,8 +5,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/src/conversation/read_aloud.dart';
+import 'package:work_mobile/src/node/work_node.dart';
 
 const _channel = MethodChannel('rpi_work/reply_read_aloud');
+
+final _requests = <Map<String, String>>[];
+NodeException? _synthesisError;
+
+Future<Uint8List> _synthesize(String text, String voice) async {
+  _requests.add({'text': text, 'voice': voice});
+  if (_synthesisError case final error?) throw error;
+  return Uint8List.fromList([0x49, 0x44, 0x33]);
+}
 
 void main() {
   final calls = <MethodCall>[];
@@ -15,6 +25,8 @@ void main() {
 
   setUp(() {
     calls.clear();
+    _requests.clear();
+    _synthesisError = null;
     utterances.clear();
     savedAutoRead = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -25,7 +37,7 @@ void main() {
             savedAutoRead = call.arguments['enabled'] as bool;
             return null;
           }
-          if (call.method != 'speak') return null;
+          if (call.method != 'play') return null;
           final utterance = Completer<bool>();
           utterances.add(utterance);
           return utterance.future;
@@ -44,6 +56,7 @@ void main() {
     await tester.pumpWidget(
       _host(
         ReplyReadAloud(
+          synthesize: _synthesize,
           text: '''# 你好！
 
 Read **this** [guide](https://example.com), then <strong>continue</strong> <!-- hidden --> `inline`.
@@ -68,11 +81,11 @@ $long''',
       utterances[index].complete(true);
       await tester.pump();
     }
-    expect(calls.map((call) => call.arguments), [
-      {'text': '你好！', 'language': 'zh-CN'},
-      {'text': 'Read this guide, then continue.', 'language': 'en-US'},
-      {'text': long.substring(0, 240), 'language': 'zh-CN'},
-      {'text': '𠀀', 'language': 'zh-CN'},
+    expect(_requests, [
+      {'text': '你好！', 'voice': 'zh-CN-XiaoxiaoNeural'},
+      {'text': 'Read this guide, then continue.', 'voice': 'en-US-AriaNeural'},
+      {'text': long.substring(0, 240), 'voice': 'zh-CN-XiaoxiaoNeural'},
+      {'text': '𠀀', 'voice': 'zh-CN-XiaoxiaoNeural'},
     ]);
     expect(find.byTooltip('朗读'), findsOneWidget);
   });
@@ -86,8 +99,16 @@ $long''',
       _host(
         const Row(
           children: [
-            ReplyReadAloud(key: first, text: 'First. Follow-up.'),
-            ReplyReadAloud(key: second, text: 'Second. Follow-up.'),
+            ReplyReadAloud(
+              synthesize: _synthesize,
+              key: first,
+              text: 'First. Follow-up.',
+            ),
+            ReplyReadAloud(
+              synthesize: _synthesize,
+              key: second,
+              text: 'Second. Follow-up.',
+            ),
           ],
         ),
       ),
@@ -106,29 +127,31 @@ $long''',
     await tester.pump();
     expect(find.byTooltip('停止朗读'), findsOneWidget);
     expect(calls.map((call) => call.method), [
-      'speak',
+      'play',
       'stop',
-      'speak',
+      'play',
       'stop',
-      'speak',
+      'play',
     ]);
 
     utterances[2].complete(true);
     await tester.pump();
-    expect(calls.last.arguments, {'text': 'Follow-up.', 'language': 'en-US'});
+    expect(_requests.last, {'text': 'Follow-up.', 'voice': 'en-US-AriaNeural'});
     utterances[3].complete(true);
     await tester.pump();
     expect(find.byTooltip('停止朗读'), findsNothing);
   });
 
   testWidgets('cancels on background and on disposal', (tester) async {
-    await tester.pumpWidget(_host(const ReplyReadAloud(text: 'One. Two.')));
+    await tester.pumpWidget(
+      _host(const ReplyReadAloud(synthesize: _synthesize, text: 'One. Two.')),
+    );
     await tester.tap(find.byTooltip('朗读'));
     await tester.pump();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     utterances[0].complete(true);
     await tester.pump();
-    expect(calls.map((call) => call.method), ['speak', 'stop']);
+    expect(calls.map((call) => call.method), ['play', 'stop']);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.tap(find.byTooltip('朗读'));
@@ -136,12 +159,7 @@ $long''',
     await tester.pumpWidget(const SizedBox.shrink());
     utterances[1].complete(true);
     await tester.pump();
-    expect(calls.map((call) => call.method), [
-      'speak',
-      'stop',
-      'speak',
-      'stop',
-    ]);
+    expect(calls.map((call) => call.method), ['play', 'stop', 'play', 'stop']);
   });
 
   testWidgets('keeps a playing list row alive while it scrolls away', (
@@ -155,7 +173,12 @@ $long''',
           itemExtent: 100,
           itemCount: 50,
           itemBuilder: (_, index) => index == 0
-              ? const Align(child: ReplyReadAloud(text: 'One. Two.'))
+              ? const Align(
+                  child: ReplyReadAloud(
+                    synthesize: _synthesize,
+                    text: 'One. Two.',
+                  ),
+                )
               : Text('Row $index'),
         ),
       ),
@@ -166,7 +189,7 @@ $long''',
     await tester.pump();
     utterances.first.complete(true);
     await tester.pump();
-    expect(calls.map((call) => call.method), ['speak', 'speak']);
+    expect(calls.map((call) => call.method), ['play', 'play']);
     scroll.jumpTo(0);
     await tester.pump();
     expect(find.byTooltip('停止朗读'), findsOneWidget);
@@ -176,15 +199,15 @@ $long''',
     scroll.dispose();
   });
 
-  testWidgets('explains how to recover a missing voice', (tester) async {
-    await tester.pumpWidget(_host(const ReplyReadAloud(text: '你好。')));
+  testWidgets('explains when the node needs a TTS upgrade', (tester) async {
+    _synthesisError = const NodeException('No TTS endpoint', status: 404);
+    await tester.pumpWidget(
+      _host(const ReplyReadAloud(synthesize: _synthesize, text: '你好。')),
+    );
     await tester.tap(find.byTooltip('朗读'));
     await tester.pump();
-    utterances.single.completeError(
-      PlatformException(code: 'voice_unavailable'),
-    );
-    await tester.pump();
-    expect(find.textContaining('下载或启用中文语音'), findsOneWidget);
+    expect(utterances, isEmpty);
+    expect(find.textContaining('请更新桌面端或节点'), findsOneWidget);
     expect(find.byTooltip('朗读'), findsOneWidget);
   });
 
@@ -198,6 +221,7 @@ $long''',
             builder: (context) => Column(
               children: [
                 const ReplyReadAloud(
+                  synthesize: _synthesize,
                   text: 'Manual. Follow-up.',
                   sessionId: 'chat',
                   replyId: 'first',
@@ -213,7 +237,12 @@ $long''',
       );
 
       await initializeReplyAutoRead();
-      autoReadNewReply('chat', 'Previous reply.', replyId: 'old');
+      autoReadNewReply(
+        'chat',
+        'Previous reply.',
+        replyId: 'old',
+        synthesize: _synthesize,
+      );
       expect(utterances, isEmpty);
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
@@ -227,14 +256,24 @@ $long''',
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
 
-      autoReadNewReply('chat', 'Live reply. Follow-up.', replyId: 'first');
-      autoReadNewReply('chat', 'Duplicate.', replyId: 'first');
+      autoReadNewReply(
+        'chat',
+        'Live reply. Follow-up.',
+        replyId: 'first',
+        synthesize: _synthesize,
+      );
+      autoReadNewReply(
+        'chat',
+        'Duplicate.',
+        replyId: 'first',
+        synthesize: _synthesize,
+      );
       await tester.pump();
       expect(utterances, hasLength(1));
       expect(find.byTooltip('停止朗读'), findsOneWidget);
       stopAutoRead(sessionId: 'other');
       await tester.pump();
-      expect(calls.last.method, 'speak');
+      expect(calls.last.method, 'play');
       await tester.tap(find.byTooltip('停止朗读'));
       utterances[0].complete(true);
       await tester.pump();
@@ -244,17 +283,32 @@ $long''',
       await tester.tap(find.byTooltip('朗读'));
       await tester.pump();
       stopAutoRead(sessionId: 'chat');
-      autoReadNewReply('chat', 'While reading manually.', replyId: 'second');
+      autoReadNewReply(
+        'chat',
+        'While reading manually.',
+        replyId: 'second',
+        synthesize: _synthesize,
+      );
       await tester.pump();
       expect(utterances, hasLength(2));
-      expect(calls.last.arguments, {'text': 'Manual.', 'language': 'en-US'});
+      expect(_requests.last, {'text': 'Manual.', 'voice': 'en-US-AriaNeural'});
       await tester.tap(find.byTooltip('停止朗读'));
       utterances[1].complete(false);
       await tester.pump();
-      autoReadNewReply('chat', 'Duplicate later.', replyId: 'second');
+      autoReadNewReply(
+        'chat',
+        'Duplicate later.',
+        replyId: 'second',
+        synthesize: _synthesize,
+      );
       expect(utterances, hasLength(2));
 
-      autoReadNewReply('chat', 'Another live reply.', replyId: 'third');
+      autoReadNewReply(
+        'chat',
+        'Another live reply.',
+        replyId: 'third',
+        synthesize: _synthesize,
+      );
       await tester.pump();
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
@@ -265,11 +319,21 @@ $long''',
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
 
-      autoReadNewReply('chat', 'One. Two.', replyId: 'fourth');
+      autoReadNewReply(
+        'chat',
+        'One. Two.',
+        replyId: 'fourth',
+        synthesize: _synthesize,
+      );
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       utterances[3].complete(true);
-      autoReadNewReply('chat', 'While inactive.', replyId: 'fifth');
+      autoReadNewReply(
+        'chat',
+        'While inactive.',
+        replyId: 'fifth',
+        synthesize: _synthesize,
+      );
       await tester.pump();
       expect(calls.last.method, 'stop');
       expect(utterances, hasLength(4));
@@ -277,7 +341,12 @@ $long''',
       await tester.pump();
       expect(utterances, hasLength(4));
 
-      autoReadNewReply('chat', 'Last live reply.', replyId: 'sixth');
+      autoReadNewReply(
+        'chat',
+        'Last live reply.',
+        replyId: 'sixth',
+        synthesize: _synthesize,
+      );
       await tester.pump();
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
@@ -287,7 +356,12 @@ $long''',
       expect(savedAutoRead, isFalse);
       expect(calls[calls.length - 2].method, 'stop');
       expect(calls.last.method, 'setAutoReadEnabled');
-      autoReadNewReply('chat', 'While disabled.', replyId: 'seventh');
+      autoReadNewReply(
+        'chat',
+        'While disabled.',
+        replyId: 'seventh',
+        synthesize: _synthesize,
+      );
       expect(utterances, hasLength(5));
     },
   );

@@ -106,15 +106,8 @@ import UIKit
   }
 }
 
-private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
-  private lazy var synthesizer: AVSpeechSynthesizer = {
-    let synthesizer = AVSpeechSynthesizer()
-    synthesizer.delegate = self
-    synthesizer.usesApplicationAudioSession = false
-    return synthesizer
-  }()
-
-  private var pending: (utterance: AVSpeechUtterance, result: FlutterResult)?
+private final class ReplySpeech: NSObject, AVAudioPlayerDelegate {
+  private var pending: (player: AVAudioPlayer, result: FlutterResult)?
   private static let autoReadPreference = "reply_read_aloud.auto_read_enabled"
 
   func register(with messenger: FlutterBinaryMessenger) {
@@ -125,8 +118,8 @@ private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
         return
       }
       switch call.method {
-      case "speak":
-        self.speak(call.arguments, result: result)
+      case "play":
+        self.play(call.arguments, result: result)
       case "stop":
         self.stop()
         result(nil)
@@ -154,12 +147,11 @@ private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
     stop()
   }
 
-  private func speak(_ arguments: Any?, result: @escaping FlutterResult) {
-    guard let args = arguments as? [String: String], let text = args["text"],
-      !text.isEmpty, text.utf16.count <= 240,
-      let language = args["language"], ["zh-CN", "en-US"].contains(language)
+  private func play(_ arguments: Any?, result: @escaping FlutterResult) {
+    guard let audio = (arguments as? FlutterStandardTypedData)?.data,
+      !audio.isEmpty, audio.count <= 2 * 1024 * 1024
     else {
-      result(FlutterError(code: "invalid_utterance", message: nil, details: nil))
+      result(FlutterError(code: "invalid_audio", message: nil, details: nil))
       return
     }
     guard UIApplication.shared.applicationState != .background else {
@@ -167,39 +159,38 @@ private final class ReplySpeech: NSObject, AVSpeechSynthesizerDelegate {
       return
     }
     stop()
-    let languagePrefix = String(language.prefix(2)) + "-"
-    let voice = AVSpeechSynthesisVoice(language: language)
-      ?? AVSpeechSynthesisVoice.speechVoices().first { $0.language.hasPrefix(languagePrefix) }
-    guard let voice = voice else {
-      result(FlutterError(code: "voice_unavailable", message: nil, details: nil))
-      return
+    do {
+      let player = try AVAudioPlayer(data: audio, fileTypeHint: AVFileType.mp3.rawValue)
+      player.delegate = self
+      pending = (player, result)
+      if !player.play() { finish(player, completed: false, failed: true) }
+    } catch {
+      result(FlutterError(code: "playback_failed", message: nil, details: nil))
     }
-    let utterance = AVSpeechUtterance(string: text)
-    utterance.voice = voice
-    pending = (utterance, result)
-    synthesizer.speak(utterance)
   }
 
   private func stop() {
     guard let request = pending else { return }
     pending = nil
-    synthesizer.stopSpeaking(at: .immediate)
+    request.player.stop()
     request.result(false)
   }
 
-  private func finish(_ utterance: AVSpeechUtterance, completed: Bool) {
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self, let request = self.pending, request.utterance === utterance else { return }
-      self.pending = nil
+  private func finish(_ player: AVAudioPlayer, completed: Bool, failed: Bool = false) {
+    guard let request = pending, request.player === player else { return }
+    pending = nil
+    if failed {
+      request.result(FlutterError(code: "playback_failed", message: nil, details: nil))
+    } else {
       request.result(completed)
     }
   }
 
-  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-    finish(utterance, completed: true)
+  func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    finish(player, completed: flag, failed: !flag)
   }
 
-  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-    finish(utterance, completed: false)
+  func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+    finish(player, completed: false, failed: true)
   }
 }

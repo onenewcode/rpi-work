@@ -369,6 +369,50 @@ class WorkNode {
     queryParameters: query,
   );
 
+  Future<Uint8List> synthesizeReply(String text, String voice) async {
+    const limit = 2 * 1024 * 1024;
+    final cookie = _sessionCookie();
+    HttpClientRequest? pending;
+    try {
+      final request = await _http
+          .openUrl('POST', _url(['tts'], null))
+          .timeout(_timeout);
+      pending = request;
+      request
+        ..followRedirects = false
+        ..headers.set('x-rpi-web', '1')
+        ..headers.set(HttpHeaders.acceptHeader, 'audio/mpeg')
+        ..headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+      request.headers.set(HttpHeaders.cookieHeader, cookie);
+      request.write(jsonEncode({'text': text, 'voice': voice}));
+      final response = await request.close().timeout(_timeout);
+      final status = response.statusCode;
+      if (status != HttpStatus.ok) {
+        unawaited(response.drain<void>().catchError((Object _) {}));
+        throw _httpError(status);
+      }
+      if (response.headers.contentType?.mimeType != 'audio/mpeg' ||
+          response.contentLength > limit) {
+        await response.listen(null).cancel();
+        throw const NodeException('节点返回的朗读音频无效。');
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(_timeout)) {
+        if (bytes.length + chunk.length > limit) {
+          throw const NodeException('节点返回的朗读音频过大。');
+        }
+        bytes.add(chunk);
+      }
+      if (bytes.isEmpty) throw const NodeException('节点返回的朗读音频为空。');
+      return bytes.takeBytes();
+    } on TimeoutException {
+      pending?.abort();
+      throw const NodeException('请求节点朗读超时。');
+    } on IOException {
+      throw const NodeException('无法连接节点朗读服务。');
+    }
+  }
+
   Future<T> _request<T>(
     String method,
     List<String> path, {

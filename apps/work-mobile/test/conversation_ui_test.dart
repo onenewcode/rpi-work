@@ -27,24 +27,54 @@ const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
 
 void main() {
+  testWidgets('the header opens a floating conversation node panel', (t) async {
+    final node = _Node();
+    await _open(t, node);
+    await t.pumpAndSettle();
+    final address = _icon('会话节点 ${node.origin.authority}');
+    expect(address.hitTestable(), findsOneWidget);
+    expect(t.getRect(address).top, lessThan(t.getRect(_send).top));
+    expect(
+      t.getRect(find.byTooltip('已连接')).top,
+      lessThan(t.getRect(_send).top),
+    );
+    await t.tap(address);
+    await t.pumpAndSettle();
+    expect(find.text('会话节点'), findsOneWidget);
+    expect(find.text(node.origin.toString()), findsOneWidget);
+    expect(find.text(node.nodeId), findsOneWidget);
+  });
+
   testWidgets(
-    'the footer identifies the conversation node below the composer',
+    'the footer shows the latest assistant usage without runtime stats',
     (t) async {
-      final node = _Node();
+      final node = _Node()
+        ..frame = _snapshot(
+          messages: [
+            {
+              'role': 'assistant',
+              'content': 'Earlier answer',
+              'usage': {'input': 99},
+            },
+            {
+              'role': 'assistant',
+              'content': 'Latest answer',
+              'usage': {
+                'input': 100,
+                'output': 25,
+                'cacheRead': 400,
+                'cacheWrite': 10,
+                'cacheName': 'Prompt cache',
+              },
+            },
+          ],
+        );
       await _open(t, node);
       await t.pumpAndSettle();
-      final address = find.text(node.origin.authority);
-      expect(address.hitTestable(), findsOneWidget);
-      expect(t.getRect(address).top, greaterThan(t.getRect(_send).bottom));
-      expect(
-        t.getRect(find.text('已连接')).top,
-        greaterThan(t.getRect(_send).bottom),
-      );
-      await t.tap(address);
-      await t.pumpAndSettle();
-      expect(find.text('会话节点'), findsOneWidget);
-      expect(find.text(node.origin.toString()), findsOneWidget);
-      expect(find.text(node.nodeId), findsOneWidget);
+      expect(find.text('输入 510'), findsOneWidget);
+      expect(find.text('输出 25'), findsOneWidget);
+      expect(find.text('缓存 Prompt cache'), findsOneWidget);
+      expect(find.text('上下文 —'), findsOneWidget);
     },
   );
 
@@ -98,6 +128,15 @@ void main() {
 
       node.emit('agent_start', 8);
       await t.pumpAndSettle();
+      List<Decoration> dots() => [
+        for (var index = 0; index < 3; index++)
+          t
+              .widget<DecoratedBox>(find.byKey(ValueKey('waiting-dot-$index')))
+              .decoration,
+      ];
+      final initial = dots();
+      await t.pump(const Duration(milliseconds: 240));
+      expect(dots(), isNot(initial));
       for (final control in [model, thinking]) {
         final button = find.descendant(
           of: control,
@@ -361,7 +400,7 @@ void main() {
   testWidgets('047 initial history loading gates refresh and send', (t) async {
     final node = _Node()..snapshotRequest = Completer<SessionSnapshot>();
     await _open(t, node, draft: '保留草稿');
-    expect(find.text('正在同步…'), findsOneWidget);
+    expect(find.byTooltip('正在同步…'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(find.text('此会话暂无消息'), findsNothing);
     expect(_enabled(t, _icon('重新同步')), isFalse);
@@ -375,7 +414,7 @@ void main() {
   ) async {
     await _open(t, _Node());
     expect(find.text('此会话暂无消息'), findsOneWidget);
-    expect(find.text('已连接'), findsOneWidget);
+    expect(find.byTooltip('已连接'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
   });
 
@@ -515,8 +554,8 @@ void main() {
   ) async {
     final node = _Node()..autoSubscribe = false;
     await _open(t, node, draft: '待发送');
-    expect(find.text('正在连接…'), findsOneWidget);
-    expect(find.text('实时连接中断'), findsNothing);
+    expect(find.byTooltip('正在连接…'), findsOneWidget);
+    expect(find.byTooltip('实时连接中断'), findsNothing);
     expect(_enabled(t, _send), isFalse);
     node.subscribe!();
     await t.pump();
@@ -528,13 +567,13 @@ void main() {
   ) async {
     final node = _Node()..summarySeq = 9;
     await _open(t, node, draft: '待发送');
-    expect(find.text('正在追赶会话记录…'), findsOneWidget);
+    expect(find.byTooltip('正在追赶会话记录…'), findsOneWidget);
     node.emit('message_end', 8, {'message': _saved});
     await t.pump();
     expect(_enabled(t, _send), isFalse);
     node.emit('agent_settled', 9);
     await t.pump();
-    expect(find.text('已连接'), findsOneWidget);
+    expect(find.byTooltip('已连接'), findsOneWidget);
     expect(_enabled(t, _send), isTrue);
   });
 
@@ -545,7 +584,7 @@ void main() {
     final submission = await _open(t, node, draft: '未发送');
     node.stream!.addError(const NodeException('连接已断开'));
     await t.pump();
-    expect(find.text('实时连接中断'), findsOneWidget);
+    expect(find.byTooltip('实时连接中断'), findsOneWidget);
     expect(find.text('连接已断开').hitTestable(), findsOneWidget);
     expect(find.text(_saved['content']!), findsOneWidget);
     expect(_enabled(t, _send), isFalse);
@@ -624,7 +663,7 @@ void main() {
     node.promptRequest!.complete();
     await t.pumpAndSettle();
     expect(submission.draft, isEmpty);
-    expect(find.text('等待节点确认'), findsOneWidget);
+    expect(find.byTooltip('等待节点确认'), findsOneWidget);
   });
 
   testWidgets('058 Tab reaches Send and hardware activation submits', (
@@ -657,7 +696,7 @@ void main() {
       t.view.viewInsets = const FakeViewPadding(bottom: 248);
       await t.pumpAndSettle();
       expect(
-        t.getRect(find.text('已连接')).top,
+        t.getRect(find.text('输入 —')).top,
         greaterThanOrEqualTo(t.getRect(_send).bottom),
       );
       expect(_editor(t).focusNode.hasFocus, isTrue);
@@ -682,7 +721,11 @@ void main() {
       await t.showKeyboard(_input);
       await t.tap(_send);
       await t.pumpAndSettle();
-      final notice = find.byType(SingleChildScrollView);
+      final notice = find.byWidgetPredicate(
+        (widget) =>
+            widget is SingleChildScrollView &&
+            widget.scrollDirection == Axis.vertical,
+      );
       final scrollable = find.descendant(
         of: notice,
         matching: find.byType(Scrollable),
@@ -706,7 +749,7 @@ void main() {
         ..frame = _snapshot(status: 'running')
         ..abortRequest = Completer<void>();
       await _open(t, node, draft: '下一条');
-      expect(find.text('运行中'), findsOneWidget);
+      expect(find.byTooltip('运行中'), findsOneWidget);
       expect(t.getSize(_stop).shortestSide, greaterThanOrEqualTo(48));
       await t.tap(_stop);
       await t.pump();
@@ -715,11 +758,11 @@ void main() {
       expect(node.aborts, 1);
       node.abortRequest!.complete();
       await t.pumpAndSettle();
-      expect(find.text('正在停止…'), findsOneWidget);
+      expect(find.byTooltip('正在停止…'), findsOneWidget);
       expect(_enabled(t, _stop), isFalse);
       node.emit('agent_settled', 8);
       await t.pumpAndSettle();
-      expect(find.text('已连接'), findsOneWidget);
+      expect(find.byTooltip('已连接'), findsOneWidget);
       expect(_stop, findsNothing);
       expect(_enabled(t, _send), isTrue);
     },
@@ -760,7 +803,7 @@ void main() {
       final submission = await _open(t, node, draft: '结果未知的草稿');
       await t.tap(_send);
       await t.pumpAndSettle();
-      expect(find.text('发送待核对'), findsOneWidget);
+      expect(find.byTooltip('发送待核对'), findsOneWidget);
       await t.tap(_review);
       await t.pumpAndSettle();
       expect(find.textContaining('再次发送会产生重复消息'), findsOneWidget);
@@ -849,7 +892,7 @@ void main() {
           dialogs: [_dialog('approval', 'confirm')],
         );
       await _open(t, node, draft: '暂缓发送');
-      expect(find.text('等待回答'), findsOneWidget);
+      expect(find.byTooltip('等待回答'), findsOneWidget);
       expect(_send, findsNothing);
       node.frame = _snapshot(
         seq: 8,

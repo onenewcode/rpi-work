@@ -90,7 +90,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('已连接'), findsOneWidget);
+      expect(find.byTooltip('已连接'), findsOneWidget);
       final input = tester.widget<TextField>(find.byType(TextField));
       expect(input.decoration?.enabledBorder, InputBorder.none);
       expect(input.decoration?.focusedBorder, InputBorder.none);

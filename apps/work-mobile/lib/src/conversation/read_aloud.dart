@@ -7,9 +7,11 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:markdown/markdown.dart' as md;
 
+import '../node/work_node.dart';
 import '../work_controls.dart';
 
 const _channel = MethodChannel('rpi_work/reply_read_aloud');
+typedef SynthesizeReply = Future<Uint8List> Function(String text, String voice);
 typedef _ReplyIdentity = ({String sessionId, String replyId});
 
 final _playback = _ReplyPlayback();
@@ -63,9 +65,10 @@ void autoReadNewReply(
   String sessionId,
   String text, {
   required String replyId,
+  required SynthesizeReply synthesize,
 }) {
   final identity = (sessionId: sessionId, replyId: replyId);
-  _autoRead.read(identity, text);
+  _autoRead.read(identity, text, synthesize);
 }
 
 /// Cancels automatic playback when its conversation is no longer current.
@@ -77,11 +80,13 @@ class ReplyReadAloud extends StatefulWidget {
   const ReplyReadAloud({
     super.key,
     required this.text,
+    required this.synthesize,
     this.sessionId,
     this.replyId,
   }) : assert((sessionId == null) == (replyId == null));
 
   final String text;
+  final SynthesizeReply synthesize;
   final String? sessionId;
   final String? replyId;
 
@@ -154,7 +159,7 @@ class _ReplyReadAloudState extends State<ReplyReadAloud>
       return;
     }
     final text = widget.text;
-    final feedback = await _playback.start(owner, text);
+    final feedback = await _playback.start(owner, text, widget.synthesize);
     if (feedback == null ||
         !mounted ||
         _owner != owner ||
@@ -217,7 +222,7 @@ class _ReplyAutoRead extends ChangeNotifier {
     }
   }
 
-  void read(_ReplyIdentity identity, String text) {
+  void read(_ReplyIdentity identity, String text, SynthesizeReply synthesize) {
     if (enabled != true ||
         saving ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
@@ -226,7 +231,7 @@ class _ReplyAutoRead extends ChangeNotifier {
       return;
     }
     if (_readReplies.length > 512) _readReplies.remove(_readReplies.first);
-    unawaited(_playback.start(identity, text, automatic: true));
+    unawaited(_playback.start(identity, text, synthesize, automatic: true));
   }
 }
 
@@ -239,7 +244,8 @@ class _ReplyPlayback extends WidgetsBindingObserver {
 
   Future<String?> start(
     Object request,
-    String markdown, {
+    String markdown,
+    SynthesizeReply synthesize, {
     bool automatic = false,
   }) async {
     final chunks = _speechChunks(markdown).iterator;
@@ -251,27 +257,26 @@ class _ReplyPlayback extends WidgetsBindingObserver {
     _automatic = automatic;
     WidgetsBinding.instance.addObserver(this);
     owner.value = request;
-    var language = 'en-US';
     try {
       do {
         final text = chunks.current;
-        language = _han.hasMatch(text) ? 'zh-CN' : 'en-US';
-        final finished = await _channel.invokeMethod<bool>('speak', {
-          'text': text,
-          'language': language,
-        });
+        final voice = _han.hasMatch(text)
+            ? 'zh-CN-XiaoxiaoNeural'
+            : 'en-US-AriaNeural';
+        final audio = await synthesize(text, voice);
+        if (_session != session) return null;
+        final finished = await _channel.invokeMethod<bool>('play', audio);
         if (finished != true) break;
       } while (_session == session && chunks.moveNext());
-    } on PlatformException catch (error) {
+    } on NodeException catch (error) {
       if (_session != session) return null;
-      if (error.code == 'voice_unavailable') {
-        final name = language == 'zh-CN' ? '中文' : '英文';
-        return '没有可用的$name朗读语音。请在系统设置中下载或启用$name语音后重试。';
-      }
-      if (error.code == 'engine_unavailable') {
-        return '朗读引擎不可用。请在系统设置中启用文字转语音后重试。';
-      }
-      return '朗读失败，请重试。';
+      return switch (error.status) {
+        404 || 405 || 501 => '当前节点未提供朗读服务，请更新桌面端或节点后重试。',
+        401 || 403 => '节点授权已结束，请重新连接后朗读。',
+        _ => '节点朗读失败，请重试。',
+      };
+    } on PlatformException {
+      if (_session == session) return '音频播放失败，请重试。';
     } on MissingPluginException {
       if (_session == session) return '此设备暂不支持朗读。';
     } finally {

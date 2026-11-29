@@ -95,6 +95,16 @@ class Transcript {
   final _toolPositions = <String, int>{};
   final _dialogs = <String, PendingDialog>{};
   late final List<ChatMessage> messages = UnmodifiableListView(_messages);
+  Iterable<Json> get recentReplyUsage sync* {
+    for (final message in _messages.reversed) {
+      if (message.role == 'assistant' &&
+          message._complete &&
+          message._usage != null) {
+        yield message._usage;
+      }
+    }
+  }
+
   List<ChatMessage> get displayMessages => [
     for (final row in displayRows) row.message,
   ];
@@ -371,6 +381,9 @@ class Transcript {
       hasImage: hasImage,
       complete: type == 'message_end',
       timestamp: message['timestamp'] ?? previous?._timestamp,
+      usage: message['usage'] is Json
+          ? message['usage'] as Json
+          : previous?._usage,
     );
     if (position == null) {
       position = _messages.length;
@@ -476,6 +489,7 @@ class ChatMessage {
     this._hasImage = false,
     this._complete = false,
     this._timestamp,
+    this._usage,
   }) : _blocks = Map.unmodifiable(blocks);
 
   final String? id;
@@ -487,6 +501,7 @@ class ChatMessage {
   final bool _hasImage;
   final bool _complete;
   final Object? _timestamp;
+  final Json? _usage;
   (String, String, Object?) get _historyKey => (role, text, _timestamp);
   final String? toolName;
   final String? toolStatus;
@@ -614,6 +629,7 @@ class ChatMessageTile extends StatelessWidget {
   const ChatMessageTile({
     super.key,
     required this.message,
+    this.synthesizeReply,
     this.openProjectLink,
     this.loadProjectImage,
     this.durationLabel,
@@ -621,6 +637,7 @@ class ChatMessageTile extends StatelessWidget {
   });
 
   final ChatMessage message;
+  final SynthesizeReply? synthesizeReply;
   final bool Function(String? href)? openProjectLink;
   final Future<Uint8List> Function(String)? loadProjectImage;
   final String? durationLabel;
@@ -834,13 +851,15 @@ class ChatMessageTile extends StatelessWidget {
                         onPressed: () => _copyReply(context, text),
                         icon: const Icon(LucideIcons300.copy, size: 16),
                       ),
-                      ReplyReadAloud(
-                        text: text,
-                        sessionId: message.replyId == null
-                            ? null
-                            : message._sessionId,
-                        replyId: message.replyId,
-                      ),
+                      if (synthesizeReply case final synthesize?)
+                        ReplyReadAloud(
+                          text: text,
+                          synthesize: synthesize,
+                          sessionId: message.replyId == null
+                              ? null
+                              : message._sessionId,
+                          replyId: message.replyId,
+                        ),
                     ],
                   ),
               ],

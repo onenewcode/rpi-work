@@ -318,6 +318,48 @@ async fn perform(
         ("GET", ["health"]) => {
             json!({"ok":true,"service":"rpi-work-desktop","version":env!("CARGO_PKG_VERSION"),"protocol":"rpi","nodeId":state.node_id,"sharingEnabled":state.sharing.enabled()})
         }
+        ("POST", ["tts"]) => {
+            let text = text(&body, "text")?.trim();
+            let voice = optional(&body, "voice").unwrap_or("zh-CN-XiaoxiaoNeural");
+            if text.is_empty() || text.chars().count() > 12_000 {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid TTS text".into()));
+            }
+            if voice.is_empty()
+                || voice.len() > 96
+                || !voice
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid TTS voice".into(),
+                ));
+            }
+            let (text, voice) = (text.to_owned(), voice.to_owned());
+            return match tokio::task::spawn_blocking(move || rpi_tts::synthesize(&text, &voice))
+                .await
+            {
+                Ok(Ok(audio)) => Ok((
+                    [
+                        (header::CONTENT_TYPE, "audio/mpeg"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    audio,
+                )
+                    .into_response()),
+                Ok(Err(error)) => {
+                    eprintln!("rpi-work: TTS synthesis failed: {error}");
+                    Err(ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "TTS synthesis failed".into(),
+                    ))
+                }
+                Err(_) => Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "TTS worker failed".into(),
+                )),
+            };
+        }
         ("GET", ["capabilities"]) => {
             serde_json::to_value(w.capabilities().await?).unwrap_or(Value::Null)
         }

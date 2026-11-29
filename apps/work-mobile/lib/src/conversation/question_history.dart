@@ -451,6 +451,7 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: ChatMessageTile(
         message: _rows[index],
+        synthesizeReply: widget.node.synthesizeReply,
         openProjectLink: widget.openProjectLink == null
             ? null
             : _openProjectLink,
