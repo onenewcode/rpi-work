@@ -666,96 +666,7 @@ class ChatMessageTile extends StatelessWidget {
               ),
       );
     }
-    if (message.isTool) {
-      final output = message._body;
-      final arguments = message.toolArguments;
-      final error = message.toolError;
-      final hasOutput = output.trim().isNotEmpty;
-      final structured = structuredToolDetails(message, theme);
-      final summary = structuredToolSummary(message);
-      return ExpansionTile(
-        key: ValueKey((message._sessionId, message.id)),
-        minTileHeight: 48,
-        tilePadding: const EdgeInsets.symmetric(horizontal: 6),
-        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        shape: const RoundedRectangleBorder(borderRadius: workControlRadius),
-        collapsedShape: const RoundedRectangleBorder(
-          borderRadius: workControlRadius,
-        ),
-        iconColor: colors.onSurfaceVariant,
-        collapsedIconColor: colors.onSurfaceVariant,
-        backgroundColor: colors.surfaceContainerLow,
-        leading: ToolStatusIcon(
-          kind: message.toolIcon,
-          status: message.toolStatus,
-        ),
-        title: Text(
-          message.toolName ?? '工具',
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.bodySmall,
-        ),
-        subtitle: Text(
-          [message.toolStatusLabel, ?durationLabel, ?summary].join(' · '),
-          maxLines: 3,
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.labelMedium?.copyWith(
-            color: message.toolStatus == 'Failed'
-                ? colors.error
-                : colors.onSurfaceVariant,
-          ),
-        ),
-        children: [
-          const Divider(),
-          const SizedBox(height: 8),
-          ?structured,
-          if (earlierTodoUpdates.isNotEmpty)
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              title: Text('先前 ${earlierTodoUpdates.length} 次更新'),
-              expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final (index, update) in earlierTodoUpdates.indexed)
-                  ExpansionTile(
-                    key: ValueKey(update.id),
-                    leading: ToolStatusIcon(
-                      kind: update.toolIcon,
-                      status: update.toolStatus,
-                    ),
-                    tilePadding: const EdgeInsetsDirectional.only(start: 10),
-                    title: Text(
-                      '第 ${index + 1} 次 · ${structuredToolSummary(update) ?? update.toolStatusLabel}',
-                    ),
-                    expandedCrossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      structuredToolDetails(update, theme) ??
-                          _toolDetail(theme, '工具结果', update.text),
-                    ],
-                  ),
-              ],
-            ),
-          _ToolRawDetails(
-            structured: structured != null,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 8,
-              children: [
-                if (arguments != null) _toolDetail(theme, '工具参数', arguments),
-                if (hasOutput)
-                  _toolDetail(theme, '工具结果', output)
-                else if (error == null)
-                  _toolDetail(
-                    theme,
-                    message.toolStatus == 'Running' ? '暂无输出' : '无输出',
-                  ),
-                if (error != null) _toolDetail(theme, '工具错误', error),
-              ],
-            ),
-          ),
-        ],
-      );
-    }
+    if (message.isTool) return _toolTile(theme);
     final text = message.text;
     if (text.trim().isEmpty) return const SizedBox.shrink();
     final reading = theme.textTheme.bodyLarge!;
@@ -867,24 +778,164 @@ class ChatMessageTile extends StatelessWidget {
     );
   }
 
-  Widget _toolDetail(ThemeData theme, String label, [String? text]) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    spacing: 4,
-    children: [
-      Text(
-        label,
-        style: theme.textTheme.labelMedium?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
+  Widget _toolTile(ThemeData theme) {
+    final colors = theme.colorScheme;
+    final output = message._body;
+    final arguments = message.toolArguments;
+    final error = message.toolError;
+    final structured = structuredToolDetails(message, theme);
+    final target = _toolField(_structuredArgs(message), const [
+      'path',
+      'filePath',
+      'file_path',
+      'pattern',
+      'query',
+      'url',
+    ]);
+    final summary =
+        structuredToolSummary(message) ??
+        (target == null ? null : _toolSummaryLine(target));
+    final statusStyle = theme.textTheme.labelSmall?.copyWith(
+      color: message.toolStatus == 'Failed'
+          ? colors.error
+          : colors.onSurfaceVariant,
+    );
+
+    return ListTileTheme.merge(
+      minLeadingWidth: 16,
+      horizontalTitleGap: 8,
+      child: ExpansionTile(
+        key: ValueKey((message._sessionId, message.id)),
+        minTileHeight: 48,
+        tilePadding: const EdgeInsets.symmetric(horizontal: 8),
+        childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+        shape: const RoundedRectangleBorder(borderRadius: workControlRadius),
+        collapsedShape: const RoundedRectangleBorder(
+          borderRadius: workControlRadius,
         ),
+        iconColor: colors.onSurfaceVariant,
+        collapsedIconColor: colors.onSurfaceVariant,
+        leading: ToolStatusIcon(
+          kind: message.toolIcon,
+          status: message.toolStatus,
+        ),
+        title: Row(
+          spacing: 8,
+          children: [
+            Expanded(
+              flex: 2,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    message.toolName ?? '工具',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (summary != null)
+                    Text(
+                      summary,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                        fontFamily: structured == null ? 'monospace' : null,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    message.toolStatusLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: statusStyle,
+                  ),
+                  if (durationLabel case final duration?)
+                    Text(
+                      duration,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        children: [
+          _ToolDetailViewport(
+            child: _toolSections([
+              ?structured,
+              if (earlierTodoUpdates.isNotEmpty)
+                ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  title: Text('先前 ${earlierTodoUpdates.length} 次更新'),
+                  expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final (index, update) in earlierTodoUpdates.indexed)
+                      ExpansionTile(
+                        key: ValueKey(update.id),
+                        leading: ToolStatusIcon(
+                          kind: update.toolIcon,
+                          status: update.toolStatus,
+                        ),
+                        tilePadding: const EdgeInsetsDirectional.only(
+                          start: 10,
+                        ),
+                        title: Text(
+                          '第 ${index + 1} 次 · ${structuredToolSummary(update) ?? update.toolStatusLabel}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          structuredToolDetails(update, theme) ??
+                              _toolDetail(theme, '工具结果', update.text),
+                        ],
+                      ),
+                  ],
+                ),
+              _ToolRawDetails(
+                structured: structured != null,
+                child: _toolSections([
+                  if (arguments != null) _toolDetail(theme, '工具参数', arguments),
+                  if (output.trim().isNotEmpty)
+                    _toolDetail(theme, '工具结果', output)
+                  else if (error == null)
+                    _toolLabel(
+                      theme,
+                      message.toolStatus == 'Running' ? '暂无输出' : '无输出',
+                    ),
+                  if (error != null) _toolDetail(theme, '工具错误', error),
+                ]),
+              ),
+            ]),
+          ),
+        ],
       ),
-      if (text != null)
+    );
+  }
+
+  Widget _toolDetail(ThemeData theme, String label, String text) =>
+      _toolSections([
+        _toolLabel(theme, label),
         SelectableText(
           text,
-          style: theme.textTheme.bodySmall,
+          style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
           contextMenuBuilder: workEditableMenu,
         ),
-    ],
-  );
+      ], spacing: 4);
 
   Future<void> _copyReply(BuildContext context, String text) async {
     var feedback = '已复制回复 Markdown';
@@ -897,6 +948,57 @@ class ChatMessageTile extends StatelessWidget {
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(SnackBar(content: Text(feedback)));
+  }
+}
+
+class _ToolDetailViewport extends StatefulWidget {
+  const _ToolDetailViewport({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_ToolDetailViewport> createState() => _ToolDetailViewportState();
+}
+
+class _ToolDetailViewportState extends State<_ToolDetailViewport> {
+  final _scroll = ScrollController(keepScrollOffset: false);
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final visibleHeight =
+        media.size.height - media.viewInsets.bottom - media.padding.vertical;
+    final maxHeight = (visibleHeight * 0.4).clamp(88.0, 280.0);
+    final colors = Theme.of(context).colorScheme;
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Material(
+        color: colors.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: workControlRadius,
+          side: BorderSide(color: colors.outlineVariant),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: Scrollbar(
+            controller: _scroll,
+            thumbVisibility: true,
+            child: SingleChildScrollView(
+              controller: _scroll,
+              padding: const EdgeInsetsDirectional.fromSTEB(10, 8, 14, 8),
+              child: widget.child,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

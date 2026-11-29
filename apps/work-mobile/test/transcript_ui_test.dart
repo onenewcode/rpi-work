@@ -54,7 +54,10 @@ Future<void> _render(
     MaterialApp(
       theme: workTheme(brightness),
       home: MediaQuery(
-        data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+        data: MediaQueryData(
+          size: const Size(320, 568),
+          textScaler: TextScaler.linear(scale),
+        ),
         child: Scaffold(
           body: ListView.builder(
             padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
@@ -511,31 +514,70 @@ void main() {
     expect(find.textContaining('opaque', findRichText: true), findsNothing);
   });
 
-  testWidgets('086 long tool detail scrolls with the rest of the transcript', (
+  testWidgets('086 long tool details scroll inside a bounded viewport', (
     tester,
   ) async {
     final output = List.generate(80, (index) => '读到第 $index 行').join('\n');
     final transcript = _snapshot()
       ..apply(_tool('end', 1, {'toolName': '读取', 'result': output}))
       ..apply(_event('message_end', 2, {'message': _assistant('读取后的回复')}));
-    await _render(tester, transcript);
+    await _render(tester, transcript, brightness: Brightness.dark, scale: 2);
     await tester.tap(_text('读取'));
     await tester.pumpAndSettle();
     expect(find.widgetWithText(SelectableText, output), findsOneWidget);
-    expect(_text('读取后的回复').hitTestable(), findsNothing);
-    final timeline = find
-        .descendant(
-          of: find.byType(ListView),
-          matching: find.byType(Scrollable),
-        )
-        .first;
-    await tester.scrollUntilVisible(
-      _text('读取后的回复'),
-      420,
-      scrollable: timeline,
-      maxScrolls: 12,
-    );
     expect(_text('读取后的回复').hitTestable(), findsOneWidget);
+    final detail = find.descendant(
+      of: find.byType(Scrollbar),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(tester.getSize(detail).height, lessThanOrEqualTo(568 * 0.4));
+    final inner = tester.widget<SingleChildScrollView>(detail).controller!;
+    expect(inner.position.maxScrollExtent, greaterThan(1000));
+    final timeline = tester.state<ScrollableState>(
+      find.byType(Scrollable).first,
+    );
+    final outerOffset = timeline.position.pixels;
+    await tester.drag(detail, const Offset(0, -150));
+    await tester.pumpAndSettle();
+    expect(inner.offset, greaterThan(0));
+    expect(timeline.position.pixels, outerOffset);
+    inner.jumpTo(inner.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(inner.position.extentAfter, 0);
+    expect(_text('读取后的回复').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('structured output and raw details share the same height limit', (
+    tester,
+  ) async {
+    final command = List.filled(20, 'echo progress').join('\n');
+    final output = List.filled(80, 'a long command result').join('\n');
+    final transcript = _snapshot()
+      ..apply(
+        _tool('start', 1, {
+          'toolName': 'bash',
+          'args': {'command': command},
+        }),
+      )
+      ..apply(_tool('end', 2, {'result': output}));
+    await _render(tester, transcript);
+    await tester.tap(_text('bash'));
+    await tester.pumpAndSettle();
+    final detail = find.byType(SingleChildScrollView);
+    final inner = tester.widget<SingleChildScrollView>(detail).controller!;
+    final height = tester.getSize(detail).height;
+    expect(height, lessThanOrEqualTo(568 * 0.4));
+    expect(find.textContaining('命令 · echo progress'), findsOneWidget);
+    await tester.tap(_text('显示完整命令'));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(detail).height, height);
+    inner.jumpTo(inner.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    await tester.tap(_text('原始参数和结果'));
+    await tester.pumpAndSettle();
+    expect(_text('工具参数'), findsOneWidget);
+    expect(tester.getSize(detail).height, height);
     expect(tester.takeException(), isNull);
   });
 

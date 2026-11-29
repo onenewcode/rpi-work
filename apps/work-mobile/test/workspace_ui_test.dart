@@ -862,10 +862,8 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(inside('工具错误'), findsOneWidget);
-    expect(
-      find.descendant(of: panel, matching: find.textContaining('失败 · ')),
-      findsOneWidget,
-    );
+    expect(inside('失败'), findsOneWidget);
+    expect(inside('README.md'), findsOneWidget);
     expect(
       find.descendant(of: panel, matching: find.textContaining('本机观测')),
       findsOneWidget,
