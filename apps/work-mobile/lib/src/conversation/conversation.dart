@@ -23,6 +23,7 @@ import 'runtime_panel.dart';
 import 'transcript.dart';
 
 typedef _ConversationText = (String, String);
+typedef _StatusAction = ({String label, IconData icon, VoidCallback run});
 
 class SessionSubmission extends ChangeNotifier {
   String draft = '';
@@ -1398,125 +1399,186 @@ class _ConversationScreenState extends State<ConversationScreen>
     ),
   );
 
-  Widget _footer({required RuntimeSummary? runtime, required bool compact}) {
+  Widget _footer(
+    List<_StatusAction> actions, {
+    ({String label, IconData icon})? execution,
+  }) {
     final usage = RuntimeUsage(
-      runtime,
+      _runtimeSummary,
       recentReplies: _transcript?.recentReplyUsage ?? const [],
     );
-    final style = Theme.of(context).textTheme.labelSmall
-        ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant);
-    final tokens = usage.tokens;
-    final window = usage.window;
+    final theme = Theme.of(context);
+    final color = theme.colorScheme.onSurfaceVariant;
+    final style = theme.textTheme.labelSmall?.copyWith(color: color);
     final input = usage.input ?? usage.nativeInput;
     final output = usage.output;
     final cacheName = usage.cacheName;
     final cachePercent = usage.cachePercent;
-    final percent = usage.percent;
+    final tokens = usage.tokens;
+    final window = usage.window;
     final contextSize = tokens == null || window == null || window <= 0
-        ? '— / —'
-        : '${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)}';
+        ? context.tr('上下文用量未报告', 'Context usage was not reported')
+        : context.tr(
+            '上下文 ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
+            'Context: ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} tokens',
+          );
 
-    Widget metric(String label, String value, {String? detail}) => Tooltip(
-      message: detail ?? '$label $value',
-      excludeFromSemantics: true,
-      child: Text('$label $value', style: style, semanticsLabel: detail),
-    );
-    Widget strip(List<Widget> children) => SingleChildScrollView(
-      primary: false,
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: Row(spacing: 12, children: children),
-    );
-    final volume = [
-      metric(
-        context.tr('输入', 'Input'),
-        input == null ? '—' : _compactTokens(input),
-        detail: input == null
-            ? null
-            : context.tr(
-                '输入 ${formatRuntimeNumber(input)} Token',
-                'Input: ${formatRuntimeNumber(input)} tokens',
-              ),
-      ),
-      metric(
-        context.tr('输出', 'Output'),
-        output == null ? '—' : _compactTokens(output),
-        detail: output == null
-            ? null
-            : context.tr(
-                '输出 ${formatRuntimeNumber(output)} Token',
-                'Output: ${formatRuntimeNumber(output)} tokens',
-              ),
-      ),
-      metric(
-        context.tr('缓存', 'Cache'),
-        cacheName ?? '—',
-        detail: cacheName == null
-            ? context.tr('节点未报告缓存名称', 'The node did not report a cache name')
-            : context.tr('缓存 $cacheName', 'Cache: $cacheName'),
-      ),
-      if (cachePercent != null)
-        metric(
-          context.tr('命中', 'Hit rate'),
-          '${cachePercent.toStringAsFixed(0)}%',
-          detail: context.tr(
-            '缓存命中率 ${formatRuntimeNumber(cachePercent)}%',
-            'Cache hit rate: ${formatRuntimeNumber(cachePercent)}%',
-          ),
+    Widget metric(
+      IconData icon,
+      String detail, {
+      String? value,
+      VoidCallback? onTap,
+    }) {
+      final content = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 4,
+          children: [
+            Icon(icon, size: 14),
+            if (value != null) Text(value, style: style, maxLines: 1),
+          ],
         ),
-    ];
-    final contextLabel = percent == null
-        ? '—'
-        : '${percent.toStringAsFixed(0)}%';
-    final contextMetric = Row(
-      mainAxisSize: MainAxisSize.min,
-      spacing: 6,
-      children: [
-        metric(context.tr('上下文', 'Context'), contextLabel),
-        Tooltip(
-          message: tokens == null || window == null
-              ? context.tr('上下文用量未报告', 'Context usage was not reported')
-              : context.tr(
-                  '上下文 ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
-                  'Context: ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} tokens',
+      );
+      return Tooltip(
+        message: detail,
+        excludeFromSemantics: true,
+        child: Semantics(
+          label: detail,
+          button: onTap != null,
+          onTap: onTap,
+          excludeSemantics: true,
+          child: onTap == null
+              ? content
+              : InkWell(
+                  onTap: onTap,
+                  borderRadius: workControlRadius,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 32,
+                    ),
+                    child: Center(child: content),
+                  ),
                 ),
-          child: Text(contextSize, style: style),
         ),
-        if (_hasRuntime) const Icon(LucideIcons300.chevronRight, size: 12),
-      ],
-    );
-    final contextRow = [
-      if (_hasRuntime)
-        InkWell(
-          onTap: _showRuntime,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(
-              minHeight: kMinInteractiveDimension,
-            ),
-            child: contextMetric,
-          ),
-        )
-      else
-        contextMetric,
-      if (_trace.latestRunDuration case final duration?)
-        metric(
-          context.tr('耗时', 'Duration'),
-          duration.timeLabelFor(context: context),
-          detail:
-              '${context.tr('最近一轮耗时', 'Last run duration')} '
-              '${duration.labelFor(context: context)}',
-        ),
-    ];
-    if (compact) return strip([...volume, ...contextRow]);
+      );
+    }
+
+    String percent(num? value) =>
+        value == null ? '—' : '${value.toStringAsFixed(0)}%';
+
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [strip(volume), strip(contextRow)],
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          for (final action in actions) _statusButton(action),
+          Expanded(
+            child: SingleChildScrollView(
+              primary: false,
+              scrollDirection: Axis.horizontal,
+              child: IconTheme.merge(
+                data: IconThemeData(color: color),
+                child: Row(
+                  spacing: 12,
+                  children: [
+                    if (execution != null)
+                      _ExecutionWaiting(
+                        label: execution.label,
+                        icon: execution.icon,
+                      ),
+                    metric(
+                      LucideIcons300.arrowDownLeft,
+                      input == null
+                          ? context.tr(
+                              '输入 Token 未报告',
+                              'Input tokens were not reported',
+                            )
+                          : context.tr(
+                              '输入 ${formatRuntimeNumber(input)} Token',
+                              'Input: ${formatRuntimeNumber(input)} tokens',
+                            ),
+                      value: input == null ? '—' : _compactTokens(input),
+                    ),
+                    metric(
+                      LucideIcons300.arrowUpRight,
+                      output == null
+                          ? context.tr(
+                              '输出 Token 未报告',
+                              'Output tokens were not reported',
+                            )
+                          : context.tr(
+                              '输出 ${formatRuntimeNumber(output)} Token',
+                              'Output: ${formatRuntimeNumber(output)} tokens',
+                            ),
+                      value: output == null ? '—' : _compactTokens(output),
+                    ),
+                    metric(
+                      LucideIcons300.database,
+                      [
+                        cacheName == null
+                            ? context.tr(
+                                '节点未报告缓存名称',
+                                'The node did not report a cache name',
+                              )
+                            : context.tr('缓存 $cacheName', 'Cache: $cacheName'),
+                        if (cachePercent != null)
+                          context.tr(
+                            '缓存命中率 ${formatRuntimeNumber(cachePercent)}%',
+                            'Cache hit rate: ${formatRuntimeNumber(cachePercent)}%',
+                          ),
+                      ].join('\n'),
+                      value: percent(cachePercent),
+                    ),
+                    metric(
+                      LucideIcons300.chartPie,
+                      usage.percent == null
+                          ? contextSize
+                          : '$contextSize (${percent(usage.percent)})',
+                      value: percent(usage.percent),
+                      onTap: _hasRuntime ? _showRuntime : null,
+                    ),
+                    if (_trace.latestRunDuration case final duration?)
+                      metric(
+                        LucideIcons300.timer,
+                        '${context.tr('最近一轮耗时', 'Last run duration')} ${duration.labelFor(context: context)}',
+                        value: duration.timeLabelFor(context: context),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
+
+  Widget _statusButton(_StatusAction action) => Semantics(
+    liveRegion: true,
+    child: IconButton(
+      tooltip: action.label,
+      onPressed: action.run,
+      icon: Icon(action.icon, size: 18),
+    ),
+  );
+
+  Future<void> _showNotices(List<String> notices) => showDialog<void>(
+    context: context,
+    builder: (context) => WorkDialog(
+      title: context.tr('会话提示', 'Conversation notices'),
+      content: SelectableText(
+        notices.join('\n\n'),
+        contextMenuBuilder: workEditableMenu,
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(context.tr('关闭', 'Close')),
+        ),
+      ],
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -1598,6 +1660,38 @@ class _ConversationScreenState extends State<ConversationScreen>
       ),
       _ => (context.tr('已连接', 'Connected'), defaultIcon),
     };
+    final notices = [
+      if (!running && _runError != null) _runError!,
+      if (_connectionError case final error?) context.tr(error.$1, error.$2),
+      if (_actionError case final error?) context.tr(error.$1, error.$2),
+    ];
+    final noticeLabel = context.tr('会话提示', 'Conversation notices');
+    final statusActions = <_StatusAction>[
+      if (_canReview)
+        (
+          label: context.tr(
+            '已核对会话，恢复发送',
+            'Conversation checked, resume sending',
+          ),
+          icon: LucideIcons300.history,
+          run: _unlockAfterReview,
+        ),
+      if (_canReviewQueue)
+        (
+          label: context.tr(
+            '已核对队列和会话，恢复发送',
+            'Queue and conversation checked, resume sending',
+          ),
+          icon: LucideIcons300.listChecks,
+          run: _unlockQueueAfterReview,
+        ),
+      if (notices.isNotEmpty)
+        (
+          label: noticeLabel,
+          icon: LucideIcons300.circleAlert,
+          run: () => _showNotices(notices),
+        ),
+    ];
     return Scaffold(
       key: _scaffold,
       onDrawerChanged: (open) {
@@ -1760,136 +1854,60 @@ class _ConversationScreenState extends State<ConversationScreen>
                     if (_loading && transcript != null)
                       const LinearProgressIndicator(),
                     Expanded(
-                      child: LayoutBuilder(
-                        builder: (context, history) => Column(
-                          children: [
-                            Expanded(
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  NotificationListener<
-                                    ScrollMetricsNotification
-                                  >(
-                                    onNotification: (notification) {
-                                      if (notification.depth == 0) {
-                                        _updateLatestShortcut();
-                                      }
-                                      return false;
-                                    },
-                                    child: _timeline(
-                                      transcript,
-                                      dialogs,
-                                      tight: tight,
-                                    ),
-                                  ),
-                                  if (_showLatest &&
-                                      (_submission._localPrompts.isNotEmpty ||
-                                          transcript?.messages.isNotEmpty ==
-                                              true ||
-                                          dialogs.isNotEmpty ||
-                                          transcript?.hasMore == true))
-                                    PositionedDirectional(
-                                      end: 18,
-                                      bottom: 8,
-                                      child: IconButton.filledTonal(
-                                        tooltip: context.tr(
-                                          '回到最新消息',
-                                          'Jump to latest messages',
-                                        ),
-                                        onPressed: _jumpToLatest,
-                                        icon: const Icon(
-                                          LucideIcons300.arrowDown,
-                                          size: 18,
-                                        ),
-                                      ),
-                                    ),
-                                ],
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          NotificationListener<ScrollMetricsNotification>(
+                            onNotification: (notification) {
+                              if (notification.depth == 0) {
+                                _updateLatestShortcut();
+                              }
+                              return false;
+                            },
+                            child: _timeline(transcript, dialogs, tight: tight),
+                          ),
+                          if (_showLatest &&
+                              (_submission._localPrompts.isNotEmpty ||
+                                  transcript?.messages.isNotEmpty == true ||
+                                  dialogs.isNotEmpty ||
+                                  transcript?.hasMore == true))
+                            PositionedDirectional(
+                              end: 18,
+                              bottom: 8,
+                              child: IconButton.filledTonal(
+                                tooltip: context.tr(
+                                  '回到最新消息',
+                                  'Jump to latest messages',
+                                ),
+                                onPressed: _jumpToLatest,
+                                icon: const Icon(
+                                  LucideIcons300.arrowDown,
+                                  size: 18,
+                                ),
                               ),
                             ),
-                            if (_connectionError != null ||
-                                _actionError != null ||
-                                _canReview ||
-                                _canReviewQueue ||
-                                (!running && _runError != null))
-                              ConstrainedBox(
-                                constraints: BoxConstraints(
-                                  maxHeight: (constraints.maxHeight * 0.35)
-                                      .clamp(
-                                        0.0,
-                                        tight
-                                            ? (history.maxHeight - 72).clamp(
-                                                0.0,
-                                                history.maxHeight,
-                                              )
-                                            : history.maxHeight,
-                                      ),
-                                ),
-                                child: SingleChildScrollView(
-                                  primary: false,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 16,
-                                  ),
-                                  child: Column(
-                                    children: [
-                                      if (_canReview)
-                                        TextButton(
-                                          onPressed: _unlockAfterReview,
-                                          child: Text(
-                                            context.tr(
-                                              '已核对会话，恢复发送',
-                                              'Conversation checked, resume sending',
-                                            ),
-                                          ),
-                                        ),
-                                      if (_canReviewQueue)
-                                        TextButton(
-                                          onPressed: _unlockQueueAfterReview,
-                                          child: Text(
-                                            context.tr(
-                                              '已核对队列和会话，恢复发送',
-                                              'Queue and conversation checked, resume sending',
-                                            ),
-                                          ),
-                                        ),
-                                      for (final message in [
-                                        if (!running && _runError != null)
-                                          _runError!,
-                                        if (_connectionError case final error?)
-                                          context.tr(error.$1, error.$2),
-                                        if (_actionError case final error?)
-                                          context.tr(error.$1, error.$2),
-                                      ])
-                                        Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            vertical: 4,
-                                          ),
-                                          child: Semantics(
-                                            liveRegion: true,
-                                            child: Text(
-                                              message,
-                                              style: TextStyle(
-                                                color: theme.colorScheme.error,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
+                        ],
                       ),
                     ),
-                    if (!tight && (stopping || (running && dialogs.isEmpty)))
-                      _ExecutionWaiting(
-                        label: stopping ? stoppingLabel : runningLabel,
-                      ),
-                    _composer(running, constraints.maxHeight),
+                    _composer(
+                      running,
+                      constraints.maxHeight,
+                      statusActions: tight ? statusActions : const [],
+                    ),
                     if (!tight)
                       _footer(
-                        runtime: _runtimeSummary,
-                        compact: constraints.maxHeight < 300,
+                        statusActions,
+                        execution: stopping
+                            ? (
+                                label: stoppingLabel,
+                                icon: LucideIcons300.square,
+                              )
+                            : running && dialogs.isEmpty
+                            ? (
+                                label: runningLabel,
+                                icon: LucideIcons300.activity,
+                              )
+                            : null,
                       ),
                   ],
                 );
@@ -2162,7 +2180,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-  Widget _composer(bool running, double availableHeight) {
+  Widget _composer(
+    bool running,
+    double availableHeight, {
+    required List<_StatusAction> statusActions,
+  }) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final showQueue =
@@ -2194,6 +2216,24 @@ class _ConversationScreenState extends State<ConversationScreen>
     final showThinking = RuntimePicker.thinking.supportedBy(commands);
     final hasRuntimeControls = showModel || showThinking;
     final inline = compact && (!hasRuntimeControls || availableHeight < 205);
+    final combineRuntime =
+        inline &&
+        hasRuntimeControls &&
+        statusActions.isNotEmpty &&
+        MediaQuery.sizeOf(context).width < 380;
+    final menuActions = [
+      ...statusActions,
+      if (combineRuntime)
+        for (final picker in RuntimePicker.values)
+          if (picker.supportedBy(commands))
+            (
+              label: picker.titleFor(context),
+              icon: picker == RuntimePicker.model
+                  ? LucideIcons300.cpu
+                  : LucideIcons300.brain,
+              run: () => _showRuntime(picker),
+            ),
+    ];
     final files = _submission._attachments;
     const paperclip = Icon(LucideIcons300.paperclip, size: 19);
     final attach = IconButton(
@@ -2296,7 +2336,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                 mainAxisAlignment: MainAxisAlignment.end,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (inline)
+                  if (inline && !combineRuntime)
                     for (final picker in RuntimePicker.values)
                       if (picker.supportedBy(commands))
                         IconButton(
@@ -2329,6 +2369,28 @@ class _ConversationScreenState extends State<ConversationScreen>
                         child: _composerRuntimeButton(RuntimePicker.thinking),
                       ),
                   ],
+                  if (menuActions.length == 1)
+                    _statusButton(menuActions.single)
+                  else if (menuActions.isNotEmpty)
+                    PopupMenuButton<VoidCallback>(
+                      tooltip: context.tr(
+                        '会话提示和操作',
+                        'Conversation notices and actions',
+                      ),
+                      icon: const Icon(LucideIcons300.circleAlert, size: 18),
+                      onSelected: (run) => run(),
+                      itemBuilder: (context) => [
+                        for (final action in menuActions)
+                          PopupMenuItem(
+                            value: action.run,
+                            enabled:
+                                statusActions.contains(action) ||
+                                (_canChangeRuntime &&
+                                    _runtimeSummary?.busy != true),
+                            child: Text(action.label),
+                          ),
+                      ],
+                    ),
                   if (showQueue && _access?.commands.contains('abort') == true)
                     IconButton(
                       tooltip: context.tr('停止生成', 'Stop generation'),
@@ -2667,9 +2729,10 @@ class _QuestionCardState extends State<_QuestionCard> {
 }
 
 class _ExecutionWaiting extends StatefulWidget {
-  const _ExecutionWaiting({required this.label});
+  const _ExecutionWaiting({required this.label, required this.icon});
 
   final String label;
+  final IconData icon;
 
   @override
   State<_ExecutionWaiting> createState() => _ExecutionWaitingState();
@@ -2703,36 +2766,29 @@ class _ExecutionWaitingState extends State<_ExecutionWaiting> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color = theme.colorScheme.onSurfaceVariant;
-    return Align(
-      alignment: AlignmentDirectional.centerStart,
-      child: Padding(
-        padding: const EdgeInsetsDirectional.fromSTEB(18, 4, 18, 4),
-        child: Semantics(
-          liveRegion: true,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            spacing: 4,
-            children: [
-              for (var dot = 0; dot < 3; dot++)
-                DecoratedBox(
-                  key: ValueKey('waiting-dot-$dot'),
-                  decoration: BoxDecoration(
-                    color: _pulse == null || dot == _activeDot
-                        ? color
-                        : color.withValues(alpha: 0.25),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const SizedBox.square(dimension: 4),
+    return Tooltip(
+      message: widget.label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        label: widget.label,
+        liveRegion: true,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 3,
+          children: [
+            Icon(widget.icon, size: 14),
+            for (var dot = 0; dot < 3; dot++)
+              DecoratedBox(
+                key: ValueKey('waiting-dot-$dot'),
+                decoration: BoxDecoration(
+                  color: _pulse == null || dot == _activeDot
+                      ? color
+                      : color.withValues(alpha: 0.25),
+                  shape: BoxShape.circle,
                 ),
-              const SizedBox(width: 3),
-              Flexible(
-                child: Text(
-                  widget.label,
-                  style: theme.textTheme.labelSmall?.copyWith(color: color),
-                ),
+                child: const SizedBox.square(dimension: 4),
               ),
-            ],
-          ),
+          ],
         ),
       ),
     );

@@ -23,7 +23,8 @@ Finder _icon(String tooltip) => find.byWidgetPredicate(
 );
 final _send = _icon('发送消息');
 final _stop = _icon('停止生成');
-final _review = find.text('已核对会话，恢复发送');
+final _review = _icon('已核对会话，恢复发送');
+final _notice = _icon('会话提示');
 const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
 
@@ -33,6 +34,16 @@ List<Decoration> _waitingDots(WidgetTester tester) => [
         .widget<DecoratedBox>(find.byKey(ValueKey('waiting-dot-$index')))
         .decoration,
 ];
+
+Future<void> _expectNotice(WidgetTester t, String message) async {
+  expect(_notice.hitTestable(), findsOneWidget);
+  await t.tap(_notice);
+  await t.pumpAndSettle();
+  expect(find.text('会话提示'), findsOneWidget);
+  expect(find.widgetWithText(SelectableText, message), findsOneWidget);
+  await t.tap(find.text('关闭'));
+  await t.pumpAndSettle();
+}
 
 void main() {
   testWidgets('the header opens a floating conversation node panel', (t) async {
@@ -79,10 +90,18 @@ void main() {
         );
       await _open(t, node);
       await t.pumpAndSettle();
-      expect(find.text('输入 510'), findsOneWidget);
-      expect(find.text('输出 25'), findsOneWidget);
-      expect(find.text('缓存 Prompt cache'), findsOneWidget);
-      expect(find.text('上下文 —'), findsOneWidget);
+      final input = find.byTooltip('输入 510 Token');
+      final output = find.byTooltip('输出 25 Token');
+      final cache = find.byTooltip('缓存 Prompt cache\n缓存命中率 78.4%');
+      final contextUsage = find.byTooltip('上下文用量未报告');
+      expect(find.text('510'), findsOneWidget);
+      expect(find.text('25'), findsOneWidget);
+      expect(find.text('78%'), findsOneWidget);
+      for (final metric in [input, output, cache, contextUsage]) {
+        expect(metric.hitTestable(), findsOneWidget);
+        expect(t.getCenter(metric).dy, t.getCenter(input).dy);
+      }
+      expect(find.text('缓存 Prompt cache'), findsNothing);
     },
   );
 
@@ -215,7 +234,7 @@ void main() {
       node.emit('agent_start', 8);
       node.emit('agent_settled', 9, {'outcome': 'failed', 'error': '执行失败，请重试'});
       await t.pumpAndSettle();
-      expect(find.text('执行失败，请重试'), findsOneWidget);
+      await _expectNotice(t, '执行失败，请重试');
       expect(_enabled(t, _icon('继续')), isTrue);
       await t.tap(_icon('继续'));
       await t.pumpAndSettle();
@@ -351,7 +370,7 @@ void main() {
     await t.tap(_send);
     await t.pumpAndSettle();
     expect(node.prompts, isEmpty);
-    expect(find.text('当前会话不支持发送图片。请移除图片或切换会话。'), findsOneWidget);
+    await _expectNotice(t, '当前会话不支持发送图片。请移除图片或切换会话。');
     expect(find.text('clip.png'), findsOneWidget);
   });
 
@@ -566,7 +585,7 @@ void main() {
     node.stream!.addError(const NodeException('连接已断开'));
     await t.pump();
     expect(find.byTooltip('实时连接中断'), findsOneWidget);
-    expect(find.text('连接已断开').hitTestable(), findsOneWidget);
+    expect(_notice.hitTestable(), findsOneWidget);
     expect(find.text(_saved['content']!), findsOneWidget);
     expect(_enabled(t, _send), isFalse);
     node.frame = _snapshot(seq: 9, messages: [_saved]);
@@ -823,7 +842,7 @@ void main() {
       t.view.viewInsets = const FakeViewPadding(bottom: 248);
       await t.pumpAndSettle();
       expect(
-        t.getRect(find.text('输入 —')).top,
+        t.getRect(find.byTooltip('输入 Token 未报告')).top,
         greaterThanOrEqualTo(t.getRect(_send).bottom),
       );
       expect(_editor(t).focusNode.hasFocus, isTrue);
@@ -836,7 +855,7 @@ void main() {
   );
 
   testWidgets(
-    '060 short landscape keeps long notices scrollable and composer usable',
+    '060 landscape notices open an icon and keep long details scrollable',
     (t) async {
       _display(t, const Size(568, 320), scale: 2);
       t.view.viewInsets = const FakeViewPadding(bottom: 132);
@@ -848,23 +867,25 @@ void main() {
       await t.showKeyboard(_input);
       await t.tap(_send);
       await t.pumpAndSettle();
-      final notice = find.byWidgetPredicate(
-        (widget) =>
-            widget is SingleChildScrollView &&
-            widget.scrollDirection == Axis.vertical,
-      );
-      final scrollable = find.descendant(
-        of: notice,
-        matching: find.byType(Scrollable),
-      );
+      expect(_notice.hitTestable(), findsOneWidget);
+      expect(_send.hitTestable(), findsOneWidget);
+      expect(_input.hitTestable(), findsOneWidget);
+      expect(t.getCenter(_notice).dy, t.getCenter(_send).dy);
+      expect(t.getRect(_send).bottom, lessThanOrEqualTo(188));
+      expect(submission.draft, '第一行\n第二行\n第三行');
+      await t.tap(_notice);
+      await t.pumpAndSettle();
+      final scrollable = find
+          .descendant(
+            of: find.byType(SingleChildScrollView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
       expect(
         t.state<ScrollableState>(scrollable).position.maxScrollExtent,
         greaterThan(0),
       );
-      expect(_send.hitTestable(), findsOneWidget);
-      expect(_input.hitTestable(), findsOneWidget);
-      expect(t.getRect(_send).bottom, lessThanOrEqualTo(188));
-      expect(submission.draft, '第一行\n第二行\n第三行');
+      expect(find.text('关闭').hitTestable(), findsOneWidget);
       expect(t.takeException(), isNull);
     },
   );
@@ -876,14 +897,17 @@ void main() {
         ..frame = _snapshot(status: 'running')
         ..abortRequest = Completer<void>();
       await _open(t, node, draft: '下一条');
-      final stopping = find.text('正在停止…');
+      final stopping = find.descendant(
+        of: find.byTooltip('正在停止…'),
+        matching: find.byKey(const ValueKey('waiting-dot-0')),
+      );
       expect(find.byTooltip('运行中'), findsOneWidget);
-      expect(find.text('执行中'), findsOneWidget);
+      expect(find.byTooltip('执行中'), findsOneWidget);
       expect(t.getSize(_stop).shortestSide, greaterThanOrEqualTo(48));
       await t.tap(_stop);
       await t.pump();
       expect(stopping, findsOneWidget);
-      expect(find.text('执行中'), findsNothing);
+      expect(find.byTooltip('执行中'), findsNothing);
       expect(_enabled(t, _stop), isFalse);
       final beforeResponse = _waitingDots(t);
       await t.pump(const Duration(milliseconds: 240));
@@ -892,7 +916,7 @@ void main() {
       expect(node.aborts, 1);
       node.abortRequest!.complete();
       await t.pumpAndSettle();
-      expect(find.byTooltip('正在停止…'), findsOneWidget);
+      expect(find.byTooltip('正在停止…'), findsNWidgets(2));
       expect(stopping, findsOneWidget);
       expect(_enabled(t, _stop), isFalse);
       final afterResponse = _waitingDots(t);
@@ -915,12 +939,12 @@ void main() {
     await _open(t, node);
     await t.tap(_stop);
     await t.pump();
-    expect(find.text('正在停止…'), findsOneWidget);
+    expect(find.byTooltip('正在停止…'), findsNWidgets(2));
     node.abortRequest!.completeError(const NodeException('节点拒绝停止。'));
     await t.pumpAndSettle();
-    expect(find.text('节点拒绝停止。'), findsOneWidget);
-    expect(find.text('正在停止…'), findsNothing);
-    expect(find.text('执行中'), findsOneWidget);
+    await _expectNotice(t, '节点拒绝停止。');
+    expect(find.byTooltip('正在停止…'), findsNothing);
+    expect(find.byTooltip('执行中'), findsOneWidget);
     expect(_enabled(t, _stop), isTrue);
   });
 
@@ -946,7 +970,7 @@ void main() {
     final submission = await _open(t, node, draft: '原消息');
     await t.tap(_send);
     await t.pumpAndSettle();
-    expect(find.text('节点拒绝了会话操作。').hitTestable(), findsOneWidget);
+    await _expectNotice(t, '节点拒绝了会话操作。');
     expect(_review, findsNothing);
     expect(submission.draft, '原消息');
     expect(find.widgetWithText(SelectableText, '原消息'), findsNothing);
@@ -971,6 +995,34 @@ void main() {
       expect(node.prompts, ['结果未知的草稿']);
     },
   );
+
+  testWidgets('tight keyboard groups notices and review actions beside Send', (
+    t,
+  ) async {
+    _display(t, const Size(320, 568), scale: 2);
+    t.view.viewInsets = const FakeViewPadding(bottom: 368);
+    final node = _Node()
+      ..promptFailure = _unknown
+      ..commands = {
+        'prompt',
+        'abort',
+        'get_available_models',
+        'set_model',
+        'get_available_thinking_levels',
+        'set_thinking_level',
+      };
+    await _open(t, node, draft: '待核对消息');
+    await t.showKeyboard(_input);
+    await t.tap(_send);
+    await t.pumpAndSettle();
+    expect(_input.hitTestable(), findsOneWidget);
+    expect(_send.hitTestable(), findsOneWidget);
+    await t.tap(find.byTooltip('会话提示和操作'));
+    await t.pumpAndSettle();
+    expect(find.text('已核对会话，恢复发送'), findsOneWidget);
+    expect(find.text('会话提示'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
 
   testWidgets('065 explicit review confirmation unlocks without resending', (
     t,
