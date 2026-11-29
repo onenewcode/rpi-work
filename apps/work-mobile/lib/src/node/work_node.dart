@@ -382,9 +382,9 @@ class WorkNode {
         ..followRedirects = false
         ..headers.set('x-rpi-web', '1')
         ..headers.set(HttpHeaders.acceptHeader, 'audio/mpeg')
-        ..headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+        ..headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.cookieHeader, cookie);
-      request.write(jsonEncode({'text': text, 'voice': voice}));
+      request.add(utf8.encode(jsonEncode({'text': text, 'voice': voice})));
       final response = await request.close().timeout(_timeout);
       final status = response.statusCode;
       if (status != HttpStatus.ok) {

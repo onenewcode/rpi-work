@@ -89,6 +89,23 @@ void main() {
     },
   );
 
+  test('posts UTF-8 reply text and reads authenticated MP3 bytes', () async {
+    const audio = [0xff, 0xf3, 0x64, 0xc4];
+    const voice = 'en-US-AriaNeural';
+    const text = '朗读回复。';
+    final fixture = await _Fixture.start();
+    fixture.speechAudio = audio;
+    final node = await fixture.connect();
+    expect(await node.synthesizeReply(text, voice), audio);
+    final request = fixture.requests.last;
+    expect(request.path, '/api/v1/tts');
+    expect(request.method, 'POST');
+    expect(request.contentType, 'application/json');
+    expect(request.cookie, _cookie);
+    expect(request.marker, '1');
+    expect(jsonDecode(request.body), {'text': text, 'voice': voice});
+  });
+
   test(
     'supports queue mutation and distinguishes resume skip and rejection',
     () async {
@@ -414,6 +431,7 @@ class _Fixture {
   final sockets = <WebSocket>[];
   final socketClosed = Completer<void>();
   Json? subscription;
+  List<int>? speechAudio;
 
   Future<WorkNode> connect() async {
     final node = await _LoopbackOverride().run(
@@ -450,6 +468,12 @@ class _Fixture {
     if (path == redirectPath) {
       response.statusCode = HttpStatus.temporaryRedirect;
       response.headers.set(HttpHeaders.locationHeader, '/redirect-target');
+      await response.close();
+      return;
+    }
+    if (path == '/api/v1/tts' && speechAudio != null) {
+      response.headers.contentType = ContentType('audio', 'mpeg');
+      response.add(speechAudio!);
       await response.close();
       return;
     }
