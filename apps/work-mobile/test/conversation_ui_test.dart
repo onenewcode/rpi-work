@@ -122,7 +122,7 @@ void main() {
       await t.showKeyboard(_input);
       t.view.viewInsets = const FakeViewPadding(bottom: 248);
       await t.pumpAndSettle();
-      final model = find.byTooltip('选择 Provider 和模型');
+      final model = find.byTooltip('选择模型');
       final thinking = find.byTooltip('选择思考等级');
       expect(t.getRect(_icon('添加附件')).left, lessThan(40));
       expect(model.hitTestable(), findsOneWidget);

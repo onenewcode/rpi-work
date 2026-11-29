@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import '../node/work_node.dart';
 
 enum RuntimePicker {
-  model('选择 Provider 和模型', 'get_available_models', 'set_model'),
+  model('选择模型', 'get_available_models', 'set_model'),
   thinking('选择思考等级', 'get_available_thinking_levels', 'set_thinking_level');
 
   const RuntimePicker(this.title, this.listCommand, this.setCommand);
@@ -275,9 +275,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       RuntimePicker.model.title,
       models,
       label: (item) => item.name,
-      detail: _modelDetail,
+      groupBy: (item) => item.provider,
+      searchTerms: (item) => item.id,
       selected: _isCurrentModel,
-      search: true,
     );
     if (mounted && selected != null) await _setModel(selected);
   }
@@ -320,7 +320,8 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     required String Function(T) label,
     required bool Function(T) selected,
     String? Function(T)? detail,
-    bool search = false,
+    String Function(T)? groupBy,
+    String Function(T)? searchTerms,
   }) {
     return showDialog<T>(
       context: context,
@@ -333,8 +334,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             options: options,
             label: label,
             detail: detail,
+            groupBy: groupBy,
+            searchTerms: searchTerms,
             selected: selected,
-            search: search,
             choose: (item) => Navigator.of(context).pop(item),
           ),
         ),
@@ -490,9 +492,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                     _RuntimeChoices<RuntimeModel>(
                       options: _models!,
                       label: (item) => item.name,
-                      detail: _modelDetail,
+                      groupBy: (item) => item.provider,
+                      searchTerms: (item) => item.id,
                       selected: _isCurrentModel,
-                      search: true,
                       choose: enabled ? _setModel : null,
                     ),
                   RuntimePicker.thinking when _levels?.isNotEmpty == true =>
@@ -695,15 +697,14 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   );
 }
 
-String _modelDetail(RuntimeModel model) => '${model.provider} · ${model.id}';
-
 class _RuntimeChoices<T> extends StatefulWidget {
   const _RuntimeChoices({
     required this.options,
     required this.label,
     required this.selected,
     this.detail,
-    this.search = false,
+    this.groupBy,
+    this.searchTerms,
     this.choose,
   });
 
@@ -711,7 +712,8 @@ class _RuntimeChoices<T> extends StatefulWidget {
   final String Function(T) label;
   final bool Function(T) selected;
   final String? Function(T)? detail;
-  final bool search;
+  final String Function(T)? groupBy;
+  final String Function(T)? searchTerms;
   final ValueChanged<T>? choose;
 
   @override
@@ -723,13 +725,23 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
 
   @override
   Widget build(BuildContext context) {
-    final matches = widget.options.where((item) {
-      final text = '${widget.label(item)} ${widget.detail?.call(item) ?? ''}';
-      return text.toLowerCase().contains(_query);
-    }).toList();
+    final groups = <String?, List<T>>{};
+    for (final item in widget.options) {
+      final group = widget.groupBy?.call(item);
+      final matches = groups.putIfAbsent(group, () => []);
+      final text =
+          '${widget.label(item)} ${group ?? ''} '
+          '${widget.searchTerms?.call(item) ?? ''}';
+      if (text.toLowerCase().contains(_query)) matches.add(item);
+    }
+    final rows = [
+      for (final MapEntry(:key, :value) in groups.entries)
+        for (final (index, item) in value.indexed)
+          (index == 0 ? key : null, item),
+    ];
     return Column(
       children: [
-        if (widget.search)
+        if (widget.searchTerms != null)
           Padding(
             padding: const EdgeInsets.all(12),
             child: TextField(
@@ -742,15 +754,15 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
             ),
           ),
         Expanded(
-          child: matches.isEmpty
+          child: rows.isEmpty
               ? const Center(child: Text('没有匹配的选项'))
               : ListView.builder(
-                  itemCount: matches.length,
+                  itemCount: rows.length,
                   itemBuilder: (context, index) {
-                    final item = matches[index];
+                    final (heading, item) = rows[index];
                     final subtitle = widget.detail?.call(item);
                     final current = widget.selected(item);
-                    return ListTile(
+                    final tile = ListTile(
                       title: Text(widget.label(item)),
                       subtitle: subtitle == null ? null : Text(subtitle),
                       trailing: current ? const Icon(Icons.check) : null,
@@ -759,6 +771,26 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
                       onTap: current || widget.choose == null
                           ? null
                           : () => widget.choose!(item),
+                    );
+                    if (heading == null) return tile;
+                    final theme = Theme.of(context);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              heading,
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                        tile,
+                      ],
                     );
                   },
                 ),

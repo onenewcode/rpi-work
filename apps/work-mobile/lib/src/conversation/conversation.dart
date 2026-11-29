@@ -95,6 +95,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   late final Future<Uint8List> Function(String)? _loadProjectImage =
       widget.session.projectId == null ? null : _projectImage;
   RuntimeSummary? _runtimeSummary;
+  Map<(String, String), String> _runtimeModelNames = const {};
   int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
@@ -254,6 +255,9 @@ class _ConversationScreenState extends State<ConversationScreen>
       _trace.replace(snapshot, messages: projection.messages);
       _toolUpdates.value++;
       unawaited(_refreshRuntimeSummary());
+      if (_hasRuntime && RuntimePicker.model.supportedBy(access?.commands)) {
+        unawaited(_refreshRuntimeModels(generation));
+      }
       widget.previewChanged?.call(projection.latestPreview);
       if (openError != null) return;
       _live = widget.node
@@ -1087,6 +1091,22 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
+  Future<void> _refreshRuntimeModels(int generation) async {
+    try {
+      final models = await widget.node.runtimeModels(_id);
+      if (!_current(generation)) return;
+      setState(() {
+        _runtimeModelNames = {
+          for (final model in models) (model.provider, model.id): model.name,
+        };
+      });
+    } on NodeException catch (error) {
+      if (_current(generation) && error.authorizationLost) {
+        widget.authorizationLost();
+      }
+    }
+  }
+
   bool get _canChangeRuntime =>
       mounted &&
       _caughtUp &&
@@ -1785,7 +1805,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     final isModel = picker == RuntimePicker.model;
     final summary = _runtimeSummary;
     final label = isModel
-        ? summary?.modelLabel ?? 'Provider／模型'
+        ? _runtimeModelNames[(summary?.provider, summary?.modelId)] ??
+              summary?.modelId ??
+              '模型'
         : switch (summary?.thinkingLevel) {
             final String level => runtimeThinkingLabel(level),
             null => '思考',
