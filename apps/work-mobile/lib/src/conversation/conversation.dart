@@ -21,9 +21,6 @@ import 'read_aloud.dart';
 import 'runtime_panel.dart';
 import 'transcript.dart';
 
-const _presentationChannel = MethodChannel(
-  'rpi_work/conversation_presentation',
-);
 const _stoppingLabel = '正在停止…';
 
 class SessionSubmission extends ChangeNotifier {
@@ -60,6 +57,7 @@ class ConversationScreen extends StatefulWidget {
     required this.close,
     this.switchSession,
     this.drawer,
+    this.aggregateTools = false,
     this.sessionStatusChanged,
     this.previewChanged,
     this.openProject,
@@ -74,6 +72,7 @@ class ConversationScreen extends StatefulWidget {
   final VoidCallback close;
   final VoidCallback? switchSession;
   final Widget? drawer;
+  final bool aggregateTools;
   final ValueChanged<String?>? sessionStatusChanged;
   final ValueChanged<String>? previewChanged;
   final VoidCallback? openProject;
@@ -99,8 +98,6 @@ class _ConversationScreenState extends State<ConversationScreen>
   int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
-  bool _aggregateActivity = false;
-  bool _presentationChanged = false;
   StreamSubscription<WireEvent>? _live;
   Timer? _retry;
   Transcript? _transcript;
@@ -136,44 +133,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _submission.addListener(_submissionChanged);
     _scroll.addListener(_updateLatestShortcut);
     unawaited(initializeReplyAutoRead());
-    unawaited(_loadConversationPresentation());
     unawaited(_sync());
-  }
-
-  Future<void> _loadConversationPresentation() async {
-    try {
-      final saved = await _presentationChannel.invokeMethod<bool>(
-        'getAggregateActivity',
-      );
-      if (mounted && !_presentationChanged && saved == true) {
-        setState(() => _aggregateActivity = true);
-      }
-    } on MissingPluginException {
-      // Platforms without the preference channel can still switch views.
-    } on PlatformException {
-      // Keep the default layout when preferences are unavailable.
-    }
-  }
-
-  Future<void> _toggleConversationPresentation() async {
-    final value = !_aggregateActivity;
-    setState(() {
-      _presentationChanged = true;
-      _aggregateActivity = value;
-    });
-    try {
-      await _presentationChannel.invokeMethod<void>(
-        'setAggregateActivity',
-        value,
-      );
-    } on MissingPluginException {
-      // The selected view remains usable for this conversation.
-    } on PlatformException {
-      if (mounted && _aggregateActivity == value) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('当前视图已切换，未能保存显示偏好。')));
-      }
-    }
   }
 
   void _draftUpdated() => _submission.changeDraft(_draft.text);
@@ -1492,11 +1452,6 @@ class _ConversationScreenState extends State<ConversationScreen>
               icon: const Icon(LucideIcons300.ellipsis, size: 19),
               onSelected: (open) => open(),
               itemBuilder: (_) => [
-                CheckedPopupMenuItem(
-                  value: _toggleConversationPresentation,
-                  checked: _aggregateActivity,
-                  child: const Text('聚合工具消息'),
-                ),
                 if (compactActions)
                   PopupMenuItem(
                     value: _searchMessages,
@@ -1728,7 +1683,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         ),
       ));
     }
-    if (_aggregateActivity) {
+    if (widget.aggregateTools) {
       for (final group in transcriptActivityGroups(rows)) {
         if (group.length == 1) {
           addRow(group.single);

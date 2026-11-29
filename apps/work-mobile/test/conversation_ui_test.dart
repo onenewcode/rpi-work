@@ -149,25 +149,11 @@ void main() {
     },
   );
 
-  testWidgets('grouped tools preserve message boundaries and the saved view', (
+  testWidgets('grouped tools preserve message boundaries and toggle live', (
     t,
   ) async {
-    const preferences = MethodChannel('rpi_work/conversation_presentation');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    var aggregate = false;
-    messenger.setMockMethodCallHandler(preferences, (call) async {
-      switch (call.method) {
-        case 'getAggregateActivity':
-          return aggregate;
-        case 'setAggregateActivity':
-          aggregate = call.arguments as bool;
-          return null;
-        default:
-          fail('Unexpected preference call: ${call.method}');
-      }
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(preferences, null));
+    final aggregate = ValueNotifier(false);
+    addTearDown(aggregate.dispose);
     _display(t, const Size(380, 1100), scale: 1.4);
     final node = _Node()
       ..frame = _snapshot(
@@ -181,22 +167,15 @@ void main() {
           const {'role': 'assistant', 'content': '最新回复'},
         ],
       );
-    await _open(t, node);
+    await _open(t, node, aggregateTools: aggregate);
     await t.pumpAndSettle();
     final group = find.text('工具过程 · 2 项');
     expect(group, findsNothing);
     expect(find.text('read'), findsOneWidget);
     expect(find.text('edit'), findsOneWidget);
 
-    Future<void> toggle() async {
-      await t.tap(find.byTooltip('会话操作'));
-      await t.pumpAndSettle();
-      await t.tap(find.byType(CheckedPopupMenuItem<VoidCallback>));
-      await t.pumpAndSettle();
-    }
-
-    await toggle();
-    expect(aggregate, isTrue);
+    aggregate.value = true;
+    await t.pumpAndSettle();
     expect(group, findsNWidgets(2));
     expect(find.text('中间回复'), findsOneWidget);
     expect(find.text('最新回复'), findsOneWidget);
@@ -214,13 +193,13 @@ void main() {
     expect(find.text('edit'), findsOneWidget);
 
     await t.pumpWidget(const SizedBox.shrink());
-    await _open(t, _Node()..frame = node.frame);
+    await _open(t, _Node()..frame = node.frame, aggregateTools: aggregate);
     await t.pumpAndSettle();
     expect(group, findsNWidgets(2));
     expect(find.text('read'), findsNothing);
     expect(find.text('bash'), findsOneWidget);
-    await toggle();
-    expect(aggregate, isFalse);
+    aggregate.value = false;
+    await t.pumpAndSettle();
     expect(group, findsNothing);
     expect(find.text('read'), findsOneWidget);
     expect(find.text('bash'), findsOneWidget);
@@ -1083,6 +1062,7 @@ Future<SessionSubmission> _open(
   WidgetTester t,
   _Node node, {
   String draft = '',
+  ValueNotifier<bool>? aggregateTools,
 }) async {
   final submission = SessionSubmission()..changeDraft(draft);
   addTearDown(() async {
@@ -1098,12 +1078,16 @@ Future<SessionSubmission> _open(
       // ignore: deprecated_member_use
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: workTheme(Brightness.light),
-      home: ConversationScreen(
-        node: node,
-        session: node.summary,
-        submission: submission,
-        close: () {},
-        authorizationLost: () => fail('Unexpected authorization loss'),
+      home: ValueListenableBuilder(
+        valueListenable: aggregateTools ?? const AlwaysStoppedAnimation(false),
+        builder: (context, aggregate, _) => ConversationScreen(
+          node: node,
+          session: node.summary,
+          submission: submission,
+          close: () {},
+          aggregateTools: aggregate,
+          authorizationLost: () => fail('Unexpected authorization loss'),
+        ),
       ),
     ),
   );

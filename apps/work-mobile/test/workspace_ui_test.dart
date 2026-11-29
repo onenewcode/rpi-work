@@ -4,6 +4,7 @@ import 'dart:async';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/conversation/conversation.dart';
 import 'package:work_mobile/src/node/work_node.dart';
@@ -12,6 +13,108 @@ import 'package:work_mobile/src/work_theme.dart';
 import 'package:work_mobile/src/workspace.dart';
 
 void main() {
+  testWidgets(
+    'recent sessions and the directory tree share their expansion state',
+    (tester) async {
+      _setViewport(tester, const Size(380, 920));
+      final node = _Node(
+        _catalog(
+          sessions: [
+            for (var i = 1; i <= 7; i++)
+              _session('session-$i', 'Session $i', updated: i),
+            _session('beta-work', 'Beta work', project: 'beta'),
+          ],
+        ),
+      );
+      await _show(tester, node);
+      final recent = find.text('最近会话');
+      final server = find.text(node.origin.authority);
+      final alpha = find.byKey(const ValueKey('project-alpha'));
+      final oldest = find.byKey(const ValueKey('directory-session-1'));
+      expect(find.text('Session 7'), findsOneWidget);
+      expect(find.text('Session 1'), findsNothing);
+      await tester.tap(recent);
+      await tester.pumpAndSettle();
+      expect(find.text('Session 7'), findsNothing);
+      expect(
+        tester.getTopLeft(recent).dy,
+        lessThan(tester.getTopLeft(server).dy),
+      );
+      await tester.tap(server);
+      await tester.pumpAndSettle();
+      expect(alpha, findsNothing);
+      await tester.tap(server);
+      await tester.pumpAndSettle();
+      await tester.tap(alpha);
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        oldest,
+        140,
+        scrollable: find.widgetWithText(Scrollable, '最近会话'),
+      );
+      expect(oldest.hitTestable(), findsOneWidget);
+      await tester.tap(oldest);
+      await tester.pumpAndSettle();
+      expect(node.openedSessions, ['session-1']);
+      await _openDrawer(tester);
+      expect(_drawerText('最近会话'), findsOneWidget);
+      expect(find.byKey(const ValueKey('session-7')), findsNothing);
+      expect(find.byKey(const ValueKey('directory-session-7')), findsOneWidget);
+      expect(_drawerText('设置').hitTestable(), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'bottom settings persist tool display and contain app preferences',
+    (tester) async {
+      const channel = MethodChannel('rpi_work/conversation_presentation');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var saved = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getAggregateActivity':
+            return saved;
+          case 'setAggregateActivity':
+            saved = call.arguments as bool;
+            return null;
+          default:
+            fail('Unexpected preference call: ${call.method}');
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      var updates = 0;
+      final node = _Node(_catalog(sessions: [_session('a', 'Tool session')]));
+      await _mount(tester, node, showUpdates: () => updates++);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('节点连接'), findsOneWidget);
+      expect(find.text('回复朗读'), findsOneWidget);
+      await tester.tap(find.text('应用更新'));
+      expect(updates, 1);
+      final toggle = find.widgetWithText(SwitchListTile, '聚合工具消息');
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(saved, isTrue);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tool session'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ConversationScreen>(find.byType(ConversationScreen))
+            .aggregateTools,
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _show(tester, node);
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    },
+  );
+
   testWidgets('025 initial read shows progress until sessions arrive', (
     tester,
   ) async {
@@ -69,7 +172,7 @@ void main() {
           .onPressed,
       isNull,
     );
-    await _settingsAction(tester, '新建项目');
+    await _navigationAction(tester, '新建项目');
     expect(find.widgetWithText(TextField, '项目名称'), findsOneWidget);
   });
 
@@ -340,7 +443,7 @@ void main() {
         ),
       );
 
-      final order = ['置顶', 'Pinned work', '最近', 'Newer', 'Older'];
+      final order = ['最近会话', '置顶', 'Pinned work', 'Newer', 'Older'];
       final positions = [
         for (final title in order) tester.getTopLeft(find.text(title)).dy,
       ];
@@ -542,9 +645,9 @@ void main() {
 
     await _sessionAction(tester, 'Alpha · Focus work：会话操作', '置顶');
     expect(find.text('置顶'), findsOneWidget);
-    expect(find.text('最近'), findsNothing);
+    expect(find.text('最近会话'), findsOneWidget);
     await _sessionAction(tester, 'Alpha · Focus work：会话操作', '取消置顶');
-    expect(find.text('最近'), findsOneWidget);
+    expect(find.text('最近会话'), findsOneWidget);
     expect(node.preferences, [
       (id: 'a', pinned: true, archived: null),
       (id: 'a', pinned: false, archived: null),
@@ -732,14 +835,15 @@ void main() {
     await _show(tester, node);
     await _openDrawer(tester);
 
-    final labels = ['置顶', 'Pinned work', '最近', 'Newer work', 'Older work'];
+    final labels = ['最近会话', '置顶', 'Pinned work', 'Newer work', 'Older work'];
     final offsets = [
       for (final label in labels) tester.getTopLeft(_drawerText(label)).dy,
     ];
     expect(offsets, orderedEquals([...offsets]..sort()));
     expect(_drawerText('Alpha · 启动中'), findsOneWidget);
     expect(_drawerText('Alpha · 等待回答'), findsOneWidget);
-    expect(_drawerText('Beta · 已归档'), findsOneWidget);
+    expect(_drawerText('Beta · 已归档'), findsNothing);
+    await _selectProject(tester, '包含归档');
 
     final search = find.descendant(
       of: _drawer,
@@ -784,7 +888,7 @@ void main() {
       ),
       isSemantics(hasSelectedState: true, isSelected: true),
     );
-    expect(_drawerText('Second work'), findsOneWidget);
+    expect(_drawerText('Second work'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(_drawer, findsNothing);
@@ -792,16 +896,17 @@ void main() {
     expect(find.byType(ConversationScreen), findsOneWidget);
 
     await _openDrawer(tester);
-    await tester.tap(_drawerText('工作台设置'));
+    await tester.tap(_drawerText('设置'));
     await tester.pumpAndSettle();
     expect(_drawer, findsNothing);
     expect(find.byType(WorkPanel), findsOneWidget);
-    expect(find.text('刷新会话'), findsOneWidget);
+    expect(find.text('节点连接'), findsOneWidget);
+    expect(find.text('回复朗读'), findsOneWidget);
+    expect(find.text('聚合工具消息'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
 
-    await _openDrawer(tester);
-    await tester.tap(_drawerText('全部会话'));
+    await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(find.byType(ConversationScreen), findsNothing);
     expect(find.byTooltip('筛选会话 · Alpha'), findsOneWidget);
@@ -963,7 +1068,7 @@ void main() {
     expect(find.textContaining('显示上次读取的结果'), findsOneWidget);
     expect(find.text('Cached session'), findsOneWidget);
     node.data = _catalog(sessions: [_session('b', 'Current session')]);
-    await _settingsAction(tester, '刷新会话');
+    await _navigationAction(tester, '刷新会话');
     expect(find.textContaining('节点暂时离线'), findsNothing);
     expect(find.text('Cached session'), findsNothing);
     expect(find.text('Current session'), findsOneWidget);
@@ -994,12 +1099,13 @@ void main() {
       expect(find.text('运行中'), findsOneWidget);
       final menu = find.byTooltip('$name · $title：会话操作');
       for (final control in [
+        find.widgetWithText(FilledButton, '新建会话'),
         find.byType(TextField),
         _projectFilter,
-        find.byTooltip('工作台设置'),
-        find.widgetWithText(FilledButton, '新建会话'),
+        find.widgetWithText(TextButton, '设置'),
         menu,
       ]) {
+        expect(control, findsOneWidget);
         await tester.ensureVisible(control);
         await tester.pumpAndSettle();
         expect(control.hitTestable(), findsOneWidget);
@@ -1103,11 +1209,13 @@ Future<void> _mount(
   WidgetTester tester,
   _Node node, {
   VoidCallback? authorizationLost,
+  VoidCallback? showUpdates,
 }) => tester.pumpWidget(
   WorkMobileApp(
     home: WorkspaceScreen(
       node: node,
       disconnect: () => fail('Unexpected disconnect'),
+      showUpdates: showUpdates,
       authorizationLost:
           authorizationLost ?? () => fail('Unexpected authorization loss'),
     ),
@@ -1132,7 +1240,7 @@ Future<void> _openDrawer(WidgetTester tester) async {
 }
 
 Future<void> _selectProject(WidgetTester tester, String name) async {
-  await tester.tap(_projectFilter);
+  await tester.tap(_projectFilter.hitTestable());
   await tester.pumpAndSettle();
   expect(find.byType(WorkPanel), findsOneWidget);
   await tester.tap(find.text(name).hitTestable().last);
@@ -1155,15 +1263,15 @@ Future<void> _sessionAction(
   await tester.pumpAndSettle();
 }
 
-Future<void> _settingsAction(WidgetTester tester, String action) async {
-  await tester.tap(find.byTooltip('工作台设置'));
-  await tester.pumpAndSettle();
-  await tester.tap(find.text(action).hitTestable());
+Future<void> _navigationAction(WidgetTester tester, String action) async {
+  final button = find.byTooltip(action);
+  await tester.ensureVisible(button);
+  await tester.tap(button);
   await tester.pumpAndSettle();
 }
 
 Future<void> _beginProject(WidgetTester tester, String name) async {
-  await _settingsAction(tester, '新建项目');
+  await _navigationAction(tester, '新建项目');
   await tester.enterText(find.widgetWithText(TextField, '项目名称'), name);
   await tester.tap(find.text('保存'));
 }

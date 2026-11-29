@@ -12,6 +12,7 @@ import 'node/work_node.dart';
 import 'node_login.dart';
 import 'work_controls.dart';
 import 'work_theme.dart';
+import 'work_settings.dart';
 
 const _expiredMessage = '授权码已过期，请在电脑上生成新二维码。';
 
@@ -210,16 +211,13 @@ class _ConnectScreenState extends State<ConnectScreen>
     final error = _error ?? widget.notice;
     final busy = _picking || _connecting;
     return Scaffold(
-      appBar: AppBar(
-        title: const WorkWordmark(),
-        actions: [
-          if (widget.showUpdates != null)
-            IconButton(
-              tooltip: '应用更新',
-              onPressed: widget.showUpdates,
-              icon: const Icon(LucideIcons300.download),
-            ),
-        ],
+      appBar: AppBar(title: const WorkWordmark()),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: WorkSettingsFooter(
+          onPressed: () =>
+              showWorkSettings(context, showUpdates: widget.showUpdates),
+        ),
       ),
       body: SafeArea(
         top: false,
