@@ -16,6 +16,7 @@ import '../work_settings.dart';
 import '../work_theme.dart';
 import 'draft_attachment.dart';
 import 'execution_trace.dart';
+import 'history_rail.dart';
 import 'live_questions.dart';
 import 'message_queue.dart';
 import 'question_history.dart';
@@ -153,7 +154,7 @@ class ConversationScreen extends StatefulWidget {
 class _ConversationScreenState extends State<ConversationScreen>
     with WidgetsBindingObserver {
   late final _draft = TextEditingController(text: _submission.draft);
-  final _scroll = ScrollController();
+  final _scroll = ScrollController(keepScrollOffset: false);
   final _toolUpdates = ValueNotifier(0);
   final _queueUpdates = ValueNotifier(0);
   final _trace = ExecutionTrace();
@@ -165,6 +166,13 @@ class _ConversationScreenState extends State<ConversationScreen>
   int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
+  Key? _historyAnchor;
+  int _historyLatestRevision = 0;
+  final _olderQuestions = <QuestionSummary>[];
+  String? _historyLeaf;
+  String? _historyBefore;
+  bool _historyEnd = false;
+  bool _historyUnavailable = false;
   StreamSubscription<WireEvent>? _live;
   Timer? _retry;
   Timer? _receiptTimer;
@@ -1213,8 +1221,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
-  bool get _awayFromLatest =>
-      _scroll.hasClients && _scroll.position.extentBefore >= _latestDistance;
+  bool get _awayFromLatest {
+    if (_historyAnchor != null) return true;
+    return _scroll.hasClients &&
+        _scroll.position.extentBefore >= _latestDistance;
+  }
 
   void _updateLatestShortcut() {
     if (!mounted) return;
@@ -1227,9 +1238,21 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   void _jumpToLatest() {
-    if (mounted && _scroll.hasClients) {
+    if (!mounted || !_scroll.hasClients) return;
+    if (_historyAnchor != null) {
+      setState(() {
+        _historyAnchor = null;
+        _showLatest = false;
+      });
+    } else {
       _scroll.jumpTo(_scroll.position.minScrollExtent);
     }
+  }
+
+  void _returnToLatest() {
+    if (!mounted) return;
+    setState(() => _historyLatestRevision++);
+    _jumpToLatest();
   }
 
   Future<void> _searchMessages() async {
@@ -1349,11 +1372,89 @@ class _ConversationScreenState extends State<ConversationScreen>
       }) ==
       true;
 
-  Future<void> _showQuestionHistory() => showQuestionHistory(
+  Future<void> _openEarlierMessages() async {
+    if (_loading || _limit >= 2000 || _access?.snapshotLimit != true) return;
+    _limit = (_limit + 100).clamp(80, 2000);
+    await _sync();
+  }
+
+  Future<void> _loadHistoryMarks(String? oldestLoaded) async {
+    if (_loading) return;
+    if (!_hasNativeHistory || _historyUnavailable) {
+      await _openEarlierMessages();
+      return;
+    }
+    try {
+      var leaf = _historyLeaf;
+      var before = _historyBefore;
+      var latestQuestions = const <QuestionSummary>[];
+      if (leaf == null) {
+        final latest = await widget.node.questionSummaries(_id);
+        if (!mounted) return;
+        leaf = latest.leafId;
+        if (leaf == null || latest.nextBeforeId == null) {
+          setState(() {
+            _olderQuestions.addAll(latest.questions);
+            _historyLeaf = leaf;
+            _historyEnd = true;
+          });
+          return;
+        }
+        final known = latest.questions.any(
+          (question) => question.entryId == oldestLoaded,
+        );
+        if (oldestLoaded == null || known) {
+          latestQuestions = latest.questions;
+        }
+        before = oldestLoaded ?? latest.nextBeforeId;
+      }
+      final page = await widget.node.questionSummaries(
+        _id,
+        leafId: leaf,
+        beforeId: before,
+      );
+      if (!mounted) return;
+      setState(() {
+        _olderQuestions.addAll(latestQuestions);
+        final seen = _olderQuestions
+            .map((question) => question.entryId)
+            .toSet();
+        _olderQuestions.insertAll(
+          0,
+          page.questions.where((question) => seen.add(question.entryId)),
+        );
+        _historyLeaf = leaf;
+        _historyBefore = page.nextBeforeId;
+        _historyEnd = page.nextBeforeId == null;
+      });
+    } on NodeException catch (error) {
+      if (!mounted) return;
+      if (error.status == 404 || error.status == 501) {
+        _historyUnavailable = true;
+        await _openEarlierMessages();
+        if (mounted) setState(() {});
+      } else {
+        if (error.status == 409) {
+          setState(() {
+            _olderQuestions.clear();
+            _historyLeaf = _historyBefore = null;
+            _historyEnd = false;
+          });
+        }
+        _actionFailed(error);
+      }
+    }
+  }
+
+  Future<void> _showQuestionHistory({
+    ({String entryId, String leafId})? initialQuestion,
+  }) => showQuestionHistory(
     context,
     node: widget.node,
     sessionId: _id,
     nativeHistory: _hasNativeHistory,
+    initialQuestion: initialQuestion,
+    onReturnToLatest: initialQuestion == null ? null : _returnToLatest,
     messages: List.of(_transcript?.messages ?? const []),
     authorizationLost: widget.authorizationLost,
     openProjectLink: widget.openProjectLink,
@@ -2030,7 +2131,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                                   '回到最新消息',
                                   'Jump to latest messages',
                                 ),
-                                onPressed: _jumpToLatest,
+                                onPressed: _returnToLatest,
                                 icon: const Icon(
                                   LucideIcons300.arrowDown,
                                   size: 18,
@@ -2121,12 +2222,27 @@ class _ConversationScreenState extends State<ConversationScreen>
         !_submission.sending &&
         _submission.cursor == null;
     final items = <({Key key, WidgetBuilder builder})>[];
+    final questions = <HistoryMark>[];
+    final loadedIds = <String>{};
     void addRow(TranscriptRow row, {bool nested = false}) {
       final message = row.message;
       final key = ValueKey((
         message.role,
         message.role == 'compaction' ? message : message.id ?? message,
       ));
+      if (message.role == 'user') {
+        if (message.id case final id?) loadedIds.add(id);
+        final text = message
+            .textFor(context: context)
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        questions.add((
+          id: key,
+          preview: text.isEmpty
+              ? context.tr('用户消息', 'User message')
+              : _messageExcerpt(text, 0),
+        ));
+      }
       items.add((
         key: key,
         builder: (context) {
@@ -2159,10 +2275,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             onPressed:
                 _loading || _limit >= 2000 || _access?.snapshotLimit != true
                 ? null
-                : () {
-                    _limit = (_limit + 100).clamp(80, 2000);
-                    unawaited(_sync());
-                  },
+                : _openEarlierMessages,
             icon: const Icon(LucideIcons300.history),
             label: Text(
               _limit >= 2000
@@ -2229,23 +2342,113 @@ class _ConversationScreenState extends State<ConversationScreen>
       ));
     }
     final indices = {
-      for (final (index, item) in items.indexed)
-        item.key: items.length - 1 - index,
+      for (final (index, item) in items.indexed) item.key: index,
     };
-    return ListView.builder(
-      controller: _scroll,
-      // Anchor to the latest row without estimating the height of older rows.
-      reverse: true,
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: tight
-          ? const EdgeInsets.symmetric(horizontal: 18, vertical: 4)
-          : const EdgeInsets.fromLTRB(18, 18, 18, 12),
-      itemCount: items.length,
-      findChildIndexCallback: (key) => indices[key],
-      itemBuilder: (context, index) {
-        final item = items[items.length - 1 - index];
-        return KeyedSubtree(key: item.key, child: item.builder(context));
-      },
+    final anchor = indices[_historyAnchor];
+    final marks = [
+      for (final question in _olderQuestions)
+        if (!loadedIds.contains(question.entryId))
+          (
+            id: question.entryId,
+            preview: question.preview.isEmpty
+                ? context.tr('图片附件', 'Image attachment')
+                : question.preview,
+          ),
+      ...questions,
+    ];
+    final canLoadEarlier =
+        hasMore &&
+        (_hasNativeHistory && !_historyUnavailable
+            ? !_historyEnd
+            : _limit < 2000 && _access?.snapshotLimit == true);
+    final showRail = marks.isNotEmpty || canLoadEarlier;
+    final padding = EdgeInsetsDirectional.fromSTEB(
+      showRail ? ConversationHistoryRail.width : 18,
+      tight ? 4 : 18,
+      18,
+      tight ? 4 : 12,
+    );
+    Widget row(BuildContext context, int index) {
+      final item = items[index];
+      return KeyedSubtree(key: item.key, child: item.builder(context));
+    }
+
+    const center = ValueKey('conversation-history-anchor');
+    final timeline = anchor == null
+        ? ListView.builder(
+            controller: _scroll,
+            reverse: true,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: padding,
+            itemCount: items.length,
+            findChildIndexCallback: (key) => switch (indices[key]) {
+              final index? => items.length - 1 - index,
+              null => null,
+            },
+            itemBuilder: (context, index) =>
+                row(context, items.length - 1 - index),
+          )
+        : CustomScrollView(
+            controller: _scroll,
+            center: center,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            slivers: [
+              SliverPadding(
+                padding: padding.copyWith(bottom: 0),
+                sliver: SliverList.builder(
+                  itemCount: anchor,
+                  findChildIndexCallback: (key) => switch (indices[key]) {
+                    final index? when index < anchor => anchor - 1 - index,
+                    _ => null,
+                  },
+                  itemBuilder: (context, index) =>
+                      row(context, anchor - 1 - index),
+                ),
+              ),
+              SliverPadding(
+                key: center,
+                padding: padding.copyWith(top: 0),
+                sliver: SliverList.builder(
+                  itemCount: items.length - anchor,
+                  findChildIndexCallback: (key) => switch (indices[key]) {
+                    final index? when index >= anchor => index - anchor,
+                    _ => null,
+                  },
+                  itemBuilder: (context, index) => row(context, anchor + index),
+                ),
+              ),
+            ],
+          );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        timeline,
+        if (showRail)
+          ConversationHistoryRail(
+            marks: marks,
+            active: anchor == null ? questions.lastOrNull?.id : _historyAnchor,
+            followingLatest: anchor == null,
+            latestRevision: _historyLatestRevision,
+            loadEarlier: canLoadEarlier
+                ? () => _loadHistoryMarks(loadedIds.firstOrNull)
+                : null,
+            onSelect: (mark) {
+              if (mark.id case final Key key) {
+                if (_scroll.hasClients) _scroll.jumpTo(0);
+                setState(() {
+                  _historyAnchor = key;
+                  _showLatest = true;
+                });
+              } else if (_historyLeaf case final leaf?) {
+                unawaited(
+                  _showQuestionHistory(
+                    initialQuestion: (entryId: mark.id as String, leafId: leaf),
+                  ),
+                );
+              }
+            },
+          ),
+      ],
     );
   }
 

@@ -28,6 +28,8 @@ Future<void> showQuestionHistory(
   required String sessionId,
   required bool nativeHistory,
   required List<ChatMessage> messages,
+  ({String entryId, String leafId})? initialQuestion,
+  VoidCallback? onReturnToLatest,
   VoidCallback? authorizationLost,
   bool Function(String? href)? openProjectLink,
   Future<void> Function(String entryId)? forkFromQuestion,
@@ -41,6 +43,8 @@ Future<void> showQuestionHistory(
         sessionId: sessionId,
         nativeHistory: nativeHistory,
         messages: loadedMessages,
+        initialQuestion: initialQuestion,
+        onReturnToLatest: onReturnToLatest,
         authorizationLost: authorizationLost,
         openProjectLink: openProjectLink,
         forkFromQuestion: forkFromQuestion,
@@ -55,6 +59,8 @@ class _QuestionHistory extends StatefulWidget {
     required this.sessionId,
     required this.nativeHistory,
     required this.messages,
+    required this.initialQuestion,
+    this.onReturnToLatest,
     this.authorizationLost,
     this.openProjectLink,
     this.forkFromQuestion,
@@ -64,6 +70,8 @@ class _QuestionHistory extends StatefulWidget {
   final String sessionId;
   final bool nativeHistory;
   final List<ChatMessage> messages;
+  final ({String entryId, String leafId})? initialQuestion;
+  final VoidCallback? onReturnToLatest;
   final VoidCallback? authorizationLost;
   final bool Function(String? href)? openProjectLink;
   final Future<void> Function(String entryId)? forkFromQuestion;
@@ -96,7 +104,10 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
   @override
   void initState() {
     super.initState();
-    if (widget.nativeHistory) {
+    if (widget.initialQuestion case final question?) {
+      _leaf = question.leafId;
+      _loadWindow(anchor: question.entryId);
+    } else if (widget.nativeHistory) {
       _loadQuestions(null);
     } else {
       _useLoadedQuestions();
@@ -289,11 +300,12 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
   void _returnToLatest() {
     ++_generation;
     Navigator.of(context).pop();
+    widget.onReturnToLatest?.call();
   }
 
   @override
   Widget build(BuildContext context) => PopScope<void>(
-    canPop: !_reading,
+    canPop: !_reading || widget.initialQuestion != null,
     onPopInvokedWithResult: (didPop, _) {
       if (didPop) {
         ++_generation;
@@ -303,7 +315,9 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
     },
     child: Scaffold(
       appBar: AppBar(
-        leading: _reading ? BackButton(onPressed: _returnToQuestions) : null,
+        leading: _reading && widget.initialQuestion == null
+            ? BackButton(onPressed: _returnToQuestions)
+            : null,
         title: Text(
           _reading
               ? context.tr('历史消息', 'Message history')

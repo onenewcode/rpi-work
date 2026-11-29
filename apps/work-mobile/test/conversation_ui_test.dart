@@ -6,6 +6,7 @@ import 'package:file_selector_platform_interface/file_selector_platform_interfac
 // Use the same framework Material widgets as the app.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -45,6 +46,115 @@ Future<void> _expectNotice(WidgetTester t, String message) async {
 }
 
 void main() {
+  testWidgets(
+    'the left history marks preview, scrub and jump to the exact question',
+    (t) async {
+      _display(t, const Size(360, 760), scale: 1);
+      final node = _Node()
+        ..frame = _snapshot(
+          messages: [
+            for (var index = 0; index < 26; index++) ...[
+              {'role': 'user', 'entryId': 'q$index', 'content': '提问 $index'},
+              {
+                'role': 'assistant',
+                'content': List.filled(index % 4 + 1, '回复 $index').join('\n\n'),
+              },
+            ],
+          ],
+        );
+      final submission = await _open(t, node, draft: '未发送的草稿');
+      await t.pumpAndSettle();
+      final rail = find.byKey(const ValueKey('conversation-history-marks'));
+      final preview = find.byKey(
+        const ValueKey('conversation-history-preview'),
+      );
+      Finder mark(int index) => find.byKey(
+        ValueKey<(String, Object)>((
+          'history-mark',
+          ValueKey<(String, Object)>(('user', 'q$index')),
+        )),
+      );
+      expect(t.getRect(rail).left, 0);
+      expect(mark(16), findsOneWidget);
+      expect(mark(15), findsNothing);
+      final hover = await t.createGesture(kind: PointerDeviceKind.mouse);
+      await hover.addPointer(location: t.getCenter(mark(23)));
+      await t.pump();
+      expect(t.widget<Text>(preview).data, '提问 23');
+      await hover.moveTo(t.getCenter(_input));
+      await hover.removePointer();
+      await t.pump();
+      expect(preview, findsNothing);
+
+      final hold = await t.startGesture(t.getCenter(mark(19)));
+      await t.pump(const Duration(milliseconds: 500));
+      expect(t.widget<Text>(preview).data, '提问 19');
+      await hold.up();
+      await t.pumpAndSettle();
+      expect(_icon('回到最新消息'), findsNothing);
+
+      final up = await t.startGesture(t.getCenter(mark(19)));
+      await up.moveTo(t.getRect(rail).topCenter + const Offset(0, 2));
+      await t.pump(const Duration(milliseconds: 500));
+      final older = t.widget<Text>(preview).data!;
+      expect(int.parse(older.split(' ').last), lessThan(16));
+      await up.up();
+      await t.pumpAndSettle();
+      final target = find.widgetWithText(SelectableText, older);
+      expect(target.hitTestable(), findsOneWidget);
+      expect(t.getTopLeft(target).dy, lessThan(125));
+      expect(_icon('回到最新消息').hitTestable(), findsOneWidget);
+
+      final down = await t.startGesture(t.getCenter(rail));
+      await down.moveTo(t.getRect(rail).bottomCenter - const Offset(0, 2));
+      await t.pump(const Duration(milliseconds: 500));
+      final newer = t.widget<Text>(preview).data!;
+      expect(
+        int.parse(newer.split(' ').last),
+        greaterThan(int.parse(older.split(' ').last)),
+      );
+      await down.up();
+      await t.pumpAndSettle();
+      expect(
+        find.widgetWithText(SelectableText, newer).hitTestable(),
+        findsOneWidget,
+      );
+      await t.tap(_icon('回到最新消息'));
+      await t.pumpAndSettle();
+      expect(mark(25), findsOneWidget);
+      expect(_icon('回到最新消息'), findsNothing);
+      expect(submission.draft, '未发送的草稿');
+    },
+  );
+
+  testWidgets('history marks can load earlier messages on a legacy node', (
+    t,
+  ) async {
+    _display(t, const Size(320, 568), scale: 2);
+    const recent = {'role': 'user', 'entryId': 'recent', 'content': '最近的提问'};
+    const older = {'role': 'user', 'entryId': 'older', 'content': '很早的提问'};
+    final node = _Node()..frame = _snapshot(hasMore: true, messages: [recent]);
+    await _open(t, node);
+    await t.pumpAndSettle();
+    node.frame = _snapshot(messages: [older, recent]);
+    await t.tap(find.byTooltip('更早的提问'));
+    await t.pumpAndSettle();
+    expect(node.snapshotLimits, [80, 180]);
+    final mark = find.byKey(
+      const ValueKey<(String, Object)>((
+        'history-mark',
+        ValueKey<(String, Object)>(('user', 'older')),
+      )),
+    );
+    await t.tap(mark);
+    await t.pumpAndSettle();
+    expect(
+      find.widgetWithText(SelectableText, '很早的提问').hitTestable(),
+      findsOneWidget,
+    );
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('the header opens a floating conversation node panel', (t) async {
     final node = _Node();
     await _open(t, node);
