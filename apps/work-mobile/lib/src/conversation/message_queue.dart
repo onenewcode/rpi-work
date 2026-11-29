@@ -24,6 +24,7 @@ Future<void> showMessageQueue(
   required bool Function() canMutate,
   bool Function()? isRunning,
   Future<void> Function(String)? sendWhenIdle,
+  Future<bool> Function(String, String)? enqueue,
   VoidCallback? authorizationLost,
   required bool Function(String) restoreDraft,
   ValueListenable<int>? updates,
@@ -37,6 +38,7 @@ Future<void> showMessageQueue(
       canMutate: canMutate,
       isRunning: isRunning,
       sendWhenIdle: sendWhenIdle,
+      enqueue: enqueue,
       authorizationLost: authorizationLost,
       restoreDraft: restoreDraft,
       updates: updates,
@@ -52,6 +54,7 @@ class _MessageQueue extends StatefulWidget {
     required this.canMutate,
     required this.isRunning,
     required this.sendWhenIdle,
+    required this.enqueue,
     required this.authorizationLost,
     required this.restoreDraft,
     required this.updates,
@@ -64,6 +67,7 @@ class _MessageQueue extends StatefulWidget {
   final bool Function()? isRunning;
   // The conversation checks idle admission and throws NodeException on failure.
   final Future<void> Function(String)? sendWhenIdle;
+  final Future<bool> Function(String, String)? enqueue;
   final VoidCallback? authorizationLost;
   final bool Function(String) restoreDraft;
   final ValueListenable<int>? updates;
@@ -154,6 +158,22 @@ class _MessageQueueState extends State<_MessageQueue> {
         setState(() {
           _items = items;
           _readError = null;
+          if (_uncertainEntries.isNotEmpty) {
+            final stillPending = items.any(
+              (item) =>
+                  item.isPending && _uncertainEntries.contains(item.entryId),
+            );
+            _uncertainEntries.clear();
+            _notice = stillPending
+                ? (
+                    '刷新后仍在队列中。',
+                    'The message is still in the queue after refreshing.',
+                  )
+                : (
+                    '刷新后已离开待处理队列。',
+                    'The message is no longer in the pending queue after refreshing.',
+                  );
+          }
         });
       } on NodeException catch (error) {
         if (!mounted) return;
@@ -277,10 +297,7 @@ class _MessageQueueState extends State<_MessageQueue> {
           }
         });
       },
-      uncertainMessage: (
-        '撤回结果未知。请核对刷新后的队列与会话记录。',
-        'The recall outcome is unknown. Check the refreshed queue and conversation history.',
-      ),
+      uncertainMessage: ('正在确认撤回结果…', 'Checking the recall outcome…'),
       onUncertain: () => _uncertainEntries.add(item.entryId),
     );
   }
@@ -333,11 +350,7 @@ class _MessageQueueState extends State<_MessageQueue> {
         }
 
         if (running) {
-          final accepted = await widget.node.enqueueMessage(
-            widget.sessionId,
-            item.text,
-            deliverAs: 'steer',
-          );
+          final accepted = await _enqueue(item.text, 'steer');
           if (!accepted) {
             if (mounted) {
               setState(
@@ -364,8 +377,8 @@ class _MessageQueueState extends State<_MessageQueue> {
         });
       },
       uncertainMessage: (
-        '立即发送结果未知。消息副本已保留，请核对队列与会话记录。',
-        'The send outcome is unknown. A copy was kept. Check the queue and conversation history.',
+        '立即发送结果未确认，消息副本已保留。',
+        'The send outcome could not be confirmed. A copy was kept.',
       ),
       onUncertain: () {
         if (!cancelled) {
@@ -389,16 +402,16 @@ class _MessageQueueState extends State<_MessageQueue> {
     _ => null,
   };
 
+  Future<bool> _enqueue(String text, String delivery) =>
+      widget.enqueue?.call(text, delivery) ??
+      widget.node.enqueueMessage(widget.sessionId, text, deliverAs: delivery);
+
   Future<void> _requeue(QueuedMessage item) async {
     if (!_canRequeue(item)) return;
     final text = _editor.text;
     await _write(
       () async {
-        final accepted = await widget.node.enqueueMessage(
-          widget.sessionId,
-          text,
-          deliverAs: _delivery(item)!,
-        );
+        final accepted = await _enqueue(text, _delivery(item)!);
         if (!mounted) return;
         setState(() {
           _notice = accepted
@@ -411,8 +424,8 @@ class _MessageQueueState extends State<_MessageQueue> {
         });
       },
       uncertainMessage: (
-        '重新排队结果未知。编辑内容已保留，请核对队列与会话记录后再发送。',
-        'The requeue outcome is unknown. Your edits were kept. Check the queue and conversation history before sending again.',
+        '重新排队结果未确认，编辑内容已保留。',
+        'The requeue outcome could not be confirmed. Your edits were kept.',
       ),
       onUncertain: () => _replacementUnconfirmed = true,
     );
@@ -420,17 +433,6 @@ class _MessageQueueState extends State<_MessageQueue> {
 
   Future<void> _restore() async {
     if (_writing || _editor.text.trim().isEmpty) return;
-    if (_replacementUnconfirmed &&
-        !await _confirm(
-          ('带回结果未知的消息？', 'Restore this message with an unconfirmed outcome?'),
-          (
-            '请先核对队列和会话记录，避免重复发送。',
-            'Check the queue and conversation history to avoid sending a duplicate.',
-          ),
-          ('已核对，带回', 'Checked, restore'),
-        )) {
-      return;
-    }
     if (!mounted || _writing || _editing == null) return;
     if (widget.restoreDraft(_editor.text)) {
       _finishEditing();
@@ -536,12 +538,7 @@ class _MessageQueueState extends State<_MessageQueue> {
             _ => item.status!,
           }),
           if (item.isPending && _uncertainEntries.contains(item.entryId))
-            Text(
-              context.tr(
-                '撤回结果未知，请核对队列与会话记录。',
-                'The recall outcome is unknown. Check the queue and conversation history.',
-              ),
-            ),
+            Text(context.tr('正在确认撤回结果…', 'Checking the recall outcome…')),
           if (item.isPending &&
               widget.canMutate() &&
               widget.commands.contains('cancel_queued'))

@@ -23,7 +23,6 @@ Finder _icon(String tooltip) => find.byWidgetPredicate(
 );
 final _send = _icon('发送消息');
 final _stop = _icon('停止生成');
-final _review = _icon('已核对会话，恢复发送');
 final _notice = _icon('会话提示');
 const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
@@ -695,7 +694,8 @@ void main() {
     node.emit('message_end', 9, {
       'message': {'role': 'user', 'entryId': 'new', 'content': text},
     });
-    await t.pumpAndSettle();
+    await t.pump();
+    await t.pump();
     expect(bubble, findsOneWidget);
     expect(bubble.hitTestable(), findsOneWidget);
     final tile = find.ancestor(
@@ -736,14 +736,15 @@ void main() {
     t,
   ) async {
     const text = '发送记录';
+    const reply = {'role': 'assistant', 'entryId': 'reply', 'content': '已收到'};
+    const echo = {'role': 'user', 'entryId': 'new', 'content': text};
     final node = _Node();
     await _open(t, node, draft: text);
     await t.tap(_send);
     await t.pumpAndSettle();
     node.emit('agent_start', 8);
-    node.emit('message_end', 9, {
-      'message': {'role': 'assistant', 'entryId': 'reply', 'content': '已收到'},
-    });
+    node.frame = _snapshot(seq: 10, messages: [reply]);
+    node.emit('message_end', 9, {'message': reply});
     node.emit('agent_settled', 10);
     await t.pumpAndSettle();
     final bubble = find.widgetWithText(SelectableText, text);
@@ -757,13 +758,13 @@ void main() {
     await t.pump();
     expect(_enabled(t, _send), isTrue);
     await t.tap(_send);
-    await t.pumpAndSettle();
+    await t.pump();
+    await t.pump();
     expect(node.prompts, [text, text]);
     expect(bubble, findsNWidgets(2));
     node.emit('agent_start', 11);
-    node.emit('message_end', 12, {
-      'message': {'role': 'user', 'entryId': 'new', 'content': text},
-    });
+    node.frame = _snapshot(seq: 13, messages: [reply, echo]);
+    node.emit('message_end', 12, {'message': echo});
     node.emit('agent_settled', 13);
     await t.pumpAndSettle();
     expect(bubble, findsNWidgets(2));
@@ -971,78 +972,114 @@ void main() {
     await t.tap(_send);
     await t.pumpAndSettle();
     await _expectNotice(t, '节点拒绝了会话操作。');
-    expect(_review, findsNothing);
     expect(submission.draft, '原消息');
     expect(find.widgetWithText(SelectableText, '原消息'), findsNothing);
     expect(_enabled(t, _send), isTrue);
   });
 
+  testWidgets('064 sends once and confirms a lost receipt from the snapshot', (
+    t,
+  ) async {
+    const text = '刚发送的消息';
+    final old = {'role': 'user', 'entryId': 'old', 'content': text};
+    final sent = {'role': 'user', 'entryId': 'new', 'content': text};
+    final node = _Node()
+      ..promptFailure = _unknown
+      ..frame = _snapshot(messages: [old]);
+    final submission = await _open(t, node, draft: text);
+    await t.tap(_send);
+    await t.pumpAndSettle();
+    expect(find.byTooltip('正在确认消息…'), findsOneWidget);
+    expect(_enabled(t, _send), isFalse);
+    node.frame = _snapshot(seq: 8, messages: [old, sent]);
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('已连接'), findsOneWidget);
+    expect(find.widgetWithText(SelectableText, text), findsNWidgets(2));
+    expect(submission.draft, isEmpty);
+    expect(node.prompts, [text]);
+    expect(find.byType(Dialog), findsNothing);
+  });
+
   testWidgets(
-    '064 dismissing uncertain receipt review preserves the send lock',
+    '065 a missing echo preserves the draft and unlocks automatically',
     (t) async {
+      _display(t, const Size(320, 568), scale: 2);
+      t.view.viewInsets = const FakeViewPadding(bottom: 368);
+      const text = '结果未知的草稿';
       final node = _Node()..promptFailure = _unknown;
-      final submission = await _open(t, node, draft: '结果未知的草稿');
+      final submission = await _open(t, node, draft: text);
+      await t.showKeyboard(_input);
       await t.tap(_send);
       await t.pumpAndSettle();
-      expect(find.byTooltip('发送待核对'), findsOneWidget);
-      await t.tap(_review);
-      await t.pumpAndSettle();
-      expect(find.textContaining('再次发送会产生重复消息'), findsOneWidget);
-      await t.tap(find.text('返回'));
-      await t.pumpAndSettle();
       expect(_enabled(t, _send), isFalse);
-      expect(submission.draft, '结果未知的草稿');
-      expect(node.prompts, ['结果未知的草稿']);
+      await t.pump(const Duration(seconds: 1));
+      await t.pumpAndSettle();
+      expect(_enabled(t, _send), isTrue);
+      expect(_input.hitTestable(), findsOneWidget);
+      expect(find.widgetWithText(SelectableText, text), findsNothing);
+      expect(submission.draft, text);
+      expect(node.prompts, [text]);
+      expect(find.byType(Dialog), findsNothing);
+      expect(t.takeException(), isNull);
     },
   );
 
-  testWidgets('tight keyboard groups notices and review actions beside Send', (
-    t,
-  ) async {
-    _display(t, const Size(320, 568), scale: 2);
-    t.view.viewInsets = const FakeViewPadding(bottom: 368);
-    final node = _Node()
-      ..promptFailure = _unknown
-      ..commands = {
-        'prompt',
-        'abort',
-        'get_available_models',
-        'set_model',
-        'get_available_thinking_levels',
-        'set_thinking_level',
-      };
-    await _open(t, node, draft: '待核对消息');
-    await t.showKeyboard(_input);
-    await t.tap(_send);
-    await t.pumpAndSettle();
-    expect(_input.hitTestable(), findsOneWidget);
-    expect(_send.hitTestable(), findsOneWidget);
-    await t.tap(find.byTooltip('会话提示和操作'));
-    await t.pumpAndSettle();
-    expect(find.text('已核对会话，恢复发送'), findsOneWidget);
-    expect(find.text('会话提示'), findsOneWidget);
-    expect(t.takeException(), isNull);
-  });
+  testWidgets(
+    'a live echo confirms a lost receipt while preserving later edits',
+    (t) async {
+      const text = '刚发送的消息';
+      final node = _Node()..promptRequest = Completer<void>();
+      final submission = await _open(t, node, draft: text);
+      await t.tap(_send);
+      await t.pump();
+      await t.enterText(_input, '下一条草稿');
+      node.emit('agent_start', 8);
+      node.emit('message_end', 9, {
+        'message': {'role': 'user', 'entryId': 'sent', 'content': text},
+      });
+      node.emit('agent_settled', 10);
+      await t.pump();
+      node.promptRequest!.completeError(_unknown);
+      await t.pumpAndSettle();
+      expect(_enabled(t, _send), isTrue);
+      expect(submission.draft, '下一条草稿');
+      expect(find.widgetWithText(SelectableText, text), findsOneWidget);
+      expect(node.prompts, [text]);
+      expect(node.snapshotLimits, [80]);
+    },
+  );
 
-  testWidgets('065 explicit review confirmation unlocks without resending', (
-    t,
-  ) async {
-    _display(t, const Size(320, 568), scale: 2);
-    final node = _Node()..promptFailure = _unknown;
-    final submission = await _open(t, node, draft: '核对后的草稿');
-    await t.tap(_send);
-    await t.pumpAndSettle();
-    await t.tap(_review);
-    await t.pumpAndSettle();
-    final confirm = find.text('已核对，恢复发送');
-    expect(confirm.hitTestable(), findsOneWidget);
-    await t.tap(confirm);
-    await t.pumpAndSettle();
-    expect(_enabled(t, _send), isTrue);
-    expect(submission.draft, '核对后的草稿');
-    expect(node.prompts, ['核对后的草稿']);
-    expect(t.takeException(), isNull);
-  });
+  for (final accepted in [false, true]) {
+    testWidgets(
+      'uncertain queue submission checks new IDs (accepted: $accepted)',
+      (t) async {
+        const text = '排队的消息';
+        final node = _Node()
+          ..commands = {'prompt', 'abort', 'queue_message', 'get_queue'}
+          ..frame = _snapshot(status: 'running')
+          ..queueFailure = _unknown
+          ..queueItems = [_QueueItem('old', text)];
+        final submission = await _open(t, node, draft: text);
+        await t.tap(_icon('加入消息队列'));
+        await t.pumpAndSettle();
+        if (accepted) node.queueItems.add(_QueueItem('new', text));
+        await t.pump(const Duration(seconds: 1));
+        await t.pumpAndSettle();
+        expect(node.queuedTexts, [text]);
+        expect(submission.draft, accepted ? '' : text);
+        expect(submission.queueOutcomeUnknown, !accepted);
+        if (!accepted) {
+          node.emit('agent_settled', 8);
+          await t.pumpAndSettle();
+          expect(submission.queueOutcomeUnknown, isFalse);
+          expect(_enabled(t, _send), isTrue);
+          expect(submission.draft, text);
+        }
+        expect(find.byType(Dialog), findsNothing);
+      },
+    );
+  }
 
   testWidgets(
     '066 selector sends its wire value and holds the reply lock after close',
@@ -1324,6 +1361,15 @@ Json _dialog(String id, String method, {List<Json>? options}) => {
   'ui': {'method': method, 'title': '请求 $id', 'options': ?options},
 };
 
+class _QueueItem extends Fake implements QueuedMessage {
+  _QueueItem(this.entryId, this.text);
+
+  @override
+  final String entryId;
+  @override
+  final String text;
+}
+
 class _Node extends Fake implements WorkNode {
   @override
   final origin = Uri.parse('https://workstation.example:13031');
@@ -1351,6 +1397,23 @@ class _Node extends Fake implements WorkNode {
   Completer<void>? abortRequest;
   Completer<void>? replyRequest;
   NodeException? promptFailure;
+  NodeException? queueFailure;
+  List<QueuedMessage> queueItems = [];
+  final queuedTexts = <String>[];
+
+  @override
+  Future<List<QueuedMessage>> getQueue(String id) async => List.of(queueItems);
+
+  @override
+  Future<bool> enqueueMessage(
+    String id,
+    String text, {
+    String deliverAs = 'followUp',
+  }) async {
+    queuedTexts.add(text);
+    if (queueFailure case final error?) throw error;
+    return true;
+  }
 
   SessionSummary get summary => SessionSummary(
     id: frame.sessionId,

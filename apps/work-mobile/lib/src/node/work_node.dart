@@ -276,6 +276,44 @@ class WorkNode {
         ],
       });
 
+  Future<List<QueuedMessage>> getQueue(String id) => _queueCommand(
+    id,
+    'get_queue',
+    const {'includeCompleted': false},
+    mutation: false,
+    decode: (data) {
+      final items = _array(data['items'], (value) {
+        final item = _object(value);
+        final entryId = _string(item['entryId']);
+        if (entryId.trim().isEmpty) throw const FormatException();
+        return QueuedMessage._(
+          entryId,
+          _string(item['queue']),
+          _string(item['text']),
+          _optionalString(item['status']),
+          item['message'],
+        );
+      });
+      if (_integer(data['count']) != items.length ||
+          items.map((item) => item.entryId).toSet().length != items.length) {
+        throw const FormatException();
+      }
+      return items;
+    },
+  );
+
+  Future<bool> enqueueMessage(
+    String id,
+    String text, {
+    String deliverAs = 'followUp',
+  }) => _queueCommand(
+    id,
+    'queue_message',
+    {'message': text, 'deliverAs': deliverAs},
+    mutation: true,
+    decode: (data) => _boolean(data['accepted']),
+  );
+
   Future<void> abort(String id) => _command(id, 'abort', const {});
 
   Future<void> _command(String id, String command, Json data) => _request(

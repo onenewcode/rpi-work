@@ -33,6 +33,9 @@ class SessionSubmission extends ChangeNotifier {
   final _activityOverrides = <String, bool>{};
   bool _readingAttachments = false;
   final _localPrompts = <_PendingPrompt>[];
+  _PendingPrompt? _activePrompt;
+  _PendingPrompt? _queuedPrompt;
+  Set<String>? _priorQueueIds;
 
   bool get hasDraft => draft.trim().isNotEmpty || _attachments.isNotEmpty;
 
@@ -47,7 +50,7 @@ class SessionSubmission extends ChangeNotifier {
 
   bool sending = false;
   bool unknown = false;
-  bool queueOutcomeUnknown = false;
+  bool get queueOutcomeUnknown => _queuedPrompt != null;
   int? cursor;
 }
 
@@ -62,6 +65,22 @@ class _PendingPrompt {
   final ChatMessage? anchor;
   final int cursor;
   bool accepted = false;
+  VoidCallback? consumeDraft;
+  final receipt = Completer<bool>();
+
+  void finishWithoutConfirmation() {
+    consumeDraft = null;
+    if (!receipt.isCompleted) receipt.complete(false);
+  }
+
+  void confirm() {
+    if (accepted) return;
+    accepted = true;
+    consumeDraft?.call();
+    consumeDraft = null;
+    receipt.complete(true);
+  }
+
   final _seenIds = <String>{};
   int _seenAnonymous = 0;
 
@@ -145,6 +164,9 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool _showLatest = false;
   StreamSubscription<WireEvent>? _live;
   Timer? _retry;
+  Timer? _receiptTimer;
+  bool _readingQueueReceipt = false;
+  int? _readbackGeneration;
   Transcript? _transcript;
   SessionAccess? _access;
   String? _runtimeStatus;
@@ -192,12 +214,14 @@ class _ConversationScreenState extends State<ConversationScreen>
       );
     }
     setState(() {});
+    _scheduleReadback();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _retry?.cancel();
+    _receiptTimer?.cancel();
     _cancelLive();
     _submission.removeListener(_submissionChanged);
     _draft.dispose();
@@ -222,6 +246,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       stopAutoRead(sessionId: _id);
       _generation++;
       _retry?.cancel();
+      _receiptTimer?.cancel();
       _cancelLive();
       setState(() => _online = false);
     }
@@ -240,6 +265,8 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   Future<void> _sync() async {
     final generation = ++_generation;
+    _receiptTimer?.cancel();
+    _readbackGeneration = _submission.sending ? null : generation;
     _retry?.cancel();
     _cancelLive();
     setState(() {
@@ -330,6 +357,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   void _settledThrough(SessionSnapshot snapshot) {
     final start = _submission.cursor;
     if (start != null &&
+        (!_submission.unknown || _submission._activePrompt?.accepted == true) &&
         snapshot.events.any(
           (event) => event.type == 'agent_settled' && (event.seq ?? -1) > start,
         )) {
@@ -340,6 +368,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   void _settled() {
     _submission.cursor = null;
     _submission.unknown = false;
+    _submission._activePrompt = null;
     _cancelRequested = false;
   }
 
@@ -388,7 +417,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (!_current(generation)) return;
     if (event.seq case final seq? when seq <= projection.cursor) return;
     final nearEnd = !_awayFromLatest;
-    final live = _caughtUp && event.seq != null && event.seq! > _targetSeq;
+    final wasCaughtUp = _caughtUp;
+    final live = wasCaughtUp && event.seq != null && event.seq! > _targetSeq;
     try {
       projection.apply(event);
     } on TranscriptResyncRequired catch (error) {
@@ -420,7 +450,11 @@ class _ConversationScreenState extends State<ConversationScreen>
         _pendingResume = event.data['pendingResume'] == true;
         _setSettlement(event.data);
         if (_submission.cursor case final start?) {
-          if ((event.seq ?? projection.cursor) > start) _settled();
+          if ((event.seq ?? projection.cursor) > start &&
+              (!_submission.unknown ||
+                  _submission._activePrompt?.accepted == true)) {
+            _settled();
+          }
         }
         _cancelRequested = false;
       }
@@ -455,7 +489,12 @@ class _ConversationScreenState extends State<ConversationScreen>
         );
       }
     }
-    if (event.type == 'agent_settled') unawaited(_refreshRuntimeSummary());
+    if (event.type == 'agent_settled') {
+      unawaited(_refreshRuntimeSummary());
+      _checkReadback();
+    } else if (!wasCaughtUp && _caughtUp) {
+      _checkReadback();
+    }
     if (nearEnd) _scrollToEnd();
   }
 
@@ -467,6 +506,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         if (summary.lastSeq > _targetSeq) _targetSeq = summary.lastSeq;
         if (summary.lastSeq >= (_transcript?.cursor ?? 0)) {
           _pendingResume = summary.pendingResume;
+          _runtimeStatus = summary.status;
           if (summary.latestSettlement != null &&
               _transcript?.running != true) {
             _setSettlement(summary.latestSettlement);
@@ -476,6 +516,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _online = true;
         _connectionError = null;
       });
+      _checkReadback();
     } on NodeException catch (error) {
       _liveFailed(generation, error);
     }
@@ -619,6 +660,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       _access?.commands.contains('queue_message') == true &&
       !_submission.sending &&
       !_submission.queueOutcomeUnknown &&
+      !_submission.unknown &&
       _submission._attachments.isEmpty &&
       !_submission._readingAttachments &&
       _draft.text.trim().isNotEmpty;
@@ -644,6 +686,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     final submission = _submission;
     final start = _transcript!.cursor;
+    _readbackGeneration = null;
     setState(() {
       _actionError = null;
       submission.sending = true;
@@ -666,10 +709,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         }
       }
       _actionFailed(error);
-      if (mounted && error.outcomeUnknown) unawaited(_sync());
     } finally {
-      submission.sending = false;
-      submission.refresh();
+      _submissionFinished(submission);
     }
   }
 
@@ -677,26 +718,16 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (!_canQueue) return;
     final submission = _submission;
     final revision = submission.draftRevision;
-    final text = _draft.text;
-    setState(() {
-      _actionError = null;
-      submission.sending = true;
-    });
     try {
-      if (!await widget.node.enqueueMessage(_id, text)) {
-        if (mounted) {
-          setState(
-            () => _actionError = (
-              '节点未接受这条排队消息，草稿已保留。',
-              'The node declined to queue this message. Your draft was kept.',
-            ),
-          );
-        }
-        return;
-      }
-      if (revision == submission.draftRevision) submission.changeDraft('');
-      if (mounted) {
-        _queueUpdates.value++;
+      final accepted = await _submitQueued(
+        _draft.text,
+        'followUp',
+        consumeDraft: () {
+          if (revision == submission.draftRevision) submission.changeDraft('');
+        },
+      );
+      if (!mounted) return;
+      if (accepted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Builder(
@@ -707,24 +738,79 @@ class _ConversationScreenState extends State<ConversationScreen>
         );
       }
     } on NodeException catch (error) {
-      if (error.outcomeUnknown) submission.queueOutcomeUnknown = true;
-      if (!mounted) return;
-      if (error.authorizationLost) {
-        widget.authorizationLost();
-      } else {
+      if (mounted) _actionFailed(error);
+    }
+  }
+
+  Future<bool> _submitQueued(
+    String text,
+    String delivery, {
+    VoidCallback? consumeDraft,
+  }) async {
+    final submission = _submission;
+    if (!mounted ||
+        !_caughtUp ||
+        submission.sending ||
+        submission.queueOutcomeUnknown ||
+        submission.unknown) {
+      return false;
+    }
+    _readbackGeneration = null;
+    setState(() {
+      _actionError = null;
+      submission.sending = true;
+    });
+    Set<String>? queueIds;
+    _PendingPrompt? pending;
+    try {
+      if (_access?.commands.contains('get_queue') == true) {
+        try {
+          queueIds = (await widget.node.getQueue(_id))
+              .map((item) => item.entryId)
+              .toSet();
+        } on NodeException catch (error) {
+          if (error.authorizationLost) rethrow;
+        }
+      }
+      if (!mounted ||
+          !_caughtUp ||
+          _stopping ||
+          _cancelRequested ||
+          ((consumeDraft != null || delivery == 'steer') &&
+              _transcript?.running != true)) {
+        return false;
+      }
+      pending = _PendingPrompt(
+        ChatMessage.pendingPrompt(text, hasImage: false),
+        _transcript!,
+      )..consumeDraft = consumeDraft;
+      final accepted = await widget.node.enqueueMessage(
+        _id,
+        text,
+        deliverAs: delivery,
+      );
+      if (accepted) {
+        pending.confirm();
+        if (mounted) _queueUpdates.value++;
+      } else if (consumeDraft != null && mounted) {
         setState(
-          () => _actionError = error.outcomeUnknown
-              ? (
-                  '排队结果未知。请核对队列和会话记录，草稿已保留。',
-                  'The queue outcome is unknown. Check the queue and conversation history. Your draft was kept.',
-                )
-              : workNodeErrorTranslation(error),
+          () => _actionError = (
+            '节点未接受这条排队消息，草稿已保留。',
+            'The node declined to queue this message. Your draft was kept.',
+          ),
         );
       }
+      return accepted;
+    } on NodeException catch (error) {
+      if (!error.outcomeUnknown || pending == null) rethrow;
+      submission
+        .._queuedPrompt = pending
+        .._priorQueueIds = queueIds;
+      if (mounted) _reconcilePrompts(_transcript!);
     } finally {
-      submission.sending = false;
-      submission.refresh();
+      _submissionFinished(submission);
     }
+    return pending.receipt.future;
   }
 
   Future<void> _send({bool continueRun = false}) async {
@@ -755,8 +841,11 @@ class _ConversationScreenState extends State<ConversationScreen>
       return;
     }
     final revision = submission.draftRevision;
-    final pending = _showSentPrompt(text, hasImage: images.isNotEmpty);
-    final start = submission.cursor;
+    final pending = _showSentPrompt(text, hasImage: images.isNotEmpty)
+      ..consumeDraft = () {
+        submission._attachments.removeWhere(files.contains);
+        if (revision == submission.draftRevision) submission.changeDraft('');
+      };
     try {
       if (images.isEmpty) {
         await widget.node.prompt(_id, text);
@@ -767,34 +856,14 @@ class _ConversationScreenState extends State<ConversationScreen>
           images.map((image) => image.imageBlock()).toList(),
         );
       }
-      pending.accepted = true;
-      submission._attachments.removeWhere(files.contains);
-      if (revision == submission.draftRevision) submission.changeDraft('');
+      pending.confirm();
     } on NodeException catch (error) {
-      if (!error.outcomeUnknown) submission._localPrompts.remove(pending);
-      if (submission.cursor == start) {
-        if (error.outcomeUnknown) {
-          submission.unknown = true;
-        } else {
-          submission.cursor = null;
-        }
-      }
-      if (!mounted) return;
-      if (error.authorizationLost) {
-        widget.authorizationLost();
-      } else {
-        setState(
-          () => _actionError = error.outcomeUnknown
-              ? (
-                  '发送结果未知。请刷新并核对会话记录，草稿已保留。',
-                  'The send outcome is unknown. Refresh and check the conversation history. Your draft was kept.',
-                )
-              : workNodeErrorTranslation(error),
-        );
+      _promptFailed(submission, pending, error);
+      if (mounted && !pending.accepted && !error.outcomeUnknown) {
+        _actionFailed(error);
       }
     } finally {
-      submission.sending = false;
-      submission.refresh();
+      _submissionFinished(submission);
     }
   }
 
@@ -802,25 +871,51 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (!_canSend) throw const QueuedSendUnavailable();
     final submission = _submission;
     final pending = _showSentPrompt(text);
-    final start = submission.cursor;
     try {
       await widget.node.prompt(_id, text);
-      pending.accepted = true;
+      pending.confirm();
     } on NodeException catch (error) {
-      if (!error.outcomeUnknown) submission._localPrompts.remove(pending);
-      if (submission.cursor == start) {
-        submission.unknown = error.outcomeUnknown;
-        if (!error.outcomeUnknown) submission.cursor = null;
-      }
-      rethrow;
+      _promptFailed(submission, pending, error);
+      if (!pending.accepted && !error.outcomeUnknown) rethrow;
     } finally {
-      submission.sending = false;
-      submission.refresh();
+      _submissionFinished(submission);
     }
+    if (!await pending.receipt.future) {
+      throw const NodeException('会话记录中未找到这条消息。');
+    }
+  }
+
+  void _promptFailed(
+    SessionSubmission submission,
+    _PendingPrompt pending,
+    NodeException error,
+  ) {
+    if (pending.accepted) return;
+    if (!error.outcomeUnknown) submission._localPrompts.remove(pending);
+    if (identical(submission._activePrompt, pending)) {
+      submission.unknown = error.outcomeUnknown;
+      if (!error.outcomeUnknown) {
+        submission.cursor = null;
+        submission._activePrompt = null;
+      }
+    } else if (error.outcomeUnknown) {
+      // A fast settlement may arrive before the failed HTTP response.
+      submission
+        ..cursor = pending.cursor
+        ..unknown = true
+        .._activePrompt = pending;
+    }
+  }
+
+  void _submissionFinished(SessionSubmission submission) {
+    submission.sending = false;
+    submission.refresh();
+    if (mounted) _scheduleReadback();
   }
 
   _PendingPrompt _showSentPrompt(String text, {bool hasImage = false}) {
     final transcript = _transcript!;
+    _readbackGeneration = null;
     final pending = _PendingPrompt(
       ChatMessage.pendingPrompt(text, hasImage: hasImage),
       transcript,
@@ -831,6 +926,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         ..sending = true
         ..cursor = transcript.cursor
         ..unknown = false
+        .._activePrompt = pending
         .._localPrompts.add(pending);
     });
     _scrollToEnd();
@@ -838,100 +934,142 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   void _reconcilePrompts(Transcript transcript) {
-    final prompts = _submission._localPrompts;
-    if (prompts.isEmpty) return;
+    final submission = _submission;
     final claimed = <ChatMessage>{};
-    // A new echo belongs to the latest matching submission first.
+    final queued = submission._queuedPrompt;
+    if (queued != null &&
+        transcript.cursor > queued.cursor &&
+        queued.takeEcho(transcript, claimed)) {
+      _finishQueueReceipt(queued, confirmed: true);
+    }
+    final prompts = submission._localPrompts;
+    // Prefer the latest submission when several prompts have the same text.
     for (var index = prompts.length - 1; index >= 0; index--) {
       final prompt = prompts[index];
       if (transcript.cursor > prompt.cursor &&
           prompt.takeEcho(transcript, claimed)) {
         prompts.removeAt(index);
+        prompt.confirm();
+        if (identical(submission._activePrompt, prompt)) {
+          submission.unknown = false;
+        }
       }
     }
   }
 
-  bool get _canReviewQueue =>
-      _submission.queueOutcomeUnknown && !_submission.sending && _caughtUp;
+  bool get _waitingForReceipt =>
+      !_submission.sending &&
+      (_submission.cursor != null || _submission.queueOutcomeUnknown);
 
-  Future<void> _unlockQueueAfterReview() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => WorkDialog(
-        title: context.tr('恢复排队和发送', 'Resume queuing and sending'),
-        content: Text(
-          context.tr(
-            '请核对消息队列和会话记录。若上一条已经加入队列或送达，再次发送会产生重复消息。',
-            'Check the message queue and conversation history. If the previous message was queued or delivered, sending it again will create a duplicate.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(context.tr('返回', 'Back')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(context.tr('已核对', 'Checked')),
-          ),
-        ],
-      ),
-    );
-    if (mounted && confirmed == true && _canReviewQueue) {
-      setState(() {
-        _submission.queueOutcomeUnknown = false;
-        _actionError = null;
-      });
-    }
+  bool get _canReadReceipt =>
+      _waitingForReceipt &&
+      (_transcript?.running != true || _submission.queueOutcomeUnknown);
+
+  void _scheduleReadback() {
+    if (!_active || !_canReadReceipt || _receiptTimer?.isActive == true) return;
+    _receiptTimer = Timer(const Duration(seconds: 1), () {
+      if (mounted && _active && _canReadReceipt && _caughtUp) {
+        unawaited(_sync());
+      }
+    });
   }
 
-  bool get _canReview =>
-      _submission.cursor != null &&
-      !_submission.sending &&
-      _caughtUp &&
+  bool get _idleForReadback =>
       _canReadState &&
       _transcript?.running == false &&
-      _transcript!.dialogs.isEmpty;
+      _transcript!.dialogs.isEmpty &&
+      activeSessionStatusLabel(_runtimeStatus) == null;
 
-  Future<void> _unlockAfterReview() async {
-    if (!_canReview) return;
-    final cursor = _submission.cursor;
-    final proceed = await showDialog<bool>(
-      context: context,
-      builder: (context) => WorkDialog(
-        title: context.tr('恢复发送', 'Resume sending'),
-        content: Text(
-          context.tr(
-            '请先核对会话记录。若上一条消息已经送达，再次发送会产生重复消息。',
-            'Check the conversation history first. If the previous message was delivered, sending it again will create a duplicate.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(context.tr('返回', 'Back')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(context.tr('已核对，恢复发送', 'Checked, resume sending')),
-          ),
-        ],
-      ),
-    );
-    if (mounted &&
-        proceed == true &&
-        _canReview &&
-        _submission.cursor == cursor) {
+  void _checkReadback() {
+    if (!_caughtUp || !_waitingForReceipt) return;
+    if (_readbackGeneration != _generation) {
+      _scheduleReadback();
+      return;
+    }
+    final transcript = _transcript!;
+    final idle = _idleForReadback;
+    final start = _submission.cursor;
+    if (idle && start != null && transcript.cursor < start) {
+      _scheduleReadback();
+      return;
+    }
+    if (idle && start != null) {
       setState(() {
-        if (_submission.unknown) {
-          _submission._localPrompts.removeWhere(
-            (prompt) => prompt.cursor == cursor && !prompt.accepted,
+        final pending = _submission._activePrompt;
+        if (_submission.unknown && pending != null && !pending.accepted) {
+          _submission._localPrompts.remove(pending);
+          pending.finishWithoutConfirmation();
+          _actionError = (
+            '会话记录中未找到这条消息，草稿已保留。',
+            'The message was not found in the conversation. Your draft was kept.',
           );
         }
         _settled();
-        _actionError = null;
       });
     }
+    final queued = _submission._queuedPrompt;
+    if (queued == null || _readingQueueReceipt) return;
+    if (_access?.commands.contains('get_queue') == true) {
+      unawaited(_readQueueReceipt(queued, _generation));
+    } else if (idle && transcript.cursor >= queued.cursor) {
+      setState(() => _finishQueueReceipt(queued, confirmed: false));
+    }
+  }
+
+  Future<void> _readQueueReceipt(_PendingPrompt queued, int generation) async {
+    _readingQueueReceipt = true;
+    try {
+      final items = await widget.node.getQueue(_id);
+      if (!_current(generation) ||
+          !identical(_submission._queuedPrompt, queued)) {
+        return;
+      }
+      final prior = _submission._priorQueueIds;
+      final confirmed =
+          prior != null &&
+          items.any(
+            (item) =>
+                !prior.contains(item.entryId) &&
+                item.text.trim() == queued.message.text.trim(),
+          );
+      // A running node can consume an item between the snapshot and this read.
+      // Wait for its turn to settle so a user-message echo can still confirm it.
+      if (confirmed ||
+          (_caughtUp &&
+              _idleForReadback &&
+              _transcript!.cursor >= queued.cursor)) {
+        setState(() => _finishQueueReceipt(queued, confirmed: confirmed));
+      }
+    } on NodeException catch (error) {
+      if (!_current(generation)) return;
+      if (error.authorizationLost) {
+        widget.authorizationLost();
+      } else {
+        _scheduleReadback();
+      }
+    } finally {
+      _readingQueueReceipt = false;
+      if (mounted && generation != _generation) _checkReadback();
+    }
+  }
+
+  void _finishQueueReceipt(_PendingPrompt queued, {required bool confirmed}) {
+    _submission
+      .._queuedPrompt = null
+      .._priorQueueIds = null;
+    if (confirmed) {
+      queued.confirm();
+    } else {
+      final hasDraft = queued.consumeDraft != null;
+      queued.finishWithoutConfirmation();
+      if (hasDraft) {
+        _actionError = (
+          '未找到这条排队消息，草稿已保留。',
+          'The queued message was not found. Your draft was kept.',
+        );
+      }
+    }
+    _queueUpdates.value++;
   }
 
   bool get _canAbort =>
@@ -1234,6 +1372,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         !_submission.unknown,
     isRunning: () => _transcript?.running == true,
     sendWhenIdle: _sendQueuedWhenIdle,
+    enqueue: (text, delivery) => _submitQueued(text, delivery),
     authorizationLost: widget.authorizationLost,
     updates: _queueUpdates,
     restoreDraft: (text) {
@@ -1650,9 +1789,9 @@ class _ConversationScreenState extends State<ConversationScreen>
         LucideIcons300.circleAlert,
       ),
       _ when running => (runningLabel, defaultIcon),
-      _ when pending && _submission.unknown => (
-        context.tr('发送待核对', 'Send outcome needs review'),
-        LucideIcons300.circleAlert,
+      _ when _submission.unknown || _submission.queueOutcomeUnknown => (
+        context.tr('正在确认消息…', 'Checking message delivery…'),
+        LucideIcons300.clock,
       ),
       _ when pending => (
         context.tr('等待节点确认', 'Waiting for node confirmation'),
@@ -1667,24 +1806,6 @@ class _ConversationScreenState extends State<ConversationScreen>
     ];
     final noticeLabel = context.tr('会话提示', 'Conversation notices');
     final statusActions = <_StatusAction>[
-      if (_canReview)
-        (
-          label: context.tr(
-            '已核对会话，恢复发送',
-            'Conversation checked, resume sending',
-          ),
-          icon: LucideIcons300.history,
-          run: _unlockAfterReview,
-        ),
-      if (_canReviewQueue)
-        (
-          label: context.tr(
-            '已核对队列和会话，恢复发送',
-            'Queue and conversation checked, resume sending',
-          ),
-          icon: LucideIcons300.listChecks,
-          run: _unlockQueueAfterReview,
-        ),
       if (notices.isNotEmpty)
         (
           label: noticeLabel,
