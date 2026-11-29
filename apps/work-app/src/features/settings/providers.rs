@@ -182,7 +182,10 @@ impl DefinitionDraft {
 /// the UI cannot verify their value or remote acceptance.
 #[derive(Clone)]
 enum ExpectedChange {
-    Definition(ProviderDefinition),
+    Definition {
+        value: ProviderDefinition,
+        requires_config_key: bool,
+    },
     Removed(String),
     KeyPresent(String),
     Cleared(String, CredentialLocation),
@@ -190,7 +193,14 @@ enum ExpectedChange {
 impl ExpectedChange {
     fn from_action(action: &ProviderAction) -> Self {
         match action {
-            ProviderAction::Upsert { definition } => Self::Definition(definition.clone()),
+            ProviderAction::Upsert { definition } => Self::Definition {
+                value: definition.clone(),
+                requires_config_key: false,
+            },
+            ProviderAction::UpsertWithKey { definition, .. } => Self::Definition {
+                value: definition.clone(),
+                requires_config_key: true,
+            },
             ProviderAction::RemoveConfig { id } => Self::Removed(id.clone()),
             ProviderAction::SetKey { id, .. } => Self::KeyPresent(id.clone()),
             ProviderAction::ClearCredential { id, location } => {
@@ -200,12 +210,18 @@ impl ExpectedChange {
     }
     fn matches(&self, catalog: &ProviderCatalog) -> bool {
         let id = match self {
-            Self::Definition(d) => &d.id,
+            Self::Definition { value, .. } => &value.id,
             Self::Removed(id) | Self::KeyPresent(id) | Self::Cleared(id, _) => id,
         };
         let entry = catalog.providers.iter().find(|p| p.id == *id);
         match self {
-            Self::Definition(d) => entry.and_then(|p| p.definition.as_ref()) == Some(d),
+            Self::Definition {
+                value,
+                requires_config_key,
+            } => entry.is_some_and(|p| {
+                p.definition.as_ref() == Some(value)
+                    && (!requires_config_key || p.config_key_present)
+            }),
             Self::Removed(_) => entry.is_none_or(|p| !p.configured),
             Self::KeyPresent(_) => {
                 entry.is_some_and(|p| p.stored_credential == StoredCredential::ApiKey)
@@ -527,7 +543,7 @@ fn ProviderSettingsState(
         }
         let expected = mounted.peek().clone();
         let change = ExpectedChange::from_action(&action);
-        if matches!(change, ExpectedChange::Definition(_)) {
+        if matches!(change, ExpectedChange::Definition { .. }) {
             retained_definition.set(Some(draft.peek().clone()));
         }
         let request = ProviderMutation {
@@ -569,7 +585,7 @@ fn ProviderSettingsState(
                             }
                         }
                     }
-                    if matches!(change, ExpectedChange::Definition(_)) {
+                    if matches!(change, ExpectedChange::Definition { .. }) {
                         retained_definition.set(None);
                     }
                     notice.set("已权威回读并核对保存文件的目标字段（凭据仅核对保存来源，不能读取或验证密钥内容）。这不是远端认证或运行时生效证明。新宿主读取新配置，已有活动宿主保持原配置。".into());
@@ -1202,7 +1218,17 @@ mod tests {
     #[test]
     fn provider_expected_readback_requires_exact_definition_and_revision() {
         let mut c = catalog();
-        let change = ExpectedChange::Definition(definition());
+        let change = ExpectedChange::from_action(&ProviderAction::Upsert {
+            definition: definition(),
+        });
+        let with_key = ExpectedChange::from_action(&ProviderAction::UpsertWithKey {
+            definition: definition(),
+            key: "fixture-key".into(),
+        });
+        assert!(!expected_readback(&with_key, &c.revision, &c));
+        c.providers[0].config_key_present = true;
+        assert!(expected_readback(&with_key, &c.revision, &c));
+        c.providers[0].config_key_present = false;
         assert!(expected_readback(&change, &c.revision, &c));
         assert!(!expected_readback(&change, "another-owner-revision", &c));
         c.providers[0].definition.as_mut().unwrap().models[0].reasoning = false;
