@@ -27,12 +27,12 @@ void main() {
       await tester.tap(find.text('安装更新'));
       await tester.pumpAndSettle();
       expect(bridge.calls.last, 'install');
-      expect(find.textContaining('在系统设置中允许 RPI Work 安装应用'), findsOneWidget);
+      expect(find.textContaining('在系统设置中允许 RpiWork 安装应用'), findsOneWidget);
       bridge.needsPermission = false;
       await tester.tap(find.text('安装更新'));
       await tester.pumpAndSettle();
       expect(bridge.calls.where((method) => method == 'install').length, 2);
-      expect(find.textContaining('在系统设置中允许 RPI Work 安装应用'), findsNothing);
+      expect(find.textContaining('在系统设置中允许 RpiWork 安装应用'), findsNothing);
     },
   );
 

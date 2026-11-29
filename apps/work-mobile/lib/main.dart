@@ -67,7 +67,7 @@ class _WorkMobileAppState extends State<WorkMobileApp> {
     language: _language,
     select: _selectLanguage,
     child: MaterialApp(
-      title: 'RPI Work',
+      title: 'RpiWork',
       debugShowCheckedModeBanner: false,
       locale: _language.locale,
       supportedLocales: WorkLanguage.values.map((language) => language.locale),

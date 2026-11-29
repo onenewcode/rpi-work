@@ -166,6 +166,11 @@ class _ConversationScreenState extends State<ConversationScreen>
   int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
+  static const _readingChannel = MethodChannel('rpi_work/reading_mode');
+  LocalHistoryEntry? _readingEntry;
+  bool get _reading => _readingEntry != null;
+  bool _showHistoryRail = true;
+  bool _loadingHistoryMarks = false;
   Key? _historyAnchor;
   int _historyLatestRevision = 0;
   final _olderQuestions = <QuestionSummary>[];
@@ -230,6 +235,12 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   @override
   void dispose() {
+    final readingEntry = _readingEntry;
+    if (readingEntry != null) {
+      _readingEntry = null;
+      readingEntry.remove();
+      unawaited(_setReadingSystemUi(false));
+    }
     WidgetsBinding.instance.removeObserver(this);
     _retry?.cancel();
     _receiptTimer?.cancel();
@@ -1255,6 +1266,39 @@ class _ConversationScreenState extends State<ConversationScreen>
     _jumpToLatest();
   }
 
+  void _enterReading() {
+    final route = ModalRoute.of(context);
+    if (_reading || route == null) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final entry = LocalHistoryEntry(
+      impliesAppBarDismissal: false,
+      onRemove: () {
+        if (!mounted || !_reading) return;
+        setState(() => _readingEntry = null);
+        unawaited(_setReadingSystemUi(false));
+      },
+    );
+    route.addLocalHistoryEntry(entry);
+    setState(() => _readingEntry = entry);
+    unawaited(_setReadingSystemUi(true));
+  }
+
+  Future<void> _setReadingSystemUi(bool enabled) async {
+    try {
+      if (Platform.isAndroid) {
+        await _readingChannel.invokeMethod<void>('set', enabled);
+      } else if (Platform.isIOS) {
+        await SystemChrome.setEnabledSystemUIMode(
+          enabled ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+        );
+      }
+    } on MissingPluginException {
+      // The in-app reading layout also works without a native channel.
+    } on PlatformException {
+      // Keep reading available when system overlays cannot be changed.
+    }
+  }
+
   Future<void> _searchMessages() async {
     final transcript = _transcript;
     if (transcript == null) return;
@@ -1379,11 +1423,12 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   Future<void> _loadHistoryMarks(String? oldestLoaded) async {
-    if (_loading) return;
+    if (_loading || _loadingHistoryMarks) return;
     if (!_hasNativeHistory || _historyUnavailable) {
       await _openEarlierMessages();
       return;
     }
+    _loadingHistoryMarks = true;
     try {
       var leaf = _historyLeaf;
       var before = _historyBefore;
@@ -1443,6 +1488,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         }
         _actionFailed(error);
       }
+    } finally {
+      _loadingHistoryMarks = false;
     }
   }
 
@@ -1842,8 +1889,13 @@ class _ConversationScreenState extends State<ConversationScreen>
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
     );
-    final compactActions =
-        MediaQuery.sizeOf(context).width < 680 || scaler.scale(14) > 20;
+    final width = MediaQuery.sizeOf(context).width;
+    final compactActions = width < 680 || scaler.scale(14) > 20;
+    final nodeInMenu = width < 460 && widget.drawer != null;
+    final sessionNodeLabel = context.tr(
+      '会话节点 ${widget.node.origin.authority}',
+      'Session node ${widget.node.origin.authority}',
+    );
     final canSearch =
         transcript?.messages.any((message) => !message.isTool) == true;
     final hasTools =
@@ -1917,31 +1969,43 @@ class _ConversationScreenState extends State<ConversationScreen>
           run: () => _showNotices(notices),
         ),
     ];
+    final readingActions = [
+      IconButton(
+        tooltip: context.tr('退出全屏阅读', 'Exit fullscreen reading'),
+        onPressed: _readingEntry?.remove,
+        icon: const Icon(LucideIcons300.minimize2),
+      ),
+      const SizedBox(width: 4),
+    ];
     return Scaffold(
       key: _scaffold,
       onDrawerChanged: (open) {
         if (open) stopAutoRead(sessionId: _id);
       },
-      drawer: widget.drawer,
+      drawer: _reading ? null : widget.drawer,
       appBar: AppBar(
         leadingWidth: widget.drawer == null ? null : 96,
-        leading: Row(
-          children: [
-            if (widget.drawer != null)
-              IconButton(
-                tooltip: context.tr('打开会话侧栏', 'Open session sidebar'),
-                onPressed: () => _scaffold.currentState?.openDrawer(),
-                icon: const Icon(LucideIcons300.panelLeft, size: 20),
+        automaticallyImplyLeading: false,
+        leading: _reading
+            ? null
+            : Row(
+                children: [
+                  if (widget.drawer != null)
+                    IconButton(
+                      tooltip: context.tr('打开会话侧栏', 'Open session sidebar'),
+                      onPressed: () => _scaffold.currentState?.openDrawer(),
+                      icon: const Icon(LucideIcons300.panelLeft, size: 20),
+                    ),
+                  IconButton(
+                    tooltip: MaterialLocalizations.of(context)
+                        .backButtonTooltip,
+                    onPressed: widget.close,
+                    icon: const Icon(LucideIcons300.arrowLeftDir),
+                  ),
+                ],
               ),
-            IconButton(
-              tooltip: MaterialLocalizations.of(context).backButtonTooltip,
-              onPressed: widget.close,
-              icon: const Icon(LucideIcons300.arrowLeftDir),
-            ),
-          ],
-        ),
-        titleSpacing: 0,
-        title: widget.switchSession == null
+        titleSpacing: _reading ? 16 : 0,
+        title: _reading || widget.switchSession == null
             ? title
             : Tooltip(
                 message: context.tr('切换会话', 'Switch sessions'),
@@ -1971,128 +2035,162 @@ class _ConversationScreenState extends State<ConversationScreen>
                   ),
                 ),
               ),
-        actions: [
-          IconButton(
-            tooltip: context.tr(
-              '会话节点 ${widget.node.origin.authority}',
-              'Session node ${widget.node.origin.authority}',
-            ),
-            onPressed: _showSessionNode,
-            icon: const Icon(LucideIcons300.server, size: 19),
-          ),
-          SizedBox.square(
-            dimension: 42,
-            child: Tooltip(
-              message: status,
-              excludeFromSemantics: true,
-              child: Semantics(
-                liveRegion: true,
-                label: status,
-                child: Icon(statusIcon, size: 19),
-              ),
-            ),
-          ),
-          if (!compactActions) ...[
-            if (hasTools)
-              IconButton(
-                tooltip: context.tr('工具记录', 'Tool history'),
-                onPressed: _showTools,
-                icon: const Icon(LucideIcons300.terminal, size: 18),
-              ),
-            if (canSearch)
-              IconButton(
-                tooltip: context.tr('搜索消息', 'Search messages'),
-                onPressed: _searchMessages,
-                icon: const Icon(LucideIcons300.search, size: 18),
-              ),
-            IconButton(
-              tooltip: context.tr('重新同步', 'Resync'),
-              onPressed: _loading ? null : _sync,
-              icon: const Icon(LucideIcons300.refreshCw, size: 18),
-            ),
-          ],
-          PopupMenuButton<VoidCallback>(
-            tooltip: context.tr('会话操作', 'Session actions'),
-            icon: const Icon(LucideIcons300.ellipsis, size: 19),
-            onSelected: (open) => open(),
-            itemBuilder: (menuContext) {
-              PopupMenuItem<VoidCallback> shortcut(
-                IconData icon,
-                String label,
-                VoidCallback open, {
-                bool enabled = true,
-              }) => PopupMenuItem(
-                value: open,
-                enabled: enabled,
-                child: Row(
-                  children: [
-                    Icon(icon, size: 18),
-                    const SizedBox(width: 12),
-                    Flexible(child: Text(label)),
-                  ],
+        actions: _reading
+            ? readingActions
+            : <Widget>[
+                if (!nodeInMenu)
+                  IconButton(
+                    tooltip: sessionNodeLabel,
+                    onPressed: _showSessionNode,
+                    icon: const Icon(LucideIcons300.server, size: 19),
+                  ),
+                SizedBox.square(
+                  dimension: 42,
+                  child: Tooltip(
+                    message: status,
+                    excludeFromSemantics: true,
+                    child: Semantics(
+                      liveRegion: true,
+                      label: status,
+                      child: Icon(statusIcon, size: 19),
+                    ),
+                  ),
                 ),
-              );
+                if (!compactActions) ...[
+                  if (hasTools)
+                    IconButton(
+                      tooltip: context.tr('工具记录', 'Tool history'),
+                      onPressed: _showTools,
+                      icon: const Icon(LucideIcons300.terminal, size: 18),
+                    ),
+                  if (canSearch)
+                    IconButton(
+                      tooltip: context.tr('搜索消息', 'Search messages'),
+                      onPressed: _searchMessages,
+                      icon: const Icon(LucideIcons300.search, size: 18),
+                    ),
+                  IconButton(
+                    tooltip: context.tr('重新同步', 'Resync'),
+                    onPressed: _loading ? null : _sync,
+                    icon: const Icon(LucideIcons300.refreshCw, size: 18),
+                  ),
+                ],
+                IconButton(
+                  tooltip: context.tr('全屏阅读', 'Fullscreen reading'),
+                  onPressed: _enterReading,
+                  icon: const Icon(LucideIcons300.maximize2),
+                ),
+                IconButton(
+                  tooltip: _showHistoryRail
+                      ? context.tr(
+                          '隐藏历史消息导航',
+                          'Hide message history navigation',
+                        )
+                      : context.tr(
+                          '显示历史消息导航',
+                          'Show message history navigation',
+                        ),
+                  isSelected: _showHistoryRail,
+                  style: IconButton.styleFrom(
+                    backgroundColor: _showHistoryRail
+                        ? theme.colorScheme.surfaceContainerHighest
+                        : null,
+                  ),
+                  onPressed: () =>
+                      setState(() => _showHistoryRail = !_showHistoryRail),
+                  icon: const Icon(LucideIcons300.listOrdered, size: 18),
+                ),
+                PopupMenuButton<VoidCallback>(
+                  tooltip: context.tr('会话操作', 'Session actions'),
+                  icon: const Icon(LucideIcons300.ellipsis, size: 19),
+                  onSelected: (open) => open(),
+                  itemBuilder: (menuContext) {
+                    PopupMenuItem<VoidCallback> shortcut(
+                      IconData icon,
+                      String label,
+                      VoidCallback open, {
+                      bool enabled = true,
+                    }) => PopupMenuItem(
+                      value: open,
+                      enabled: enabled,
+                      child: Row(
+                        children: [
+                          Icon(icon, size: 18),
+                          const SizedBox(width: 12),
+                          Flexible(child: Text(label)),
+                        ],
+                      ),
+                    );
 
-              final shortcuts = [
-                if (compactActions)
-                  shortcut(
-                    LucideIcons300.search,
-                    menuContext.tr('搜索消息', 'Search messages'),
-                    _searchMessages,
-                    enabled: canSearch,
-                  ),
-                if (widget.openProject case final openProject?)
-                  shortcut(
-                    LucideIcons300.folderOpen,
-                    menuContext.tr('项目文件和变更', 'Project files and changes'),
-                    openProject,
-                  ),
-                if (hasQuestions)
-                  shortcut(
-                    LucideIcons300.history,
-                    menuContext.tr('提问历史', 'Question history'),
-                    _showQuestionHistory,
-                  ),
-                if (hasQueue)
-                  shortcut(
-                    LucideIcons300.listOrdered,
-                    menuContext.tr('消息队列', 'Message queue'),
-                    _showQueue,
-                  ),
-                if (transcript != null)
-                  shortcut(
-                    LucideIcons300.activity,
-                    menuContext.tr('执行轨迹', 'Execution trace'),
-                    _showTrace,
-                  ),
-                if (compactActions)
-                  shortcut(
-                    LucideIcons300.terminal,
-                    menuContext.tr('工具记录', 'Tool history'),
-                    _showTools,
-                    enabled: hasTools,
-                  ),
-                if (compactActions)
-                  shortcut(
-                    LucideIcons300.refreshCw,
-                    menuContext.tr('重新同步', 'Resync'),
-                    _sync,
-                    enabled: !_loading,
-                  ),
-              ];
-              return [
-                ...shortcuts,
-                if (shortcuts.isNotEmpty) const PopupMenuDivider(),
-                shortcut(
-                  LucideIcons300.settings,
-                  menuContext.tr('设置', 'Settings'),
-                  widget.showSettings ?? () => showWorkSettings(context),
+                    final shortcuts = [
+                      if (nodeInMenu)
+                        shortcut(
+                          LucideIcons300.server,
+                          sessionNodeLabel,
+                          _showSessionNode,
+                        ),
+                      if (compactActions)
+                        shortcut(
+                          LucideIcons300.search,
+                          menuContext.tr('搜索消息', 'Search messages'),
+                          _searchMessages,
+                          enabled: canSearch,
+                        ),
+                      if (widget.openProject case final openProject?)
+                        shortcut(
+                          LucideIcons300.folderOpen,
+                          menuContext.tr(
+                            '项目文件和变更',
+                            'Project files and changes',
+                          ),
+                          openProject,
+                        ),
+                      if (hasQuestions)
+                        shortcut(
+                          LucideIcons300.history,
+                          menuContext.tr('提问历史', 'Question history'),
+                          _showQuestionHistory,
+                        ),
+                      if (hasQueue)
+                        shortcut(
+                          LucideIcons300.listOrdered,
+                          menuContext.tr('消息队列', 'Message queue'),
+                          _showQueue,
+                        ),
+                      if (transcript != null)
+                        shortcut(
+                          LucideIcons300.activity,
+                          menuContext.tr('执行轨迹', 'Execution trace'),
+                          _showTrace,
+                        ),
+                      if (compactActions)
+                        shortcut(
+                          LucideIcons300.terminal,
+                          menuContext.tr('工具记录', 'Tool history'),
+                          _showTools,
+                          enabled: hasTools,
+                        ),
+                      if (compactActions)
+                        shortcut(
+                          LucideIcons300.refreshCw,
+                          menuContext.tr('重新同步', 'Resync'),
+                          _sync,
+                          enabled: !_loading,
+                        ),
+                    ];
+                    return [
+                      ...shortcuts,
+                      if (shortcuts.isNotEmpty) const PopupMenuDivider(),
+                      shortcut(
+                        LucideIcons300.settings,
+                        menuContext.tr('设置', 'Settings'),
+                        widget.showSettings ?? () => showWorkSettings(context),
+                      ),
+                    ];
+                  },
                 ),
-              ];
-            },
-          ),
-          const SizedBox(width: 4),
-        ],
+                const SizedBox(width: 4),
+              ],
       ),
       body: SafeArea(
         child: Center(
@@ -2141,12 +2239,13 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ],
                       ),
                     ),
-                    _composer(
-                      running,
-                      constraints.maxHeight,
-                      statusActions: tight ? statusActions : const [],
-                    ),
-                    if (!tight)
+                    if (!_reading)
+                      _composer(
+                        running,
+                        constraints.maxHeight,
+                        statusActions: tight ? statusActions : const [],
+                      ),
+                    if (!tight && !_reading)
                       _footer(
                         statusActions,
                         execution: stopping
@@ -2361,7 +2460,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         (_hasNativeHistory && !_historyUnavailable
             ? !_historyEnd
             : _limit < 2000 && _access?.snapshotLimit == true);
-    final showRail = marks.isNotEmpty || canLoadEarlier;
+    final showRail =
+        !_reading && _showHistoryRail && (marks.isNotEmpty || canLoadEarlier);
     final padding = EdgeInsetsDirectional.fromSTEB(
       showRail ? ConversationHistoryRail.width : 18,
       tight ? 4 : 18,

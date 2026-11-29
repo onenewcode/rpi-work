@@ -1,4 +1,4 @@
-# RPI Work 移动端
+# RpiWork 移动端
 
 Flutter 客户端面向 Android 和 iOS。手机通过一次性二维码连接现有 RPI Work 节点，项目、会话和任务继续由该节点管理。
 

@@ -3,6 +3,9 @@ package com.pirust.rpiwork
 import android.content.ClipboardManager
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -12,6 +15,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
     private var replySpeech: ReplySpeech? = null
+    private var readingFullscreen = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -22,6 +26,21 @@ class MainActivity : FlutterActivity() {
         AndroidUpdates(this).register(
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/android_updates"),
         )
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/reading_mode")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "set") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val enabled = call.arguments as? Boolean
+                if (enabled == null) {
+                    result.error("invalid_reading_mode", null, null)
+                } else {
+                    readingFullscreen = enabled
+                    updateReadingSystemBars()
+                    result.success(null)
+                }
+            }
         val language = getSharedPreferences("work_language", MODE_PRIVATE)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/language")
             .setMethodCallHandler { call, result ->
@@ -90,6 +109,23 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+    }
+
+    private fun updateReadingSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val bars = WindowInsetsCompat.Type.systemBars()
+        if (readingFullscreen) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(bars)
+        } else {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            controller.show(bars)
+        }
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        if (readingFullscreen) updateReadingSystemBars()
     }
 
     override fun onStart() {

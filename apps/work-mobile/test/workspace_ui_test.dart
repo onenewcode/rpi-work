@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
+import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/conversation/conversation.dart';
 import 'package:work_mobile/src/node/work_node.dart';
@@ -144,8 +145,10 @@ void main() {
     await tester.tap(find.text('原始会话标题'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '原始草稿');
+    expect(find.byTooltip('隐藏历史消息导航').hitTestable(), findsOneWidget);
     await tester.tap(find.byTooltip('会话操作'));
     await tester.pumpAndSettle();
+    expect(find.text('会话节点 ${node.origin.authority}'), findsOneWidget);
     expect(find.text('搜索消息'), findsOneWidget);
     expect(find.text('重新同步'), findsOneWidget);
     await tester.tap(find.text('设置'));
@@ -390,7 +393,7 @@ void main() {
         await tester.tap(find.text('包含归档'));
         await tester.pumpAndSettle();
         expect(find.text('Archived work'), findsOneWidget);
-        expect(find.text('已归档 · Alpha'), findsOneWidget);
+        expect(_statusIcon('已归档'), findsOneWidget);
         await tester.tap(_projectFilter);
         await tester.pumpAndSettle();
         expect(
@@ -422,7 +425,7 @@ void main() {
     await _selectProject(tester, 'Alpha');
     await _selectProject(tester, '只看进行中');
     expect(find.text('Ready for input'), findsOneWidget);
-    expect(find.text('等待回答'), findsOneWidget);
+    expect(_statusIcon('等待回答'), findsOneWidget);
     expect(find.text('Background job'), findsNothing);
     expect(find.text('Finished work'), findsNothing);
     await _search(tester, '无匹配');
@@ -446,19 +449,19 @@ void main() {
     await tester.enterText(find.byType(TextField), '稍后发送');
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
-    expect(find.text('有草稿 · Alpha'), findsOneWidget);
+    expect(_statusIcon('有草稿'), findsOneWidget);
     await tester.tap(find.text('Second work'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('切换会话'));
     await tester.pumpAndSettle();
-    expect(find.text('Alpha · 有草稿'), findsOneWidget);
+    expect(_statusIcon('有草稿'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('switch-a')));
     await tester.pumpAndSettle();
     expect(find.text('稍后发送'), findsOneWidget);
     await tester.enterText(find.byType(TextField), '');
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('有草稿'), findsNothing);
+    expect(_statusIcon('有草稿'), findsNothing);
   });
 
   testWidgets('034 archive updates only the chosen session and hides its row', (
@@ -488,7 +491,7 @@ void main() {
       expect(node.preferences, [(id: 'a', pinned: null, archived: false)]);
       await _selectProject(tester, '包含归档');
       expect(find.text('Old work'), findsOneWidget);
-      expect(find.textContaining('已归档'), findsNothing);
+      expect(_statusIcon('已归档'), findsNothing);
     },
   );
 
@@ -574,10 +577,10 @@ void main() {
         tester.getTopLeft(find.text(title)).dy,
     ];
     expect(positions, orderedEquals([...positions]..sort()));
-    expect(find.text('等待回答 · Alpha'), findsOneWidget);
-    expect(find.text('待恢复 · Alpha'), findsOneWidget);
-    expect(find.text('已中断 · Alpha'), findsOneWidget);
-    expect(find.text('离线 · Alpha'), findsOneWidget);
+    expect(_statusIcon('等待回答'), findsOneWidget);
+    expect(_statusIcon('待恢复'), findsOneWidget);
+    expect(_statusIcon('已中断'), findsOneWidget);
+    expect(_statusIcon('离线'), findsOneWidget);
   });
 
   testWidgets('foreground settlements notify once and open the other session', (
@@ -853,7 +856,7 @@ void main() {
         await tester.enterText(panelSearch, 'betA');
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('switch-a')), findsNothing);
-        expect(find.text('Beta · 等待回答'), findsOneWidget);
+        expect(_statusIcon('等待回答'), findsOneWidget);
         expect(
           tester.getBottomRight(second).dy,
           lessThanOrEqualTo(
@@ -907,9 +910,18 @@ void main() {
       for (final label in labels) tester.getTopLeft(_drawerText(label)).dy,
     ];
     expect(offsets, orderedEquals([...offsets]..sort()));
-    expect(_drawerText('Alpha · 启动中'), findsOneWidget);
-    expect(_drawerText('Alpha · 等待回答'), findsOneWidget);
-    expect(_drawerText('Beta · 已归档'), findsNothing);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('启动中')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('等待回答')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('已归档')),
+      findsNothing,
+    );
     await _selectProject(tester, '包含归档');
 
     final search = find.descendant(
@@ -920,6 +932,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(_drawerText('Pinned work'), findsNothing);
     expect(_drawerText('Archived work').hitTestable(), findsOneWidget);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('已归档')),
+      findsOneWidget,
+    );
     await tester.tap(_drawerText('Archived work'));
     await tester.pumpAndSettle();
     expect(_drawer, findsNothing);
@@ -943,9 +959,19 @@ void main() {
     await tester.tap(find.text('First work'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '保留这条草稿');
+    await tester.tap(find.byTooltip('全屏阅读'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(ConversationScreen), findsOneWidget);
+    expect(find.text('保留这条草稿'), findsOneWidget);
     await _openDrawer(tester);
 
-    expect(_drawerText('Alpha · 有草稿'), findsOneWidget);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('有草稿')),
+      findsOneWidget,
+    );
     expect(
       tester.getSemantics(
         find.descendant(
@@ -977,7 +1003,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(ConversationScreen), findsNothing);
     expect(find.byTooltip('筛选会话 · Alpha'), findsOneWidget);
-    expect(find.text('有草稿'), findsOneWidget);
+    expect(_statusIcon('有草稿'), findsOneWidget);
     expect(find.text('Second work'), findsNothing);
   });
 
@@ -991,15 +1017,24 @@ void main() {
     await tester.tap(find.text('First work'));
     await tester.pumpAndSettle();
     await _openDrawer(tester);
-    expect(_drawerText('Alpha · 启动中'), findsNothing);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('启动中')),
+      findsNothing,
+    );
 
     node.emit('agent_start', 1);
     await tester.pumpAndSettle();
-    expect(_drawerText('Alpha · 运行中'), findsOneWidget);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('运行中')),
+      findsOneWidget,
+    );
 
     node.emit('agent_settled', 2);
     await tester.pumpAndSettle();
-    expect(_drawerText('Alpha · 运行中'), findsNothing);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('运行中')),
+      findsNothing,
+    );
   });
 
   testWidgets('the compact conversation menu shows live tool details', (
@@ -1168,8 +1203,15 @@ void main() {
       );
 
       await _selectProject(tester, name);
-      expect(find.text('运行中'), findsOneWidget);
+      expect(_statusIcon('运行中'), findsOneWidget);
       final menu = find.byTooltip('$name · $title：会话操作');
+      final leading = find.descendant(
+        of: menu,
+        matching: find.byIcon(LucideIcons300.messageCircle),
+      );
+      expect(tester.widget<Icon>(leading).size, 14);
+      final background = find.descendant(of: menu, matching: find.byType(Ink));
+      expect(tester.getSize(background), const Size.square(26));
       for (final control in [
         find.widgetWithText(FilledButton, '新建会话'),
         find.byType(TextField),
@@ -1191,29 +1233,39 @@ void main() {
     },
   );
 
-  testWidgets('045 session status text stays readable across theme changes', (
+  testWidgets('045 session status icons stay legible across theme changes', (
     tester,
   ) async {
-    final platform = tester.platformDispatcher;
-    platform.platformBrightnessTestValue = Brightness.light;
-    addTearDown(platform.clearPlatformBrightnessTestValue);
-    await _show(
-      tester,
-      _Node(
-        _catalog(sessions: [_session('a', 'Active task', status: 'running')]),
-      ),
-    );
+    final semantics = tester.ensureSemantics();
+    try {
+      final platform = tester.platformDispatcher;
+      platform.platformBrightnessTestValue = Brightness.light;
+      addTearDown(platform.clearPlatformBrightnessTestValue);
+      await _show(
+        tester,
+        _Node(
+          _catalog(sessions: [_session('a', 'Active task', status: 'running')]),
+        ),
+      );
 
-    for (final brightness in Brightness.values) {
-      platform.platformBrightnessTestValue = brightness;
-      await tester.pumpAndSettle();
-      final text = find.text('运行中 · Alpha');
-      final theme = Theme.of(tester.element(text));
-      final surface = theme.colorScheme.surface;
-      final foreground = tester.widget<Text>(text).style!.color!;
-      expect(theme.brightness, brightness);
-      expect(theme.colorScheme, workTheme(brightness).colorScheme);
-      expect(_contrast(foreground, surface), greaterThanOrEqualTo(4.5));
+      for (final brightness in Brightness.values) {
+        platform.platformBrightnessTestValue = brightness;
+        await tester.pumpAndSettle();
+        final status = _statusIcon('运行中');
+        final icon = tester.widget<Icon>(status);
+        final theme = Theme.of(tester.element(status));
+        final surface = theme.colorScheme.surface;
+        final foreground = icon.color!;
+        expect(icon.icon, LucideIcons300.activity);
+        expect(find.bySemanticsLabel(RegExp('运行中')), findsOneWidget);
+        expect(find.textContaining('运行中'), findsNothing);
+        expect(find.byTooltip('运行中'), findsNothing);
+        expect(theme.brightness, brightness);
+        expect(theme.colorScheme, workTheme(brightness).colorScheme);
+        expect(_contrast(foreground, surface), greaterThanOrEqualTo(4.5));
+      }
+    } finally {
+      semantics.dispose();
     }
   });
 
@@ -1301,6 +1353,10 @@ Future<void> _show(WidgetTester tester, _Node node) async {
 
 final _projectFilter = find.byKey(const ValueKey('project-filter'));
 final _drawer = find.byType(Drawer);
+
+Finder _statusIcon(String label) => find.byWidgetPredicate(
+  (widget) => widget is Icon && widget.semanticLabel == label,
+);
 
 Finder _drawerText(String text) =>
     find.descendant(of: _drawer, matching: find.text(text));

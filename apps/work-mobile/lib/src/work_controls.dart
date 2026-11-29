@@ -107,6 +107,7 @@ class WorkPanelAction extends StatelessWidget {
     required this.icon,
     required this.label,
     this.description,
+    this.indicators = const [],
     this.selected = false,
     required this.onPressed,
   });
@@ -114,6 +115,7 @@ class WorkPanelAction extends StatelessWidget {
   final IconData icon;
   final String label;
   final String? description;
+  final List<Widget> indicators;
   final bool selected;
   final VoidCallback? onPressed;
 
@@ -155,6 +157,7 @@ class WorkPanelAction extends StatelessWidget {
                     ],
                   ),
                 ),
+                ...indicators,
                 if (selected) const Icon(LucideIcons300.check, size: 16),
               ],
             ),

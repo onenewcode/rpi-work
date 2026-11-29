@@ -51,15 +51,6 @@ int catalogSessionPriority(SessionSummary session) =>
       _ => 2,
     };
 
-String? sessionIssueLabel(
-  SessionSummary session, {
-  String? liveStatus,
-  BuildContext? context,
-}) => sessionIssue(
-  session,
-  liveStatus: liveStatus,
-)?.localizedLabel(context: context);
-
 String? sessionStatusLabel(String? status, {BuildContext? context}) =>
     activeSessionStatusLabel(status, context: context) ??
     switch (status) {

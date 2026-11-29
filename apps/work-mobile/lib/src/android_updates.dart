@@ -197,8 +197,8 @@ class AndroidUpdates extends ChangeNotifier with WidgetsBindingObserver {
       final result = await _channel.invokeMethod<String>('install');
       _feedback = result == 'permission'
           ? (
-              '在系统设置中允许 RPI Work 安装应用，返回后再点「安装更新」。',
-              'In system settings, allow RPI Work to install apps. Then return and tap Install update again.',
+              '在系统设置中允许 RpiWork 安装应用，返回后再点「安装更新」。',
+              'In system settings, allow RpiWork to install apps. Then return and tap Install update again.',
             )
           : null;
     } on PlatformException catch (error) {
@@ -358,7 +358,7 @@ class AndroidUpdates extends ChangeNotifier with WidgetsBindingObserver {
     '更新包与当前应用不匹配，或版本号偏低。' =>
       'The update package does not match this app or its version is too old.',
     '更新包签名与当前安装不一致。请使用同一签名的正式版本。' => 'The update signature does not match the installed app. Use an official release with the same signature.',
-    '请返回 RPI Work 后重试安装。' => 'Return to RPI Work and try installing again.',
+    '请返回 RpiWork 后重试安装。' => 'Return to RpiWork and try installing again.',
     '下载超出发布文件大小。' => 'The download exceeded the published file size.',
     '已拒绝非官方更新地址。' => 'An unofficial update address was rejected.',
     _ => message,

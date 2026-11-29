@@ -119,6 +119,37 @@ void main() {
         find.widgetWithText(SelectableText, newer).hitTestable(),
         findsOneWidget,
       );
+      final hideHistory = _icon('隐藏历史消息导航');
+      final showHistory = _icon('显示历史消息导航');
+      final selected = find.widgetWithText(SelectableText, newer);
+      final anchoredTop = t.getTopLeft(selected).dy;
+      await t.tap(hideHistory);
+      await t.pumpAndSettle();
+      expect(rail, findsNothing);
+      expect(showHistory.hitTestable(), findsOneWidget);
+      expect(selected.hitTestable(), findsOneWidget);
+      expect(t.getTopLeft(selected).dy, anchoredTop);
+      expect(_icon('回到最新消息').hitTestable(), findsOneWidget);
+      expect(submission.draft, '未发送的草稿');
+      await t.tap(showHistory);
+      await t.pumpAndSettle();
+      expect(rail, findsOneWidget);
+      expect(hideHistory.hitTestable(), findsOneWidget);
+      expect(t.getTopLeft(selected).dy, anchoredTop);
+
+      await t.tap(_icon('全屏阅读'));
+      await t.pumpAndSettle();
+      expect(_icon('退出全屏阅读').hitTestable(), findsOneWidget);
+      expect(_input, findsNothing);
+      expect(rail, findsNothing);
+      expect(t.getTopLeft(selected).dy, anchoredTop);
+      expect(_icon('回到最新消息').hitTestable(), findsOneWidget);
+      await t.tap(_icon('退出全屏阅读'));
+      await t.pumpAndSettle();
+      expect(rail, findsOneWidget);
+      expect(t.getTopLeft(selected).dy, anchoredTop);
+      expect(_editor(t).controller.text, '未发送的草稿');
+
       await t.tap(_icon('回到最新消息'));
       await t.pumpAndSettle();
       expect(mark(25), findsOneWidget);

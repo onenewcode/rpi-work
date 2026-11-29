@@ -336,17 +336,57 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
-  String? _sessionLabel(SessionSummary session) {
+  ({IconData icon, String label})? _sessionStatusIndicator(
+    SessionSummary session,
+  ) {
     final liveStatus = session.id == _selected?.id ? _liveSessionStatus : null;
-    return sessionIssueLabel(
-          session,
-          liveStatus: liveStatus,
-          context: context,
-        ) ??
-        sessionStatusLabel(
-          liveStatus ?? catalogSessionStatus(session),
-          context: context,
-        );
+    final issue = sessionIssue(session, liveStatus: liveStatus);
+    if (issue != null) {
+      return (
+        icon: switch (issue) {
+          SessionIssue.interrupted => LucideIcons300.circleAlert,
+          SessionIssue.needsResume => LucideIcons300.circlePause,
+        },
+        label: issue.localizedLabel(context: context),
+      );
+    }
+    final status = liveStatus ?? catalogSessionStatus(session);
+    if (status == 'idle') {
+      return (icon: LucideIcons300.circle, label: context.tr('空闲', 'Idle'));
+    }
+    final icon = switch (status) {
+      'running' => LucideIcons300.activity,
+      'starting' => LucideIcons300.clock,
+      'awaiting_input' || 'waiting_for_input' => LucideIcons300.circleHelp,
+      'cancelling' || 'stopping' => LucideIcons300.circleStop,
+      'offline' => LucideIcons300.unplug,
+      'closed' => LucideIcons300.circleX,
+      _ => null,
+    };
+    final label = sessionStatusLabel(status, context: context);
+    return icon == null || label == null ? null : (icon: icon, label: label);
+  }
+
+  List<Widget> _sessionIndicators(SessionSummary session) {
+    final color = Theme.of(context).colorScheme.onSurfaceVariant;
+    return [
+      for (final indicator in [
+        ?_sessionStatusIndicator(session),
+        if (_submissions[session.id]?.hasDraft == true)
+          (icon: LucideIcons300.squarePen, label: context.tr('有草稿', 'Draft')),
+        if (session.archived)
+          (icon: LucideIcons300.archive, label: context.tr('已归档', 'Archived')),
+      ])
+        SizedBox.square(
+          dimension: 22,
+          child: Icon(
+            indicator.icon,
+            size: 15,
+            color: color,
+            semanticLabel: indicator.label,
+          ),
+        ),
+    ];
   }
 
   void _sessionStatusChanged(String id, String? status) {
@@ -596,13 +636,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       key: ValueKey('$keyPrefix-${session.id}'),
       icon: session.pinned ? LucideIcons300.pin : LucideIcons300.messageSquare,
       label: session.title,
-      description: [
-        ?projectName,
-        ?_sessionLabel(session),
-        if (_submissions[session.id]?.hasDraft == true)
-          context.tr('有草稿', 'Draft'),
-        if (session.archived) context.tr('已归档', 'Archived'),
-      ].join(' · '),
+      description: projectName,
+      indicators: _sessionIndicators(session),
       selected: session.id == _selected?.id,
       onPressed: onPressed,
     );
@@ -1268,12 +1303,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final subject = projectName == null
         ? session.title
         : '$projectName · ${session.title}';
+    final indicators = _sessionIndicators(session);
     final details = [
       if (compact && !inDirectory) ?projectName,
-      ?_sessionLabel(session),
-      if (_submissions[session.id]?.hasDraft == true)
-        context.tr('有草稿', 'Draft'),
-      if (session.archived) context.tr('已归档', 'Archived'),
       if (!compact && !inDirectory && _projectId == null) ?projectName,
       if (!compact) ?_previews[session.id],
     ];
@@ -1309,19 +1341,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   container: session.pinned,
                   label: session.pinned ? context.tr('已置顶', 'Pinned') : null,
                   child: Ink(
-                    width: 34,
-                    height: 34,
+                    width: 26,
+                    height: 26,
                     decoration: BoxDecoration(
                       color: session.pinned
                           ? colors.primaryContainer
                           : colors.surfaceContainer,
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(8),
                     ),
                     child: Icon(
                       session.pinned
                           ? LucideIcons300.pin
                           : LucideIcons300.messageCircle,
-                      size: 17,
+                      size: 14,
                       color: session.pinned
                           ? colors.primary
                           : colors.onSurfaceVariant,
@@ -1393,15 +1425,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 ],
                               ),
                             ),
-                            if (details.isNotEmpty) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                details.join(' · '),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: supportingStyle,
+                            if (indicators.isNotEmpty || details.isNotEmpty)
+                              Row(
+                                children: [
+                                  ...indicators,
+                                  if (indicators.isNotEmpty &&
+                                      details.isNotEmpty)
+                                    const SizedBox(width: 4),
+                                  if (details.isNotEmpty)
+                                    Expanded(
+                                      child: Text(
+                                        details.join(' · '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: supportingStyle,
+                                      ),
+                                    ),
+                                ],
                               ),
-                            ],
                           ],
                         ),
                       ),
