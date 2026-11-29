@@ -12,6 +12,7 @@ import '../node/work_node.dart';
 import '../session_status.dart';
 import '../work_controls.dart';
 import '../work_language.dart';
+import '../work_settings.dart';
 import '../work_theme.dart';
 import 'draft_attachment.dart';
 import 'execution_trace.dart';
@@ -119,6 +120,7 @@ class ConversationScreen extends StatefulWidget {
     required this.submission,
     required this.close,
     this.switchSession,
+    this.showSettings,
     this.drawer,
     this.aggregateTools = false,
     this.sessionStatusChanged,
@@ -134,6 +136,7 @@ class ConversationScreen extends StatefulWidget {
   final SessionSubmission submission;
   final VoidCallback close;
   final VoidCallback? switchSession;
+  final VoidCallback? showSettings;
   final Widget? drawer;
   final bool aggregateTools;
   final ValueChanged<String?>? sessionStatusChanged;
@@ -1907,59 +1910,86 @@ class _ConversationScreenState extends State<ConversationScreen>
               icon: const Icon(LucideIcons300.refreshCw, size: 18),
             ),
           ],
-          if (compactActions ||
-              widget.openProject != null ||
-              hasQuestions ||
-              hasQueue ||
-              _access != null ||
-              transcript != null)
-            PopupMenuButton<VoidCallback>(
-              tooltip: context.tr('会话操作', 'Session actions'),
-              icon: const Icon(LucideIcons300.ellipsis, size: 19),
-              onSelected: (open) => open(),
-              itemBuilder: (context) => [
+          PopupMenuButton<VoidCallback>(
+            tooltip: context.tr('会话操作', 'Session actions'),
+            icon: const Icon(LucideIcons300.ellipsis, size: 19),
+            onSelected: (open) => open(),
+            itemBuilder: (menuContext) {
+              PopupMenuItem<VoidCallback> shortcut(
+                IconData icon,
+                String label,
+                VoidCallback open, {
+                bool enabled = true,
+              }) => PopupMenuItem(
+                value: open,
+                enabled: enabled,
+                child: Row(
+                  children: [
+                    Icon(icon, size: 18),
+                    const SizedBox(width: 12),
+                    Flexible(child: Text(label)),
+                  ],
+                ),
+              );
+
+              final shortcuts = [
                 if (compactActions)
-                  PopupMenuItem(
-                    value: _searchMessages,
+                  shortcut(
+                    LucideIcons300.search,
+                    menuContext.tr('搜索消息', 'Search messages'),
+                    _searchMessages,
                     enabled: canSearch,
-                    child: Text(context.tr('搜索消息', 'Search messages')),
                   ),
-                if (widget.openProject != null)
-                  PopupMenuItem(
-                    value: widget.openProject,
-                    child: Text(
-                      context.tr('项目文件和变更', 'Project files and changes'),
-                    ),
+                if (widget.openProject case final openProject?)
+                  shortcut(
+                    LucideIcons300.folderOpen,
+                    menuContext.tr('项目文件和变更', 'Project files and changes'),
+                    openProject,
                   ),
                 if (hasQuestions)
-                  PopupMenuItem(
-                    value: _showQuestionHistory,
-                    child: Text(context.tr('提问历史', 'Question history')),
+                  shortcut(
+                    LucideIcons300.history,
+                    menuContext.tr('提问历史', 'Question history'),
+                    _showQuestionHistory,
                   ),
                 if (hasQueue)
-                  PopupMenuItem(
-                    value: _showQueue,
-                    child: Text(context.tr('消息队列', 'Message queue')),
+                  shortcut(
+                    LucideIcons300.listOrdered,
+                    menuContext.tr('消息队列', 'Message queue'),
+                    _showQueue,
                   ),
                 if (transcript != null)
-                  PopupMenuItem(
-                    value: _showTrace,
-                    child: Text(context.tr('执行轨迹', 'Execution trace')),
+                  shortcut(
+                    LucideIcons300.activity,
+                    menuContext.tr('执行轨迹', 'Execution trace'),
+                    _showTrace,
                   ),
                 if (compactActions)
-                  PopupMenuItem(
-                    value: _showTools,
+                  shortcut(
+                    LucideIcons300.terminal,
+                    menuContext.tr('工具记录', 'Tool history'),
+                    _showTools,
                     enabled: hasTools,
-                    child: Text(context.tr('工具记录', 'Tool history')),
                   ),
                 if (compactActions)
-                  PopupMenuItem(
-                    value: _sync,
+                  shortcut(
+                    LucideIcons300.refreshCw,
+                    menuContext.tr('重新同步', 'Resync'),
+                    _sync,
                     enabled: !_loading,
-                    child: Text(context.tr('重新同步', 'Resync')),
                   ),
-              ],
-            ),
+              ];
+              return [
+                ...shortcuts,
+                if (shortcuts.isNotEmpty) const PopupMenuDivider(),
+                shortcut(
+                  LucideIcons300.settings,
+                  menuContext.tr('设置', 'Settings'),
+                  widget.showSettings ?? () => showWorkSettings(context),
+                ),
+              ];
+            },
+          ),
           const SizedBox(width: 4),
         ],
       ),

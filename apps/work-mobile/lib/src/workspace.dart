@@ -772,6 +772,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               }
             },
             switchSession: _showSessionSwitcher,
+            showSettings: _showSettings,
             forkFromQuestion: (entryId) => _forkFromQuestion(current, entryId),
             drawer: _sessionDrawer(),
             aggregateTools: _aggregateTools.value,

@@ -97,7 +97,8 @@ void main() {
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(saved, isTrue);
-      await tester.tap(find.byTooltip('关闭'));
+      expect(find.widgetWithText(AppBar, '设置'), findsOneWidget);
+      await tester.tap(find.byType(BackButton));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Tool session'));
       await tester.pumpAndSettle();
@@ -143,9 +144,15 @@ void main() {
     await tester.tap(find.text('原始会话标题'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '原始草稿');
-    await _openDrawer(tester);
-    await tester.tap(_drawerText('设置'));
+    await tester.tap(find.byTooltip('会话操作'));
     await tester.pumpAndSettle();
+    expect(find.text('搜索消息'), findsOneWidget);
+    expect(find.text('重新同步'), findsOneWidget);
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AppBar, '设置'), findsOneWidget);
+    expect(find.byType(WorkPanel), findsNothing);
+    expect(find.byType(ConversationScreen), findsNothing);
     await tester.tap(find.text('语言'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('English'));
@@ -154,7 +161,7 @@ void main() {
     expect(find.text('Settings'), findsOneWidget);
     expect(find.text('Language'), findsOneWidget);
     expect(find.text('Group tool messages'), findsOneWidget);
-    await tester.tap(find.byTooltip('Close'));
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.byTooltip('Send message'), findsOneWidget);
     expect(find.text('原始草稿'), findsOneWidget);
@@ -959,11 +966,11 @@ void main() {
     await tester.tap(_drawerText('设置'));
     await tester.pumpAndSettle();
     expect(_drawer, findsNothing);
-    expect(find.byType(WorkPanel), findsOneWidget);
+    expect(find.widgetWithText(AppBar, '设置'), findsOneWidget);
     expect(find.text('节点连接'), findsOneWidget);
     expect(find.text('回复朗读'), findsOneWidget);
     expect(find.text('聚合工具消息'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭'));
+    await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byTooltip('返回'));

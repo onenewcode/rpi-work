@@ -13,53 +13,87 @@ Future<void> showWorkSettings(
   VoidCallback? showUpdates,
   ValueNotifier<bool>? aggregateTools,
   ValueChanged<bool>? setAggregateTools,
-}) => showWorkPanel<void>(
-  context,
-  title: '设置',
-  englishTitle: 'Settings',
-  builder: (context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      if (WorkLanguageScope.maybeOf(context) case final language?)
-        WorkPanelAction(
-          icon: LucideIcons300.languages,
-          label: context.tr('语言', 'Language'),
-          description: language.language.label,
-          onPressed: () => _showLanguages(context, language),
-        ),
-      if (nodeDetails != null)
-        WorkPanelAction(
-          icon: LucideIcons300.server,
-          label: context.tr('节点连接', 'Node connection'),
-          onPressed: () {
-            Navigator.pop(context);
-            nodeDetails();
-          },
-        ),
-      if (aggregateTools != null)
-        ValueListenableBuilder(
-          valueListenable: aggregateTools,
-          builder: (context, value, _) => SwitchListTile(
-            secondary: const Icon(LucideIcons300.layers, size: 17),
-            title: Text(context.tr('聚合工具消息', 'Group tool messages')),
-            value: value,
-            onChanged: setAggregateTools,
+}) => Navigator.of(context).push<void>(
+  MaterialPageRoute<void>(
+    builder: (context) => Scaffold(
+      appBar: AppBar(title: Text(context.tr('设置', 'Settings'))),
+      body: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 600),
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              children: [
+                if (WorkLanguageScope.maybeOf(context) case final language?)
+                  _SettingsLink(
+                    icon: LucideIcons300.languages,
+                    title: context.tr('语言', 'Language'),
+                    subtitle: language.language.label,
+                    onTap: () => _showLanguages(context, language),
+                  ),
+                if (nodeDetails != null)
+                  _SettingsLink(
+                    icon: LucideIcons300.server,
+                    title: context.tr('节点连接', 'Node connection'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      nodeDetails();
+                    },
+                  ),
+                if (aggregateTools != null)
+                  ValueListenableBuilder(
+                    valueListenable: aggregateTools,
+                    builder: (context, value, _) => SwitchListTile(
+                      secondary: const Icon(LucideIcons300.layers, size: 20),
+                      title: Text(context.tr('聚合工具消息', 'Group tool messages')),
+                      value: value,
+                      onChanged: setAggregateTools,
+                    ),
+                  ),
+                _SettingsLink(
+                  icon: LucideIcons300.volume2,
+                  title: context.tr('回复朗读', 'Read replies aloud'),
+                  onTap: () => showReplyReadingSettings(context),
+                ),
+                if (showUpdates != null)
+                  _SettingsLink(
+                    icon: LucideIcons300.download,
+                    title: context.tr('应用更新', 'App updates'),
+                    onTap: showUpdates,
+                  ),
+              ],
+            ),
           ),
         ),
-      WorkPanelAction(
-        icon: LucideIcons300.volume2,
-        label: context.tr('回复朗读', 'Read replies aloud'),
-        onPressed: () => showReplyReadingSettings(context),
       ),
-      if (showUpdates != null)
-        WorkPanelAction(
-          icon: LucideIcons300.download,
-          label: context.tr('应用更新', 'App updates'),
-          onPressed: showUpdates,
-        ),
-    ],
+    ),
   ),
 );
+
+class _SettingsLink extends StatelessWidget {
+  const _SettingsLink({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    leading: Icon(icon, size: 20),
+    title: Text(title),
+    subtitle: subtitle == null ? null : Text(subtitle!),
+    trailing: const Icon(LucideIcons300.chevronRight, size: 18),
+    onTap: onTap,
+  );
+}
 
 Future<void> _showLanguages(
   BuildContext context,
