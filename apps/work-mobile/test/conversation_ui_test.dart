@@ -87,6 +87,7 @@ void main() {
       await t.pumpAndSettle();
       final model = find.byTooltip('选择 Provider 和模型');
       final thinking = find.byTooltip('选择思考等级');
+      expect(t.getRect(_icon('添加附件')).left, lessThan(40));
       expect(model.hitTestable(), findsOneWidget);
       expect(thinking.hitTestable(), findsOneWidget);
       expect(t.getCenter(model).dy, t.getCenter(_send).dy);

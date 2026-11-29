@@ -2059,7 +2059,8 @@ class _ConversationScreenState extends State<ConversationScreen>
                     else
                       const Spacer(),
                     if (showThinking)
-                      Flexible(
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 92),
                         child: _composerRuntimeButton(RuntimePicker.thinking),
                       ),
                   ],
