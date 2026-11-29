@@ -47,6 +47,7 @@ Future<void> _render(
   Transcript transcript, {
   Brightness brightness = Brightness.light,
   double scale = 1,
+  String? durationLabel,
 }) async {
   await tester.binding.setSurfaceSize(const Size(320, 568));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -62,8 +63,10 @@ Future<void> _render(
           body: ListView.builder(
             padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
             itemCount: transcript.messages.length,
-            itemBuilder: (_, index) =>
-                ChatMessageTile(message: transcript.messages[index]),
+            itemBuilder: (_, index) => ChatMessageTile(
+              message: transcript.messages[index],
+              durationLabel: durationLabel,
+            ),
           ),
         ),
       ),
@@ -148,10 +151,18 @@ void main() {
         ),
       ),
     );
-    for (final (_, icon) in cases) {
-      expect(find.byIcon(icon), findsOneWidget);
+    for (final (name, icon) in cases) {
+      final row = find.widgetWithText(ListTile, name);
+      expect(
+        find.descendant(of: row, matching: find.byIcon(icon)),
+        findsOneWidget,
+      );
     }
     expect(find.byIcon(LucideIcons300.bookOpen), findsOneWidget);
+    expect(
+      find.byIcon(LucideIcons300.circleCheck),
+      findsNWidgets(cases.length + 1),
+    );
     expect(find.byIcon(LucideIcons300.circleAlert), findsOneWidget);
     expect(find.byIcon(LucideIcons300.loaderCircle), findsOneWidget);
   });
@@ -445,7 +456,8 @@ void main() {
   ) async {
     final transcript = _snapshot()
       ..apply(_tool('end', 1, {'toolName': '读取', 'result': '构建结果'}));
-    await _render(tester, transcript, scale: 2);
+    const elapsed = '耗时 40 毫秒（本机观测）';
+    await _render(tester, transcript, scale: 2, durationLabel: '40 毫秒（本机观测）');
     final header = find.byType(ListTile);
     expect(tester.getSize(header).height, greaterThanOrEqualTo(48));
     expect(
@@ -453,9 +465,14 @@ void main() {
       findsWidgets,
     );
     expect(_text('构建结果'), findsNothing);
+    expect(_text('已完成'), findsNothing);
+    expect(_text(elapsed), findsNothing);
+    expect(find.byTooltip(elapsed), findsOneWidget);
+    expect(find.byIcon(LucideIcons300.timer).hitTestable(), findsOneWidget);
     await tester.tap(_text('读取'));
     await tester.pumpAndSettle();
     expect(_text('工具结果'), findsOneWidget);
+    expect(_text(elapsed), findsOneWidget);
     expect(find.widgetWithText(SelectableText, '构建结果'), findsOneWidget);
     await tester.tap(_text('读取'));
     await tester.pumpAndSettle();
@@ -506,8 +523,10 @@ void main() {
         }),
       );
     await _render(tester, transcript);
-    final status = tester.widget<Text>(find.text('失败'));
-    expect(status.style!.color, workTheme(Brightness.light).colorScheme.error);
+    expect(find.text('失败'), findsNothing);
+    expect(find.byTooltip('失败'), findsOneWidget);
+    final status = tester.widget<Icon>(find.byIcon(LucideIcons300.circleAlert));
+    expect(status.color, workTheme(Brightness.light).colorScheme.error);
     await tester.tap(_text('读取'));
     await tester.pumpAndSettle();
     expect(_text('读取失败，请重试'), findsOneWidget);

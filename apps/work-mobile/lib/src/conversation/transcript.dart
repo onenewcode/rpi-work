@@ -821,11 +821,18 @@ class ChatMessageTile extends StatelessWidget {
     final summary =
         structuredToolSummary(message, context: context) ??
         (target == null ? null : _toolSummaryLine(target));
-    final statusStyle = theme.textTheme.labelSmall?.copyWith(
-      color: message.toolStatus == 'Failed'
-          ? colors.error
-          : colors.onSurfaceVariant,
-    );
+    final status = message.toolStatusLabelFor(context: context);
+    final statusIcon = switch (message.toolStatus) {
+      'Completed' => LucideIcons300.circleCheck,
+      'Failed' => LucideIcons300.circleAlert,
+      'Running' || 'Pending' => LucideIcons300.loaderCircle,
+      _ => LucideIcons300.circleHelp,
+    };
+    final failed = message.toolStatus == 'Failed';
+    final duration = durationLabel;
+    final elapsed = duration == null
+        ? null
+        : context.tr('耗时 $duration', 'Duration: $duration');
 
     return ListTileTheme.merge(
       minLeadingWidth: 16,
@@ -842,15 +849,11 @@ class ChatMessageTile extends StatelessWidget {
         ),
         iconColor: colors.onSurfaceVariant,
         collapsedIconColor: colors.onSurfaceVariant,
-        leading: ToolStatusIcon(
-          kind: message.toolIcon,
-          status: message.toolStatus,
-        ),
+        leading: ToolStatusIcon(kind: message.toolIcon),
         title: Row(
           spacing: 8,
           children: [
             Expanded(
-              flex: 2,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -875,33 +878,33 @@ class ChatMessageTile extends StatelessWidget {
                 ],
               ),
             ),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    message.toolStatusLabelFor(context: context),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: statusStyle,
-                  ),
-                  if (durationLabel case final duration?)
-                    Text(
-                      duration,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                ],
+            Tooltip(
+              message: status,
+              excludeFromSemantics: true,
+              child: Icon(
+                statusIcon,
+                size: 16,
+                color: failed ? colors.error : colors.onSurfaceVariant,
+                semanticLabel: status,
               ),
             ),
+            if (elapsed != null)
+              Tooltip(
+                message: elapsed,
+                excludeFromSemantics: true,
+                child: Icon(
+                  LucideIcons300.timer,
+                  size: 16,
+                  color: colors.onSurfaceVariant,
+                  semanticLabel: elapsed,
+                ),
+              ),
           ],
         ),
         children: [
           _ToolDetailViewport(
             child: _toolSections([
+              if (elapsed != null) _toolLabel(theme, elapsed),
               ?structured,
               if (earlierTodoUpdates.isNotEmpty)
                 ExpansionTile(

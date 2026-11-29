@@ -330,7 +330,8 @@ void main() {
         ),
       ),
     );
-    expect(find.text('失败'), findsOneWidget);
+    expect(find.text('失败'), findsNothing);
+    expect(find.byTooltip('失败'), findsOneWidget);
     expect(find.text('工具参数'), findsNothing);
     expect(find.text('读取中断'), findsNothing);
     await tester.tap(find.text('读取'));

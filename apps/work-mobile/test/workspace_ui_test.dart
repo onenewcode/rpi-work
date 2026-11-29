@@ -1016,10 +1016,13 @@ void main() {
     final panel = find.byType(WorkPanel);
     Finder inside(String label) =>
         find.descendant(of: panel, matching: find.text(label));
+    Finder status(String label) =>
+        find.descendant(of: panel, matching: find.byTooltip(label));
     await tester.tap(inside('read'));
     await tester.pumpAndSettle();
     expect(inside('工具参数'), findsOneWidget);
-    expect(inside('运行中'), findsOneWidget);
+    expect(status('运行中'), findsOneWidget);
+    expect(inside('运行中'), findsNothing);
     node.emit('tool_execution_end', 2, {
       'toolCallId': 'tool-1',
       'isError': true,
@@ -1027,7 +1030,9 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(inside('工具错误'), findsOneWidget);
-    expect(inside('失败'), findsOneWidget);
+    expect(status('运行中'), findsNothing);
+    expect(status('失败'), findsOneWidget);
+    expect(inside('失败'), findsNothing);
     expect(inside('README.md'), findsOneWidget);
     expect(
       find.descendant(of: panel, matching: find.textContaining('本机观测')),
