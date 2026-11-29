@@ -11,10 +11,30 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'node/work_node.dart';
 import 'node_login.dart';
 import 'work_controls.dart';
+import 'work_language.dart';
 import 'work_theme.dart';
 import 'work_settings.dart';
 
-const _expiredMessage = '授权码已过期，请在电脑上生成新二维码。';
+const _expiredMessage = _ConnectError(
+  '授权码已过期，请在电脑上生成新二维码。',
+  'The authorization code has expired. Generate a new QR code on your computer.',
+);
+
+class _ConnectError {
+  const _ConnectError(this.chinese, this.english, {this.detail});
+
+  final String chinese;
+  final String english;
+  final NodeException? detail;
+
+  String label(BuildContext context) {
+    final message = context.tr(chinese, english);
+    final error = detail;
+    return error == null
+        ? message
+        : '$message${workNodeErrorLabel(context, error)}';
+  }
+}
 
 class ConnectScreen extends StatefulWidget {
   const ConnectScreen({
@@ -42,7 +62,7 @@ class _ConnectScreenState extends State<ConnectScreen>
   final _picker = ImagePicker();
   PairingCode? _code;
   Timer? _expiry;
-  String? _error;
+  _ConnectError? _error;
   bool _picking = false;
   bool _connecting = false;
   int _attempt = 0;
@@ -101,7 +121,12 @@ class _ConnectScreenState extends State<ConnectScreen>
         .toSet();
     _reset();
     if (hits.length != 1) {
-      setState(() => _error = '请选择只包含一个授权二维码的图片，或重新扫码。');
+      setState(
+        () => _error = const _ConnectError(
+          '请选择只包含一个授权二维码的图片，或重新扫码。',
+          'Choose an image with exactly one authorization QR code, or scan again.',
+        ),
+      );
       return;
     }
     try {
@@ -117,7 +142,12 @@ class _ConnectScreenState extends State<ConnectScreen>
     } on ExpiredPairingCode {
       setState(() => _error = _expiredMessage);
     } on FormatException {
-      setState(() => _error = '请使用电脑生成的有效 RPI Work 授权二维码。');
+      setState(
+        () => _error = const _ConnectError(
+          '请使用电脑生成的有效 RPI Work 授权二维码。',
+          'Use a valid RPI Work authorization QR code generated on your computer.',
+        ),
+      );
     }
   }
 
@@ -133,7 +163,12 @@ class _ConnectScreenState extends State<ConnectScreen>
       final attempt = _attempt;
       if (await file.length() > 20 * 1024 * 1024) {
         if (mounted && attempt == _attempt) {
-          setState(() => _error = '图片不能超过 20 MB。');
+          setState(
+            () => _error = const _ConnectError(
+              '图片不能超过 20 MB。',
+              'The image must be 20 MB or smaller.',
+            ),
+          );
         }
         return;
       }
@@ -144,12 +179,24 @@ class _ConnectScreenState extends State<ConnectScreen>
       );
       if (!mounted || attempt != _attempt) return;
       if (capture == null) {
-        setState(() => _error = '图片中没有可识别的二维码。');
+        setState(
+          () => _error = const _ConnectError(
+            '图片中没有可识别的二维码。',
+            'No readable QR code was found in the image.',
+          ),
+        );
       } else {
         _accept(capture);
       }
     } catch (_) {
-      if (mounted) setState(() => _error = '无法读取相册中的二维码。');
+      if (mounted) {
+        setState(
+          () => _error = const _ConnectError(
+            '无法读取相册中的二维码。',
+            'Could not read a QR code from the photo library.',
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _picking = false);
     }
@@ -161,6 +208,7 @@ class _ConnectScreenState extends State<ConnectScreen>
     await showWorkPanel<void>(
       context,
       title: '用户名和密码登录',
+      englishTitle: 'Sign in with username and password',
       avoidKeyboard: true,
       builder: (_) => NodeLoginForm(
         login: (address, username, secret, isCurrent) => login(
@@ -189,8 +237,11 @@ class _ConnectScreenState extends State<ConnectScreen>
       if (isCurrent()) {
         setState(
           () => _error = error.outcomeUnknown
-              ? '授权结果未知，请在电脑上生成新二维码后重试。'
-              : '连接失败。${error.message}',
+              ? const _ConnectError(
+                  '授权结果未知，请在电脑上生成新二维码后重试。',
+                  'Authorization could not be confirmed. Generate a new QR code on your computer and try again.',
+                )
+              : _ConnectError('连接失败。', 'Connection failed. ', detail: error),
         );
       }
     } finally {
@@ -208,7 +259,7 @@ class _ConnectScreenState extends State<ConnectScreen>
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final code = _code;
-    final error = _error ?? widget.notice;
+    final error = _error?.label(context) ?? widget.notice;
     final busy = _picking || _connecting;
     return Scaffold(
       appBar: AppBar(title: const WorkWordmark()),
@@ -247,7 +298,7 @@ class _ConnectScreenState extends State<ConnectScreen>
                             child: Semantics(
                               header: true,
                               child: Text(
-                                '连接到电脑',
+                                context.tr('连接到电脑', 'Connect to your computer'),
                                 style: theme.textTheme.titleMedium,
                               ),
                             ),
@@ -256,7 +307,10 @@ class _ConnectScreenState extends State<ConnectScreen>
                       ),
                       const SizedBox(height: 10),
                       Text(
-                        '在电脑的 RPI Work 中打开「工作协同」，查看连接地址、授权二维码或共享密码。',
+                        context.tr(
+                          '在电脑的 RPI Work 中打开「工作协同」，查看连接地址、授权二维码或共享密码。',
+                          'Open Work Collaboration in RPI Work on your computer to find the connection address, authorization QR code, or shared password.',
+                        ),
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: colors.onSurfaceVariant,
                         ),
@@ -266,7 +320,10 @@ class _ConnectScreenState extends State<ConnectScreen>
                         Semantics(
                           header: true,
                           child: Text(
-                            '确认一次性授权',
+                            context.tr(
+                              '确认一次性授权',
+                              'Confirm one-time authorization',
+                            ),
                             style: theme.textTheme.titleSmall,
                           ),
                         ),
@@ -283,14 +340,20 @@ class _ConnectScreenState extends State<ConnectScreen>
                             ),
                             child: SelectableText(
                               '${code.origin}',
-                              semanticsLabel: '节点地址 ${code.origin}',
+                              semanticsLabel: context.tr(
+                                '节点地址 ${code.origin}',
+                                'Node address ${code.origin}',
+                              ),
                               contextMenuBuilder: workEditableMenu,
                             ),
                           ),
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          '仅在你确认这台电脑后授权。',
+                          context.tr(
+                            '仅在你确认这台电脑后授权。',
+                            'Authorize only after you verify this computer.',
+                          ),
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),
@@ -315,13 +378,17 @@ class _ConnectScreenState extends State<ConnectScreen>
                           if (code != null)
                             OutlinedButton(
                               onPressed: busy ? null : _reset,
-                              child: const Text('取消'),
+                              child: Text(context.tr('取消', 'Cancel')),
                             )
                           else
                             OutlinedButton.icon(
                               onPressed: busy ? null : _pick,
                               icon: const Icon(LucideIcons300.image),
-                              label: Text(_picking ? '正在读取…' : '从相册选取'),
+                              label: Text(
+                                _picking
+                                    ? context.tr('正在读取…', 'Reading…')
+                                    : context.tr('从相册选取', 'Choose photo'),
+                              ),
                             ),
                           FilledButton.icon(
                             onPressed: busy
@@ -336,10 +403,10 @@ class _ConnectScreenState extends State<ConnectScreen>
                             ),
                             label: Text(
                               _connecting
-                                  ? '正在授权…'
+                                  ? context.tr('正在授权…', 'Authorizing…')
                                   : code != null
-                                  ? '授权并打开'
-                                  : '打开相机',
+                                  ? context.tr('授权并打开', 'Authorize and open')
+                                  : context.tr('打开相机', 'Open camera'),
                             ),
                           ),
                         ],
@@ -350,7 +417,12 @@ class _ConnectScreenState extends State<ConnectScreen>
                         TextButton.icon(
                           onPressed: busy ? null : () => _manualLogin(login),
                           icon: const Icon(LucideIcons300.logIn),
-                          label: const Text('用户名和密码登录'),
+                          label: Text(
+                            context.tr(
+                              '用户名和密码登录',
+                              'Sign in with username and password',
+                            ),
+                          ),
                         ),
                       ],
                     ],
@@ -432,13 +504,16 @@ class _PairingScannerState extends State<_PairingScanner>
                 ),
               ),
             ),
-            errorBuilder: (_, _) => const Center(
+            errorBuilder: (context, _) => Center(
               child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: 24),
+                padding: const EdgeInsets.symmetric(horizontal: 24),
                 child: Text(
-                  '无法使用相机。请检查系统权限，或返回连接页从相册选取二维码。',
+                  context.tr(
+                    '无法使用相机。请检查系统权限，或返回连接页从相册选取二维码。',
+                    'Camera unavailable. Check system permissions or go back and choose a QR code from your photo library.',
+                  ),
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white),
+                  style: const TextStyle(color: Colors.white),
                 ),
               ),
             ),
@@ -448,7 +523,7 @@ class _PairingScannerState extends State<_PairingScanner>
             child: Align(
               alignment: AlignmentDirectional.topStart,
               child: IconButton.filled(
-                tooltip: '关闭相机',
+                tooltip: context.tr('关闭相机', 'Close camera'),
                 onPressed: () => Navigator.pop(context),
                 style: IconButton.styleFrom(
                   backgroundColor: const Color(0xB3000000),

@@ -8,6 +8,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import 'node/work_node.dart';
+import 'work_language.dart';
+import 'work_controls.dart' show workNodeErrorLabel;
 
 final _projectLineFragment = RegExp(
   r'^[Ll]?([1-9][0-9]*)(?:-[Ll]?[1-9][0-9]*)?$',
@@ -159,15 +161,15 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('项目浏览'),
+          title: Text(context.tr('项目浏览', 'Project browser')),
           bottom: TabBar(
             onTap: (index) => setState(() {
               _tab = index;
               if (index == 1) _visitedChanges = true;
             }),
-            tabs: const [
-              Tab(text: '文件'),
-              Tab(text: '变更'),
+            tabs: [
+              Tab(text: context.tr('文件', 'Files')),
+              Tab(text: context.tr('变更', 'Changes')),
             ],
           ),
         ),
@@ -218,7 +220,11 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
             key: ValueKey('file:$file'),
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _BrowserHeader(path: file, subtitle: '只读预览', goUp: _goUp),
+              _BrowserHeader(
+                path: file,
+                subtitle: context.tr('只读预览', 'Read-only preview'),
+                goUp: _goUp,
+              ),
               Expanded(child: _filePreview(file)),
             ],
           ),
@@ -245,7 +251,7 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
         await _read(() => widget.node.projectFile(widget.projectId, path)),
       ),
       content: (code, _) => code.lines.isEmpty
-          ? const _BrowserNotice('空文件。')
+          ? _BrowserNotice(context.tr('空文件。', 'This file is empty.'))
           : _CodeView(code: code, targetLine: _line),
     );
   }
@@ -274,7 +280,12 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
             children: [
               _BrowserHeader(
                 path: change.path,
-                subtitle: _staged ? '已暂存 · 统一 Diff' : '工作区 · 统一 Diff',
+                subtitle: _staged
+                    ? context.tr('已暂存 · 统一 Diff', 'Staged · Unified diff')
+                    : context.tr(
+                        '工作区 · 统一 Diff',
+                        'Working tree · Unified diff',
+                      ),
                 goUp: _goUp,
               ),
               if (change.staged && change.unstaged)
@@ -284,9 +295,15 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
                     vertical: 8,
                   ),
                   child: SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('工作区')),
-                      ButtonSegment(value: true, label: Text('已暂存')),
+                    segments: [
+                      ButtonSegment(
+                        value: false,
+                        label: Text(context.tr('工作区', 'Working tree')),
+                      ),
+                      ButtonSegment(
+                        value: true,
+                        label: Text(context.tr('已暂存', 'Staged')),
+                      ),
                     ],
                     selected: {_staged},
                     onSelectionChanged: (selected) =>
@@ -307,7 +324,12 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
                     isDiff: true,
                   ),
                   content: (code, _) => code.lines.isEmpty
-                      ? const _BrowserNotice('当前范围没有 Diff。')
+                      ? _BrowserNotice(
+                          context.tr(
+                            '当前范围没有 Diff。',
+                            'No diff for this selection.',
+                          ),
+                        )
                       : _CodeView(code: code),
                 ),
               ),
@@ -340,7 +362,7 @@ class _BrowserHeader extends StatelessWidget {
             ? null
             : IconButton(
                 onPressed: goUp,
-                tooltip: '返回上一级',
+                tooltip: context.tr('返回上一级', 'Go up one level'),
                 icon: const Icon(Icons.arrow_upward),
               ),
         title: Tooltip(
@@ -352,7 +374,7 @@ class _BrowserHeader extends StatelessWidget {
             ? null
             : IconButton(
                 onPressed: refresh,
-                tooltip: '刷新',
+                tooltip: context.tr('刷新', 'Refresh'),
                 icon: const Icon(Icons.refresh),
               ),
       ),
@@ -442,18 +464,28 @@ class _DirectoryViewState extends State<_DirectoryView> {
     if (_loading) return const _BrowserLoading();
     if (error != null) {
       return _BrowserNotice(
-        _directoryChanged ? '目录内容已变化，请刷新。' : _readError(error),
+        _directoryChanged
+            ? context.tr(
+                '目录内容已变化，请刷新。',
+                'This folder has changed. Refresh it to continue.',
+              )
+            : _readError(context, error),
         retry: () => _start(refresh: _directoryChanged),
-        retryLabel: _directoryChanged ? '刷新目录' : '重试',
+        retryLabel: _directoryChanged
+            ? context.tr('刷新目录', 'Refresh folder')
+            : null,
       );
     }
     if (_cursor != null) {
       return Center(
-        child: TextButton(onPressed: _start, child: const Text('加载更多')),
+        child: TextButton(
+          onPressed: _start,
+          child: Text(context.tr('加载更多', 'Load more')),
+        ),
       );
     }
     return _entries.isEmpty
-        ? const _BrowserNotice('此目录为空。')
+        ? _BrowserNotice(context.tr('此目录为空。', 'This folder is empty.'))
         : const SizedBox.shrink();
   }
 
@@ -461,7 +493,9 @@ class _DirectoryViewState extends State<_DirectoryView> {
   Widget build(BuildContext context) => Column(
     children: [
       _BrowserHeader(
-        path: widget.path.isEmpty ? '项目根目录' : widget.path,
+        path: widget.path.isEmpty
+            ? context.tr('项目根目录', 'Project root')
+            : widget.path,
         goUp: widget.goUp,
         refresh: _loading ? null : () => _start(refresh: true),
       ),
@@ -508,24 +542,37 @@ class _ChangesList extends StatelessWidget {
   Widget build(BuildContext context) => Column(
     children: [
       _BrowserHeader(
-        path: status.branch?.isNotEmpty == true ? status.branch! : 'Git 变更',
+        path: status.branch?.isNotEmpty == true
+            ? status.branch!
+            : context.tr('Git 变更', 'Git changes'),
         refresh: refresh,
       ),
       Expanded(
         child: !status.isRepository
-            ? const _BrowserNotice('此项目没有 Git 仓库。')
+            ? _BrowserNotice(
+                context.tr(
+                  '此项目没有 Git 仓库。',
+                  'This project has no Git repository.',
+                ),
+              )
             : status.files.isEmpty
-            ? const _BrowserNotice('没有 Git 变更。')
+            ? _BrowserNotice(context.tr('没有 Git 变更。', 'No Git changes.'))
             : ListView.builder(
                 primary: false,
                 itemCount: status.files.length,
-                itemBuilder: (_, index) {
+                itemBuilder: (context, index) {
                   final change = status.files[index];
                   final scope = switch ((change.staged, change.unstaged)) {
-                    (true, true) => '已暂存、工作区',
-                    (true, false) => '已暂存',
-                    (false, true) when change.status == '??' => '未跟踪',
-                    _ => '工作区',
+                    (true, true) => context.tr(
+                      '已暂存、工作区',
+                      'Staged and working tree',
+                    ),
+                    (true, false) => context.tr('已暂存', 'Staged'),
+                    (false, true) when change.status == '??' => context.tr(
+                      '未跟踪',
+                      'Untracked',
+                    ),
+                    _ => context.tr('工作区', 'Working tree'),
                   };
                   return ListTile(
                     leading: const Icon(Icons.difference_outlined),
@@ -579,44 +626,58 @@ class _ReadViewState<T> extends State<_ReadView<T>> {
   @override
   Widget build(BuildContext context) => FutureBuilder<T>(
     future: _result,
-    builder: (_, snapshot) {
+    builder: (context, snapshot) {
       if (snapshot.connectionState != ConnectionState.done) {
         return const _BrowserLoading();
       }
       if (snapshot.hasError) {
-        return _BrowserNotice(_readError(snapshot.error!), retry: _retry);
+        return _BrowserNotice(
+          _readError(context, snapshot.error!),
+          retry: _retry,
+        );
       }
       return widget.content(snapshot.requireData, _retry);
     },
   );
 }
 
-String _readError(Object error) => switch (error) {
-  NodeException(status: 404) => '找不到此内容。',
-  NodeException(status: 413) => '内容过大，无法预览。',
-  NodeException(status: 415) => '无法预览此格式。',
-  NodeException(:final message) => message,
-  _ => '读取失败，请重试。',
+String _readError(BuildContext context, Object error) => switch (error) {
+  NodeException(status: 404) => context.tr(
+    '找不到此内容。',
+    'This content could not be found.',
+  ),
+  NodeException(status: 413) => context.tr(
+    '内容过大，无法预览。',
+    'This content is too large to preview.',
+  ),
+  NodeException(status: 415) => context.tr(
+    '无法预览此格式。',
+    'This format cannot be previewed.',
+  ),
+  final NodeException error => workNodeErrorLabel(context, error),
+  _ => context.tr('读取失败，请重试。', 'Could not load content. Try again.'),
 };
 
 class _BrowserLoading extends StatelessWidget {
   const _BrowserLoading();
 
   @override
-  Widget build(BuildContext context) => const Center(
+  Widget build(BuildContext context) => Center(
     child: Padding(
-      padding: EdgeInsets.all(20),
-      child: CircularProgressIndicator(semanticsLabel: '正在读取项目内容'),
+      padding: const EdgeInsets.all(20),
+      child: CircularProgressIndicator(
+        semanticsLabel: context.tr('正在读取项目内容', 'Loading project content'),
+      ),
     ),
   );
 }
 
 class _BrowserNotice extends StatelessWidget {
-  const _BrowserNotice(this.message, {this.retry, this.retryLabel = '重试'});
+  const _BrowserNotice(this.message, {this.retry, this.retryLabel});
 
   final String message;
   final VoidCallback? retry;
-  final String retryLabel;
+  final String? retryLabel;
 
   @override
   Widget build(BuildContext context) => Center(
@@ -627,7 +688,10 @@ class _BrowserNotice extends StatelessWidget {
         children: [
           Text(message, textAlign: TextAlign.center),
           if (retry != null)
-            TextButton(onPressed: retry, child: Text(retryLabel)),
+            TextButton(
+              onPressed: retry,
+              child: Text(retryLabel ?? context.tr('重试', 'Retry')),
+            ),
         ],
       ),
     ),
@@ -678,7 +742,10 @@ class _ImagePreview extends StatelessWidget {
         ),
         fit: BoxFit.contain,
         semanticLabel: path,
-        errorBuilder: (_, _, _) => _BrowserNotice('无法显示此图片。', retry: retry),
+        errorBuilder: (context, _, _) => _BrowserNotice(
+          context.tr('无法显示此图片。', 'Could not display this image.'),
+          retry: retry,
+        ),
       ),
     ),
   );

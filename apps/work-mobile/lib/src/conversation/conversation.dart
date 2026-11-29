@@ -11,6 +11,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import '../node/work_node.dart';
 import '../session_status.dart';
 import '../work_controls.dart';
+import '../work_language.dart';
 import '../work_theme.dart';
 import 'draft_attachment.dart';
 import 'execution_trace.dart';
@@ -21,7 +22,7 @@ import 'read_aloud.dart';
 import 'runtime_panel.dart';
 import 'transcript.dart';
 
-const _stoppingLabel = '正在停止…';
+typedef _ConversationText = (String, String);
 
 class SessionSubmission extends ChangeNotifier {
   String draft = '';
@@ -107,8 +108,8 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool _pendingResume = false;
   bool _canContinueRun = false;
   String? _runError;
-  String? _connectionError;
-  String? _actionError;
+  _ConversationText? _connectionError;
+  _ConversationText? _actionError;
   String? _dialogRequest;
   bool _loading = true;
   bool _online = false;
@@ -247,7 +248,9 @@ class _ConversationScreenState extends State<ConversationScreen>
         _canReadState =
             _knownState(snapshot.status) || _pendingResume || _canContinueRun;
         _loading = false;
-        _connectionError = openError?.message;
+        _connectionError = openError == null
+            ? null
+            : workNodeErrorTranslation(openError);
         _settledThrough(snapshot);
         if (!projection.running) _cancelRequested = false;
       });
@@ -271,7 +274,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             onError: (Object error) => _liveFailed(generation, error),
             onDone: () {
               if (!_current(generation) || _retry?.isActive == true) return;
-              _liveFailed(generation, const NodeException('实时连接已结束。'));
+              _liveFailed(generation, null);
             },
             cancelOnError: true,
           );
@@ -429,7 +432,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
-  void _liveFailed(int generation, Object error) {
+  void _liveFailed(int generation, Object? error) {
     if (!_current(generation)) return;
     if (error is NodeException && error.authorizationLost) {
       widget.authorizationLost();
@@ -440,7 +443,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     setState(() {
       _loading = false;
       _online = false;
-      _connectionError = error is NodeException ? error.message : '会话需要重新同步。';
+      _connectionError = switch (error) {
+        NodeException() => workNodeErrorTranslation(error),
+        null => ('实时连接已结束。', 'The live connection ended.'),
+        _ => ('会话需要重新同步。', 'The session needs to resync.'),
+      };
     });
     _retry?.cancel();
     if (error is NodeException && error.status == 404) return;
@@ -493,19 +500,39 @@ class _ConversationScreenState extends State<ConversationScreen>
       submission._attachments.addAll(files);
       if (mounted) _actionError = null;
     } on FormatException catch (error) {
-      if (mounted) _actionError = error.message;
+      if (mounted) _actionError = _attachmentError(error);
     } on PlatformException catch (error) {
-      if (mounted) _actionError = error.message ?? '无法读取附件。';
+      if (mounted) {
+        final message = error.message;
+        _actionError = message == null
+            ? ('无法读取附件。', 'Could not read the attachments.')
+            : (message, message);
+      }
     } on MissingPluginException {
-      if (mounted) _actionError = '此设备无法打开文件选择器。';
+      if (mounted) {
+        _actionError = (
+          '此设备无法打开文件选择器。',
+          'This device could not open the file picker.',
+        );
+      }
     } on FileSystemException {
-      if (mounted) _actionError = '无法读取附件，请重新选择文件。';
+      if (mounted) {
+        _actionError = (
+          '无法读取附件，请重新选择文件。',
+          'Could not read the attachments. Select the files again.',
+        );
+      }
     } finally {
       submission._readingAttachments = false;
       submission.refresh();
     }
     return true;
   }
+
+  _ConversationText _attachmentError(FormatException error) => (
+    error.message,
+    error is DraftAttachmentException ? error.englishMessage : error.message,
+  );
 
   Widget _pasteMenu(BuildContext context, EditableTextState editor) {
     final buttons = editor.contextMenuButtonItems;
@@ -608,13 +635,27 @@ class _ConversationScreenState extends State<ConversationScreen>
     });
     try {
       if (!await widget.node.enqueueMessage(_id, text)) {
-        throw const NodeException('节点未接受这条排队消息，草稿已保留。');
+        if (mounted) {
+          setState(
+            () => _actionError = (
+              '节点未接受这条排队消息，草稿已保留。',
+              'The node declined to queue this message. Your draft was kept.',
+            ),
+          );
+        }
+        return;
       }
       if (revision == submission.draftRevision) submission.changeDraft('');
       if (mounted) {
         _queueUpdates.value++;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已加入消息队列')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Builder(
+              builder: (context) =>
+                  Text(context.tr('已加入消息队列', 'Added to the message queue')),
+            ),
+          ),
+        );
       }
     } on NodeException catch (error) {
       if (error.outcomeUnknown) submission.queueOutcomeUnknown = true;
@@ -624,8 +665,11 @@ class _ConversationScreenState extends State<ConversationScreen>
       } else {
         setState(
           () => _actionError = error.outcomeUnknown
-              ? '排队结果未知。请核对队列和会话记录，草稿已保留。'
-              : error.message,
+              ? (
+                  '排队结果未知。请核对队列和会话记录，草稿已保留。',
+                  'The queue outcome is unknown. Check the queue and conversation history. Your draft was kept.',
+                )
+              : workNodeErrorTranslation(error),
         );
       }
     } finally {
@@ -644,7 +688,12 @@ class _ConversationScreenState extends State<ConversationScreen>
     final files = List.of(submission._attachments);
     final images = files.where((file) => file.mime != null);
     if (images.isNotEmpty && _access?.imagePrompts != true) {
-      setState(() => _actionError = '当前会话不支持发送图片。请移除图片或切换会话。');
+      setState(
+        () => _actionError = (
+          '当前会话不支持发送图片。请移除图片或切换会话。',
+          'This session does not support sending images. Remove the images or switch sessions.',
+        ),
+      );
       return;
     }
     final String text;
@@ -653,7 +702,7 @@ class _ConversationScreenState extends State<ConversationScreen>
           ? '请继续。'
           : DraftAttachment.promptText(_draft.text, files);
     } on FormatException catch (error) {
-      setState(() => _actionError = error.message);
+      setState(() => _actionError = _attachmentError(error));
       return;
     }
     final revision = submission.draftRevision;
@@ -690,8 +739,11 @@ class _ConversationScreenState extends State<ConversationScreen>
       } else {
         setState(
           () => _actionError = error.outcomeUnknown
-              ? '发送结果未知。请刷新并核对会话记录，草稿已保留。'
-              : error.message,
+              ? (
+                  '发送结果未知。请刷新并核对会话记录，草稿已保留。',
+                  'The send outcome is unknown. Refresh and check the conversation history. Your draft was kept.',
+                )
+              : workNodeErrorTranslation(error),
         );
       }
     } finally {
@@ -701,7 +753,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   Future<void> _sendQueuedWhenIdle(String text) async {
-    if (!_canSend) throw const NodeException('会话当前无法开始新一轮。');
+    if (!_canSend) throw const QueuedSendUnavailable();
     final submission = _submission;
     final start = _transcript!.cursor;
     submission
@@ -730,16 +782,21 @@ class _ConversationScreenState extends State<ConversationScreen>
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => WorkDialog(
-        title: '恢复排队和发送',
-        content: const Text('请核对消息队列和会话记录。若上一条已经加入队列或送达，再次发送会产生重复消息。'),
+        title: context.tr('恢复排队和发送', 'Resume queuing and sending'),
+        content: Text(
+          context.tr(
+            '请核对消息队列和会话记录。若上一条已经加入队列或送达，再次发送会产生重复消息。',
+            'Check the message queue and conversation history. If the previous message was queued or delivered, sending it again will create a duplicate.',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('返回'),
+            child: Text(context.tr('返回', 'Back')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('已核对'),
+            child: Text(context.tr('已核对', 'Checked')),
           ),
         ],
       ),
@@ -766,16 +823,21 @@ class _ConversationScreenState extends State<ConversationScreen>
     final proceed = await showDialog<bool>(
       context: context,
       builder: (context) => WorkDialog(
-        title: '恢复发送',
-        content: const Text('请先核对会话记录。若上一条消息已经送达，再次发送会产生重复消息。'),
+        title: context.tr('恢复发送', 'Resume sending'),
+        content: Text(
+          context.tr(
+            '请先核对会话记录。若上一条消息已经送达，再次发送会产生重复消息。',
+            'Check the conversation history first. If the previous message was delivered, sending it again will create a duplicate.',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('返回'),
+            child: Text(context.tr('返回', 'Back')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('已核对，恢复发送'),
+            child: Text(context.tr('已核对，恢复发送', 'Checked, resume sending')),
           ),
         ],
       ),
@@ -849,17 +911,27 @@ class _ConversationScreenState extends State<ConversationScreen>
         final extension = switch (image.mediaType) {
           'image/png' => 'png',
           'image/jpeg' => 'jpg',
-          _ => throw const FormatException('此设备无法将退回的图片加入附件。'),
+          _ => throw const DraftAttachmentException(
+            '此设备无法将退回的图片加入附件。',
+            'This device could not attach the returned image.',
+          ),
         };
         if (image.data.length > 1398104) {
-          throw const FormatException('退回的图片超过单张图片 1 MiB 上限。');
+          throw const DraftAttachmentException(
+            '退回的图片超过单张图片 1 MiB 上限。',
+            'The returned image exceeds the 1 MiB per-image limit.',
+          );
         }
         final attachment = await DraftAttachment.fromBytes(
           '退回的图片 ${index + 1}.$extension',
           base64Decode(image.data),
+          englishName: 'Returned image ${index + 1}.$extension',
         );
         if (attachment.mime != image.mediaType) {
-          throw const FormatException('退回的图片格式有误。');
+          throw const DraftAttachmentException(
+            '退回的图片格式有误。',
+            'The returned image has an invalid format.',
+          );
         }
         attachments.add(attachment);
       }
@@ -910,8 +982,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     } else {
       setState(
         () => _actionError = error.outcomeUnknown
-            ? '操作结果未知。正在重新读取会话状态。'
-            : error.message,
+            ? (
+                '操作结果未知。正在重新读取会话状态。',
+                'The operation outcome is unknown. Refreshing the session state.',
+              )
+            : workNodeErrorTranslation(error),
       );
     }
   }
@@ -946,6 +1021,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     await showWorkPanel<void>(
       context,
       title: '搜索消息',
+      englishTitle: 'Search messages',
       avoidKeyboard: true,
       builder: (context) => StatefulBuilder(
         builder: (context, setPanelState) {
@@ -970,7 +1046,9 @@ class _ConversationScreenState extends State<ConversationScreen>
               TextField(
                 autofocus: true,
                 contextMenuBuilder: workEditableMenu,
-                decoration: const InputDecoration(labelText: '关键词'),
+                decoration: InputDecoration(
+                  labelText: context.tr('关键词', 'Keyword'),
+                ),
                 onChanged: (value) => setPanelState(() {
                   query = value.trim();
                   selected = null;
@@ -983,7 +1061,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                   child: TextButton.icon(
                     onPressed: () => setPanelState(() => selected = null),
                     icon: const Icon(LucideIcons300.arrowLeftDir, size: 16),
-                    label: const Text('返回搜索结果'),
+                    label: Text(context.tr('返回搜索结果', 'Back to search results')),
                   ),
                 ),
                 ChatMessageTile(
@@ -996,8 +1074,11 @@ class _ConversationScreenState extends State<ConversationScreen>
                   liveRegion: true,
                   child: Text(
                     query.isNotEmpty && matches.isEmpty
-                        ? '已加载的消息中没有匹配结果。'
-                        : '搜索已加载的消息',
+                        ? context.tr(
+                            '已加载的消息中没有匹配结果。',
+                            'No matches in the loaded messages.',
+                          )
+                        : context.tr('搜索已加载的消息', 'Search loaded messages'),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
@@ -1005,14 +1086,22 @@ class _ConversationScreenState extends State<ConversationScreen>
                   WorkPanelAction(
                     icon: LucideIcons300.messageSquare,
                     label: excerpt,
-                    description: message.role == 'user' ? '你' : '回复',
+                    description: message.role == 'user'
+                        ? context.tr('你', 'You')
+                        : context.tr('回复', 'Reply'),
                     onPressed: () {
                       FocusScope.of(context).unfocus();
                       setPanelState(() => selected = message);
                       Scrollable.maybeOf(context)?.position.jumpTo(0);
                     },
                   ),
-                if (matches.length > 30) const Text('仅显示最近 30 条结果，请缩小搜索范围。'),
+                if (matches.length > 30)
+                  Text(
+                    context.tr(
+                      '仅显示最近 30 条结果，请缩小搜索范围。',
+                      'Only the 30 most recent results are shown. Narrow your search for more specific results.',
+                    ),
+                  ),
               ],
             ],
           );
@@ -1148,6 +1237,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     await showWorkPanel<void>(
       context,
       title: '工具记录',
+      englishTitle: 'Tool history',
       builder: (context) => ListenableBuilder(
         listenable: Listenable.merge([_toolUpdates, _trace]),
         builder: (context, _) {
@@ -1161,17 +1251,30 @@ class _ConversationScreenState extends State<ConversationScreen>
                 ChatMessageTile(
                   key: ValueKey(tool.id),
                   message: tool,
-                  durationLabel: _trace.toolDurationLabel(tool.id),
+                  durationLabel: _trace.toolDurationLabel(
+                    tool.id,
+                    context: context,
+                  ),
                 ),
               if (tools.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text('当前加载的会话记录暂无工具调用。'),
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    context.tr(
+                      '当前加载的会话记录暂无工具调用。',
+                      'There are no tool calls in the loaded conversation history.',
+                    ),
+                  ),
                 ),
               if (tools.length > 50)
-                const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text('这里显示最近 50 条工具记录，更早的记录可在会话中查看。'),
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    context.tr(
+                      '这里显示最近 50 条工具记录，更早的记录可在会话中查看。',
+                      'Showing the 50 most recent tool calls. See the conversation for earlier calls.',
+                    ),
+                  ),
                 ),
             ],
           );
@@ -1193,15 +1296,18 @@ class _ConversationScreenState extends State<ConversationScreen>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('会话节点', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              context.tr('会话节点', 'Session node'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 12),
-            const Text('节点地址'),
+            Text(context.tr('节点地址', 'Node address')),
             SelectableText(
               widget.node.origin.toString(),
               contextMenuBuilder: workEditableMenu,
             ),
             const SizedBox(height: 12),
-            const Text('节点 ID'),
+            Text(context.tr('节点 ID', 'Node ID')),
             SelectableText(
               widget.node.nodeId,
               contextMenuBuilder: workEditableMenu,
@@ -1243,27 +1349,40 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
     final volume = [
       metric(
-        '输入',
+        context.tr('输入', 'Input'),
         input == null ? '—' : _compactTokens(input),
-        detail: input == null ? null : '输入 ${formatRuntimeNumber(input)} Token',
+        detail: input == null
+            ? null
+            : context.tr(
+                '输入 ${formatRuntimeNumber(input)} Token',
+                'Input: ${formatRuntimeNumber(input)} tokens',
+              ),
       ),
       metric(
-        '输出',
+        context.tr('输出', 'Output'),
         output == null ? '—' : _compactTokens(output),
         detail: output == null
             ? null
-            : '输出 ${formatRuntimeNumber(output)} Token',
+            : context.tr(
+                '输出 ${formatRuntimeNumber(output)} Token',
+                'Output: ${formatRuntimeNumber(output)} tokens',
+              ),
       ),
       metric(
-        '缓存',
+        context.tr('缓存', 'Cache'),
         cacheName ?? '—',
-        detail: cacheName == null ? '节点未报告缓存名称' : '缓存 $cacheName',
+        detail: cacheName == null
+            ? context.tr('节点未报告缓存名称', 'The node did not report a cache name')
+            : context.tr('缓存 $cacheName', 'Cache: $cacheName'),
       ),
       if (cachePercent != null)
         metric(
-          '命中',
+          context.tr('命中', 'Hit rate'),
           '${cachePercent.toStringAsFixed(0)}%',
-          detail: '缓存命中率 ${formatRuntimeNumber(cachePercent)}%',
+          detail: context.tr(
+            '缓存命中率 ${formatRuntimeNumber(cachePercent)}%',
+            'Cache hit rate: ${formatRuntimeNumber(cachePercent)}%',
+          ),
         ),
     ];
     final contextLabel = percent == null
@@ -1273,11 +1392,14 @@ class _ConversationScreenState extends State<ConversationScreen>
       mainAxisSize: MainAxisSize.min,
       spacing: 6,
       children: [
-        metric('上下文', contextLabel),
+        metric(context.tr('上下文', 'Context'), contextLabel),
         Tooltip(
           message: tokens == null || window == null
-              ? '上下文用量未报告'
-              : '上下文 ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
+              ? context.tr('上下文用量未报告', 'Context usage was not reported')
+              : context.tr(
+                  '上下文 ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
+                  'Context: ${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} tokens',
+                ),
           child: Text(contextSize, style: style),
         ),
         if (_hasRuntime) const Icon(LucideIcons300.chevronRight, size: 12),
@@ -1297,7 +1419,13 @@ class _ConversationScreenState extends State<ConversationScreen>
       else
         contextMetric,
       if (_trace.latestRunDuration case final duration?)
-        metric('耗时', duration.timeLabel, detail: '最近一轮耗时 ${duration.label}'),
+        metric(
+          context.tr('耗时', 'Duration'),
+          duration.timeLabelFor(context: context),
+          detail:
+              '${context.tr('最近一轮耗时', 'Last run duration')} '
+              '${duration.labelFor(context: context)}',
+        ),
     ];
     if (compact) return strip([...volume, ...contextRow]);
     return Padding(
@@ -1339,36 +1467,56 @@ class _ConversationScreenState extends State<ConversationScreen>
         _hasNativeHistory ||
         transcript?.messages.any((message) => message.role == 'user') == true;
     final hasQueue = _access?.commands.contains('get_queue') == true;
-    final status = _loading
-        ? '正在同步…'
-        : _connectionError != null
-        ? '实时连接中断'
-        : !_online
-        ? (_active ? '正在连接…' : '实时连接已暂停')
-        : !_caughtUp
-        ? '正在追赶会话记录…'
-        : stopping
-        ? _stoppingLabel
-        : sessionStatusLabel(_sessionStatus) ??
-              (_pendingResume
-                  ? '待恢复'
-                  : _canContinueRun
-                  ? '已中断'
-                  : null) ??
-              (running
-                  ? '执行中'
-                  : pending
-                  ? (_submission.unknown ? '发送待核对' : '等待节点确认')
-                  : '已连接');
-    final statusIcon = switch (status) {
-      '正在同步…' || '正在连接…' || '正在追赶会话记录…' || '等待节点确认' => LucideIcons300.clock,
-      '实时连接中断' || '实时连接已暂停' => LucideIcons300.unplug,
-      '已中断' || '失败' || '发送待核对' => LucideIcons300.circleAlert,
-      '待恢复' || '等待回答' => LucideIcons300.circlePause,
-      _ =>
-        running || _cancelRequested
-            ? LucideIcons300.activity
-            : LucideIcons300.circleCheck,
+    final sessionStatus = _sessionStatus;
+    final sessionLabel = sessionStatusLabel(sessionStatus, context: context);
+    final defaultIcon = running || _cancelRequested
+        ? LucideIcons300.activity
+        : LucideIcons300.circleCheck;
+    final stoppingLabel = context.tr('正在停止…', 'Stopping…');
+    final runningLabel = context.tr('执行中', 'Running');
+    final (status, statusIcon) = switch (sessionStatus) {
+      _ when _loading => (
+        context.tr('正在同步…', 'Syncing…'),
+        LucideIcons300.clock,
+      ),
+      _ when _connectionError != null => (
+        context.tr('实时连接中断', 'Live connection interrupted'),
+        LucideIcons300.unplug,
+      ),
+      _ when !_online && _active => (
+        context.tr('正在连接…', 'Connecting…'),
+        LucideIcons300.clock,
+      ),
+      _ when !_online => (
+        context.tr('实时连接已暂停', 'Live connection paused'),
+        LucideIcons300.unplug,
+      ),
+      _ when !_caughtUp => (
+        context.tr('正在追赶会话记录…', 'Catching up on conversation history…'),
+        LucideIcons300.clock,
+      ),
+      _ when stopping => (stoppingLabel, defaultIcon),
+      'awaiting_input' ||
+      'waiting_for_input' => (sessionLabel!, LucideIcons300.circlePause),
+      _ when sessionLabel != null => (sessionLabel, defaultIcon),
+      _ when _pendingResume => (
+        SessionIssue.needsResume.localizedLabel(context: context),
+        LucideIcons300.circlePause,
+      ),
+      _ when _canContinueRun => (
+        SessionIssue.interrupted.localizedLabel(context: context),
+        LucideIcons300.circleAlert,
+      ),
+      _ when running => (runningLabel, defaultIcon),
+      _ when pending && _submission.unknown => (
+        context.tr('发送待核对', 'Send outcome needs review'),
+        LucideIcons300.circleAlert,
+      ),
+      _ when pending => (
+        context.tr('等待节点确认', 'Waiting for node confirmation'),
+        LucideIcons300.clock,
+      ),
+      _ => (context.tr('已连接', 'Connected'), defaultIcon),
     };
     return Scaffold(
       key: _scaffold,
@@ -1382,7 +1530,7 @@ class _ConversationScreenState extends State<ConversationScreen>
           children: [
             if (widget.drawer != null)
               IconButton(
-                tooltip: '打开会话侧栏',
+                tooltip: context.tr('打开会话侧栏', 'Open session sidebar'),
                 onPressed: () => _scaffold.currentState?.openDrawer(),
                 icon: const Icon(LucideIcons300.panelLeft, size: 20),
               ),
@@ -1397,7 +1545,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         title: widget.switchSession == null
             ? title
             : Tooltip(
-                message: '切换会话',
+                message: context.tr('切换会话', 'Switch sessions'),
                 child: Semantics(
                   button: true,
                   child: InkWell(
@@ -1426,7 +1574,10 @@ class _ConversationScreenState extends State<ConversationScreen>
               ),
         actions: [
           IconButton(
-            tooltip: '会话节点 ${widget.node.origin.authority}',
+            tooltip: context.tr(
+              '会话节点 ${widget.node.origin.authority}',
+              'Session node ${widget.node.origin.authority}',
+            ),
             onPressed: _showSessionNode,
             icon: const Icon(LucideIcons300.server, size: 19),
           ),
@@ -1445,18 +1596,18 @@ class _ConversationScreenState extends State<ConversationScreen>
           if (!compactActions) ...[
             if (hasTools)
               IconButton(
-                tooltip: '工具记录',
+                tooltip: context.tr('工具记录', 'Tool history'),
                 onPressed: _showTools,
                 icon: const Icon(LucideIcons300.terminal, size: 18),
               ),
             if (canSearch)
               IconButton(
-                tooltip: '搜索消息',
+                tooltip: context.tr('搜索消息', 'Search messages'),
                 onPressed: _searchMessages,
                 icon: const Icon(LucideIcons300.search, size: 18),
               ),
             IconButton(
-              tooltip: '重新同步',
+              tooltip: context.tr('重新同步', 'Resync'),
               onPressed: _loading ? null : _sync,
               icon: const Icon(LucideIcons300.refreshCw, size: 18),
             ),
@@ -1468,41 +1619,49 @@ class _ConversationScreenState extends State<ConversationScreen>
               _access != null ||
               transcript != null)
             PopupMenuButton<VoidCallback>(
-              tooltip: '会话操作',
+              tooltip: context.tr('会话操作', 'Session actions'),
               icon: const Icon(LucideIcons300.ellipsis, size: 19),
               onSelected: (open) => open(),
-              itemBuilder: (_) => [
+              itemBuilder: (context) => [
                 if (compactActions)
                   PopupMenuItem(
                     value: _searchMessages,
                     enabled: canSearch,
-                    child: const Text('搜索消息'),
+                    child: Text(context.tr('搜索消息', 'Search messages')),
                   ),
                 if (widget.openProject != null)
                   PopupMenuItem(
                     value: widget.openProject,
-                    child: const Text('项目文件和变更'),
+                    child: Text(
+                      context.tr('项目文件和变更', 'Project files and changes'),
+                    ),
                   ),
                 if (hasQuestions)
                   PopupMenuItem(
                     value: _showQuestionHistory,
-                    child: const Text('提问历史'),
+                    child: Text(context.tr('提问历史', 'Question history')),
                   ),
                 if (hasQueue)
-                  PopupMenuItem(value: _showQueue, child: const Text('消息队列')),
+                  PopupMenuItem(
+                    value: _showQueue,
+                    child: Text(context.tr('消息队列', 'Message queue')),
+                  ),
                 if (transcript != null)
-                  PopupMenuItem(value: _showTrace, child: const Text('执行轨迹')),
+                  PopupMenuItem(
+                    value: _showTrace,
+                    child: Text(context.tr('执行轨迹', 'Execution trace')),
+                  ),
                 if (compactActions)
                   PopupMenuItem(
                     value: _showTools,
                     enabled: hasTools,
-                    child: const Text('工具记录'),
+                    child: Text(context.tr('工具记录', 'Tool history')),
                   ),
                 if (compactActions)
                   PopupMenuItem(
                     value: _sync,
                     enabled: !_loading,
-                    child: const Text('重新同步'),
+                    child: Text(context.tr('重新同步', 'Resync')),
                   ),
               ],
             ),
@@ -1547,7 +1706,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                                       end: 18,
                                       bottom: 8,
                                       child: IconButton.filledTonal(
-                                        tooltip: '回到最新消息',
+                                        tooltip: context.tr(
+                                          '回到最新消息',
+                                          'Jump to latest messages',
+                                        ),
                                         onPressed: _jumpToLatest,
                                         icon: const Icon(
                                           LucideIcons300.arrowDown,
@@ -1581,18 +1743,30 @@ class _ConversationScreenState extends State<ConversationScreen>
                                       if (_canReview)
                                         TextButton(
                                           onPressed: _unlockAfterReview,
-                                          child: const Text('已核对会话，恢复发送'),
+                                          child: Text(
+                                            context.tr(
+                                              '已核对会话，恢复发送',
+                                              'Conversation checked, resume sending',
+                                            ),
+                                          ),
                                         ),
                                       if (_canReviewQueue)
                                         TextButton(
                                           onPressed: _unlockQueueAfterReview,
-                                          child: const Text('已核对队列和会话，恢复发送'),
+                                          child: Text(
+                                            context.tr(
+                                              '已核对队列和会话，恢复发送',
+                                              'Queue and conversation checked, resume sending',
+                                            ),
+                                          ),
                                         ),
                                       for (final message in [
                                         if (!running && _runError != null)
                                           _runError!,
-                                        ?_connectionError,
-                                        ?_actionError,
+                                        if (_connectionError case final error?)
+                                          context.tr(error.$1, error.$2),
+                                        if (_actionError case final error?)
+                                          context.tr(error.$1, error.$2),
                                       ])
                                         Padding(
                                           padding: const EdgeInsets.symmetric(
@@ -1618,7 +1792,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                     ),
                     if (stopping || (running && dialogs.isEmpty))
                       _ExecutionWaiting(
-                        label: stopping ? _stoppingLabel : '执行中',
+                        label: stopping ? stoppingLabel : runningLabel,
                       ),
                     _composer(running, constraints.maxHeight),
                     _footer(
@@ -1640,13 +1814,22 @@ class _ConversationScreenState extends State<ConversationScreen>
       return Center(
         child: _loading
             ? const CircularProgressIndicator()
-            : const Text('会话记录暂时无法读取。'),
+            : Text(
+                context.tr(
+                  '会话记录暂时无法读取。',
+                  'Conversation history is temporarily unavailable.',
+                ),
+              ),
       );
     }
     final rows = transcript.displayRows;
     final hasMore = transcript.hasMore;
     if (rows.isEmpty && dialogs.isEmpty && !hasMore) {
-      return const Center(child: Text('此会话暂无消息'));
+      return Center(
+        child: Text(
+          context.tr('此会话暂无消息', 'There are no messages in this session'),
+        ),
+      );
     }
     final mayCollapse =
         _caughtUp &&
@@ -1666,13 +1849,16 @@ class _ConversationScreenState extends State<ConversationScreen>
       ));
       items.add((
         key: key,
-        builder: (_) {
+        builder: (context) {
           final tile = ChatMessageTile(
             message: message,
             synthesizeReply: widget.node.synthesizeReply,
             openProjectLink: widget.openProjectLink,
             loadProjectImage: _loadProjectImage,
-            durationLabel: _trace.toolDurationLabel(message.id),
+            durationLabel: _trace.toolDurationLabel(
+              message.id,
+              context: context,
+            ),
             earlierTodoUpdates: row.previousTodoUpdates,
           );
           return nested
@@ -1688,7 +1874,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (hasMore) {
       items.add((
         key: const ValueKey('earlier-messages'),
-        builder: (_) => Align(
+        builder: (context) => Align(
           child: TextButton.icon(
             onPressed:
                 _loading || _limit >= 2000 || _access?.snapshotLimit != true
@@ -1698,7 +1884,14 @@ class _ConversationScreenState extends State<ConversationScreen>
                     unawaited(_sync());
                   },
             icon: const Icon(LucideIcons300.history),
-            label: Text(_limit >= 2000 ? '已达可加载的历史上限' : '加载更早的消息'),
+            label: Text(
+              _limit >= 2000
+                  ? context.tr(
+                      '已达可加载的历史上限',
+                      'Reached the conversation history limit',
+                    )
+                  : context.tr('加载更早的消息', 'Load earlier messages'),
+            ),
           ),
         ),
       ));
@@ -1789,8 +1982,18 @@ class _ConversationScreenState extends State<ConversationScreen>
           minTileHeight: 48,
           onTap: onTap,
           leading: const Icon(LucideIcons300.layers, size: 17),
-          title: Text('工具过程 · $count 项', style: theme.textTheme.bodySmall),
-          subtitle: attention ? const Text('有进行中或未成功的工具') : null,
+          title: Text(
+            context.tr('工具过程 · $count 项', 'Tool activity · $count'),
+            style: theme.textTheme.bodySmall,
+          ),
+          subtitle: attention
+              ? Text(
+                  context.tr(
+                    '有进行中或未成功的工具',
+                    'Some tools are still running or did not succeed',
+                  ),
+                )
+              : null,
           trailing: Icon(
             open ? LucideIcons300.chevronDown : LucideIcons300.chevronRight,
             size: 17,
@@ -1807,13 +2010,14 @@ class _ConversationScreenState extends State<ConversationScreen>
     final label = isModel
         ? _runtimeModelNames[(summary?.provider, summary?.modelId)] ??
               summary?.modelId ??
-              '模型'
+              context.tr('模型', 'Model')
         : switch (summary?.thinkingLevel) {
-            final String level => runtimeThinkingLabel(level),
-            null => '思考',
+            final String level => runtimeThinkingLabel(level, context: context),
+            null => context.tr('思考', 'Thinking'),
           };
+    final title = picker.titleFor(context);
     return Tooltip(
-      message: picker.title,
+      message: title,
       excludeFromSemantics: true,
       child: TextButton(
         onPressed: _canChangeRuntime && summary?.busy != true
@@ -1833,7 +2037,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             Flexible(
               child: Text(
                 label,
-                semanticsLabel: '${picker.title}，$label',
+                semanticsLabel: context.tr('$title，$label', '$title, $label'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -1880,7 +2084,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     final files = _submission._attachments;
     const paperclip = Icon(LucideIcons300.paperclip, size: 19);
     final attach = IconButton(
-      tooltip: '添加附件',
+      tooltip: context.tr('添加附件', 'Add attachment'),
       onPressed:
           _canAddAttachments ||
               files.isNotEmpty ||
@@ -1960,8 +2164,11 @@ class _ConversationScreenState extends State<ConversationScreen>
                           hintText:
                               _access != null &&
                                   !_access!.commands.contains('prompt')
-                              ? '当前会话仅供查看'
-                              : '输入消息',
+                              ? context.tr(
+                                  '当前会话仅供查看',
+                                  'This session is read-only',
+                                )
+                              : context.tr('输入消息', 'Enter a message'),
                           hintStyle: theme.textTheme.bodyLarge?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),
@@ -1980,7 +2187,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                     for (final picker in RuntimePicker.values)
                       if (picker.supportedBy(commands))
                         IconButton(
-                          tooltip: picker.title,
+                          tooltip: picker.titleFor(context),
                           onPressed:
                               _canChangeRuntime && _runtimeSummary?.busy != true
                               ? () => _showRuntime(picker)
@@ -2011,18 +2218,18 @@ class _ConversationScreenState extends State<ConversationScreen>
                   ],
                   if (showQueue && _access?.commands.contains('abort') == true)
                     IconButton(
-                      tooltip: '停止生成',
+                      tooltip: context.tr('停止生成', 'Stop generation'),
                       onPressed: _canAbort ? _abort : null,
                       icon: const Icon(LucideIcons300.square, size: 17),
                     ),
                   IconButton(
                     tooltip: showQueue
-                        ? '加入消息队列'
+                        ? context.tr('加入消息队列', 'Add to message queue')
                         : showAbort
-                        ? '停止生成'
+                        ? context.tr('停止生成', 'Stop generation')
                         : showContinue
-                        ? '继续'
-                        : '发送消息',
+                        ? context.tr('继续', 'Continue')
+                        : context.tr('发送消息', 'Send message'),
                     onPressed: action,
                     style: IconButton.styleFrom(
                       padding: EdgeInsets.zero,
@@ -2101,14 +2308,17 @@ class _ConversationScreenState extends State<ConversationScreen>
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 140),
                 child: Text(
-                  file.name,
+                  file.displayName(context: context),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
             ),
             IconButton(
-              tooltip: '移除 ${file.name}',
+              tooltip: context.tr(
+                '移除 ${file.name}',
+                'Remove ${file.displayName(context: context)}',
+              ),
               onPressed: _submission.sending
                   ? null
                   : () {
@@ -2127,6 +2337,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   Future<void> _showAttachments() => showWorkPanel<void>(
     context,
     title: '附件',
+    englishTitle: 'Attachments',
     builder: (context) => ListenableBuilder(
       listenable: _submission,
       builder: (context, _) {
@@ -2137,15 +2348,26 @@ class _ConversationScreenState extends State<ConversationScreen>
           children: [
             WorkPanelAction(
               icon: LucideIcons300.folderOpen,
-              label: _submission._readingAttachments ? '正在读取附件…' : '选择文件',
-              description: 'PNG、JPEG 或 UTF-8 文本文件',
+              label: _submission._readingAttachments
+                  ? context.tr('正在读取附件…', 'Reading attachments…')
+                  : context.tr('选择文件', 'Choose files'),
+              description: context.tr(
+                'PNG、JPEG 或 UTF-8 文本文件',
+                'PNG, JPEG, or UTF-8 text files',
+              ),
               onPressed: _canAddAttachments ? _pickAttachments : null,
             ),
             if (_submission._reclaimedImages.isNotEmpty)
               WorkPanelAction(
                 icon: LucideIcons300.image,
-                label: '恢复 ${_submission._reclaimedImages.length} 张退回的图片',
-                description: '退回的图片保留在此会话，恢复后会加入草稿附件。',
+                label: context.tr(
+                  '恢复 ${_submission._reclaimedImages.length} 张退回的图片',
+                  'Restore returned images (${_submission._reclaimedImages.length})',
+                ),
+                description: context.tr(
+                  '退回的图片保留在此会话，恢复后会加入草稿附件。',
+                  'Restoring these images will add them to the draft attachments.',
+                ),
                 onPressed: _canAddAttachments ? _restoreReclaimedImages : null,
               ),
             if (_actionError case final error?)
@@ -2154,7 +2376,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                 child: Semantics(
                   liveRegion: true,
                   child: Text(
-                    error,
+                    context.tr(error.$1, error.$2),
                     style: TextStyle(color: theme.colorScheme.error),
                   ),
                 ),
@@ -2240,7 +2462,8 @@ class _QuestionCardState extends State<_QuestionCard> {
           children: [
             if (dialog.structured?.header == null)
               Text(
-                dialog.title ?? '节点请求回答',
+                dialog.title ??
+                    context.tr('节点请求回答', 'The node is requesting an answer'),
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             if (dialog.structured case final structured?)
@@ -2259,7 +2482,12 @@ class _QuestionCardState extends State<_QuestionCard> {
             if (dialog.structured == null &&
                 dialog.method == 'unsupported') ...[
               const SizedBox(height: 8),
-              const Text('请在电脑上处理此请求。'),
+              Text(
+                context.tr(
+                  '请在电脑上处理此请求。',
+                  'Respond to this request on your computer.',
+                ),
+              ),
             ],
             if (typed) ...[
               const SizedBox(height: 10),
@@ -2269,7 +2497,9 @@ class _QuestionCardState extends State<_QuestionCard> {
                 enabled: enabled,
                 onChanged: (_) => setState(() {}),
                 maxLines: dialog.method == 'editor' ? 4 : 1,
-                decoration: const InputDecoration(labelText: '回答'),
+                decoration: InputDecoration(
+                  labelText: context.tr('回答', 'Answer'),
+                ),
               ),
             ],
             const SizedBox(height: 8),
@@ -2290,7 +2520,7 @@ class _QuestionCardState extends State<_QuestionCard> {
                               'values': [text],
                             });
                           },
-                    child: const Text('提交回答'),
+                    child: Text(context.tr('提交回答', 'Submit answer')),
                   ),
                 if (dialog.structured == null)
                   for (final choice in dialog.choices)
@@ -2303,16 +2533,16 @@ class _QuestionCardState extends State<_QuestionCard> {
                 if (dialog.method == 'confirm') ...[
                   OutlinedButton(
                     onPressed: !enabled ? null : () => widget.answer(true),
-                    child: const Text('确认'),
+                    child: Text(context.tr('确认', 'Confirm')),
                   ),
                   OutlinedButton(
                     onPressed: !enabled ? null : () => widget.answer(false),
-                    child: const Text('拒绝'),
+                    child: Text(context.tr('拒绝', 'Decline')),
                   ),
                 ],
                 TextButton(
                   onPressed: enabled ? widget.cancel : null,
-                  child: const Text('取消请求'),
+                  child: Text(context.tr('取消请求', 'Cancel request')),
                 ),
               ],
             ),

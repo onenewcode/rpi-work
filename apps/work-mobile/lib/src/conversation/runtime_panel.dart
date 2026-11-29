@@ -5,16 +5,32 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../node/work_node.dart';
+import '../work_controls.dart'
+    show workNodeErrorLabel, workNodeErrorTranslation;
+import '../work_language.dart';
 
 enum RuntimePicker {
-  model('选择模型', 'get_available_models', 'set_model'),
-  thinking('选择思考等级', 'get_available_thinking_levels', 'set_thinking_level');
+  model('选择模型', 'Select model', 'get_available_models', 'set_model'),
+  thinking(
+    '选择思考等级',
+    'Select thinking level',
+    'get_available_thinking_levels',
+    'set_thinking_level',
+  );
 
-  const RuntimePicker(this.title, this.listCommand, this.setCommand);
+  const RuntimePicker(
+    this.title,
+    this._englishTitle,
+    this.listCommand,
+    this.setCommand,
+  );
 
   final String title;
+  final String _englishTitle;
   final String listCommand;
   final String setCommand;
+
+  String titleFor(BuildContext context) => context.tr(title, _englishTitle);
 
   bool supportedBy(Set<String>? commands) =>
       commands != null &&
@@ -92,9 +108,32 @@ class _RuntimePanel extends StatefulWidget {
   State<_RuntimePanel> createState() => _RuntimePanelState();
 }
 
+enum _RuntimeRead {
+  configuration('会话配置', 'Session configuration'),
+  summary('当前运行状态', 'Current runtime status'),
+  models('模型', 'Models'),
+  thinking('推理强度', 'Thinking level'),
+  tools('工具', 'Tools');
+
+  const _RuntimeRead(this.chinese, this.english);
+
+  final String chinese;
+  final String english;
+
+  String labelFor(BuildContext context) => context.tr(chinese, english);
+}
+
+typedef _RuntimeMessage = (String, String);
+
+const _compactionComplete = ('上下文压缩已完成。', 'Context compaction is complete.');
+const _compactionUnconfirmed = (
+  '压缩结果仍待确认，可返回会话查看进度。',
+  'Compaction remains unconfirmed. Return to the session to check progress.',
+);
+
 class _RuntimePanelState extends State<_RuntimePanel> {
   final _instructions = TextEditingController();
-  final _errors = <String, String>{};
+  final _errors = <_RuntimeRead, NodeException>{};
   RuntimeConfiguration? _config;
   RuntimeSummary? _summary;
   List<RuntimeModel>? _models;
@@ -102,7 +141,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   RuntimeToolCatalog? _tools;
   Set<String>? _toolDraft;
   String? _compactSummary;
-  String? _notice;
+  _RuntimeMessage? _notice;
   bool _reading = false;
   bool _writing = false;
   bool _expired = false;
@@ -121,7 +160,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       !_expired &&
       !_pendingCompact &&
       _summary?.busy != true &&
-      !_errors.containsKey('当前运行状态') &&
+      !_errors.containsKey(_RuntimeRead.summary) &&
       (command == null || _supports(command)) &&
       widget.canWrite();
 
@@ -152,12 +191,12 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     notify();
   }
 
-  Future<T?> _read<T>(String label, Future<T> Function() action) async {
+  Future<T?> _read<T>(_RuntimeRead label, Future<T> Function() action) async {
     try {
       return await action();
     } on NodeException catch (error) {
       if (mounted) {
-        _errors[label] = error.authorizationLost ? '节点授权已结束。' : error.message;
+        _errors[label] = error;
         if (error.authorizationLost) _loseAuthorization();
       }
       return null;
@@ -170,7 +209,10 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       _reading = true;
       _errors.clear();
     });
-    final config = await _read('会话配置', () => _node.runtimeConfiguration(_id));
+    final config = await _read(
+      _RuntimeRead.configuration,
+      () => _node.runtimeConfiguration(_id),
+    );
     if (!mounted || _expired) {
       if (mounted) setState(() => _reading = false);
       return;
@@ -180,7 +222,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     await Future.wait<void>([
       () async {
         _summary = _supports('get_state')
-            ? await _read('当前运行状态', () => _node.runtimeSummary(_id))
+            ? await _read(_RuntimeRead.summary, () => _node.runtimeSummary(_id))
             : null;
       }(),
       () async {
@@ -188,7 +230,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             rpi &&
                 widget.picker != RuntimePicker.thinking &&
                 _supports(RuntimePicker.model.listCommand)
-            ? await _read('模型', () => _node.runtimeModels(_id))
+            ? await _read(_RuntimeRead.models, () => _node.runtimeModels(_id))
             : null;
       }(),
       () async {
@@ -196,12 +238,15 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             rpi &&
                 widget.picker != RuntimePicker.model &&
                 _supports(RuntimePicker.thinking.listCommand)
-            ? await _read('推理强度', () => _node.runtimeThinkingLevels(_id))
+            ? await _read(
+                _RuntimeRead.thinking,
+                () => _node.runtimeThinkingLevels(_id),
+              )
             : null;
       }(),
       () async {
         _tools = widget.picker == null && _supports('get_available_tools')
-            ? await _read('工具', () => _node.runtimeTools(_id))
+            ? await _read(_RuntimeRead.tools, () => _node.runtimeTools(_id))
             : null;
         _toolDraft = _tools?.activeTools?.toSet();
       }(),
@@ -226,7 +271,12 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       widget.changed?.call();
     } on NodeException catch (error) {
       if (!mounted) return;
-      _notice = error.outcomeUnknown ? '节点操作结果未知，正在重新读取当前状态。' : error.message;
+      _notice = error.outcomeUnknown
+          ? (
+              '节点操作结果未知，正在重新读取当前状态。',
+              'The node operation outcome is unknown. Refreshing the current status.',
+            )
+          : workNodeErrorTranslation(error);
       if (error.authorizationLost) _loseAuthorization();
       if (error.outcomeUnknown) widget.changed?.call();
     } finally {
@@ -236,7 +286,10 @@ class _RuntimePanelState extends State<_RuntimePanel> {
           setState(() {
             _writing = false;
             if (acknowledged && confirmed?.call() == false) {
-              _notice = '节点已响应，当前配置值仍待确认。';
+              _notice = (
+                '节点已响应，当前配置值仍待确认。',
+                'The node responded. The current setting still needs confirmation.',
+              );
             }
           });
           if (widget.picker != null &&
@@ -272,9 +325,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     final models = _models;
     if (models == null) return;
     final selected = await _pick<RuntimeModel>(
-      RuntimePicker.model.title,
+      RuntimePicker.model.titleFor,
       models,
-      label: (item) => item.name,
+      label: (_, item) => item.name,
       groupBy: (item) => item.provider,
       searchTerms: (item) => item.id,
       selected: _isCurrentModel,
@@ -286,9 +339,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     final levels = _levels;
     if (levels == null) return;
     final selected = await _pick<String>(
-      RuntimePicker.thinking.title,
+      RuntimePicker.thinking.titleFor,
       levels,
-      label: runtimeThinkingLabel,
+      label: (context, level) => runtimeThinkingLabel(level, context: context),
       selected: _isCurrentLevel,
     );
     if (mounted && selected != null) await _setLevel(selected);
@@ -296,9 +349,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
 
   Future<void> _chooseOption(RuntimeOption option) async {
     final selected = await _pick<RuntimeOptionChoice>(
-      option.name,
+      (_) => option.name,
       option.choices,
-      label: (item) => item.label,
+      label: (_, item) => item.label,
       detail: (item) => item.description,
       selected: (item) => item.value == option.currentValue,
     );
@@ -315,9 +368,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   }
 
   Future<T?> _pick<T>(
-    String title,
+    String Function(BuildContext) title,
     List<T> options, {
-    required String Function(T) label,
+    required String Function(BuildContext, T) label,
     required bool Function(T) selected,
     String? Function(T)? detail,
     String Function(T)? groupBy,
@@ -326,7 +379,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     return showDialog<T>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(title),
+        title: Text(title(context)),
         content: SizedBox(
           width: 420,
           height: 420,
@@ -343,7 +396,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('关闭'),
+            child: Text(context.tr('关闭', 'Close')),
           ),
         ],
       ),
@@ -370,18 +423,31 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       if (!mounted) return;
       _compactSummary = result.summary;
       _notice = switch (result.outcome) {
-        'compacted' => '上下文压缩已完成。',
-        'aborted' || 'cancelled' => '压缩已中止。',
-        'failed' || 'declined' => '节点未能完成压缩。',
-        _ when result.pending => '节点已接受压缩请求，等待结算。',
-        _ when result.summary != null => '节点已返回压缩摘要。',
-        _ => '节点已响应，压缩结果仍待确认。',
+        'compacted' => _compactionComplete,
+        'aborted' || 'cancelled' => ('压缩已中止。', 'Compaction was cancelled.'),
+        'failed' ||
+        'declined' => ('节点未能完成压缩。', 'The node could not complete compaction.'),
+        _ when result.pending => (
+          '节点已接受压缩请求，等待结算。',
+          'The node accepted the compaction request. Waiting for it to finish.',
+        ),
+        _ when result.summary != null => (
+          '节点已返回压缩摘要。',
+          'The node returned a compaction summary.',
+        ),
+        _ => (
+          '节点已响应，压缩结果仍待确认。',
+          'The node responded. The compaction result still needs confirmation.',
+        ),
       };
       if (result.pending && result.outcome == null) {
         if (afterSeq != null) {
           _watchCompaction(afterSeq);
         } else {
-          _notice = '节点已接受压缩请求，可返回会话查看进度。';
+          _notice = (
+            '节点已接受压缩请求，可返回会话查看进度。',
+            'The node accepted compaction. Return to the session to check progress.',
+          );
         }
       }
     }, command: 'compact');
@@ -397,7 +463,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             if (event.data['outcome'] != 'compacted') return;
             final summary = event.data['summary'];
             _finishCompaction(
-              '上下文压缩已完成。',
+              _compactionComplete,
               summary: summary is String && summary.trim().isNotEmpty
                   ? summary
                   : null,
@@ -409,13 +475,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             if (error is NodeException && error.authorizationLost) {
               setState(_loseAuthorization);
             } else {
-              _finishCompaction('压缩结果仍待确认，可返回会话查看进度。');
+              _finishCompaction(_compactionUnconfirmed);
             }
           },
-          onDone: () => _finishCompaction('压缩结果仍待确认，可返回会话查看进度。'),
+          onDone: () => _finishCompaction(_compactionUnconfirmed),
         );
     _settlementDeadline = Timer(const Duration(minutes: 2), () {
-      _finishCompaction('压缩结果仍待确认，可返回会话查看进度。');
+      _finishCompaction(_compactionUnconfirmed);
     });
   }
 
@@ -425,7 +491,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     _settlements = null;
   }
 
-  void _finishCompaction(String notice, {String? summary}) {
+  void _finishCompaction(_RuntimeMessage notice, {String? summary}) {
     if (!mounted || !_pendingCompact) return;
     _stopWatching();
     setState(() {
@@ -450,17 +516,17 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             children: [
               Expanded(
                 child: Text(
-                  picker.title,
+                  picker.titleFor(context),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
               ),
               IconButton(
-                tooltip: '刷新',
+                tooltip: context.tr('刷新', 'Refresh'),
                 icon: const Icon(Icons.refresh),
                 onPressed: _reading || _writing || _expired ? null : _refresh,
               ),
               IconButton(
-                tooltip: '关闭',
+                tooltip: context.tr('关闭', 'Close'),
                 icon: const Icon(Icons.close),
                 onPressed: () => Navigator.pop(context),
               ),
@@ -474,16 +540,24 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             count > 0 &&
             !enabled &&
             !_writing)
-          const ListTile(title: Text('会话当前无法切换，请在空闲时重试。')),
-        if (_notice case final notice?) ListTile(title: Text(notice)),
+          ListTile(
+            title: Text(
+              context.tr(
+                '会话当前无法切换，请在空闲时重试。',
+                'Session settings can be changed when the session is idle.',
+              ),
+            ),
+          ),
+        if (_notice case (final chinese, final english))
+          ListTile(title: Text(context.tr(chinese, english))),
         Expanded(
           child: _errors.isNotEmpty
               ? ListView(
                   children: [
                     for (final entry in _errors.entries)
                       ListTile(
-                        title: Text(entry.key),
-                        subtitle: Text(entry.value),
+                        title: Text(entry.key.labelFor(context)),
+                        subtitle: Text(_runtimeReadError(context, entry.value)),
                       ),
                   ],
                 )
@@ -491,7 +565,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   RuntimePicker.model when _models?.isNotEmpty == true =>
                     _RuntimeChoices<RuntimeModel>(
                       options: _models!,
-                      label: (item) => item.name,
+                      label: (_, item) => item.name,
                       groupBy: (item) => item.provider,
                       searchTerms: (item) => item.id,
                       selected: _isCurrentModel,
@@ -500,14 +574,22 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   RuntimePicker.thinking when _levels?.isNotEmpty == true =>
                     _RuntimeChoices<String>(
                       options: _levels!,
-                      label: runtimeThinkingLabel,
+                      label: (context, level) =>
+                          runtimeThinkingLabel(level, context: context),
                       selected: _isCurrentLevel,
                       choose: enabled ? _setLevel : null,
                     ),
                   _ =>
                     _reading
                         ? const SizedBox.shrink()
-                        : const Center(child: Text('节点未提供可选项。')),
+                        : Center(
+                            child: Text(
+                              context.tr(
+                                '节点未提供可选项。',
+                                'The node provided no options.',
+                              ),
+                            ),
+                          ),
                 },
         ),
       ],
@@ -524,8 +606,14 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     final settings = <Widget>[
       if (summary?.modelLabel != null || models != null)
         ListTile(
-          title: const Text('模型'),
-          subtitle: Text(summary?.modelLabel ?? '节点未报告当前模型'),
+          title: Text(context.tr('模型', 'Model')),
+          subtitle: Text(
+            summary?.modelLabel ??
+                context.tr(
+                  '节点未报告当前模型',
+                  'The node did not report the current model',
+                ),
+          ),
           trailing: models?.isNotEmpty == true && _canEdit(command: 'set_model')
               ? const Icon(Icons.chevron_right)
               : null,
@@ -535,11 +623,17 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         ),
       if (summary?.thinkingLevel != null || levels != null)
         ListTile(
-          title: const Text('推理强度'),
+          title: Text(context.tr('推理强度', 'Thinking level')),
           subtitle: Text(
             summary?.thinkingLevel == null
-                ? '节点未报告当前推理强度'
-                : runtimeThinkingLabel(summary!.thinkingLevel!),
+                ? context.tr(
+                    '节点未报告当前推理强度',
+                    'The node did not report the current thinking level',
+                  )
+                : runtimeThinkingLabel(
+                    summary!.thinkingLevel!,
+                    context: context,
+                  ),
           ),
           trailing:
               levels?.isNotEmpty == true &&
@@ -557,17 +651,17 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         for (final option in config!.options)
           ListTile(
             title: Text(option.name),
-            subtitle: Text(_optionLabel(option)),
+            subtitle: Text(_optionLabel(context, option)),
             trailing: _canEdit() ? const Icon(Icons.chevron_right) : null,
             onTap: _canEdit() ? () => _chooseOption(option) : null,
           ),
     ];
     return Scaffold(
       appBar: AppBar(
-        title: const Text('会话运行配置'),
+        title: Text(context.tr('会话运行配置', 'Session runtime settings')),
         actions: [
           IconButton(
-            tooltip: '刷新',
+            tooltip: context.tr('刷新', 'Refresh'),
             icon: const Icon(Icons.refresh),
             onPressed: _reading || _writing || _expired ? null : _refresh,
           ),
@@ -581,23 +675,35 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
               children: [
                 if (_reading || _writing) const LinearProgressIndicator(),
-                if (_expired) const ListTile(title: Text('节点授权已结束。')),
-                if (_notice case final notice?) ListTile(title: Text(notice)),
+                if (_expired)
+                  ListTile(
+                    title: Text(
+                      context.tr('节点授权已结束。', 'Node authorization has ended.'),
+                    ),
+                  ),
+                if (_notice case (final chinese, final english))
+                  ListTile(title: Text(context.tr(chinese, english))),
                 for (final entry in _errors.entries)
-                  ListTile(title: Text(entry.key), subtitle: Text(entry.value)),
+                  ListTile(
+                    title: Text(entry.key.labelFor(context)),
+                    subtitle: Text(_runtimeReadError(context, entry.value)),
+                  ),
                 ...settings,
                 if (summary != null) _RuntimeUsage(summary: summary),
                 if (_supports('compact')) ...[
                   const Divider(),
-                  const ListTile(title: Text('压缩上下文')),
+                  ListTile(title: Text(context.tr('压缩上下文', 'Compact context'))),
                   TextField(
                     controller: _instructions,
                     enabled: _canEdit(command: 'compact'),
                     minLines: 1,
                     maxLines: 3,
-                    decoration: const InputDecoration(
-                      labelText: '压缩指示（可选）',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: context.tr(
+                        '压缩指示（可选）',
+                        'Compaction instructions (optional)',
+                      ),
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -605,15 +711,21 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                     alignment: AlignmentDirectional.centerEnd,
                     child: FilledButton(
                       onPressed: _canEdit(command: 'compact') ? _compact : null,
-                      child: const Text('压缩上下文'),
+                      child: Text(context.tr('压缩上下文', 'Compact context')),
                     ),
                   ),
                 ],
                 if (_compactSummary case final value?)
-                  _summaryCard('本次压缩摘要', value),
+                  _summaryCard(
+                    context.tr('本次压缩摘要', 'Compaction summary'),
+                    value,
+                  ),
                 if (_compactSummary == null)
                   if (widget.lastCompactionSummary case final stored?)
-                    _summaryCard('最近压缩摘要', stored),
+                    _summaryCard(
+                      context.tr('最近压缩摘要', 'Last compaction summary'),
+                      stored,
+                    ),
                 if (!_reading &&
                     !_expired &&
                     _errors.isEmpty &&
@@ -621,7 +733,14 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                     summary == null &&
                     !_supports('compact') &&
                     !_supports('get_session_branch'))
-                  const ListTile(title: Text('当前会话未提供运行配置。')),
+                  ListTile(
+                    title: Text(
+                      context.tr(
+                        '当前会话未提供运行配置。',
+                        'This session has no runtime settings.',
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -635,10 +754,18 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     final active = tools.activeTools;
     final editable = draft != null && _canEdit(command: 'set_active_tools');
     return ExpansionTile(
-      title: const Text('工具'),
-      subtitle: Text(active == null ? '节点未报告启用的工具' : '已启用 ${active.length} 项'),
+      title: Text(context.tr('工具', 'Tools')),
+      subtitle: Text(
+        active == null
+            ? context.tr(
+                '节点未报告启用的工具',
+                'The node did not report which tools are enabled',
+              )
+            : context.tr('已启用 ${active.length} 项', '${active.length} enabled'),
+      ),
       children: [
-        if (tools.tools.isEmpty) const ListTile(title: Text('没有可选工具')),
+        if (tools.tools.isEmpty)
+          ListTile(title: Text(context.tr('没有可选工具', 'No available tools'))),
         for (final tool in tools.tools)
           CheckboxListTile(
             title: Text(tool),
@@ -674,7 +801,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                         );
                       }
                     : null,
-                child: const Text('应用工具配置'),
+                child: Text(context.tr('应用工具配置', 'Apply tool settings')),
               ),
             ),
           ),
@@ -709,7 +836,7 @@ class _RuntimeChoices<T> extends StatefulWidget {
   });
 
   final List<T> options;
-  final String Function(T) label;
+  final String Function(BuildContext, T) label;
   final bool Function(T) selected;
   final String? Function(T)? detail;
   final String Function(T)? groupBy;
@@ -730,7 +857,7 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
       final group = widget.groupBy?.call(item);
       final matches = groups.putIfAbsent(group, () => []);
       final text =
-          '${widget.label(item)} ${group ?? ''} '
+          '${widget.label(context, item)} ${group ?? ''} '
           '${widget.searchTerms?.call(item) ?? ''}';
       if (text.toLowerCase().contains(_query)) matches.add(item);
     }
@@ -745,9 +872,12 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
           Padding(
             padding: const EdgeInsets.all(12),
             child: TextField(
-              decoration: const InputDecoration(
-                prefixIcon: Icon(Icons.search),
-                hintText: '搜索名称、提供商或模型 ID',
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.search),
+                hintText: context.tr(
+                  '搜索名称、提供商或模型 ID',
+                  'Search name, provider, or model ID',
+                ),
               ),
               onChanged: (value) =>
                   setState(() => _query = value.trim().toLowerCase()),
@@ -755,7 +885,9 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
           ),
         Expanded(
           child: rows.isEmpty
-              ? const Center(child: Text('没有匹配的选项'))
+              ? Center(
+                  child: Text(context.tr('没有匹配的选项', 'No matching options')),
+                )
               : ListView.builder(
                   itemCount: rows.length,
                   itemBuilder: (context, index) {
@@ -763,7 +895,7 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
                     final subtitle = widget.detail?.call(item);
                     final current = widget.selected(item);
                     final tile = ListTile(
-                      title: Text(widget.label(item)),
+                      title: Text(widget.label(context, item)),
                       subtitle: subtitle == null ? null : Text(subtitle),
                       trailing: current ? const Icon(Icons.check) : null,
                       selected: current,
@@ -803,23 +935,34 @@ class _RuntimeChoicesState<T> extends State<_RuntimeChoices<T>> {
 bool _sameTools(Set<String>? a, Set<String> b) =>
     a != null && a.length == b.length && a.containsAll(b);
 
-String _optionLabel(RuntimeOption option) {
+String _optionLabel(BuildContext context, RuntimeOption option) {
   for (final choice in option.choices) {
     if (choice.value == option.currentValue) return choice.label;
   }
-  return option.currentValue ?? '节点未报告当前选项';
+  return option.currentValue ??
+      context.tr('节点未报告当前选项', 'The node did not report the current option');
 }
 
-String runtimeThinkingLabel(String level) => switch (level) {
-  'off' => '关闭',
-  'minimal' => '极低',
-  'low' => '低',
-  'medium' => '中',
-  'high' => '高',
-  'xhigh' => '极高',
-  'max' => '最高',
-  _ => level,
-};
+String runtimeThinkingLabel(String level, {BuildContext? context}) {
+  final (chinese, english) = switch (level) {
+    'off' => ('关闭', 'Off'),
+    'minimal' => ('极低', 'Minimal'),
+    'low' => ('低', 'Low'),
+    'medium' => ('中', 'Medium'),
+    'high' => ('高', 'High'),
+    'xhigh' => ('极高', 'Extra high'),
+    'max' => ('最高', 'Maximum'),
+    _ => (level, level),
+  };
+  return context?.tr(chinese, english) ?? chinese;
+}
+
+String _runtimeReadError(BuildContext context, NodeException error) {
+  if (error.authorizationLost) {
+    return context.tr('节点授权已结束。', 'Node authorization has ended.');
+  }
+  return workNodeErrorLabel(context, error);
+}
 
 class RuntimeUsage {
   RuntimeUsage(
@@ -938,13 +1081,13 @@ class _RuntimeUsage extends StatelessWidget {
         usage;
     final fields = {
       if (usage.read != null || usage.written != null)
-        '输入（含缓存）': usage.input
+        context.tr('输入（含缓存）', 'Input (including cache)'): usage.input
       else
-        '输入（节点计数）': usage.nativeInput,
-      '输出': usage.output,
-      '缓存读取': usage.read,
-      '缓存写入': usage.written,
-      '总计': usage.total,
+        context.tr('输入（节点计数）', 'Input (node count)'): usage.nativeInput,
+      context.tr('输出', 'Output'): usage.output,
+      context.tr('缓存读取', 'Cache read'): usage.read,
+      context.tr('缓存写入', 'Cache write'): usage.written,
+      context.tr('总计', 'Total'): usage.total,
     };
     return Card(
       child: Padding(
@@ -952,30 +1095,54 @@ class _RuntimeUsage extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('会话上下文', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              context.tr('会话上下文', 'Session context'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             if (tokens != null || window != null)
               Text(
-                '${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
+                context.tr(
+                  '${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
+                  '${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} tokens',
+                ),
               ),
             if (percent != null) ...[
               const SizedBox(height: 8),
               LinearProgressIndicator(
                 value: percent / 100,
-                semanticsLabel: '已使用上下文',
+                semanticsLabel: context.tr('已使用上下文', 'Context used'),
               ),
               Text('${formatRuntimeNumber(percent)}%'),
             ],
             if (threshold != null)
-              Text('压缩阈值：${formatRuntimeNumber(threshold)} Token'),
+              Text(
+                context.tr(
+                  '压缩阈值：${formatRuntimeNumber(threshold)} Token',
+                  'Compaction threshold: ${formatRuntimeNumber(threshold)} tokens',
+                ),
+              ),
             if (fields.values.any((value) => value != null) ||
                 cachePercent != null) ...[
               const SizedBox(height: 8),
-              Text('会话累计 Token', style: Theme.of(context).textTheme.titleSmall),
+              Text(
+                context.tr('会话累计 Token', 'Session token totals'),
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
               for (final entry in fields.entries)
                 if (entry.value != null)
-                  Text('${entry.key}：${formatRuntimeNumber(entry.value)}'),
+                  Text(
+                    context.tr(
+                      '${entry.key}：${formatRuntimeNumber(entry.value)}',
+                      '${entry.key}: ${formatRuntimeNumber(entry.value)}',
+                    ),
+                  ),
               if (cachePercent != null)
-                Text('缓存命中率：${formatRuntimeNumber(cachePercent)}%'),
+                Text(
+                  context.tr(
+                    '缓存命中率：${formatRuntimeNumber(cachePercent)}%',
+                    'Cache hit rate: ${formatRuntimeNumber(cachePercent)}%',
+                  ),
+                ),
             ],
             if (tokens == null &&
                 window == null &&
@@ -983,7 +1150,12 @@ class _RuntimeUsage extends StatelessWidget {
                 threshold == null &&
                 fields.values.every((value) => value == null) &&
                 cachePercent == null)
-              const Text('节点未报告上下文或 Token 用量。'),
+              Text(
+                context.tr(
+                  '节点未报告上下文或 Token 用量。',
+                  'The node did not report context or token usage.',
+                ),
+              ),
           ],
         ),
       ),

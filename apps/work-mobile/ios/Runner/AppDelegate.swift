@@ -16,6 +16,26 @@ import UIKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     replySpeech.register(with: engineBridge.applicationRegistrar.messenger())
+    let language = FlutterMethodChannel(
+      name: "rpi_work/language",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    language.setMethodCallHandler { call, result in
+      let key = "work_language.locale"
+      switch call.method {
+      case "get":
+        result(UserDefaults.standard.string(forKey: key))
+      case "set":
+        guard let code = call.arguments as? String, ["zh", "en"].contains(code) else {
+          result(FlutterError(code: "invalid_language", message: nil, details: nil))
+          return
+        }
+        UserDefaults.standard.set(code, forKey: key)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
     let presentation = FlutterMethodChannel(
       name: "rpi_work/conversation_presentation",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()

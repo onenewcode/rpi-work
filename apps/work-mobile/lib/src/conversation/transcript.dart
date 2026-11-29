@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../node/work_node.dart';
 import '../work_controls.dart';
+import '../work_language.dart';
 import '../work_theme.dart';
 import 'chat_previews.dart';
 import 'live_questions.dart';
@@ -147,14 +148,16 @@ class Transcript {
 
   List<PendingDialog> get dialogs => List.unmodifiable(_dialogs.values);
 
-  String get latestPreview {
+  String get latestPreview => latestPreviewFor();
+
+  String latestPreviewFor({BuildContext? context}) {
     for (final message in _messages.reversed) {
       if (message.isTool ||
           message.role == 'compaction' ||
           !message._complete) {
         continue;
       }
-      final text = message.text.trim();
+      final text = message.textFor(context: context).trim();
       if (text.isEmpty) continue;
       final lineEnd = text.indexOf(RegExp(r'[\r\n]'));
       final line = lineEnd < 0 ? text : text.substring(0, lineEnd).trimRight();
@@ -446,8 +449,7 @@ class Transcript {
           _string(data['name']) ??
           _string(historyCall?['name']) ??
           _string(historyCall?['toolName']) ??
-          previous?.toolName ??
-          'Tool',
+          previous?.toolName,
       toolArguments: _toolArguments(rawArguments),
       rawToolArguments: rawArguments,
       rawToolResult: rawResult,
@@ -512,24 +514,33 @@ class ChatMessage {
   bool get isTool => role == 'tool';
   IconData get toolIcon => toolKindIcon(toolName, rawToolArguments);
 
-  String get toolStatusLabel => switch (toolStatus) {
-    'Failed' => '失败',
-    'Running' => '运行中',
-    'Completed' => '已完成',
-    _ => toolStatus ?? '',
-  };
+  String get toolStatusLabel => toolStatusLabelFor();
+
+  String toolStatusLabelFor({BuildContext? context}) {
+    final status = toolStatus ?? '';
+    final chinese = switch (status) {
+      'Failed' => '失败',
+      'Running' => '运行中',
+      'Completed' => '已完成',
+      _ => status,
+    };
+    return context?.tr(chinese, status) ?? chinese;
+  }
 
   // Desktop text attachments and project references carry their own spacing.
   String get _body => _blocks.values
       .where((text) => text.isNotEmpty)
       .join(role == 'assistant' ? '\n\n' : '');
 
-  String get text {
+  String get text => textFor();
+
+  String textFor({BuildContext? context}) {
     final body = _body;
     if (isTool && body.trim().isEmpty) return toolError ?? '';
     if (!_hasImage) return body;
     final caption = body.trimRight();
-    return caption.isEmpty ? '[图片附件]' : '$caption\n\n[图片附件]';
+    final imageLabel = context?.tr('[图片附件]', '[Image attachment]') ?? '[图片附件]';
+    return caption.isEmpty ? imageLabel : '$caption\n\n$imageLabel';
   }
 }
 
@@ -650,8 +661,12 @@ class ChatMessageTile extends StatelessWidget {
     if (message.role == 'compaction') {
       final details = message.text;
       final count = message.tokensBefore;
-      const title = Text('已压缩会话上下文');
-      final subtitle = count == null ? null : Text('压缩前 $count Token');
+      final title = Text(context.tr('已压缩会话上下文', 'Session context compacted'));
+      final subtitle = count == null
+          ? null
+          : Text(
+              context.tr('压缩前 $count Token', '$count tokens before compaction'),
+            );
       return Card(
         child: details.isEmpty
             ? ListTile(title: title, subtitle: subtitle)
@@ -666,8 +681,8 @@ class ChatMessageTile extends StatelessWidget {
               ),
       );
     }
-    if (message.isTool) return _toolTile(theme);
-    final text = message.text;
+    if (message.isTool) return _toolTile(context, theme);
+    final text = message.textFor(context: context);
     if (text.trim().isEmpty) return const SizedBox.shrink();
     final reading = theme.textTheme.bodyLarge!;
     return Padding(
@@ -758,7 +773,10 @@ class ChatMessageTile extends StatelessWidget {
                   Wrap(
                     children: [
                       IconButton(
-                        tooltip: '复制回复 Markdown',
+                        tooltip: context.tr(
+                          '复制回复 Markdown',
+                          'Copy reply as Markdown',
+                        ),
                         onPressed: () => _copyReply(context, text),
                         icon: const Icon(LucideIcons300.copy, size: 16),
                       ),
@@ -778,7 +796,7 @@ class ChatMessageTile extends StatelessWidget {
     );
   }
 
-  Widget _toolTile(ThemeData theme) {
+  Widget _toolTile(BuildContext context, ThemeData theme) {
     final colors = theme.colorScheme;
     final output = message._body;
     final arguments = message.toolArguments;
@@ -793,7 +811,7 @@ class ChatMessageTile extends StatelessWidget {
       'url',
     ]);
     final summary =
-        structuredToolSummary(message) ??
+        structuredToolSummary(message, context: context) ??
         (target == null ? null : _toolSummaryLine(target));
     final statusStyle = theme.textTheme.labelSmall?.copyWith(
       color: message.toolStatus == 'Failed'
@@ -829,7 +847,7 @@ class ChatMessageTile extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    message.toolName ?? '工具',
+                    message.toolName ?? context.tr('工具', 'Tool'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.bodySmall?.copyWith(
@@ -854,7 +872,7 @@ class ChatMessageTile extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   Text(
-                    message.toolStatusLabel,
+                    message.toolStatusLabelFor(context: context),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: statusStyle,
@@ -880,7 +898,12 @@ class ChatMessageTile extends StatelessWidget {
               if (earlierTodoUpdates.isNotEmpty)
                 ExpansionTile(
                   tilePadding: EdgeInsets.zero,
-                  title: Text('先前 ${earlierTodoUpdates.length} 次更新'),
+                  title: Text(
+                    context.tr(
+                      '先前 ${earlierTodoUpdates.length} 次更新',
+                      'Earlier updates (${earlierTodoUpdates.length})',
+                    ),
+                  ),
                   expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final (index, update) in earlierTodoUpdates.indexed)
@@ -894,14 +917,19 @@ class ChatMessageTile extends StatelessWidget {
                           start: 10,
                         ),
                         title: Text(
-                          '第 ${index + 1} 次 · ${structuredToolSummary(update) ?? update.toolStatusLabel}',
+                          '${context.tr('第 ${index + 1} 次', 'Update ${index + 1}')} · '
+                          '${structuredToolSummary(update, context: context) ?? update.toolStatusLabelFor(context: context)}',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                         ),
                         expandedCrossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           structuredToolDetails(update, theme) ??
-                              _toolDetail(theme, '工具结果', update.text),
+                              _toolDetail(
+                                theme,
+                                context.tr('工具结果', 'Tool result'),
+                                update.text,
+                              ),
                         ],
                       ),
                   ],
@@ -909,15 +937,27 @@ class ChatMessageTile extends StatelessWidget {
               _ToolRawDetails(
                 structured: structured != null,
                 child: _toolSections([
-                  if (arguments != null) _toolDetail(theme, '工具参数', arguments),
+                  if (arguments != null)
+                    _toolDetail(
+                      theme,
+                      context.tr('工具参数', 'Tool arguments'),
+                      arguments,
+                    ),
                   if (output.trim().isNotEmpty)
-                    _toolDetail(theme, '工具结果', output)
+                    _toolDetail(
+                      theme,
+                      context.tr('工具结果', 'Tool result'),
+                      output,
+                    )
                   else if (error == null)
                     _toolLabel(
                       theme,
-                      message.toolStatus == 'Running' ? '暂无输出' : '无输出',
+                      message.toolStatus == 'Running'
+                          ? context.tr('暂无输出', 'No output yet')
+                          : context.tr('无输出', 'No output'),
                     ),
-                  if (error != null) _toolDetail(theme, '工具错误', error),
+                  if (error != null)
+                    _toolDetail(theme, context.tr('工具错误', 'Tool error'), error),
                 ]),
               ),
             ]),
@@ -938,13 +978,19 @@ class ChatMessageTile extends StatelessWidget {
       ], spacing: 4);
 
   Future<void> _copyReply(BuildContext context, String text) async {
-    var feedback = '已复制回复 Markdown';
+    var copied = true;
     try {
       await Clipboard.setData(ClipboardData(text: text));
     } on PlatformException {
-      feedback = '复制失败，请选择文本后重试。';
+      copied = false;
     }
     if (!context.mounted) return;
+    final feedback = copied
+        ? context.tr('已复制回复 Markdown', 'Reply copied as Markdown')
+        : context.tr(
+            '复制失败，请选择文本后重试。',
+            'Could not copy. Select the text and try again.',
+          );
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(SnackBar(content: Text(feedback)));
@@ -1011,7 +1057,7 @@ class _ToolRawDetails extends StatelessWidget {
   @override
   Widget build(BuildContext context) => structured
       ? ExpansionTile(
-          title: const Text('原始参数和结果'),
+          title: Text(context.tr('原始参数和结果', 'Raw arguments and results')),
           tilePadding: EdgeInsets.zero,
           expandedCrossAxisAlignment: CrossAxisAlignment.start,
           children: [child],
@@ -1028,9 +1074,10 @@ class _MarkdownImagePlaceholder extends MarkdownElementBuilder {
     TextStyle? parentStyle,
   ) {
     final theme = Theme.of(context);
+    final alt = element.attributes['alt'] ?? '';
     return Text.rich(
       TextSpan(
-        text: '图片（未加载）：${element.attributes['alt'] ?? ''}',
+        text: context.tr('图片（未加载）：$alt', 'Image (not loaded): $alt'),
         style: (parentStyle ?? theme.textTheme.bodyLarge!).copyWith(
           color: theme.colorScheme.onSurfaceVariant,
         ),
@@ -1054,8 +1101,11 @@ Future<void> _openMessageLink(BuildContext context, String? href) async {
     // Report the same failure when no browser can open the link.
   }
   if (context.mounted) {
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(const SnackBar(content: Text('无法打开链接。')));
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(context.tr('无法打开链接。', 'Could not open the link.')),
+      ),
+    );
   }
 }
 

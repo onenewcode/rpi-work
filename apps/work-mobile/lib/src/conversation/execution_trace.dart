@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 
 import '../node/work_node.dart';
+import '../work_language.dart';
 import 'tool_icons.dart';
 import 'transcript.dart';
 
@@ -14,20 +15,36 @@ class ExecutionDuration {
   final Duration elapsed;
   final ExecutionDurationSource source;
 
-  String get timeLabel {
+  String get timeLabel => timeLabelFor();
+
+  String timeLabelFor({BuildContext? context}) {
     final milliseconds = elapsed.inMilliseconds;
     final seconds = elapsed.inSeconds;
-    return switch (seconds) {
-      0 => '$milliseconds 毫秒',
-      < 60 => '${(milliseconds / 1000).toStringAsFixed(1)} 秒',
-      _ => '${seconds ~/ 60} 分 ${seconds % 60} 秒',
+    final decimalSeconds = (milliseconds / 1000).toStringAsFixed(1);
+    final (chinese, english) = switch (seconds) {
+      0 => ('$milliseconds 毫秒', '$milliseconds ms'),
+      < 60 => ('$decimalSeconds 秒', '$decimalSeconds s'),
+      _ => (
+        '${seconds ~/ 60} 分 ${seconds % 60} 秒',
+        '${seconds ~/ 60} min ${seconds % 60} s',
+      ),
     };
+    return context?.tr(chinese, english) ?? chinese;
   }
 
-  String get label => switch (source) {
-    ExecutionDurationSource.recorded => '$timeLabel（已记录）',
-    ExecutionDurationSource.localObservation => '$timeLabel（本机观测）',
-  };
+  String get label => labelFor();
+
+  String labelFor({BuildContext? context}) {
+    final time = timeLabelFor(context: context);
+    final (chinese, english) = switch (source) {
+      ExecutionDurationSource.recorded => ('$time（已记录）', '$time (recorded)'),
+      ExecutionDurationSource.localObservation => (
+        '$time（本机观测）',
+        '$time (observed locally)',
+      ),
+    };
+    return context?.tr(chinese, english) ?? chinese;
+  }
 }
 
 /// One conversation's bounded, read-only projection. The conversation owns the
@@ -51,8 +68,8 @@ class ExecutionTrace extends ChangeNotifier {
 
   ExecutionDuration? toolDuration(String? toolCallId) =>
       _tools[toolCallId]?.duration;
-  String? toolDurationLabel(String? toolCallId) =>
-      toolDuration(toolCallId)?.label;
+  String? toolDurationLabel(String? toolCallId, {BuildContext? context}) =>
+      toolDuration(toolCallId)?.labelFor(context: context);
 
   /// Rebinds to the snapshot. Replay supplies status and recorded metadata only.
   /// Optionally supply displayed tool rows for legacy history with sparse events.
@@ -70,7 +87,7 @@ class ExecutionTrace extends ChangeNotifier {
         if (!message.isTool || _identity(message.id) == null) continue;
         final tool = _tools.putIfAbsent(
           message.id!,
-          () => _Tool(_name(message.toolName) ?? '工具'),
+          () => _Tool(_name(message.toolName)),
         );
         tool.icon = message.toolIcon;
         tool.status ??= message.toolStatus;
@@ -260,7 +277,7 @@ class ExecutionTrace extends ChangeNotifier {
 
   _Tool _getTool(String id, Json data) {
     final name = _name(data['toolName']) ?? _name(data['name']);
-    final tool = _tools.remove(id) ?? _Tool('工具');
+    final tool = _tools.remove(id) ?? _Tool(null);
     final arguments = data['arguments'] ?? data['args'];
     if ((name != null && name != tool.name) || arguments != null) {
       tool.name = name ?? tool.name;
@@ -281,7 +298,7 @@ class ExecutionTrace extends ChangeNotifier {
 class _Run {
   _Run({this.outcome, this.partial = false});
 
-  String? outcome;
+  _RunOutcome? outcome;
   bool partial;
   bool started = false;
   String? executionId;
@@ -301,7 +318,7 @@ class _Run {
 class _Tool {
   _Tool(this.name) : icon = toolKindIcon(name, null);
 
-  String name;
+  String? name;
   IconData icon;
   String? status;
   bool started = false;
@@ -328,13 +345,29 @@ bool _failed(Json data) =>
     data['isError'] == true ||
     (data['error'] is String && (data['error'] as String).isNotEmpty);
 
-String _outcome(Json data) => switch (data['outcome']) {
-  'completed' => '已完成',
-  'failed' || 'error' => '失败',
-  'aborted' || 'cancelled' => '已取消',
-  'declined' => '已拒绝',
-  'interrupted' => '已中断',
-  _ => '已结束',
+enum _RunOutcome {
+  completed('已完成', 'Completed'),
+  failed('失败', 'Failed'),
+  cancelled('已取消', 'Cancelled'),
+  declined('已拒绝', 'Declined'),
+  interrupted('已中断', 'Interrupted'),
+  ended('已结束', 'Ended');
+
+  const _RunOutcome(this.chinese, this.english);
+
+  final String chinese;
+  final String english;
+
+  String labelFor(BuildContext context) => context.tr(chinese, english);
+}
+
+_RunOutcome _outcome(Json data) => switch (data['outcome']) {
+  'completed' => _RunOutcome.completed,
+  'failed' || 'error' => _RunOutcome.failed,
+  'aborted' || 'cancelled' => _RunOutcome.cancelled,
+  'declined' => _RunOutcome.declined,
+  'interrupted' => _RunOutcome.interrupted,
+  _ => _RunOutcome.ended,
 };
 
 ExecutionDuration? _recordedToolDuration(Json record) {
@@ -363,7 +396,7 @@ Future<void> showExecutionTrace(BuildContext context, ExecutionTrace trace) =>
       MaterialPageRoute<void>(
         fullscreenDialog: true,
         builder: (context) => Scaffold(
-          appBar: AppBar(title: const Text('执行轨迹')),
+          appBar: AppBar(title: Text(context.tr('执行轨迹', 'Execution trace'))),
           body: SafeArea(
             child: ListenableBuilder(
               listenable: trace,
@@ -371,37 +404,48 @@ Future<void> showExecutionTrace(BuildContext context, ExecutionTrace trace) =>
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
                 children: [
                   if (trace._clipped || trace._partial)
-                    const Text('仅显示可用的近期记录，部分历史可能缺失。'),
+                    Text(
+                      context.tr(
+                        '仅显示可用的近期记录，部分历史可能缺失。',
+                        'Only recent available records are shown. Some history may be missing.',
+                      ),
+                    ),
                   if (trace._runs.isEmpty && trace._tools.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 24),
-                      child: Text('暂无运行或工具记录。'),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 24),
+                      child: Text(
+                        context.tr('暂无运行或工具记录。', 'No runs or tool calls yet.'),
+                      ),
                     ),
                   if (trace._runs.isNotEmpty) ...[
-                    const _SectionTitle('运行'),
+                    _SectionTitle(context.tr('运行', 'Runs')),
                     for (final run in trace._runs.reversed)
                       _TraceRow(
-                        title: run.outcome ?? (run.partial ? '状态不完整' : '运行中'),
+                        title:
+                            run.outcome?.labelFor(context) ??
+                            (run.partial
+                                ? context.tr('状态不完整', 'Status incomplete')
+                                : context.tr('运行中', 'Running')),
                         status: run.outcome != null && run.partial
-                            ? '记录不完整'
+                            ? context.tr('记录不完整', 'Incomplete record')
                             : null,
                         duration: run.duration,
                       ),
                   ],
                   if (trace._tools.isNotEmpty) ...[
-                    const _SectionTitle('工具调用'),
+                    _SectionTitle(context.tr('工具调用', 'Tool calls')),
                     for (final tool in trace._tools.values.toList().reversed)
                       _TraceRow(
-                        title: tool.name,
+                        title: tool.name ?? context.tr('工具', 'Tool'),
                         leading: ToolStatusIcon(
                           kind: tool.icon,
                           status: tool.status,
                         ),
                         status: switch (tool.status) {
-                          'Completed' => '已完成',
-                          'Failed' => '失败',
-                          'Running' => '运行中',
-                          _ => '状态不完整',
+                          'Completed' => context.tr('已完成', 'Completed'),
+                          'Failed' => context.tr('失败', 'Failed'),
+                          'Running' => context.tr('运行中', 'Running'),
+                          _ => context.tr('状态不完整', 'Status incomplete'),
                         },
                         duration: tool.duration,
                       ),
@@ -445,6 +489,12 @@ class _TraceRow extends StatelessWidget {
     dense: true,
     leading: leading,
     title: Text(title),
-    subtitle: Text([?status, duration?.label ?? '耗时不可用'].join(' · ')),
+    subtitle: Text(
+      [
+        ?status,
+        duration?.labelFor(context: context) ??
+            context.tr('耗时不可用', 'Duration unavailable'),
+      ].join(' · '),
+    ),
   );
 }

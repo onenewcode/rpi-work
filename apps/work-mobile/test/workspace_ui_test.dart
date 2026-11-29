@@ -115,6 +115,66 @@ void main() {
     },
   );
 
+  testWidgets('language changes live and restores after app restart', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(320, 640));
+    final platform = tester.platformDispatcher;
+    platform.textScaleFactorTestValue = 2;
+    addTearDown(platform.clearTextScaleFactorTestValue);
+    const channel = MethodChannel('rpi_work/language');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? saved;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'get':
+          return saved;
+        case 'set':
+          saved = call.arguments as String;
+          return null;
+        default:
+          fail('Unexpected language call: ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final node = _Node(_catalog(sessions: [_session('a', '原始会话标题')]))
+      ..commands = {'prompt'};
+    await _show(tester, node);
+    await tester.tap(find.text('原始会话标题'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '原始草稿');
+    await _openDrawer(tester);
+    await tester.tap(_drawerText('设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('语言'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('English'));
+    await tester.pumpAndSettle();
+    expect(saved, 'en');
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.text('Language'), findsOneWidget);
+    expect(find.text('Group tool messages'), findsOneWidget);
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Send message'), findsOneWidget);
+    expect(find.text('原始草稿'), findsOneWidget);
+    expect(node.openedSessions, ['a']);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(const WorkMobileApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Language'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('简体中文'));
+    await tester.pumpAndSettle();
+    expect(saved, 'zh');
+    expect(find.text('语言'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('025 initial read shows progress until sessions arrive', (
     tester,
   ) async {

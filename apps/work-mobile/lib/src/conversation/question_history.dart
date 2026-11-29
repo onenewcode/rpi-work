@@ -8,6 +8,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import '../node/work_node.dart';
 import '../project_browser.dart' show projectFileLink;
+import '../work_language.dart';
 import 'transcript.dart';
 
 const _questionPageSize = 10;
@@ -88,7 +89,7 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
   int _loadedEnd = 0;
   int _generation = 0;
   bool _busy = false;
-  String? _error;
+  int? _error;
   VoidCallback? _retry;
   bool _offerLoaded = false;
 
@@ -213,11 +214,7 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
           return;
         }
         _offerLoaded = unavailable && _reading;
-        _error = switch (error.status) {
-          401 || 403 => '节点授权已结束。',
-          409 => '会话分支已变更。请返回最新消息后重新打开提问历史。',
-          _ => _reading ? '无法读取历史消息。' : '无法读取提问历史。',
-        };
+        _error = error.status ?? 0;
         _retry = retry;
       });
     }
@@ -307,11 +304,25 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
     child: Scaffold(
       appBar: AppBar(
         leading: _reading ? BackButton(onPressed: _returnToQuestions) : null,
-        title: Text(_reading ? '历史消息' : '提问历史'),
+        title: Text(
+          _reading
+              ? context.tr('历史消息', 'Message history')
+              : context.tr('提问历史', 'Question history'),
+        ),
         actions: [
-          TextButton(
-            onPressed: _forking ? null : _returnToLatest,
-            child: const Text('返回最新消息'),
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.sizeOf(context).width * 0.45,
+            ),
+            child: TextButton(
+              onPressed: _forking ? null : _returnToLatest,
+              child: Text(
+                context.tr('返回最新消息', 'Back to latest'),
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           ),
         ],
       ),
@@ -320,9 +331,17 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
         child: Column(
           children: [
             if (_loadedQuestions != null)
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Text('仅显示已加载的会话记录。'),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
+                child: Text(
+                  context.tr(
+                    '仅显示已加载的会话记录。',
+                    'Only loaded session history is shown.',
+                  ),
+                ),
               ),
             if (_busy) const LinearProgressIndicator(),
             if (_error case final error?)
@@ -330,15 +349,42 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                 child: Column(
                   children: [
-                    Semantics(liveRegion: true, child: Text(error)),
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(switch (error) {
+                        401 || 403 => context.tr(
+                          '节点授权已结束。',
+                          'Node authorization has ended.',
+                        ),
+                        409 => context.tr(
+                          '会话分支已变更。请返回最新消息后重新打开提问历史。',
+                          'The session branch changed. Return to the latest messages and reopen question history.',
+                        ),
+                        _ =>
+                          _reading
+                              ? context.tr(
+                                  '无法读取历史消息。',
+                                  'Could not load older messages.',
+                                )
+                              : context.tr(
+                                  '无法读取提问历史。',
+                                  'Could not load question history.',
+                                ),
+                      }),
+                    ),
                     Wrap(
                       alignment: WrapAlignment.center,
                       children: [
-                        TextButton(onPressed: _retry, child: const Text('重试')),
+                        TextButton(
+                          onPressed: _retry,
+                          child: Text(context.tr('重试', 'Retry')),
+                        ),
                         if (_offerLoaded)
                           TextButton(
                             onPressed: () => setState(_useLoadedQuestions),
-                            child: const Text('查看已加载的提问'),
+                            child: Text(
+                              context.tr('查看已加载的提问', 'View loaded questions'),
+                            ),
                           ),
                       ],
                     ),
@@ -346,13 +392,23 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
                 ),
               ),
             if (_forkFailed)
-              Semantics(liveRegion: true, child: const Text('无法从此提问创建分支。')),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  context.tr(
+                    '无法从此提问创建分支。',
+                    'Could not branch from this question.',
+                  ),
+                ),
+              ),
             if (_reading && widget.forkFromQuestion != null)
               if (_forkEntryId case final entryId?)
                 TextButton.icon(
                   onPressed: _forking ? null : () => _forkQuestion(entryId),
                   icon: const Icon(LucideIcons300.gitFork),
-                  label: const Text('从此提问创建分支'),
+                  label: Text(
+                    context.tr('从此提问创建分支', 'Branch from this question'),
+                  ),
                 ),
             Expanded(child: _reading ? _buildWindow() : _buildQuestions()),
             if (_reading) _windowControls() else _questionControls(),
@@ -371,7 +427,13 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
         .toList(growable: false);
     final count = indices?.length ?? native?.length ?? 0;
     if (count == 0) {
-      return Center(child: Text(_busy || _error != null ? '' : '暂无提问。'));
+      return Center(
+        child: Text(
+          _busy || _error != null
+              ? ''
+              : context.tr('暂无提问。', 'No questions yet.'),
+        ),
+      );
     }
     return ListView.separated(
       key: ValueKey((
@@ -381,22 +443,27 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
       padding: const EdgeInsets.symmetric(vertical: 8),
       itemCount: count,
       separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (_, index) {
+      itemBuilder: (context, index) {
         final loadedIndex = indices?[index];
         final question = native?[index];
         final preview = loadedIndex != null
             ? String.fromCharCodes(
-                widget.messages[loadedIndex].text.runes.take(140),
+                widget.messages[loadedIndex]
+                    .textFor(context: context)
+                    .runes
+                    .take(140),
               )
             : question!.preview;
         final hasImages = question?.hasImages ?? false;
         final text = preview.trim().isEmpty
-            ? (hasImages ? '图片附件' : '提问')
+            ? (hasImages
+                  ? context.tr('图片附件', 'Image attachment')
+                  : context.tr('提问', 'Question'))
             : preview.trim();
         return ListTile(
           title: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis),
           subtitle: hasImages && preview.trim().isNotEmpty
-              ? const Text('含图片附件')
+              ? Text(context.tr('含图片附件', 'Has image attachments'))
               : null,
           trailing: const Icon(LucideIcons300.chevronRight),
           onTap: _busy
@@ -417,8 +484,8 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
     final loaded = _loadedQuestions;
     final before = _questions?.nextBeforeId;
     return _pageControls(
-      earlierLabel: '更早的提问',
-      laterLabel: '更新的提问',
+      earlierLabel: context.tr('更早的提问', 'Earlier questions'),
+      laterLabel: context.tr('更新的提问', 'Newer questions'),
       earlier: loaded != null
           ? ((_loadedPage + 1) * _questionPageSize < loaded.length
                 ? () => setState(() => _loadedPage++)
@@ -443,7 +510,13 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
 
   Widget _buildWindow() {
     if (_rows.isEmpty) {
-      return Center(child: Text(_busy || _error != null ? '' : '暂无可显示的历史消息。'));
+      return Center(
+        child: Text(
+          _busy || _error != null
+              ? ''
+              : context.tr('暂无可显示的历史消息。', 'No older messages to display.'),
+        ),
+      );
     }
     final anchor = _anchorIndex ?? 0;
     const center = ValueKey('history-anchor');
@@ -480,8 +553,8 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
     final before = _window?.nextBeforeId;
     final after = _window?.nextAfterId;
     return _pageControls(
-      earlierLabel: '更早的消息',
-      laterLabel: '更新的消息',
+      earlierLabel: context.tr('更早的消息', 'Earlier messages'),
+      laterLabel: context.tr('更新的消息', 'Newer messages'),
       earlier: loaded
           ? (_loadedStart > 0
                 ? () => _loadLocalWindow(
@@ -512,18 +585,21 @@ class _QuestionHistoryState extends State<_QuestionHistory> {
       mainAxisSize: MainAxisSize.min,
       children: [
         const Divider(height: 1),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            TextButton(
-              onPressed: _busy || _forking ? null : earlier,
-              child: Text(earlierLabel),
-            ),
-            TextButton(
-              onPressed: _busy || _forking ? null : later,
-              child: Text(laterLabel),
-            ),
-          ],
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.spaceEvenly,
+            children: [
+              TextButton(
+                onPressed: _busy || _forking ? null : earlier,
+                child: Text(earlierLabel),
+              ),
+              TextButton(
+                onPressed: _busy || _forking ? null : later,
+                child: Text(laterLabel),
+              ),
+            ],
+          ),
         ),
       ],
     );

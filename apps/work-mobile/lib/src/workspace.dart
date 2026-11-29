@@ -12,6 +12,7 @@ import 'node/work_node.dart';
 import 'project_browser.dart';
 import 'session_status.dart';
 import 'work_controls.dart';
+import 'work_language.dart';
 import 'work_theme.dart';
 import 'work_settings.dart';
 
@@ -59,7 +60,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   SessionSummary? _selected;
   String? _liveSessionStatus;
   String? _projectId;
-  String? _error;
+  NodeException? _error;
   Timer? _refreshTimer;
   Future<void>? _loading;
   bool _includeArchived = false;
@@ -152,10 +153,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       if (error.authorizationLost) {
         widget.authorizationLost();
       } else {
-        setState(() {
-          final detail = _catalog == null ? '' : '显示上次读取的结果。';
-          _error = '无法刷新项目和会话。$detail${error.message}';
-        });
+        setState(() => _error = error);
       }
     }
   }
@@ -198,7 +196,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '${failed ? '会话执行失败' : '会话已完成'} · ${session.title}',
+            '${failed ? context.tr('会话执行失败', 'Session failed') : context.tr('会话已完成', 'Session completed')} · ${session.title}',
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
@@ -206,7 +204,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           persist: false,
           showCloseIcon: true,
           action: SnackBarAction(
-            label: '打开会话',
+            label: context.tr('打开会话', 'Open session'),
             onPressed: () {
               if (!mounted) return;
               final current = _catalog?.sessions
@@ -223,7 +221,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<void> _createProject() async {
     final name = await showDialog<String>(
       context: context,
-      builder: (context) => const _NameDialog(heading: '新建项目', label: '项目名称'),
+      builder: (context) => _NameDialog(
+        heading: context.tr('新建项目', 'New project'),
+        label: context.tr('项目名称', 'Project name'),
+      ),
     );
     if (!mounted || name == null) return;
     await _mutate(() async {
@@ -260,6 +261,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       showWorkPanel<String>(
         context,
         title: '选择会话所属项目',
+        englishTitle: 'Choose a project for the session',
         builder: (context) => Column(
           children: [
             for (final project in projects)
@@ -278,6 +280,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         await showWorkPanel<({String? project, bool archived, bool active})>(
           context,
           title: '筛选项目',
+          englishTitle: 'Filter projects',
           builder: (context) {
             void pick(String? project, {bool? archived, bool? active}) =>
                 Navigator.pop(context, (
@@ -289,7 +292,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               children: [
                 WorkPanelAction(
                   icon: LucideIcons300.folders,
-                  label: '全部项目',
+                  label: context.tr('全部项目', 'All projects'),
                   selected: _projectId == null,
                   onPressed: () => pick(null),
                 ),
@@ -304,14 +307,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 const Divider(),
                 WorkPanelAction(
                   icon: LucideIcons300.activity,
-                  label: '只看进行中',
-                  description: '运行中或等待回答的会话',
+                  label: context.tr('只看进行中', 'Active only'),
+                  description: context.tr(
+                    '运行中或等待回答的会话',
+                    'Sessions running or awaiting input',
+                  ),
                   selected: _onlyActive,
                   onPressed: () => pick(_projectId, active: !_onlyActive),
                 ),
                 WorkPanelAction(
                   icon: LucideIcons300.archive,
-                  label: '包含归档',
+                  label: context.tr('包含归档', 'Include archived'),
                   selected: _includeArchived,
                   onPressed: () =>
                       pick(_projectId, archived: !_includeArchived),
@@ -332,8 +338,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   String? _sessionLabel(SessionSummary session) {
     final liveStatus = session.id == _selected?.id ? _liveSessionStatus : null;
-    return sessionIssue(session, liveStatus: liveStatus)?.label ??
-        sessionStatusLabel(liveStatus ?? catalogSessionStatus(session));
+    return sessionIssueLabel(
+          session,
+          liveStatus: liveStatus,
+          context: context,
+        ) ??
+        sessionStatusLabel(
+          liveStatus ?? catalogSessionStatus(session),
+          context: context,
+        );
   }
 
   void _sessionStatusChanged(String id, String? status) {
@@ -370,7 +383,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       // The preference is still available for this workspace.
     } on PlatformException {
       if (mounted && _aggregateTools.value == value) {
-        _snack('当前视图已切换，未能保存显示偏好。');
+        _snack(
+          context.tr(
+            '当前视图已切换，未能保存显示偏好。',
+            'The view changed, but the display preference could not be saved.',
+          ),
+        );
       }
     }
   }
@@ -395,7 +413,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         widget.authorizationLost();
         return;
       }
-      _snack(error.outcomeUnknown ? '操作结果未知。请核对最新的会话列表。' : error.message);
+      _snack(
+        error.outcomeUnknown
+            ? context.tr(
+                '操作结果未知。请核对最新的会话列表。',
+                'The outcome is unknown. Check the latest session list.',
+              )
+            : workNodeErrorLabel(context, error),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -410,8 +435,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final title = await showDialog<String>(
       context: context,
       builder: (context) => _NameDialog(
-        heading: '重命名会话',
-        label: '会话名称',
+        heading: context.tr('重命名会话', 'Rename session'),
+        label: context.tr('会话名称', 'Session name'),
         initialValue: session.title,
       ),
     );
@@ -429,15 +454,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<bool> _branchSession(SessionSummary source, {String? entryId}) async {
     if (_busy) return false;
     if (_uncertainBranches.contains(source.id)) {
-      _snack('上次创建结果未知。请核对会话列表，本次连接内无法从此会话再次创建。');
+      _snack(
+        context.tr(
+          '上次创建结果未知。请核对会话列表，本次连接内无法从此会话再次创建。',
+          'The last creation attempt could not be confirmed. Check the session list. You can try again after reconnecting.',
+        ),
+      );
       return false;
     }
     final selection = _selected?.id;
     final workspaceRoute = ModalRoute.of(context);
-    final heading = entryId == null ? '克隆会话' : '从此提问创建分支';
     final title = await showDialog<String>(
       context: context,
-      builder: (context) => _NameDialog(heading: heading, label: '新会话名称'),
+      builder: (context) => _NameDialog(
+        heading: entryId == null
+            ? context.tr('克隆会话', 'Clone session')
+            : context.tr('从此提问创建分支', 'Branch from this question'),
+        label: context.tr('新会话名称', 'New session name'),
+      ),
     );
     if (!mounted || title == null || _busy || _selected?.id != selection) {
       return false;
@@ -462,7 +496,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         final summary = await widget.node.getSession(id);
         if (!mounted) return;
         if (source.projectId != null && summary.projectId != source.projectId) {
-          throw const NodeException('新会话的项目与来源会话不一致。');
+          throw NodeException(
+            context.tr(
+              '新会话的项目与来源会话不一致。',
+              'The new session belongs to a different project than the source session.',
+            ),
+          );
         }
         if (_catalog case final catalog?) {
           setState(() {
@@ -476,17 +515,32 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _openConversation(summary);
           opened = true;
         } else {
-          _snack('已创建会话「${summary.title}」。');
+          _snack(
+            context.tr(
+              '已创建会话「${summary.title}」。',
+              'Created session “${summary.title}”.',
+            ),
+          );
         }
       } on NodeException catch (error) {
         if (!mounted) return;
         if (destination == null && error.outcomeUnknown) {
           _uncertainBranches.add(source.id);
-          _snack('创建结果未知。请核对会话列表，避免重复创建。');
+          _snack(
+            context.tr(
+              '创建结果未知。请核对会话列表，避免重复创建。',
+              'Creation could not be confirmed. Check the session list to avoid creating a duplicate.',
+            ),
+          );
         } else if (destination != null) {
-          _snack('节点已创建会话 $destination。无法读取会话，请在列表中查找。');
+          _snack(
+            context.tr(
+              '节点已创建会话 $destination。无法读取会话，请在列表中查找。',
+              'The node created session $destination. It could not be loaded. Look for it in the session list.',
+            ),
+          );
         } else if (!error.authorizationLost) {
-          _snack(error.message);
+          _snack(workNodeErrorLabel(context, error));
         }
         if (error.authorizationLost) {
           if (entryId != null && workspaceRoute?.isActive == true) {
@@ -545,8 +599,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       description: [
         ?projectName,
         ?_sessionLabel(session),
-        if (_submissions[session.id]?.hasDraft == true) '有草稿',
-        if (session.archived) '已归档',
+        if (_submissions[session.id]?.hasDraft == true)
+          context.tr('有草稿', 'Draft'),
+        if (session.archived) context.tr('已归档', 'Archived'),
       ].join(' · '),
       selected: session.id == _selected?.id,
       onPressed: onPressed,
@@ -562,7 +617,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Widget _sessionDrawer() => Drawer(
     width: 304,
-    semanticLabel: '会话侧栏',
+    semanticLabel: context.tr('会话侧栏', 'Session sidebar'),
     backgroundColor: Theme.of(context).colorScheme.surface,
     child: SafeArea(
       child: Builder(
@@ -600,6 +655,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final picked = await showWorkPanel<SessionSummary>(
       context,
       title: '切换会话',
+      englishTitle: 'Switch session',
       avoidKeyboard: true,
       builder: (context) => StatefulBuilder(
         builder: (context, setPanelState) {
@@ -617,9 +673,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   contextMenuBuilder: workEditableMenu,
                   onChanged: (value) =>
                       setPanelState(() => query = value.trim().toLowerCase()),
-                  decoration: const InputDecoration(
-                    labelText: '搜索会话',
-                    prefixIcon: Icon(LucideIcons300.search, size: 16),
+                  decoration: InputDecoration(
+                    labelText: context.tr('搜索会话', 'Search sessions'),
+                    prefixIcon: const Icon(LucideIcons300.search, size: 16),
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -629,7 +685,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   padding: const EdgeInsets.all(12),
                   child: Semantics(
                     liveRegion: true,
-                    child: Text(sessions.isEmpty ? '暂无可切换的会话。' : '没有符合条件的会话。'),
+                    child: Text(
+                      sessions.isEmpty
+                          ? context.tr('暂无可切换的会话。', 'No sessions to switch to.')
+                          : context.tr('没有符合条件的会话。', 'No matching sessions.'),
+                    ),
                   ),
                 ),
               for (final session in matches)
@@ -650,6 +710,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   Future<void> _nodeDetails() => showWorkPanel<void>(
     context,
     title: '当前节点',
+    englishTitle: 'Current node',
     builder: (context) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -663,7 +724,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         const Divider(),
         WorkPanelAction(
           icon: LucideIcons300.scanLine,
-          label: '断开连接',
+          label: context.tr('断开连接', 'Disconnect'),
           onPressed: () {
             Navigator.pop(context);
             widget.disconnect();
@@ -778,7 +839,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           children: [
                             Builder(
                               builder: (context) => IconButton(
-                                tooltip: '打开会话侧栏',
+                                tooltip: context.tr(
+                                  '打开会话侧栏',
+                                  'Open session sidebar',
+                                ),
                                 color: colors.onSurfaceVariant,
                                 onPressed: Scaffold.of(context).openDrawer,
                                 icon: const Icon(LucideIcons300.panelLeft),
@@ -893,12 +957,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               Expanded(
                 child: Semantics(
                   header: true,
-                  child: Text('会话', style: theme.textTheme.titleLarge),
+                  child: Text(
+                    context.tr('会话', 'Sessions'),
+                    style: theme.textTheme.titleLarge,
+                  ),
                 ),
               ),
               if (compact) ...[
                 IconButton(
-                  tooltip: '新建会话',
+                  tooltip: context.tr('新建会话', 'New session'),
                   onPressed: _busy || projects.isEmpty
                       ? null
                       : () {
@@ -908,7 +975,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   icon: const Icon(LucideIcons300.squarePen, size: 19),
                 ),
                 IconButton(
-                  tooltip: '关闭会话侧栏',
+                  tooltip: context.tr('关闭会话侧栏', 'Close session sidebar'),
                   onPressed: closeDrawer,
                   icon: const Icon(LucideIcons300.x, size: 19),
                 ),
@@ -918,7 +985,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   child: FilledButton.icon(
                     onPressed: _busy || projects.isEmpty ? null : _newSession,
                     icon: const Icon(LucideIcons300.plus, size: 16),
-                    label: const Text('新建会话'),
+                    label: Text(context.tr('新建会话', 'New session')),
                   ),
                 ),
             ],
@@ -931,10 +998,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               IconButton.outlined(
                 key: const ValueKey('project-filter'),
                 tooltip: [
-                  '筛选会话',
+                  context.tr('筛选会话', 'Filter sessions'),
                   ?projectNames[_projectId],
-                  if (_onlyActive) '只看进行中',
-                  if (_includeArchived) '包含归档',
+                  if (_onlyActive) context.tr('只看进行中', 'Active only'),
+                  if (_includeArchived) context.tr('包含归档', 'Include archived'),
                 ].join(' · '),
                 onPressed: catalog == null ? null : openFilters,
                 style: IconButton.styleFrom(
@@ -953,14 +1020,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           const SizedBox(height: 8),
           if (_busy || (catalog == null && _error == null))
             LinearProgressIndicator(
-              semanticsLabel: _busy ? '正在保存更改' : '正在读取项目和会话',
+              semanticsLabel: _busy
+                  ? context.tr('正在保存更改', 'Saving changes')
+                  : context.tr('正在读取项目和会话', 'Loading projects and sessions'),
             ),
           if (_error case final error?) ...[
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
               child: Semantics(
                 liveRegion: true,
-                child: Text(error, style: TextStyle(color: colors.error)),
+                child: Text(
+                  context.tr(
+                        '无法刷新项目和会话。',
+                        'Could not refresh projects and sessions. ',
+                      ) +
+                      (catalog == null
+                          ? ''
+                          : context.tr(
+                              '显示上次读取的结果。',
+                              'Showing the last results. ',
+                            )) +
+                      workNodeErrorLabel(context, error),
+                  style: TextStyle(color: colors.error),
+                ),
               ),
             ),
             if (catalog == null)
@@ -968,23 +1050,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 alignment: AlignmentDirectional.centerStart,
                 child: OutlinedButton(
                   onPressed: refresh,
-                  child: const Text('重试'),
+                  child: Text(context.tr('重试', 'Retry')),
                 ),
               ),
           ],
           if (catalog != null) ...[
             if (query.isNotEmpty) ...[
-              _sectionHeading('搜索结果', theme),
+              _sectionHeading(context.tr('搜索结果', 'Search results'), theme),
               for (final session in sessions) sessionRow(session),
             ] else ...[
               _NavigationBranch(
-                title: '最近会话',
+                title: context.tr('最近会话', 'Recent sessions'),
                 icon: LucideIcons300.history,
                 expanded: _recentOpen,
                 onPressed: () => setState(() => _recentOpen = !_recentOpen),
               ),
               if (_recentOpen && pinned.isNotEmpty) ...[
-                _sectionHeading('置顶', theme),
+                _sectionHeading(context.tr('置顶', 'Pinned'), theme),
                 for (final session in pinned) sessionRow(session),
               ],
               if (_recentOpen)
@@ -999,10 +1081,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       liveRegion: true,
                       child: Text(
                         catalog.sessions.isEmpty
-                            ? (projects.isEmpty ? '节点还没有项目。请先新建项目。' : '暂无会话。')
+                            ? (projects.isEmpty
+                                  ? context.tr(
+                                      '节点还没有项目。请先新建项目。',
+                                      'No projects on this node. Create a project to get started.',
+                                    )
+                                  : context.tr('暂无会话。', 'No sessions yet.'))
                             : filtered
-                            ? '没有符合条件的会话。'
-                            : '暂无未归档会话。',
+                            ? context.tr('没有符合条件的会话。', 'No matching sessions.')
+                            : context.tr('暂无未归档会话。', 'No unarchived sessions.'),
                         textAlign: TextAlign.center,
                       ),
                     ),
@@ -1016,7 +1103,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                             _onlyActive = false;
                           });
                         },
-                        child: const Text('清除筛选'),
+                        child: Text(context.tr('清除筛选', 'Clear filters')),
                       ),
                   ],
                 ),
@@ -1034,12 +1121,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     ),
                   ),
                   IconButton(
-                    tooltip: '刷新会话',
+                    tooltip: context.tr('刷新会话', 'Refresh sessions'),
                     onPressed: _busy ? null : refresh,
                     icon: const Icon(LucideIcons300.refreshCw, size: 16),
                   ),
                   IconButton(
-                    tooltip: '新建项目',
+                    tooltip: context.tr('新建项目', 'New project'),
                     onPressed: _busy
                         ? null
                         : () {
@@ -1075,7 +1162,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           ),
                         ),
                         IconButton(
-                          tooltip: '在 ${project.name} 中新建会话',
+                          tooltip: context.tr(
+                            '在 ${project.name} 中新建会话',
+                            'New session in ${project.name}',
+                          ),
                           onPressed: _busy
                               ? null
                               : () {
@@ -1097,7 +1187,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   Padding(
                     padding: const EdgeInsetsDirectional.only(start: 12),
                     child: _NavigationBranch(
-                      title: '未归属目录',
+                      title: context.tr('未归属目录', 'Unassigned'),
                       icon: LucideIcons300.folder,
                       expanded: _unassignedOpen,
                       onPressed: () =>
@@ -1120,9 +1210,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     Widget Function(SessionSummary, {bool inDirectory}) sessionRow,
   ) sync* {
     if (sessions.isEmpty) {
-      yield const Padding(
-        padding: EdgeInsetsDirectional.fromSTEB(36, 4, 8, 8),
-        child: Text('此目录暂无会话。'),
+      yield Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(36, 4, 8, 8),
+        child: Text(context.tr('此目录暂无会话。', 'No sessions in this folder.')),
       );
     }
     for (final session in sessions) {
@@ -1139,13 +1229,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       borderSide: BorderSide(color: colors.outlineVariant),
     );
     return Semantics(
-      label: '搜索会话',
+      label: context.tr('搜索会话', 'Search sessions'),
       child: TextField(
         controller: controller,
         contextMenuBuilder: workEditableMenu,
         onChanged: _setNavigationQuery,
         decoration: InputDecoration(
-          hintText: '搜索会话',
+          hintText: context.tr('搜索会话', 'Search sessions'),
           border: border,
           enabledBorder: border,
           focusedBorder: border.copyWith(
@@ -1155,7 +1245,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           suffixIcon: controller.text.isEmpty
               ? null
               : IconButton(
-                  tooltip: '清除搜索',
+                  tooltip: context.tr('清除搜索', 'Clear search'),
                   onPressed: () => _setNavigationQuery(''),
                   icon: const Icon(LucideIcons300.x),
                 ),
@@ -1180,8 +1270,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final details = [
       if (compact && !inDirectory) ?projectName,
       ?_sessionLabel(session),
-      if (_submissions[session.id]?.hasDraft == true) '有草稿',
-      if (session.archived) '已归档',
+      if (_submissions[session.id]?.hasDraft == true)
+        context.tr('有草稿', 'Draft'),
+      if (session.archived) context.tr('已归档', 'Archived'),
       if (!compact && !inDirectory && _projectId == null) ?projectName,
       if (!compact) ?_previews[session.id],
     ];
@@ -1205,14 +1296,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             children: [
               IconButton(
                 onPressed: menu,
-                tooltip: '$subject：会话操作',
+                tooltip: context.tr(
+                  '$subject：会话操作',
+                  'Session actions for $subject',
+                ),
                 style: IconButton.styleFrom(
                   minimumSize: const Size.square(44),
                   padding: EdgeInsets.zero,
                 ),
                 icon: Semantics(
                   container: session.pinned,
-                  label: session.pinned ? '已置顶' : null,
+                  label: session.pinned ? context.tr('已置顶', 'Pinned') : null,
                   child: Ink(
                     width: 34,
                     height: 34,
@@ -1332,16 +1426,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         TimeOfDay.fromDateTime(date),
         alwaysUse24HourFormat: true,
       ),
-      1 => '昨天',
-      >= 2 && <= 6 => const [
-        '周一',
-        '周二',
-        '周三',
-        '周四',
-        '周五',
-        '周六',
-        '周日',
-      ][date.weekday - 1],
+      1 => context.tr('昨天', 'Yesterday'),
+      >= 2 && <= 6 => context.tr(
+        const ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][date.weekday - 1],
+        const ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][date.weekday -
+            1],
+      ),
       _ when date.year == now.year => '${date.month}/${date.day}',
       _ => MaterialLocalizations.of(context).formatCompactDate(date),
     };
@@ -1351,18 +1441,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final action = await showWorkPanel<String>(
       context,
       title: '会话操作',
+      englishTitle: 'Session actions',
       builder: (context) => Column(
         children: [
           WorkPanelAction(
             icon: LucideIcons300.squarePen,
-            label: '重命名',
+            label: context.tr('重命名', 'Rename'),
             onPressed: () => Navigator.pop(context, 'rename'),
           ),
           WorkPanelAction(
             icon: LucideIcons300.copy,
-            label: '克隆会话',
+            label: context.tr('克隆会话', 'Clone session'),
             description: _uncertainBranches.contains(session.id)
-                ? '上次创建结果未知，请核对会话列表'
+                ? context.tr(
+                    '上次创建结果未知，请核对会话列表',
+                    'The last creation attempt could not be confirmed. Check the session list.',
+                  )
                 : null,
             onPressed: _uncertainBranches.contains(session.id)
                 ? null
@@ -1370,14 +1464,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
           WorkPanelAction(
             icon: session.pinned ? LucideIcons300.pinOff : LucideIcons300.pin,
-            label: session.pinned ? '取消置顶' : '置顶',
+            label: session.pinned
+                ? context.tr('取消置顶', 'Unpin')
+                : context.tr('置顶', 'Pin'),
             onPressed: () => Navigator.pop(context, 'pin'),
           ),
           WorkPanelAction(
             icon: session.archived
                 ? LucideIcons300.archiveRestore
                 : LucideIcons300.archive,
-            label: session.archived ? '恢复会话' : '归档',
+            label: session.archived
+                ? context.tr('恢复会话', 'Unarchive session')
+                : context.tr('归档', 'Archive'),
             onPressed: () => Navigator.pop(context, 'archive'),
           ),
         ],
@@ -1584,9 +1682,9 @@ class _NameDialogState extends State<_NameDialog> {
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
+        child: Text(context.tr('取消', 'Cancel')),
       ),
-      FilledButton(onPressed: _submit, child: const Text('保存')),
+      FilledButton(onPressed: _submit, child: Text(context.tr('保存', 'Save'))),
     ],
   );
 }

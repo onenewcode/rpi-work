@@ -9,6 +9,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import '../project_browser.dart';
+import '../work_language.dart';
 
 /// Local transcript previews for a Markdown widget scoped to the project.
 ///
@@ -119,7 +120,7 @@ class _ChatImageBuilder extends MarkdownElementBuilder {
     }
     return Text.rich(
       TextSpan(
-        text: '图片（未加载）：$alt',
+        text: context.tr('图片（未加载）：$alt', 'Image (not loaded): $alt'),
         style: (parentStyle ?? Theme.of(context).textTheme.bodyLarge)?.copyWith(
           color: Theme.of(context).colorScheme.onSurfaceVariant,
         ),
@@ -210,11 +211,15 @@ class _ProjectRasterPreviewState extends State<_ProjectRasterPreview> {
         ),
       );
     }
-    final action = _failed ? '图片加载失败，重试' : '加载项目图片';
+    final action = _loading
+        ? context.tr('正在加载图片：$label', 'Loading image: $label')
+        : _failed
+        ? context.tr('图片加载失败，重试：$label', 'Retry loading image: $label')
+        : context.tr('加载项目图片：$label', 'Load project image: $label');
     return TextButton.icon(
       onPressed: _loading ? null : _load,
       icon: const Icon(Icons.image_outlined, size: 18),
-      label: Text('${_loading ? '正在加载图片' : action}：$label'),
+      label: Text(action),
     );
   }
 }
@@ -540,11 +545,11 @@ class _DiagramDrawing {
       graph?.size ??
       Size(72 + diagram.nodes.length * 160, 112 + diagram.edges.length * 70);
 
-  String get description => [
+  String description(BuildContext context) => [
     ...diagram.nodes.values.map(
       (node) => switch (node.shape) {
-        _NodeShape.initial => '开始',
-        _NodeShape.terminal => '结束',
+        _NodeShape.initial => context.tr('开始', 'Start'),
+        _NodeShape.terminal => context.tr('结束', 'End'),
         _ => node.label,
       },
     ),
@@ -553,7 +558,7 @@ class _DiagramDrawing {
           '${diagram.nodes[edge.from]!.label} → ${diagram.nodes[edge.to]!.label}'
           '${edge.label.isEmpty ? '' : ' ${edge.label}'}',
     ),
-  ].join('，');
+  ].join(context.tr('，', ', '));
 }
 
 class _GraphLayout {
@@ -928,19 +933,19 @@ class _MermaidPreview extends StatefulWidget {
 
 class _MermaidPreviewState extends State<_MermaidPreview> {
   late bool _showSource = widget.diagram == null;
-  String? _copyFeedback;
+  bool? _copySucceeded;
   late final _DiagramDrawing? _drawing = widget.diagram == null
       ? null
       : _DiagramDrawing(widget.diagram!);
 
   Future<void> _copySource() async {
-    var feedback = '已复制 Mermaid 源码';
+    var copied = true;
     try {
       await Clipboard.setData(ClipboardData(text: widget.source));
     } on PlatformException {
-      feedback = '无法复制 Mermaid 源码';
+      copied = false;
     }
-    if (mounted) setState(() => _copyFeedback = feedback);
+    if (mounted) setState(() => _copySucceeded = copied);
   }
 
   @override
@@ -962,16 +967,24 @@ class _MermaidPreviewState extends State<_MermaidPreview> {
               ),
             )
           else
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-              child: Text('此 Mermaid 图表无法预览'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: Text(
+                context.tr(
+                  '此 Mermaid 图表无法预览',
+                  'This Mermaid diagram cannot be previewed',
+                ),
+              ),
             ),
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               if (drawing != null) ...[
                 IconButton(
-                  tooltip: '放大查看 Mermaid 图表',
+                  tooltip: context.tr(
+                    '放大查看 Mermaid 图表',
+                    'Open Mermaid diagram',
+                  ),
                   onPressed: () => showDialog<void>(
                     context: context,
                     builder: (context) => _DiagramViewer(drawing),
@@ -980,16 +993,30 @@ class _MermaidPreviewState extends State<_MermaidPreview> {
                 ),
                 TextButton(
                   onPressed: () => setState(() => _showSource = !_showSource),
-                  child: Text(_showSource ? '隐藏源码' : '查看源码'),
+                  child: Text(
+                    _showSource
+                        ? context.tr('隐藏源码', 'Hide source')
+                        : context.tr('查看源码', 'View source'),
+                  ),
                 ),
               ],
               IconButton(
-                tooltip: '复制 Mermaid 源码',
+                tooltip: context.tr('复制 Mermaid 源码', 'Copy Mermaid source'),
                 onPressed: _copySource,
                 icon: const Icon(Icons.copy),
               ),
-              if (_copyFeedback case final feedback?)
-                Semantics(liveRegion: true, child: Text(feedback)),
+              if (_copySucceeded case final copied?)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    copied
+                        ? context.tr('已复制 Mermaid 源码', 'Mermaid source copied')
+                        : context.tr(
+                            '无法复制 Mermaid 源码',
+                            'Could not copy Mermaid source',
+                          ),
+                  ),
+                ),
             ],
           ),
           if (_showSource)
@@ -1017,9 +1044,13 @@ class _DiagramCanvas extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final description = drawing.description(context);
     return Semantics(
       image: true,
-      label: 'Mermaid 图表。${drawing.description}',
+      label: context.tr(
+        'Mermaid 图表。$description',
+        'Mermaid diagram. $description',
+      ),
       child: ColoredBox(
         color: colors.surface,
         child: CustomPaint(
@@ -1071,21 +1102,21 @@ class _DiagramViewerState extends State<_DiagramViewer> {
   Widget build(BuildContext context) => Dialog.fullscreen(
     child: Scaffold(
       appBar: AppBar(
-        title: const Text('Mermaid 图表'),
+        title: Text(context.tr('Mermaid 图表', 'Mermaid diagram')),
         leading: const CloseButton(),
         actions: [
           IconButton(
-            tooltip: '缩小图表',
+            tooltip: context.tr('缩小图表', 'Zoom out'),
             onPressed: () => _zoom(0.8),
             icon: const Icon(Icons.remove),
           ),
           IconButton(
-            tooltip: '放大图表',
+            tooltip: context.tr('放大图表', 'Zoom in'),
             onPressed: () => _zoom(1.25),
             icon: const Icon(Icons.add),
           ),
           IconButton(
-            tooltip: '适应窗口',
+            tooltip: context.tr('适应窗口', 'Fit to window'),
             onPressed: () => _transform.value = Matrix4.identity(),
             icon: const Icon(Icons.fit_screen),
           ),

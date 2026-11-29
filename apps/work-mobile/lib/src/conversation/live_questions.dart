@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../node/work_node.dart' show Json;
 import '../work_controls.dart';
+import '../work_language.dart';
 
 class StructuredQuestionDialog {
   const StructuredQuestionDialog._({
@@ -199,7 +200,9 @@ class _StructuredQuestionFieldsState extends State<StructuredQuestionFields> {
             onChanged: (_) => setState(_selected.clear),
             onSubmitted: (_) => _submit(_values),
             decoration: InputDecoration(
-              labelText: dialog.isInput ? '回答' : '自定义回答',
+              labelText: dialog.isInput
+                  ? context.tr('回答', 'Answer')
+                  : context.tr('自定义回答', 'Custom answer'),
               hintText: dialog.suggest,
             ),
           ),
@@ -212,7 +215,9 @@ class _StructuredQuestionFieldsState extends State<StructuredQuestionFields> {
             enabled: _enabled,
             textInputAction: TextInputAction.done,
             onSubmitted: (_) => _submit(_values),
-            decoration: const InputDecoration(labelText: '备注（可选）'),
+            decoration: InputDecoration(
+              labelText: context.tr('备注（可选）', 'Comment (optional)'),
+            ),
           ),
         ],
         if (staged) ...[
@@ -221,7 +226,7 @@ class _StructuredQuestionFieldsState extends State<StructuredQuestionFields> {
             onPressed: _enabled && _values.isNotEmpty
                 ? () => _submit(_values)
                 : null,
-            child: const Text('提交回答'),
+            child: Text(context.tr('提交回答', 'Submit answer')),
           ),
         ],
       ],

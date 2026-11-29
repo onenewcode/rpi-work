@@ -5,6 +5,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import 'node/work_node.dart';
 import 'work_controls.dart';
+import 'work_language.dart';
 
 typedef NodeLogin = Future<void> Function(
   String address,
@@ -29,7 +30,7 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
   final _secret = TextEditingController();
   bool _busy = false;
   bool _visible = false;
-  String? _error;
+  NodeException? _error;
 
   @override
   void dispose() {
@@ -60,11 +61,7 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
       if (isCurrent()) navigator.pop();
     } on NodeException catch (error) {
       if (isCurrent()) {
-        setState(
-          () => _error = error.outcomeUnknown
-              ? '连接结果待确认，请检查节点连接后重试。'
-              : error.message,
-        );
+        setState(() => _error = error);
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -84,12 +81,14 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
           textInputAction: TextInputAction.next,
           autocorrect: false,
           contextMenuBuilder: workEditableMenu,
-          decoration: const InputDecoration(
-            labelText: '节点地址',
+          decoration: InputDecoration(
+            labelText: context.tr('节点地址', 'Node address'),
             hintText: 'https://work.example.org',
           ),
           validator: (value) =>
               value?.trim().isNotEmpty == true ? null : '请输入节点地址。',
+          errorBuilder: (context, error) =>
+              Text(context.tr(error, 'Enter the node address.')),
         ),
         const SizedBox(height: 12),
         TextFormField(
@@ -99,10 +98,12 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
           autocorrect: false,
           enableSuggestions: false,
           contextMenuBuilder: workEditableMenu,
-          decoration: const InputDecoration(labelText: '用户名'),
+          decoration: InputDecoration(labelText: context.tr('用户名', 'Username')),
           validator: (value) => value?.trim() == WorkNode.sharedUsername
               ? null
               : '共享登录的用户名为 work。',
+          errorBuilder: (context, error) =>
+              Text(context.tr(error, 'The shared username is work.')),
         ),
         const SizedBox(height: 12),
         TextFormField(
@@ -114,23 +115,32 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
           textInputAction: TextInputAction.done,
           onFieldSubmitted: (_) => _submit(),
           decoration: InputDecoration(
-            labelText: '共享密码',
+            labelText: context.tr('共享密码', 'Shared password'),
             suffixIcon: IconButton(
-              tooltip: _visible ? '隐藏密码' : '显示密码',
+              tooltip: _visible
+                  ? context.tr('隐藏密码', 'Hide password')
+                  : context.tr('显示密码', 'Show password'),
               onPressed: _busy
                   ? null
                   : () => setState(() => _visible = !_visible),
               icon: Icon(_visible ? LucideIcons300.eyeOff : LucideIcons300.eye),
             ),
           ),
-          validator: (value) => value?.isNotEmpty == true ? null : '请输入共享密码。',
+          validator: (value) => value?.isNotEmpty == true
+              ? null
+              : context.tr('请输入共享密码。', 'Enter the shared password.'),
         ),
         if (_error case final error?) ...[
           const SizedBox(height: 10),
           Semantics(
             liveRegion: true,
             child: Text(
-              error,
+              error.outcomeUnknown
+                  ? context.tr(
+                      '连接结果待确认，请检查节点连接后重试。',
+                      'The connection could not be confirmed. Check the node connection and try again.',
+                    )
+                  : workNodeErrorLabel(context, error),
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
           ),
@@ -138,7 +148,11 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
         const SizedBox(height: 16),
         FilledButton(
           onPressed: _busy ? null : _submit,
-          child: Text(_busy ? '正在登录…' : '登录并打开'),
+          child: Text(
+            _busy
+                ? context.tr('正在登录…', 'Signing in…')
+                : context.tr('登录并打开', 'Sign in and open'),
+          ),
         ),
       ],
     ),

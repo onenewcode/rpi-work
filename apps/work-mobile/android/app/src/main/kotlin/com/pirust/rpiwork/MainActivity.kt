@@ -22,6 +22,23 @@ class MainActivity : FlutterActivity() {
         AndroidUpdates(this).register(
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/android_updates"),
         )
+        val language = getSharedPreferences("work_language", MODE_PRIVATE)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/language")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "get" -> result.success(language.getString("locale", null))
+                    "set" -> {
+                        val code = call.arguments as? String
+                        if (code != "zh" && code != "en") {
+                            result.error("invalid_language", null, null)
+                        } else {
+                            language.edit().putString("locale", code).apply()
+                            result.success(null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         val presentation = getSharedPreferences("conversation_presentation", MODE_PRIVATE)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/conversation_presentation")
             .setMethodCallHandler { call, result ->

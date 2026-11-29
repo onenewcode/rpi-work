@@ -12,49 +12,73 @@ bool isTodoUpdate(ChatMessage message) =>
     !_structuredToolFailed(message) &&
     (_toolWaiting(message) || _todoProgress(message) != null);
 
-String? structuredToolSummary(ChatMessage message) =>
-    switch (_structuredToolName(message)) {
-      'todo' => switch (_todoProgress(message)) {
-        final progress? => '任务进度 · ${progress.done}/${progress.total} 项已完成',
-        null => isTodoUpdate(message) ? '任务进度' : null,
-      },
-      'ask' || 'ask_user' => switch (_askQuestions(message)) {
-        final questions? =>
-          '询问用户 · ${questions.map((item) => item.prompt).join(' · ')}',
-        null => null,
-      },
-      'delegate_task' => switch (_delegation(message)) {
-        final task? => '委派任务 · ${_toolSummaryLine(task.task)}',
-        null => null,
-      },
-      final name when isShellTool(name) => switch (_shellCommand(message)) {
-        final command? => '命令 · ${_toolSummaryLine(command)}',
-        null => null,
-      },
-      _ => null,
-    };
+String? structuredToolSummary(ChatMessage message, {BuildContext? context}) {
+  final labels = switch (_structuredToolName(message)) {
+    'todo' => switch (_todoProgress(message)) {
+      final progress? => (
+        '任务进度 · ${progress.done}/${progress.total} 项已完成',
+        'Task progress · ${progress.done}/${progress.total} complete',
+      ),
+      null => isTodoUpdate(message) ? ('任务进度', 'Task progress') : null,
+    },
+    'ask' || 'ask_user' => switch (_askQuestions(message)) {
+      final questions? => (
+        '询问用户 · ${questions.map((item) => item.prompt).join(' · ')}',
+        'Ask user · ${questions.map((item) => item.prompt).join(' · ')}',
+      ),
+      null => null,
+    },
+    'delegate_task' => switch (_delegation(message)) {
+      final task? => (
+        '委派任务 · ${_toolSummaryLine(task.task)}',
+        'Delegate task · ${_toolSummaryLine(task.task)}',
+      ),
+      null => null,
+    },
+    final name when isShellTool(name) => switch (_shellCommand(message)) {
+      final command? => (
+        '命令 · ${_toolSummaryLine(command)}',
+        'Command · ${_toolSummaryLine(command)}',
+      ),
+      null => null,
+    },
+    _ => null,
+  };
+  if (labels == null) return null;
+  return context?.tr(labels.$1, labels.$2) ?? labels.$1;
+}
 
 Widget? structuredToolDetails(ChatMessage message, ThemeData theme) {
   final name = _structuredToolName(message);
   return switch (name) {
     'todo' => switch (_todoProgress(message)) {
-      final progress? => _todoDetails(progress, theme),
-      null when isTodoUpdate(message) => Text(
-        '等待任务进度',
-        style: theme.textTheme.bodySmall,
+      final progress? => Builder(
+        builder: (context) => _todoDetails(context, progress, theme),
+      ),
+      null when isTodoUpdate(message) => Builder(
+        builder: (context) => Text(
+          context.tr('等待任务进度', 'Waiting for task progress'),
+          style: theme.textTheme.bodySmall,
+        ),
       ),
       null => null,
     },
     'ask' || 'ask_user' => switch (_askQuestions(message)) {
-      final questions? => _askDetails(message, questions, theme),
+      final questions? => Builder(
+        builder: (context) => _askDetails(context, message, questions, theme),
+      ),
       null => null,
     },
     'delegate_task' => switch (_delegation(message)) {
-      final task? => _delegationDetails(message, task, theme),
+      final task? => Builder(
+        builder: (context) => _delegationDetails(context, message, task, theme),
+      ),
       null => null,
     },
     _ when isShellTool(name) => switch (_shellCommand(message)) {
-      final command? => _shellDetails(message, command, theme),
+      final command? => Builder(
+        builder: (context) => _shellDetails(context, message, command, theme),
+      ),
       null => null,
     },
     _ => null,
@@ -248,29 +272,48 @@ _TodoProgress? _todoProgress(ChatMessage message) {
 int _todoDone(List<_TodoEntry> items) =>
     items.where((item) => item.status == 'completed').length;
 
-Widget _todoDetails(_TodoProgress progress, ThemeData theme) => _toolSections([
-  _toolLabel(theme, '${progress.done}/${progress.total} 项任务已完成'),
+Widget _todoDetails(
+  BuildContext context,
+  _TodoProgress progress,
+  ThemeData theme,
+) => _toolSections([
+  _toolLabel(
+    theme,
+    context.tr(
+      '${progress.done}/${progress.total} 项任务已完成',
+      '${progress.done}/${progress.total} tasks complete',
+    ),
+  ),
   if (progress.total > 0)
     LinearProgressIndicator(
       value: progress.done / progress.total,
-      semanticsLabel: '任务完成进度',
+      semanticsLabel: context.tr('任务完成进度', 'Task completion progress'),
     ),
   if (progress.total == 0)
-    Text('暂无任务', style: theme.textTheme.bodySmall)
+    Text(context.tr('暂无任务', 'No tasks yet'), style: theme.textTheme.bodySmall)
   else if (progress.items.isEmpty)
-    Text('仅有进度汇总，未返回任务明细。', style: theme.textTheme.bodySmall)
+    Text(
+      context.tr('仅有进度汇总，未返回任务明细。', 'Only the progress summary is available.'),
+      style: theme.textTheme.bodySmall,
+    )
   else if (progress.items.length < progress.total)
     Text(
-      '显示 ${progress.items.length} 项，共 ${progress.total} 项',
+      context.tr(
+        '显示 ${progress.items.length} 项，共 ${progress.total} 项',
+        'Showing ${progress.items.length} of ${progress.total} tasks',
+      ),
       style: theme.textTheme.bodySmall,
     ),
   for (final item in progress.items)
     Builder(
       builder: (context) {
         final (icon, label) = switch (item.status) {
-          'completed' => (LucideIcons300.check, '已完成'),
-          'in_progress' => (LucideIcons300.loader, '进行中'),
-          _ => (LucideIcons300.circle, '待处理'),
+          'completed' => (LucideIcons300.check, context.tr('已完成', 'Completed')),
+          'in_progress' => (
+            LucideIcons300.loader,
+            context.tr('进行中', 'In progress'),
+          ),
+          _ => (LucideIcons300.circle, context.tr('待处理', 'Pending')),
         };
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -422,6 +465,7 @@ _AskAnswer? _answerFor(
 }
 
 Widget _askDetails(
+  BuildContext context,
   ChatMessage message,
   List<_AskQuestion> questions,
   ThemeData theme,
@@ -466,14 +510,23 @@ Widget _askDetails(
   final hasAnswer = associated.any((answer) => answer != null);
   return _toolSections([
     for (final (index, question) in questions.indexed)
-      _askQuestionDetails(question, associated[index], theme),
-    if (cancelled) _toolLabel(theme, '询问已取消'),
+      _askQuestionDetails(context, question, associated[index], theme),
+    if (cancelled) _toolLabel(theme, context.tr('询问已取消', 'Question cancelled')),
     if (error != null)
       _structuredText(theme, error, color: theme.colorScheme.error)
     else if (_structuredToolFailed(message) && !cancelled)
-      _structuredText(theme, plain ?? '询问失败', color: theme.colorScheme.error)
+      _structuredText(
+        theme,
+        plain ?? context.tr('询问失败', 'Could not ask the question'),
+        color: theme.colorScheme.error,
+      )
     else if (!cancelled && !hasAnswer)
-      _toolLabel(theme, _toolWaiting(message) ? '等待用户回答' : '未记录可匹配的回答'),
+      _toolLabel(
+        theme,
+        _toolWaiting(message)
+            ? context.tr('等待用户回答', 'Waiting for the user to answer')
+            : context.tr('未记录可匹配的回答', 'No matching answer was recorded'),
+      ),
     if (answers.isEmpty &&
         plain != null &&
         !_structuredToolFailed(message) &&
@@ -484,13 +537,14 @@ Widget _askDetails(
 }
 
 Widget _askQuestionDetails(
+  BuildContext context,
   _AskQuestion question,
   _AskAnswer? answer,
   ThemeData theme,
 ) => _toolSections([
   if (question.header case final header?) _toolLabel(theme, header),
   Text(question.prompt, style: theme.textTheme.titleSmall),
-  if (question.context case final context?) _structuredText(theme, context),
+  if (question.context case final detail?) _structuredText(theme, detail),
   for (final option in question.options)
     Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -500,14 +554,21 @@ Widget _askQuestionDetails(
           Icon(
             LucideIcons300.check,
             size: 15,
-            semanticLabel: '已选择',
+            semanticLabel: context.tr('已选择', 'Selected'),
             color: theme.colorScheme.primary,
           )
         else
           const Icon(LucideIcons300.circle, size: 15),
         Expanded(
           child: _toolSections([
-            Text(option.title, style: theme.textTheme.bodySmall),
+            Text(
+              question.confirm
+                  ? (option.title == 'Yes'
+                        ? context.tr('是', 'Yes')
+                        : context.tr('否', 'No'))
+                  : option.title,
+              style: theme.textTheme.bodySmall,
+            ),
             if (option.description case final description?)
               _toolLabel(theme, description),
           ], spacing: 2),
@@ -515,11 +576,16 @@ Widget _askQuestionDetails(
       ],
     ),
   if (answer != null) ...[
-    _toolLabel(theme, '回答'),
+    _toolLabel(theme, context.tr('回答', 'Answer')),
     if (question.confirm && answer.confirmed != null)
-      _structuredText(theme, answer.confirmed! ? '已确认' : '已拒绝'),
+      _structuredText(
+        theme,
+        answer.confirmed!
+            ? context.tr('已确认', 'Confirmed')
+            : context.tr('已拒绝', 'Declined'),
+      ),
     if (answer.values.isNotEmpty)
-      _structuredText(theme, answer.values.join('、')),
+      _structuredText(theme, answer.values.join(context.tr('、', ', '))),
     if (answer.text case final text? when !answer.values.contains(text))
       _structuredText(theme, text),
   ],
@@ -580,6 +646,7 @@ _Delegation? _delegation(ChatMessage message) {
 }
 
 Widget _delegationDetails(
+  BuildContext context,
   ChatMessage message,
   _Delegation task,
   ThemeData theme,
@@ -589,28 +656,35 @@ Widget _delegationDetails(
       const {'error', 'failed', 'cancelled'}.contains(task.status);
   final waiting = _toolWaiting(message);
   final childStatus = switch (task.status) {
-    'completed' => '已完成',
-    'failed' || 'error' => '失败',
-    'cancelled' => '已取消',
-    'running' => '运行中',
-    'pending' => '等待中',
+    'completed' => context.tr('已完成', 'Completed'),
+    'failed' || 'error' => context.tr('失败', 'Failed'),
+    'cancelled' => context.tr('已取消', 'Cancelled'),
+    'running' => context.tr('运行中', 'Running'),
+    'pending' => context.tr('等待中', 'Pending'),
     _ => task.status,
   };
   return _toolSections([
-    _toolLabel(theme, '委派任务'),
+    _toolLabel(theme, context.tr('委派任务', 'Delegate task')),
     _structuredText(theme, task.task),
-    if (task.role case final role?) _toolLabel(theme, '角色 · $role'),
-    if (childStatus != null) _toolLabel(theme, '子代理状态 · $childStatus'),
-    if (task.turns case final turns?) _toolLabel(theme, '轮次 · $turns'),
-    if (task.turnLimited) _toolLabel(theme, '已达到轮次上限'),
+    if (task.role case final role?)
+      _toolLabel(theme, context.tr('角色 · $role', 'Role · $role')),
+    if (childStatus != null)
+      _toolLabel(
+        theme,
+        context.tr('子代理状态 · $childStatus', 'Subagent status · $childStatus'),
+      ),
+    if (task.turns case final turns?)
+      _toolLabel(theme, context.tr('轮次 · $turns', 'Turns · $turns')),
+    if (task.turnLimited)
+      _toolLabel(theme, context.tr('已达到轮次上限', 'Turn limit reached')),
     if (task.report case final report?) ...[
       _toolLabel(
         theme,
         failed
-            ? '委派失败'
+            ? context.tr('委派失败', 'Delegation failed')
             : waiting
-            ? '执行进度'
-            : '执行报告',
+            ? context.tr('执行进度', 'Execution progress')
+            : context.tr('执行报告', 'Execution report'),
       ),
       if (failed)
         _structuredText(theme, report, color: theme.colorScheme.error)
@@ -627,18 +701,22 @@ Widget _delegationDetails(
         ),
     ],
     if (task.error case final error? when error != task.report) ...[
-      if (task.report == null && failed) _toolLabel(theme, '委派失败'),
+      if (task.report == null && failed)
+        _toolLabel(theme, context.tr('委派失败', 'Delegation failed')),
       _structuredText(theme, error, color: theme.colorScheme.error),
     ] else if (task.report == null)
       _toolLabel(
         theme,
         failed
-            ? '委派失败'
+            ? context.tr('委派失败', 'Delegation failed')
             : waiting
-            ? '等待子代理报告'
+            ? context.tr('等待子代理报告', 'Waiting for the subagent report')
             : task.unknown
-            ? '无法识别委派结果'
-            : '未返回子代理报告',
+            ? context.tr(
+                '无法识别委派结果',
+                'Delegation result could not be recognized',
+              )
+            : context.tr('未返回子代理报告', 'No subagent report was returned'),
       ),
   ]);
 }
@@ -655,7 +733,12 @@ String? _shellCommand(ChatMessage message) {
   return null;
 }
 
-Widget _shellDetails(ChatMessage message, String command, ThemeData theme) {
+Widget _shellDetails(
+  BuildContext context,
+  ChatMessage message,
+  String command,
+  ThemeData theme,
+) {
   String? output;
   int? exitCode;
   for (final layer in _toolResultLayers(_structuredResult(message))) {
@@ -679,9 +762,10 @@ Widget _shellDetails(ChatMessage message, String command, ThemeData theme) {
   final error = _toolText(message.toolError);
   return _toolSections([
     _ShellCommandPreview(key: ValueKey(command), command: command),
-    if (exitCode != null) _toolLabel(theme, '退出码 · $exitCode'),
+    if (exitCode != null)
+      _toolLabel(theme, context.tr('退出码 · $exitCode', 'Exit code · $exitCode')),
     if (output != null) ...[
-      _toolLabel(theme, '输出'),
+      _toolLabel(theme, context.tr('输出', 'Output')),
       _structuredText(theme, output.replaceAll(_shellAnsi, '')),
     ],
     if (error != null && error != output)
@@ -704,13 +788,19 @@ class _ShellCommandPreviewState extends State<_ShellCommandPreview> {
   bool _expanded = false;
 
   Future<void> _copyCommand() async {
-    var feedback = '已复制命令';
+    var copied = true;
     try {
       await Clipboard.setData(ClipboardData(text: widget.command));
     } on PlatformException {
-      feedback = '复制失败，请选择文本后重试。';
+      copied = false;
     }
     if (!mounted) return;
+    final feedback = copied
+        ? context.tr('已复制命令', 'Command copied')
+        : context.tr(
+            '复制失败，请选择文本后重试。',
+            'Could not copy. Select the text and try again.',
+          );
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(SnackBar(content: Text(feedback)));
@@ -732,7 +822,7 @@ class _ShellCommandPreviewState extends State<_ShellCommandPreview> {
         final long = painter.didExceedMaxLines;
         painter.dispose();
         return _toolSections([
-          _toolLabel(theme, '命令'),
+          _toolLabel(theme, context.tr('命令', 'Command')),
           if (long && !_expanded)
             Text(
               command,
@@ -752,10 +842,14 @@ class _ShellCommandPreviewState extends State<_ShellCommandPreview> {
               if (long)
                 TextButton(
                   onPressed: () => setState(() => _expanded = !_expanded),
-                  child: Text(_expanded ? '收起命令' : '显示完整命令'),
+                  child: Text(
+                    _expanded
+                        ? context.tr('收起命令', 'Collapse command')
+                        : context.tr('显示完整命令', 'Show full command'),
+                  ),
                 ),
               IconButton(
-                tooltip: '复制命令',
+                tooltip: context.tr('复制命令', 'Copy command'),
                 onPressed: _copyCommand,
                 icon: const Icon(LucideIcons300.copy, size: 16),
               ),

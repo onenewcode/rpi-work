@@ -1,4 +1,7 @@
+import 'package:flutter/widgets.dart';
+
 import 'node/work_node.dart';
+import 'work_language.dart';
 
 String catalogSessionStatus(SessionSummary session) =>
     switch (session.activity) {
@@ -9,12 +12,16 @@ String catalogSessionStatus(SessionSummary session) =>
     };
 
 enum SessionIssue {
-  interrupted('已中断'),
-  needsResume('待恢复');
+  interrupted('已中断', 'Interrupted'),
+  needsResume('待恢复', 'Needs resume');
 
-  const SessionIssue(this.label);
+  const SessionIssue(this.label, this._englishLabel);
 
   final String label;
+  final String _englishLabel;
+
+  String localizedLabel({BuildContext? context}) =>
+      context?.tr(label, _englishLabel) ?? label;
 }
 
 SessionIssue? sessionIssue(SessionSummary session, {String? liveStatus}) {
@@ -44,18 +51,32 @@ int catalogSessionPriority(SessionSummary session) =>
       _ => 2,
     };
 
-String? sessionStatusLabel(String? status) =>
-    activeSessionStatusLabel(status) ??
+String? sessionIssueLabel(
+  SessionSummary session, {
+  String? liveStatus,
+  BuildContext? context,
+}) => sessionIssue(
+  session,
+  liveStatus: liveStatus,
+)?.localizedLabel(context: context);
+
+String? sessionStatusLabel(String? status, {BuildContext? context}) =>
+    activeSessionStatusLabel(status, context: context) ??
     switch (status) {
-      'offline' => '离线',
-      'closed' => '已关闭',
+      'offline' => context?.tr('离线', 'Offline') ?? '离线',
+      'closed' => context?.tr('已关闭', 'Closed') ?? '已关闭',
       _ => null,
     };
 
-String? activeSessionStatusLabel(String? status) => switch (status) {
-  'running' => '运行中',
-  'starting' => '启动中',
-  'awaiting_input' || 'waiting_for_input' => '等待回答',
-  'cancelling' || 'stopping' => '正在停止',
-  _ => null,
-};
+String? activeSessionStatusLabel(String? status, {BuildContext? context}) {
+  final labels = switch (status) {
+    'running' => ('运行中', 'Running'),
+    'starting' => ('启动中', 'Starting'),
+    'awaiting_input' || 'waiting_for_input' => ('等待回答', 'Awaiting input'),
+    'cancelling' || 'stopping' => ('正在停止', 'Stopping'),
+    _ => null,
+  };
+  if (labels == null) return null;
+  final (chinese, english) = labels;
+  return context?.tr(chinese, english) ?? chinese;
+}

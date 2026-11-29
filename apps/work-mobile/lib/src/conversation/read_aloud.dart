@@ -9,6 +9,7 @@ import 'package:markdown/markdown.dart' as md;
 
 import '../node/work_node.dart';
 import '../work_controls.dart';
+import '../work_language.dart';
 
 const _channel = MethodChannel('rpi_work/reply_read_aloud');
 typedef SynthesizeReply = Future<Uint8List> Function(String text, String voice);
@@ -26,6 +27,7 @@ Future<void> showReplyReadingSettings(BuildContext context) {
   return showWorkPanel<void>(
     context,
     title: '回复朗读',
+    englishTitle: 'Read replies aloud',
     builder: (context) => ListenableBuilder(
       listenable: Listenable.merge([_autoRead, _playback.owner]),
       builder: (context, _) => Column(
@@ -33,8 +35,15 @@ Future<void> showReplyReadingSettings(BuildContext context) {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SwitchListTile(
-            title: const Text('自动朗读新回复'),
-            subtitle: const Text('在当前会话中，新回复完成时自动朗读。'),
+            title: Text(
+              context.tr('自动朗读新回复', 'Automatically read new replies'),
+            ),
+            subtitle: Text(
+              context.tr(
+                '在当前会话中，新回复完成时自动朗读。',
+                'Read new replies aloud when they finish in this session.',
+              ),
+            ),
             value: _autoRead.enabled == true,
             onChanged: _autoRead.enabled == null || _autoRead.saving
                 ? null
@@ -45,13 +54,16 @@ Future<void> showReplyReadingSettings(BuildContext context) {
           if (_autoRead.feedback case final feedback?)
             Padding(
               padding: const EdgeInsets.all(12),
-              child: Semantics(liveRegion: true, child: Text(feedback)),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(context.tr(feedback.$1, feedback.$2)),
+              ),
             ),
           if (_playback.owner.value != null)
             FilledButton.icon(
               onPressed: _playback.stop,
               icon: const Icon(LucideIcons300.square),
-              label: const Text('停止朗读'),
+              label: Text(context.tr('停止朗读', 'Stop reading')),
             ),
         ],
       ),
@@ -143,7 +155,9 @@ class _ReplyReadAloudState extends State<ReplyReadAloud>
     super.build(context);
     final playing = wantKeepAlive;
     return IconButton(
-      tooltip: playing ? '停止朗读' : '朗读',
+      tooltip: playing
+          ? context.tr('停止朗读', 'Stop reading')
+          : context.tr('朗读', 'Read aloud'),
       onPressed: _toggle,
       icon: Icon(
         playing ? LucideIcons300.square : LucideIcons300.volume2,
@@ -168,7 +182,13 @@ class _ReplyReadAloudState extends State<ReplyReadAloud>
     }
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
-    messenger?.showSnackBar(SnackBar(content: Text(feedback)));
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Builder(
+          builder: (context) => Text(context.tr(feedback.$1, feedback.$2)),
+        ),
+      ),
+    );
   }
 }
 
@@ -177,7 +197,7 @@ class _ReplyAutoRead extends ChangeNotifier {
   Future<void>? _loading;
   bool? enabled;
   bool saving = false;
-  String? feedback;
+  (String, String)? feedback;
 
   bool get loading => _loading != null;
 
@@ -195,9 +215,9 @@ class _ReplyAutoRead extends ChangeNotifier {
       enabled =
           await _channel.invokeMethod<bool>('getAutoReadEnabled') ?? false;
     } on PlatformException {
-      feedback = '无法读取自动朗读设置。';
+      feedback = ('无法读取自动朗读设置。', 'Could not load the auto-read setting.');
     } on MissingPluginException {
-      feedback = '此设备暂不支持自动朗读。';
+      feedback = ('此设备暂不支持自动朗读。', 'Auto-read is unavailable on this device.');
     }
   }
 
@@ -213,9 +233,12 @@ class _ReplyAutoRead extends ChangeNotifier {
       });
       enabled = value;
     } on PlatformException {
-      feedback = '无法保存自动朗读设置，请重试。';
+      feedback = (
+        '无法保存自动朗读设置，请重试。',
+        'Could not save the auto-read setting. Try again.',
+      );
     } on MissingPluginException {
-      feedback = '此设备暂不支持自动朗读。';
+      feedback = ('此设备暂不支持自动朗读。', 'Auto-read is unavailable on this device.');
     } finally {
       saving = false;
       notifyListeners();
@@ -242,14 +265,16 @@ class _ReplyPlayback extends WidgetsBindingObserver {
 
   bool get manualPlaying => _session != null && !_automatic;
 
-  Future<String?> start(
+  Future<(String, String)?> start(
     Object request,
     String markdown,
     SynthesizeReply synthesize, {
     bool automatic = false,
   }) async {
     final chunks = _speechChunks(markdown).iterator;
-    if (!chunks.moveNext()) return '这条回复没有可朗读的正文。';
+    if (!chunks.moveNext()) {
+      return ('这条回复没有可朗读的正文。', 'This reply has no text to read aloud.');
+    }
     if (owner.value case final previous?) stopIfOwner(previous);
 
     final session = Object();
@@ -271,14 +296,27 @@ class _ReplyPlayback extends WidgetsBindingObserver {
     } on NodeException catch (error) {
       if (_session != session) return null;
       return switch (error.status) {
-        404 || 405 || 501 => '当前节点未提供朗读服务，请更新桌面端或节点后重试。',
-        401 || 403 => '节点授权已结束，请重新连接后朗读。',
-        _ => '节点朗读失败，请重试。',
+        404 || 405 || 501 => (
+          '当前节点未提供朗读服务，请更新桌面端或节点后重试。',
+          'This node does not offer read-aloud. Update the desktop app or node, then try again.',
+        ),
+        401 || 403 => (
+          '节点授权已结束，请重新连接后朗读。',
+          'Node authorization expired. Reconnect to read aloud.',
+        ),
+        _ => (
+          '节点朗读失败，请重试。',
+          'The node could not read this reply aloud. Try again.',
+        ),
       };
     } on PlatformException {
-      if (_session == session) return '音频播放失败，请重试。';
+      if (_session == session) {
+        return ('音频播放失败，请重试。', 'Audio playback failed. Try again.');
+      }
     } on MissingPluginException {
-      if (_session == session) return '此设备暂不支持朗读。';
+      if (_session == session) {
+        return ('此设备暂不支持朗读。', 'Read-aloud is unavailable on this device.');
+      }
     } finally {
       if (_session == session) _clearOwner();
     }
