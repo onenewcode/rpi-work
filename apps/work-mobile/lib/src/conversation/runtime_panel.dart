@@ -622,21 +622,16 @@ String _thinkingLabel(String level) => switch (level) {
   _ => level,
 };
 
-class _RuntimeUsage extends StatelessWidget {
-  const _RuntimeUsage({required this.summary});
-
-  final RuntimeSummary summary;
-
-  @override
-  Widget build(BuildContext context) {
-    final contextUsage = summary.context;
-    final tokens = _number(contextUsage, ['tokens']);
-    final window = _number(contextUsage, ['window']);
-    final reportedPercent = _number(contextUsage, ['percent']);
-    final threshold = _number(contextUsage, ['threshold']);
-    final percent = reportedPercent != null && reportedPercent <= 100
+class RuntimeUsage {
+  RuntimeUsage(RuntimeSummary summary)
+    : tokens = _number(summary.context, ['tokens']),
+      window = _number(summary.context, ['window']),
+      threshold = _number(summary.context, ['threshold']) {
+    final reportedPercent = _number(summary.context, ['percent']);
+    percent = reportedPercent != null && reportedPercent <= 100
         ? reportedPercent
         : null;
+
     final stats = summary.stats;
     final nativeInput = _number(stats, [
       'inputTokens',
@@ -667,18 +662,49 @@ class _RuntimeUsage extends StatelessWidget {
             ? total - input
             : null);
     final ratio = _number(stats, ['cacheHitRatio', 'cache_hit_ratio']);
-    final cachePercent = ratio != null && ratio <= 1
+    cachePercent = ratio != null && ratio <= 1
         ? ratio * 100
         : input != null && read != null && input > 0 && read <= input
         ? read / input * 100
         : null;
+    this.nativeInput = nativeInput;
+    this.read = read;
+    this.written = written;
+    this.input = input;
+    this.output = output;
+    this.total = total;
+  }
+
+  final num? tokens;
+  final num? window;
+  final num? threshold;
+  late final num? percent;
+  late final num? nativeInput;
+  late final num? input;
+  late final num? output;
+  late final num? read;
+  late final num? written;
+  late final num? total;
+  late final num? cachePercent;
+}
+
+class _RuntimeUsage extends StatelessWidget {
+  const _RuntimeUsage({required this.summary});
+
+  final RuntimeSummary summary;
+
+  @override
+  Widget build(BuildContext context) {
+    final usage = RuntimeUsage(summary);
+    final RuntimeUsage(:tokens, :window, :threshold, :percent, :cachePercent) =
+        usage;
     final fields = {
-      '输入（含缓存）': input,
-      if (input == null) '输入（节点计数）': nativeInput,
-      '输出': output,
-      '缓存读取': read,
-      '缓存写入': written,
-      '总计': total,
+      '输入（含缓存）': usage.input,
+      if (usage.input == null) '输入（节点计数）': usage.nativeInput,
+      '输出': usage.output,
+      '缓存读取': usage.read,
+      '缓存写入': usage.written,
+      '总计': usage.total,
     };
     return Card(
       child: Padding(
@@ -688,26 +714,28 @@ class _RuntimeUsage extends StatelessWidget {
           children: [
             Text('会话上下文', style: Theme.of(context).textTheme.titleMedium),
             if (tokens != null || window != null)
-              Text('${_formatNumber(tokens)} / ${_formatNumber(window)} Token'),
+              Text(
+                '${formatRuntimeNumber(tokens)} / ${formatRuntimeNumber(window)} Token',
+              ),
             if (percent != null) ...[
               const SizedBox(height: 8),
               LinearProgressIndicator(
                 value: percent / 100,
                 semanticsLabel: '已使用上下文',
               ),
-              Text('${_formatNumber(percent)}%'),
+              Text('${formatRuntimeNumber(percent)}%'),
             ],
             if (threshold != null)
-              Text('压缩阈值：${_formatNumber(threshold)} Token'),
+              Text('压缩阈值：${formatRuntimeNumber(threshold)} Token'),
             if (fields.values.any((value) => value != null) ||
                 cachePercent != null) ...[
               const SizedBox(height: 8),
               Text('会话累计 Token', style: Theme.of(context).textTheme.titleSmall),
               for (final entry in fields.entries)
                 if (entry.value != null)
-                  Text('${entry.key}：${_formatNumber(entry.value)}'),
+                  Text('${entry.key}：${formatRuntimeNumber(entry.value)}'),
               if (cachePercent != null)
-                Text('缓存命中率：${_formatNumber(cachePercent)}%'),
+                Text('缓存命中率：${formatRuntimeNumber(cachePercent)}%'),
             ],
             if (tokens == null &&
                 window == null &&
@@ -732,7 +760,7 @@ num? _number(Json source, List<String> keys) {
   return null;
 }
 
-String _formatNumber(num? value) {
+String formatRuntimeNumber(num? value) {
   if (value == null) return '—';
   final text = value is int ? '$value' : value.toStringAsFixed(1);
   final parts = text.split('.');

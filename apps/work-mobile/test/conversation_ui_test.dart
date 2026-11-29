@@ -27,6 +27,27 @@ const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
 
 void main() {
+  testWidgets(
+    'the footer identifies the conversation node below the composer',
+    (t) async {
+      final node = _Node();
+      await _open(t, node);
+      await t.pumpAndSettle();
+      final address = find.text(node.origin.authority);
+      expect(address.hitTestable(), findsOneWidget);
+      expect(t.getRect(address).top, greaterThan(t.getRect(_send).bottom));
+      expect(
+        t.getRect(find.text('已连接')).top,
+        greaterThan(t.getRect(_send).bottom),
+      );
+      await t.tap(address);
+      await t.pumpAndSettle();
+      expect(find.text('会话节点'), findsOneWidget);
+      expect(find.text(node.origin.toString()), findsOneWidget);
+      expect(find.text(node.nodeId), findsOneWidget);
+    },
+  );
+
   testWidgets('grouped tools preserve message boundaries and the saved view', (
     t,
   ) async {
@@ -575,8 +596,8 @@ void main() {
       t.view.viewInsets = const FakeViewPadding(bottom: 248);
       await t.pumpAndSettle();
       expect(
-        t.getRect(find.text('已连接')).bottom,
-        lessThanOrEqualTo(t.getRect(find.byType(AppBar)).bottom),
+        t.getRect(find.text('已连接')).top,
+        greaterThanOrEqualTo(t.getRect(_send).bottom),
       );
       expect(_editor(t).focusNode.hasFocus, isTrue);
       expect(submission.draft, '第一行\n第二行\n第三行');
@@ -986,6 +1007,12 @@ Json _dialog(String id, String method, {List<Json>? options}) => {
 };
 
 class _Node extends Fake implements WorkNode {
+  @override
+  final origin = Uri.parse('https://workstation.example:13031');
+
+  @override
+  final nodeId = 'workstation-fixture';
+
   StreamController<WireEvent>? stream;
   Completer<void>? nextStreamCleanup;
   final afterSequences = <int>[];

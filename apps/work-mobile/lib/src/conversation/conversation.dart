@@ -1141,16 +1141,6 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-  String get _runtimeLabel {
-    final summary = _runtimeSummary;
-    final usage = summary?.context['percent'];
-    return [
-      summary?.modelId ?? '运行时与上下文',
-      if (usage is num && usage.isFinite && usage >= 0 && usage <= 100)
-        '${usage.toStringAsFixed(0)}% 上下文',
-    ].join(' · ');
-  }
-
   Future<Uint8List> _projectImage(String path) async {
     try {
       return await widget.node.projectImage(widget.session.projectId!, path);
@@ -1198,29 +1188,163 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-  Widget _title(ThemeData theme, String status, TextStyle? statusStyle) =>
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+  Future<void> _showSessionNode() => showWorkPanel<void>(
+    context,
+    title: '会话节点',
+    builder: (_) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('节点地址'),
+        SelectableText(
+          widget.node.origin.toString(),
+          contextMenuBuilder: workEditableMenu,
+        ),
+        const SizedBox(height: 12),
+        const Text('节点 ID'),
+        SelectableText(
+          widget.node.nodeId,
+          contextMenuBuilder: workEditableMenu,
+        ),
+      ],
+    ),
+  );
+
+  Widget _footer({
+    required String status,
+    required RuntimeUsage? usage,
+    required List<String> details,
+    required TextStyle? style,
+    required double rowHeight,
+    required double detailsHeight,
+    required bool compact,
+  }) {
+    final percent = usage?.percent?.toStringAsFixed(0);
+    final contextLabel = percent == null ? '上下文' : '上下文 $percent%';
+    final buttonStyle = TextButton.styleFrom(
+      foregroundColor: style?.color,
+      textStyle: style,
+      minimumSize: const Size(0, kMinInteractiveDimension),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            widget.session.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              status,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: statusStyle?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
+          SizedBox(
+            height: rowHeight,
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 4,
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Tooltip(
+                      message: '会话节点 ${widget.node.origin.authority}',
+                      excludeFromSemantics: true,
+                      child: TextButton(
+                        onPressed: _showSessionNode,
+                        style: buttonStyle,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(LucideIcons300.server, size: 14),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                widget.node.origin.authority,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  flex: 3,
+                  child: Align(
+                    alignment: _hasRuntime
+                        ? Alignment.center
+                        : AlignmentDirectional.centerEnd,
+                    child: Tooltip(
+                      message: status,
+                      excludeFromSemantics: true,
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          status,
+                          style: style,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (_hasRuntime) ...[
+                  const SizedBox(width: 6),
+                  Expanded(
+                    flex: 3,
+                    child: Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: Tooltip(
+                        message: contextLabel,
+                        excludeFromSemantics: true,
+                        child: TextButton(
+                          onPressed: _showRuntime,
+                          style: buttonStyle,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(LucideIcons300.gauge, size: 14),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  compact && percent != null
+                                      ? '$percent%'
+                                      : contextLabel,
+                                  semanticsLabel: contextLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
+          if (detailsHeight > 0)
+            SizedBox(
+              height: detailsHeight,
+              child: Align(
+                alignment: AlignmentDirectional.topStart,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  primary: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      for (final detail in details) Text(detail, style: style),
+                    ],
+                  ),
+                ),
+              ),
+            ),
         ],
-      );
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1230,13 +1354,33 @@ class _ConversationScreenState extends State<ConversationScreen>
     final pending = _submission.cursor != null;
     final theme = Theme.of(context);
     final scaler = MediaQuery.textScalerOf(context);
-    final titleStyle = theme.appBarTheme.titleTextStyle;
-    final statusStyle = theme.textTheme.labelMedium;
-    final titleHeight =
-        scaler.scale(titleStyle?.fontSize ?? 14) * (titleStyle?.height ?? 1.35);
-    final statusHeight =
-        scaler.scale(statusStyle?.fontSize ?? 12) *
-        (statusStyle?.height ?? 1.35);
+    final title = Text(
+      widget.session.title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+    final footerStyle = theme.textTheme.labelSmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final footerLine =
+        scaler.scale(footerStyle?.fontSize ?? 11) *
+        (footerStyle?.height ?? 1.35);
+    final footerRowHeight = (footerLine + 8).clamp(
+      kMinInteractiveDimension,
+      double.infinity,
+    );
+    final runtime = _runtimeSummary;
+    final usage = runtime == null ? null : RuntimeUsage(runtime);
+    final details = [
+      ?runtime?.modelLabel,
+      if ((usage?.input ?? usage?.nativeInput) case final input?)
+        '输入 ${formatRuntimeNumber(input)}',
+      if (usage?.output case final output?) '输出 ${formatRuntimeNumber(output)}',
+      if (usage?.read case final read?) '缓存读 ${formatRuntimeNumber(read)}',
+      if (usage?.written case final written?)
+        '缓存写 ${formatRuntimeNumber(written)}',
+      if (_trace.latestRunDurationLabel case final duration?) '耗时 $duration',
+    ];
     final compactActions =
         MediaQuery.sizeOf(context).width < 560 || scaler.scale(14) > 20;
     final canSearch =
@@ -1271,10 +1415,6 @@ class _ConversationScreenState extends State<ConversationScreen>
       },
       drawer: widget.drawer,
       appBar: AppBar(
-        toolbarHeight: (titleHeight + statusHeight + 8).clamp(
-          theme.appBarTheme.toolbarHeight ?? kToolbarHeight,
-          double.infinity,
-        ),
         leading: IconButton(
           tooltip: MaterialLocalizations.of(context).backButtonTooltip,
           onPressed: widget.close,
@@ -1282,7 +1422,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         ),
         titleSpacing: 0,
         title: widget.switchSession == null
-            ? _title(theme, status, statusStyle)
+            ? title
             : Tooltip(
                 message: '切换会话',
                 child: Semantics(
@@ -1298,7 +1438,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                       ),
                       child: Row(
                         children: [
-                          Flexible(child: _title(theme, status, statusStyle)),
+                          Flexible(child: title),
                           const SizedBox(width: 4),
                           Icon(
                             LucideIcons300.chevronsUpDown,
@@ -1373,11 +1513,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                   ),
                 if (hasQueue)
                   PopupMenuItem(value: _showQueue, child: const Text('消息队列')),
-                if (_hasRuntime)
-                  PopupMenuItem(
-                    value: _showRuntime,
-                    child: const Text('运行时与上下文'),
-                  ),
                 if (transcript != null)
                   PopupMenuItem(value: _showTrace, child: const Text('执行轨迹')),
                 if (compactActions)
@@ -1402,85 +1537,105 @@ class _ConversationScreenState extends State<ConversationScreen>
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
             child: LayoutBuilder(
-              builder: (context, constraints) => Column(
-                children: [
-                  if (_loading && transcript != null)
-                    const LinearProgressIndicator(),
-                  Expanded(
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        NotificationListener<ScrollMetricsNotification>(
-                          onNotification: (notification) {
-                            if (notification.depth == 0) {
-                              _updateLatestShortcut();
-                            }
-                            return false;
-                          },
-                          child: _timeline(transcript, dialogs),
-                        ),
-                        if (_showLatest &&
-                            (transcript?.messages.isNotEmpty == true ||
-                                dialogs.isNotEmpty ||
-                                transcript?.hasMore == true))
-                          PositionedDirectional(
-                            end: 18,
-                            bottom: 8,
-                            child: IconButton.filledTonal(
-                              tooltip: '回到最新消息',
-                              onPressed: _jumpToLatest,
-                              icon: const Icon(
-                                LucideIcons300.arrowDown,
-                                size: 18,
+              builder: (context, constraints) {
+                final detailsHeight =
+                    details.isNotEmpty && constraints.maxHeight >= 230
+                    ? footerLine + 6
+                    : 0.0;
+                return Column(
+                  children: [
+                    if (_loading && transcript != null)
+                      const LinearProgressIndicator(),
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, history) => Column(
+                          children: [
+                            Expanded(
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  NotificationListener<
+                                    ScrollMetricsNotification
+                                  >(
+                                    onNotification: (notification) {
+                                      if (notification.depth == 0) {
+                                        _updateLatestShortcut();
+                                      }
+                                      return false;
+                                    },
+                                    child: _timeline(transcript, dialogs),
+                                  ),
+                                  if (_showLatest &&
+                                      (transcript?.messages.isNotEmpty ==
+                                              true ||
+                                          dialogs.isNotEmpty ||
+                                          transcript?.hasMore == true))
+                                    PositionedDirectional(
+                                      end: 18,
+                                      bottom: 8,
+                                      child: IconButton.filledTonal(
+                                        tooltip: '回到最新消息',
+                                        onPressed: _jumpToLatest,
+                                        icon: const Icon(
+                                          LucideIcons300.arrowDown,
+                                          size: 18,
+                                        ),
+                                      ),
+                                    ),
+                                ],
                               ),
                             ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  if (_connectionError != null ||
-                      _actionError != null ||
-                      _canReview ||
-                      _canReviewQueue ||
-                      (!running && _runError != null))
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxHeight: (constraints.maxHeight - 74).clamp(
-                          0.0,
-                          constraints.maxHeight * 0.35,
-                        ),
-                      ),
-                      child: SingleChildScrollView(
-                        primary: false,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Column(
-                          children: [
-                            if (_canReview)
-                              TextButton(
-                                onPressed: _unlockAfterReview,
-                                child: const Text('已核对会话，恢复发送'),
-                              ),
-                            if (_canReviewQueue)
-                              TextButton(
-                                onPressed: _unlockQueueAfterReview,
-                                child: const Text('已核对队列和会话，恢复发送'),
-                              ),
-                            for (final message in [
-                              if (!running && _runError != null) _runError!,
-                              ?_connectionError,
-                              ?_actionError,
-                            ])
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 4,
+                            if (_connectionError != null ||
+                                _actionError != null ||
+                                _canReview ||
+                                _canReviewQueue ||
+                                (!running && _runError != null))
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight:
+                                      constraints.maxHeight * 0.35 <
+                                          history.maxHeight
+                                      ? constraints.maxHeight * 0.35
+                                      : history.maxHeight,
                                 ),
-                                child: Semantics(
-                                  liveRegion: true,
-                                  child: Text(
-                                    message,
-                                    style: TextStyle(
-                                      color: theme.colorScheme.error,
-                                    ),
+                                child: SingleChildScrollView(
+                                  primary: false,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      if (_canReview)
+                                        TextButton(
+                                          onPressed: _unlockAfterReview,
+                                          child: const Text('已核对会话，恢复发送'),
+                                        ),
+                                      if (_canReviewQueue)
+                                        TextButton(
+                                          onPressed: _unlockQueueAfterReview,
+                                          child: const Text('已核对队列和会话，恢复发送'),
+                                        ),
+                                      for (final message in [
+                                        if (!running && _runError != null)
+                                          _runError!,
+                                        ?_connectionError,
+                                        ?_actionError,
+                                      ])
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 4,
+                                          ),
+                                          child: Semantics(
+                                            liveRegion: true,
+                                            child: Text(
+                                              message,
+                                              style: TextStyle(
+                                                color: theme.colorScheme.error,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
                               ),
@@ -1488,9 +1643,19 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ),
                       ),
                     ),
-                  _composer(running, constraints.maxHeight),
-                ],
-              ),
+                    _composer(running, constraints.maxHeight),
+                    _footer(
+                      status: status,
+                      usage: usage,
+                      details: details,
+                      style: footerStyle,
+                      rowHeight: footerRowHeight,
+                      detailsHeight: detailsHeight,
+                      compact: constraints.maxWidth < scaler.scale(260),
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -1709,7 +1874,7 @@ class _ConversationScreenState extends State<ConversationScreen>
           : paperclip,
     );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: colors.surface,
@@ -1728,18 +1893,6 @@ class _ConversationScreenState extends State<ConversationScreen>
             mainAxisSize: MainAxisSize.min,
             children: [
               if (compact) attach,
-              if (!compact && _hasRuntime)
-                Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: TextButton(
-                    onPressed: _showRuntime,
-                    child: Text(
-                      _runtimeLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
               if (!compact && files.isNotEmpty)
                 SizedBox(
                   height: 48,

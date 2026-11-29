@@ -1177,6 +1177,12 @@ double _contrast(Color foreground, Color background) {
 }
 
 class _Node extends Fake implements WorkNode {
+  @override
+  final origin = Uri.parse('https://workstation.example:13031');
+
+  @override
+  final nodeId = 'workstation-fixture';
+
   _Node(this.data);
 
   WorkspaceCatalog data;

@@ -109,6 +109,12 @@ void main() {
 }
 
 class _IdleNode extends Fake implements WorkNode {
+  @override
+  final origin = Uri.parse('https://workstation.example:13031');
+
+  @override
+  final nodeId = 'workstation-fixture';
+
   static const session = SessionSummary(
     id: 'session',
     title: 'Mobile chat',
