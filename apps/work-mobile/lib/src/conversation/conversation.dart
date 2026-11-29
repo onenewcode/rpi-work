@@ -1212,7 +1212,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   Widget _footer({
     required String status,
     required RuntimeUsage? usage,
-    required List<String> details,
+    required List<({IconData icon, String value, String description})> metrics,
     required TextStyle? style,
     required double rowHeight,
     required double detailsHeight,
@@ -1301,7 +1301,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const Icon(LucideIcons300.gauge, size: 14),
+                              const Icon(
+                                LucideIcons300.slidersHorizontal,
+                                size: 14,
+                              ),
                               const SizedBox(width: 4),
                               Flexible(
                                 child: Text(
@@ -1335,7 +1338,23 @@ class _ConversationScreenState extends State<ConversationScreen>
                   child: Row(
                     spacing: 12,
                     children: [
-                      for (final detail in details) Text(detail, style: style),
+                      for (final metric in metrics)
+                        Tooltip(
+                          message: metric.description,
+                          excludeFromSemantics: true,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 4,
+                            children: [
+                              Icon(metric.icon, size: 14, color: style?.color),
+                              Text(
+                                metric.value,
+                                style: style,
+                                semanticsLabel: metric.description,
+                              ),
+                            ],
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -1371,15 +1390,43 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
     final runtime = _runtimeSummary;
     final usage = runtime == null ? null : RuntimeUsage(runtime);
-    final details = [
-      ?runtime?.modelLabel,
-      if ((usage?.input ?? usage?.nativeInput) case final input?)
-        '输入 ${formatRuntimeNumber(input)}',
-      if (usage?.output case final output?) '输出 ${formatRuntimeNumber(output)}',
-      if (usage?.read case final read?) '缓存读 ${formatRuntimeNumber(read)}',
-      if (usage?.written case final written?)
-        '缓存写 ${formatRuntimeNumber(written)}',
-      if (_trace.latestRunDurationLabel case final duration?) '耗时 $duration',
+    final contextTokens = usage?.tokens;
+    final contextWindow = usage?.window;
+    final metrics = [
+      if (contextTokens != null && contextWindow != null && contextWindow > 0)
+        (
+          icon: LucideIcons300.gauge,
+          value:
+              '${_compactTokens(contextTokens)} / ${_compactTokens(contextWindow)}',
+          description:
+              '上下文 ${formatRuntimeNumber(contextTokens)} / ${formatRuntimeNumber(contextWindow)} Token',
+        ),
+      if (usage?.cachePercent case final percent?)
+        (
+          icon: LucideIcons300.database,
+          value: '${percent.toStringAsFixed(0)}%',
+          description: '缓存命中率 ${formatRuntimeNumber(percent)}%',
+        ),
+      if (_trace.latestRunDuration case final duration?)
+        (
+          icon: LucideIcons300.timer,
+          value: duration.timeLabel,
+          description: '最近一轮耗时 ${duration.label}',
+        ),
+      if (runtime?.modelLabel case final model?)
+        (
+          icon: LucideIcons300.cpu,
+          value: [
+            model,
+            if (runtime?.thinkingLevel case final level?)
+              '推理${runtimeThinkingLabel(level)}',
+          ].join(' · '),
+          description: [
+            '模型 $model',
+            if (runtime?.thinkingLevel case final level?)
+              '推理强度 ${runtimeThinkingLabel(level)}',
+          ].join('，'),
+        ),
     ];
     final compactActions =
         MediaQuery.sizeOf(context).width < 560 || scaler.scale(14) > 20;
@@ -1539,7 +1586,7 @@ class _ConversationScreenState extends State<ConversationScreen>
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final detailsHeight =
-                    details.isNotEmpty && constraints.maxHeight >= 230
+                    metrics.isNotEmpty && constraints.maxHeight >= 230
                     ? footerLine + 6
                     : 0.0;
                 return Column(
@@ -1647,7 +1694,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                     _footer(
                       status: status,
                       usage: usage,
-                      details: details,
+                      metrics: metrics,
                       style: footerStyle,
                       rowHeight: footerRowHeight,
                       detailsHeight: detailsHeight,
@@ -2122,6 +2169,14 @@ class _ConversationScreenState extends State<ConversationScreen>
       },
     ),
   );
+}
+
+String _compactTokens(num tokens) {
+  if (tokens >= 1000000) return '${(tokens / 1000000).toStringAsFixed(1)}M';
+  if (tokens >= 1000) {
+    return '${(tokens / 1000).toStringAsFixed(tokens >= 10000 ? 0 : 1)}k';
+  }
+  return formatRuntimeNumber(tokens);
 }
 
 class _AttachmentPasteAction extends Action<PasteTextIntent> {

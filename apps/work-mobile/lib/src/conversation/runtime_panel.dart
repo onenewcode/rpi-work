@@ -227,7 +227,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     final selected = await _pick<String>(
       '选择推理强度',
       levels,
-      label: _thinkingLabel,
+      label: runtimeThinkingLabel,
       selected: (item) => _summary?.thinkingLevel == item,
     );
     if (!mounted || selected == null) return;
@@ -443,7 +443,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
           subtitle: Text(
             summary?.thinkingLevel == null
                 ? '节点未报告当前推理强度'
-                : _thinkingLabel(summary!.thinkingLevel!),
+                : runtimeThinkingLabel(summary!.thinkingLevel!),
           ),
           trailing:
               levels?.isNotEmpty == true &&
@@ -611,7 +611,7 @@ String _optionLabel(RuntimeOption option) {
   return option.currentValue ?? '节点未报告当前选项';
 }
 
-String _thinkingLabel(String level) => switch (level) {
+String runtimeThinkingLabel(String level) => switch (level) {
   'off' => '关闭',
   'minimal' => '极低',
   'low' => '低',

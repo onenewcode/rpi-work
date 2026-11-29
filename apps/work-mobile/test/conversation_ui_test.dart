@@ -48,6 +48,26 @@ void main() {
     },
   );
 
+  testWidgets('the footer labels an observed duration as the latest run', (
+    t,
+  ) async {
+    final node = _Node();
+    await _open(t, node);
+    await t.pumpAndSettle();
+    final timing = find.byWidgetPredicate(
+      (widget) =>
+          widget is Tooltip && widget.message?.startsWith('最近一轮耗时') == true,
+    );
+    expect(timing, findsNothing);
+    node.emit('agent_start', 8);
+    await t.pump();
+    node.emit('agent_settled', 9, {'outcome': 'completed'});
+    await t.pumpAndSettle();
+    expect(timing, findsOneWidget);
+    expect(t.widget<Tooltip>(timing).message, contains('本机观测'));
+    expect(t.getRect(timing).top, greaterThan(t.getRect(_send).bottom));
+  });
+
   testWidgets('grouped tools preserve message boundaries and the saved view', (
     t,
   ) async {

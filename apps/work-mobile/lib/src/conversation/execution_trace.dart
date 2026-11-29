@@ -14,19 +14,20 @@ class ExecutionDuration {
   final Duration elapsed;
   final ExecutionDurationSource source;
 
-  String get label {
+  String get timeLabel {
     final milliseconds = elapsed.inMilliseconds;
     final seconds = elapsed.inSeconds;
-    final time = switch (seconds) {
+    return switch (seconds) {
       0 => '$milliseconds 毫秒',
       < 60 => '${(milliseconds / 1000).toStringAsFixed(1)} 秒',
       _ => '${seconds ~/ 60} 分 ${seconds % 60} 秒',
     };
-    return switch (source) {
-      ExecutionDurationSource.recorded => '$time（已记录）',
-      ExecutionDurationSource.localObservation => '$time（本机观测）',
-    };
   }
+
+  String get label => switch (source) {
+    ExecutionDurationSource.recorded => '$timeLabel（已记录）',
+    ExecutionDurationSource.localObservation => '$timeLabel（本机观测）',
+  };
 }
 
 /// One conversation's bounded, read-only projection. The conversation owns the
@@ -47,7 +48,6 @@ class ExecutionTrace extends ChangeNotifier {
   _Run? _activeRun;
 
   ExecutionDuration? get latestRunDuration => _runs.lastOrNull?.duration;
-  String? get latestRunDurationLabel => latestRunDuration?.label;
 
   ExecutionDuration? toolDuration(String? toolCallId) =>
       _tools[toolCallId]?.duration;
