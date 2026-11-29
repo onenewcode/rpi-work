@@ -499,7 +499,16 @@ fn write_one(
     let _ = std::fs::remove_file(stage);
     result
 }
-fn lock_provider_files(store: &Store) -> Result<File, WorkspaceError> {
+struct ProviderFileLock(File);
+
+impl Drop for ProviderFileLock {
+    fn drop(&mut self) {
+        // A subprocess forked by another thread may briefly inherit the descriptor.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn lock_provider_files(store: &Store) -> Result<ProviderFileLock, WorkspaceError> {
     let root = store.root()?;
     plain_directory(root, true).map_err(|_| storage())?;
     let lock_path = root.join(".rpi-work-provider.lock");
@@ -518,7 +527,7 @@ fn lock_provider_files(store: &Store) -> Result<File, WorkspaceError> {
     let lock = options.open(&lock_path).map_err(|_| storage())?;
     lock.try_lock_exclusive()
         .map_err(|_| conflict("provider configuration is busy"))?;
-    Ok(lock)
+    Ok(ProviderFileLock(lock))
 }
 
 fn mutate(store: &Store, request: &ProviderMutation) -> Result<ProviderReceipt, WorkspaceError> {
