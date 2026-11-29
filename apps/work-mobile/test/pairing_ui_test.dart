@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/connect.dart';
 import 'package:work_mobile/src/node/work_node.dart';
@@ -188,6 +189,80 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('the camera fills the screen and returns QR for confirmation', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.padding = const FakeViewPadding(top: 27, bottom: 16);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetPadding);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final flow = _Pairing(tester);
+    final calls = <String>[];
+    flow.mock(_scanner, (call) async {
+      calls.add(call.method);
+      if (call.method == 'start') expect(call.arguments['formats'], [256]);
+      return switch (call.method) {
+        'state' => 1,
+        'start' => {
+          'textureId': 1,
+          'cameraDirection': 1,
+          'size': {'width': 1280.0, 'height': 720.0},
+          'handlesCropAndRotation': true,
+          'naturalDeviceOrientation': 'PORTRAIT_UP',
+          'sensorOrientation': 90,
+        },
+        _ => null,
+      };
+    });
+    for (final channel in ['event', 'deviceOrientation']) {
+      flow.mock(
+        MethodChannel('dev.steenbakker.mobile_scanner/scanner/$channel'),
+        (_) async => null,
+      );
+    }
+    await flow.open();
+    final scanner = find.byType(MobileScanner);
+    final close = find.byTooltip('关闭相机');
+    await tester.tap(find.text('打开相机'));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(scanner), const Rect.fromLTWH(0, 0, 320, 568));
+    expect(tester.getTopLeft(close).dy, greaterThanOrEqualTo(27));
+    expect(
+      tester.widget<MobileScanner>(scanner).controller!.value.isRunning,
+      isTrue,
+    );
+    final stopsBeforeBackground = calls.where((call) => call == 'stop').length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pumpAndSettle();
+    expect(
+      calls.where((call) => call == 'stop').length,
+      stopsBeforeBackground + 1,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(calls.where((call) => call == 'start'), hasLength(2));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(scanner, findsNothing);
+    expect(find.text('打开相机').hitTestable(), findsOneWidget);
+
+    await tester.tap(find.text('打开相机'));
+    await tester.pumpAndSettle();
+    final detect = tester.widget<MobileScanner>(scanner).onDetect!;
+    detect(BarcodeCapture(barcodes: [Barcode(rawValue: _code(90))]));
+    detect(BarcodeCapture(barcodes: [Barcode(rawValue: _code(90))]));
+    await tester.pumpAndSettle();
+    expect(scanner, findsNothing);
+    expect(find.text('确认一次性授权'), findsOneWidget);
+    expect(find.text(_origin), findsOneWidget);
+    expect(flow.connects, 0);
+    await flow.confirm();
+    expect(flow.connects, 1);
+  });
+
   final scenarios = <String, Future<void> Function(_Pairing)>{
     '013 gallery cancel restores the two entry actions': (flow) async {
       await flow.tester.tap(find.text('从相册选取'));
@@ -293,11 +368,13 @@ void main() {
       );
       await flow.tester.tap(find.text('打开相机'));
       await flow.tester.pumpAndSettle();
-      expect(find.text('无法使用相机。请检查系统权限，或从相册选取二维码。'), findsOneWidget);
-      expect(find.text('从相册选取').hitTestable(), findsOneWidget);
-      await flow.tester.tap(find.text('关闭相机'));
+      expect(find.textContaining('无法使用相机。请检查系统权限'), findsOneWidget);
+      expect(find.text('从相册选取'), findsNothing);
+      expect(find.text('连接到电脑'), findsNothing);
+      await flow.tester.tap(find.byTooltip('关闭相机'));
       await flow.tester.pumpAndSettle();
       expect(find.text('打开相机').hitTestable(), findsOneWidget);
+      expect(find.text('从相册选取').hitTestable(), findsOneWidget);
     },
   };
   for (final MapEntry(key: label, value: check) in scenarios.entries) {

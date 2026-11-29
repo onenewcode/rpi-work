@@ -3,6 +3,7 @@ import 'dart:async';
 // Keep the framework Material theme shared with the Markdown renderer.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -36,12 +37,11 @@ class ConnectScreen extends StatefulWidget {
 
 class _ConnectScreenState extends State<ConnectScreen>
     with WidgetsBindingObserver {
-  final _scanner = MobileScannerController(formats: [BarcodeFormat.qrCode]);
+  final _imageScanner = MobileScannerController();
   final _picker = ImagePicker();
   PairingCode? _code;
   Timer? _expiry;
   String? _error;
-  bool _scan = false;
   bool _picking = false;
   bool _connecting = false;
   int _attempt = 0;
@@ -56,7 +56,7 @@ class _ConnectScreenState extends State<ConnectScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _expiry?.cancel();
-    unawaited(_scanner.dispose());
+    unawaited(_imageScanner.dispose());
     super.dispose();
   }
 
@@ -73,16 +73,24 @@ class _ConnectScreenState extends State<ConnectScreen>
     _expiry?.cancel();
     _attempt++;
     setState(() {
-      _scan = false;
       _code = null;
       _error = null;
     });
-    unawaited(_scanner.stop());
   }
 
-  void _detect(BarcodeCapture capture) {
-    if (!_scan) return;
-    _accept(capture);
+  Future<void> _openScanner() async {
+    _reset();
+    final capture = await Navigator.of(context).push(
+      MaterialPageRoute<BarcodeCapture>(
+        fullscreenDialog: true,
+        builder: (_) => const _PairingScanner(),
+      ),
+    );
+    if (mounted &&
+        capture != null &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      _accept(capture);
+    }
   }
 
   void _accept(BarcodeCapture capture) {
@@ -129,7 +137,7 @@ class _ConnectScreenState extends State<ConnectScreen>
         return;
       }
       if (!mounted || attempt != _attempt) return;
-      final capture = await _scanner.analyzeImage(
+      final capture = await _imageScanner.analyzeImage(
         file.path,
         formats: [BarcodeFormat.qrCode],
       );
@@ -255,31 +263,6 @@ class _ConnectScreenState extends State<ConnectScreen>
                           color: colors.onSurfaceVariant,
                         ),
                       ),
-                      if (_scan) ...[
-                        const SizedBox(height: 14),
-                        ClipRRect(
-                          borderRadius: workControlRadius,
-                          child: AspectRatio(
-                            aspectRatio: 1.35,
-                            child: MobileScanner(
-                              controller: _scanner,
-                              onDetect: _detect,
-                              errorBuilder: (context, error) => ColoredBox(
-                                color: colors.surfaceContainer,
-                                child: const Center(
-                                  child: Padding(
-                                    padding: EdgeInsets.all(16),
-                                    child: Text(
-                                      '无法使用相机。请检查系统权限，或从相册选取二维码。',
-                                      textAlign: TextAlign.center,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
                       if (code != null) ...[
                         const SizedBox(height: 14),
                         Semantics(
@@ -347,17 +330,10 @@ class _ConnectScreenState extends State<ConnectScreen>
                                 ? null
                                 : code != null
                                 ? _authorize
-                                : _scan
-                                ? _reset
-                                : () {
-                                    _reset();
-                                    setState(() => _scan = true);
-                                  },
+                                : _openScanner,
                             icon: Icon(
                               code != null
                                   ? LucideIcons300.link
-                                  : _scan
-                                  ? LucideIcons300.x
                                   : LucideIcons300.scanLine,
                             ),
                             label: Text(
@@ -365,15 +341,12 @@ class _ConnectScreenState extends State<ConnectScreen>
                                   ? '正在授权…'
                                   : code != null
                                   ? '授权并打开'
-                                  : _scan
-                                  ? '关闭相机'
                                   : '打开相机',
                             ),
                           ),
                         ],
                       ),
-                      if (widget.login case final login?
-                          when !_scan && code == null) ...[
+                      if (widget.login case final login? when code == null) ...[
                         const SizedBox(height: 12),
                         const Divider(),
                         TextButton.icon(
@@ -392,4 +365,104 @@ class _ConnectScreenState extends State<ConnectScreen>
       ),
     );
   }
+}
+
+class _PairingScanner extends StatefulWidget {
+  const _PairingScanner();
+
+  @override
+  State<_PairingScanner> createState() => _PairingScannerState();
+}
+
+class _PairingScannerState extends State<_PairingScanner>
+    with WidgetsBindingObserver {
+  final _camera = MobileScannerController(formats: [BarcodeFormat.qrCode]);
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_camera.dispose());
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The permission dialog can change lifecycle state while startup is pending.
+    final camera = _camera.value;
+    if (!camera.hasCameraPermission || camera.isStarting) return;
+    if (state == AppLifecycleState.resumed) {
+      if (ModalRoute.of(context)?.isCurrent == true) unawaited(_camera.start());
+    } else {
+      unawaited(_camera.stop());
+    }
+  }
+
+  void _detected(BarcodeCapture capture) {
+    if (ModalRoute.of(context)?.isCurrent != true ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        capture.barcodes.isEmpty) {
+      return;
+    }
+    Navigator.pop(context, capture);
+  }
+
+  @override
+  Widget build(BuildContext context) => AnnotatedRegion<SystemUiOverlayStyle>(
+    value: SystemUiOverlayStyle.light,
+    child: Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          MobileScanner(
+            controller: _camera,
+            onDetect: _detected,
+            fit: BoxFit.cover,
+            overlayBuilder: (_, constraints) => Center(
+              child: Container(
+                width: constraints.biggest.shortestSide * 0.64,
+                height: constraints.biggest.shortestSide * 0.64,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.white, width: 2),
+                  borderRadius: workPanelRadius,
+                ),
+              ),
+            ),
+            errorBuilder: (_, _) => const Center(
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 24),
+                child: Text(
+                  '无法使用相机。请检查系统权限，或返回连接页从相册选取二维码。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            minimum: const EdgeInsets.all(12),
+            child: Align(
+              alignment: AlignmentDirectional.topStart,
+              child: IconButton.filled(
+                tooltip: '关闭相机',
+                onPressed: () => Navigator.pop(context),
+                style: IconButton.styleFrom(
+                  backgroundColor: const Color(0xB3000000),
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size.square(48),
+                ),
+                icon: const Icon(LucideIcons300.x),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
