@@ -30,6 +30,30 @@ class TranscriptResyncRequired implements Exception {
   String toString() => 'The conversation needs a fresh snapshot.';
 }
 
+typedef TranscriptRow = ({
+  ChatMessage message,
+  List<ChatMessage> previousTodoUpdates,
+});
+
+/// Adjacent public tool cards in display order. Message boundaries are preserved.
+Iterable<List<TranscriptRow>> transcriptActivityGroups(
+  List<TranscriptRow> rows,
+) sync* {
+  var tools = <TranscriptRow>[];
+  for (final row in rows) {
+    if (row.message.isTool) {
+      tools.add(row);
+    } else {
+      if (tools.isNotEmpty) {
+        yield tools;
+        tools = [];
+      }
+      yield [row];
+    }
+  }
+  if (tools.isNotEmpty) yield tools;
+}
+
 class Transcript {
   Transcript.fromSnapshot(SessionSnapshot snapshot)
     : _sessionId = snapshot.sessionId,
@@ -75,10 +99,8 @@ class Transcript {
     for (final row in displayRows) row.message,
   ];
 
-  List<({ChatMessage message, List<ChatMessage> previousTodoUpdates})>
-  get displayRows {
-    final rows =
-        <({ChatMessage message, List<ChatMessage> previousTodoUpdates})>[];
+  List<TranscriptRow> get displayRows {
+    final rows = <TranscriptRow>[];
     for (final message in _messages) {
       // Tool-only assistant messages already get their own tool cards.
       if (message.role == 'assistant' && message.text.trim().isEmpty) continue;

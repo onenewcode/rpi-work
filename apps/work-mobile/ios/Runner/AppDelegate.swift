@@ -16,6 +16,26 @@ import UIKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     replySpeech.register(with: engineBridge.applicationRegistrar.messenger())
+    let presentation = FlutterMethodChannel(
+      name: "rpi_work/conversation_presentation",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    presentation.setMethodCallHandler { call, result in
+      let key = "conversation_presentation.aggregate_activity"
+      switch call.method {
+      case "getAggregateActivity":
+        result(UserDefaults.standard.bool(forKey: key))
+      case "setAggregateActivity":
+        guard let enabled = call.arguments as? Bool else {
+          result(FlutterError(code: "invalid_preference", message: nil, details: nil))
+          return
+        }
+        UserDefaults.standard.set(enabled, forKey: key)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
     let channel = FlutterMethodChannel(
       name: "rpi_work/clipboard_attachments",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()

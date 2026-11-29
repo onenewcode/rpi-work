@@ -27,6 +27,83 @@ const _unknown = NodeException('回复超时', outcomeUnknown: true);
 const _saved = {'role': 'user', 'content': '已保存的消息'};
 
 void main() {
+  testWidgets('grouped tools preserve message boundaries and the saved view', (
+    t,
+  ) async {
+    const preferences = MethodChannel('rpi_work/conversation_presentation');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var aggregate = false;
+    messenger.setMockMethodCallHandler(preferences, (call) async {
+      switch (call.method) {
+        case 'getAggregateActivity':
+          return aggregate;
+        case 'setAggregateActivity':
+          aggregate = call.arguments as bool;
+          return null;
+        default:
+          fail('Unexpected preference call: ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(preferences, null));
+    _display(t, const Size(380, 1100), scale: 1.4);
+    final node = _Node()
+      ..frame = _snapshot(
+        messages: [
+          _saved,
+          _toolResult('a', 'read'),
+          _toolResult('b', 'edit'),
+          const {'role': 'assistant', 'content': '中间回复'},
+          _toolResult('c', 'write'),
+          _toolResult('d', 'bash', failed: true),
+          const {'role': 'assistant', 'content': '最新回复'},
+        ],
+      );
+    await _open(t, node);
+    await t.pumpAndSettle();
+    final group = find.text('工具过程 · 2 项');
+    expect(group, findsNothing);
+    expect(find.text('read'), findsOneWidget);
+    expect(find.text('edit'), findsOneWidget);
+
+    Future<void> toggle() async {
+      await t.tap(find.byTooltip('会话操作'));
+      await t.pumpAndSettle();
+      await t.tap(find.byType(CheckedPopupMenuItem<VoidCallback>));
+      await t.pumpAndSettle();
+    }
+
+    await toggle();
+    expect(aggregate, isTrue);
+    expect(group, findsNWidgets(2));
+    expect(find.text('中间回复'), findsOneWidget);
+    expect(find.text('最新回复'), findsOneWidget);
+    expect(find.text('有进行中或未成功的工具'), findsOneWidget);
+    expect(find.text('read'), findsNothing);
+    expect(find.text('edit'), findsNothing);
+    expect(find.text('write'), findsOneWidget);
+    expect(find.text('bash'), findsOneWidget);
+    await t.tap(group.first);
+    await t.pumpAndSettle();
+    expect(find.text('bash'), findsNothing);
+    await t.tap(group.last);
+    await t.pumpAndSettle();
+    expect(find.text('read'), findsOneWidget);
+    expect(find.text('edit'), findsOneWidget);
+
+    await t.pumpWidget(const SizedBox.shrink());
+    await _open(t, _Node()..frame = node.frame);
+    await t.pumpAndSettle();
+    expect(group, findsNWidgets(2));
+    expect(find.text('read'), findsNothing);
+    expect(find.text('bash'), findsOneWidget);
+    await toggle();
+    expect(aggregate, isFalse);
+    expect(group, findsNothing);
+    expect(find.text('read'), findsOneWidget);
+    expect(find.text('bash'), findsOneWidget);
+  });
+
   testWidgets(
     'explicit continue creates a user turn after failure without a recovery queue',
     (t) async {
@@ -894,6 +971,14 @@ SessionSnapshot _snapshot({
   pendingDialogs: dialogs,
   hasMore: hasMore,
 );
+
+Json _toolResult(String id, String tool, {bool failed = false}) => {
+  'role': 'toolResult',
+  'toolCallId': id,
+  'toolName': tool,
+  'content': '工具输出 $id',
+  'isError': failed,
+};
 
 Json _dialog(String id, String method, {List<Json>? options}) => {
   'requestId': id,

@@ -21,11 +21,16 @@ import 'read_aloud.dart';
 import 'runtime_panel.dart';
 import 'transcript.dart';
 
+const _presentationChannel = MethodChannel(
+  'rpi_work/conversation_presentation',
+);
+
 class SessionSubmission extends ChangeNotifier {
   String draft = '';
   int draftRevision = 0;
   final _attachments = <DraftAttachment>[];
   final _reclaimedImages = <ReclaimedQueueImage>[];
+  final _activityOverrides = <String, bool>{};
   bool _readingAttachments = false;
 
   bool get hasDraft => draft.trim().isNotEmpty || _attachments.isNotEmpty;
@@ -93,6 +98,8 @@ class _ConversationScreenState extends State<ConversationScreen>
   int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
+  bool _aggregateActivity = false;
+  bool _presentationChanged = false;
   StreamSubscription<WireEvent>? _live;
   Timer? _retry;
   Transcript? _transcript;
@@ -128,7 +135,44 @@ class _ConversationScreenState extends State<ConversationScreen>
     _submission.addListener(_submissionChanged);
     _scroll.addListener(_updateLatestShortcut);
     unawaited(initializeReplyAutoRead());
+    unawaited(_loadConversationPresentation());
     unawaited(_sync());
+  }
+
+  Future<void> _loadConversationPresentation() async {
+    try {
+      final saved = await _presentationChannel.invokeMethod<bool>(
+        'getAggregateActivity',
+      );
+      if (mounted && !_presentationChanged && saved == true) {
+        setState(() => _aggregateActivity = true);
+      }
+    } on MissingPluginException {
+      // Platforms without the preference channel can still switch views.
+    } on PlatformException {
+      // Keep the default layout when preferences are unavailable.
+    }
+  }
+
+  Future<void> _toggleConversationPresentation() async {
+    final value = !_aggregateActivity;
+    setState(() {
+      _presentationChanged = true;
+      _aggregateActivity = value;
+    });
+    try {
+      await _presentationChannel.invokeMethod<void>(
+        'setAggregateActivity',
+        value,
+      );
+    } on MissingPluginException {
+      // The selected view remains usable for this conversation.
+    } on PlatformException {
+      if (mounted && _aggregateActivity == value) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('当前视图已切换，未能保存显示偏好。')));
+      }
+    }
   }
 
   void _draftUpdated() => _submission.changeDraft(_draft.text);
@@ -1299,12 +1343,18 @@ class _ConversationScreenState extends State<ConversationScreen>
               widget.openProject != null ||
               hasQuestions ||
               hasQueue ||
-              _access != null)
+              _access != null ||
+              transcript != null)
             PopupMenuButton<VoidCallback>(
               tooltip: '会话操作',
               icon: const Icon(LucideIcons300.ellipsis, size: 19),
               onSelected: (open) => open(),
               itemBuilder: (_) => [
+                CheckedPopupMenuItem(
+                  value: _toggleConversationPresentation,
+                  checked: _aggregateActivity,
+                  child: const Text('聚合工具消息'),
+                ),
                 if (compactActions)
                   PopupMenuItem(
                     value: _searchMessages,
@@ -1456,52 +1506,107 @@ class _ConversationScreenState extends State<ConversationScreen>
             : const Text('会话记录暂时无法读取。'),
       );
     }
-    final messages = transcript.displayRows;
+    final rows = transcript.displayRows;
     final hasMore = transcript.hasMore;
-    if (messages.isEmpty && dialogs.isEmpty && !hasMore) {
+    if (rows.isEmpty && dialogs.isEmpty && !hasMore) {
       return const Center(child: Text('此会话暂无消息'));
     }
-    final itemCount = messages.length + dialogs.length + (hasMore ? 1 : 0);
-    return ListView.builder(
-      controller: _scroll,
-      // Anchor to the latest row without estimating the height of older rows.
-      reverse: true,
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
-      itemCount: itemCount,
-      itemBuilder: (context, reversedIndex) {
-        final index = itemCount - 1 - reversedIndex;
-        if (hasMore && index == 0) {
-          return Align(
-            child: TextButton.icon(
-              onPressed:
-                  _loading || _limit >= 2000 || _access?.snapshotLimit != true
-                  ? null
-                  : () {
-                      _limit = (_limit + 100).clamp(80, 2000);
-                      unawaited(_sync());
-                    },
-              icon: const Icon(LucideIcons300.history),
-              label: Text(_limit >= 2000 ? '已达可加载的历史上限' : '加载更早的消息'),
-            ),
-          );
-        }
-        final position = index - (hasMore ? 1 : 0);
-        if (position < messages.length) {
-          final row = messages[position];
-          final message = row.message;
-          return ChatMessageTile(
-            key: ValueKey((message.role, message.id ?? position)),
+    final mayCollapse =
+        _caughtUp &&
+        !transcript.running &&
+        dialogs.isEmpty &&
+        !_stopping &&
+        !_pendingResume &&
+        !_canContinueRun &&
+        !_submission.sending &&
+        _submission.cursor == null;
+    final items = <({Key key, WidgetBuilder builder})>[];
+    void addRow(TranscriptRow row, {bool nested = false}) {
+      final message = row.message;
+      final key = ValueKey((
+        message.role,
+        message.role == 'compaction' ? message : message.id ?? message,
+      ));
+      items.add((
+        key: key,
+        builder: (_) {
+          final tile = ChatMessageTile(
             message: message,
             openProjectLink: widget.openProjectLink,
             loadProjectImage: _loadProjectImage,
             durationLabel: _trace.toolDurationLabel(message.id),
             earlierTodoUpdates: row.previousTodoUpdates,
           );
+          return nested
+              ? Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 12),
+                  child: tile,
+                )
+              : tile;
+        },
+      ));
+    }
+
+    if (hasMore) {
+      items.add((
+        key: const ValueKey('earlier-messages'),
+        builder: (_) => Align(
+          child: TextButton.icon(
+            onPressed:
+                _loading || _limit >= 2000 || _access?.snapshotLimit != true
+                ? null
+                : () {
+                    _limit = (_limit + 100).clamp(80, 2000);
+                    unawaited(_sync());
+                  },
+            icon: const Icon(LucideIcons300.history),
+            label: Text(_limit >= 2000 ? '已达可加载的历史上限' : '加载更早的消息'),
+          ),
+        ),
+      ));
+    }
+    if (_aggregateActivity) {
+      for (final group in transcriptActivityGroups(rows)) {
+        if (group.length == 1) {
+          addRow(group.single);
+          continue;
         }
-        final dialog = dialogs[position - messages.length];
-        return _QuestionCard(
-          key: ValueKey(dialog.id),
+        final first = group.first;
+        final id = (first.previousTodoUpdates.firstOrNull ?? first.message).id!;
+        final count = group.fold(
+          0,
+          (total, row) => total + 1 + row.previousTodoUpdates.length,
+        );
+        final attention = group.any(
+          (row) => row.message.toolStatus != 'Completed',
+        );
+        final open =
+            _submission._activityOverrides[id] ?? (!mayCollapse || attention);
+        items.add((
+          key: ValueKey(('activity', id)),
+          builder: (_) => _activityHeader(
+            count: count,
+            open: open,
+            attention: attention,
+            onTap: () =>
+                setState(() => _submission._activityOverrides[id] = !open),
+          ),
+        ));
+        if (open) {
+          for (final row in group) {
+            addRow(row, nested: true);
+          }
+        }
+      }
+    } else {
+      for (final row in rows) {
+        addRow(row);
+      }
+    }
+    for (final dialog in dialogs) {
+      items.add((
+        key: ValueKey(('dialog', dialog.id)),
+        builder: (_) => _QuestionCard(
           dialog: dialog,
           enabled:
               _caughtUp &&
@@ -1509,8 +1614,51 @@ class _ConversationScreenState extends State<ConversationScreen>
               _dialogRequest == null,
           answer: (value) => _respond(dialog, value: value),
           cancel: () => _respond(dialog, cancelled: true),
-        );
+        ),
+      ));
+    }
+    final indices = {
+      for (final (index, item) in items.indexed)
+        item.key: items.length - 1 - index,
+    };
+    return ListView.builder(
+      controller: _scroll,
+      // Anchor to the latest row without estimating the height of older rows.
+      reverse: true,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
+      itemCount: items.length,
+      findChildIndexCallback: (key) => indices[key],
+      itemBuilder: (context, index) {
+        final item = items[items.length - 1 - index];
+        return KeyedSubtree(key: item.key, child: item.builder(context));
       },
+    );
+  }
+
+  Widget _activityHeader({
+    required int count,
+    required bool open,
+    required bool attention,
+    required VoidCallback onTap,
+  }) {
+    final theme = Theme.of(context);
+    return Card(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      child: Semantics(
+        expanded: open,
+        child: ListTile(
+          minTileHeight: 48,
+          onTap: onTap,
+          leading: const Icon(LucideIcons300.layers, size: 17),
+          title: Text('工具过程 · $count 项', style: theme.textTheme.bodySmall),
+          subtitle: attention ? const Text('有进行中或未成功的工具') : null,
+          trailing: Icon(
+            open ? LucideIcons300.chevronDown : LucideIcons300.chevronRight,
+            size: 17,
+          ),
+        ),
+      ),
     );
   }
 
@@ -1840,7 +1988,6 @@ class _AttachmentPasteAction extends Action<PasteTextIntent> {
 
 class _QuestionCard extends StatefulWidget {
   const _QuestionCard({
-    super.key,
     required this.dialog,
     required this.enabled,
     required this.answer,

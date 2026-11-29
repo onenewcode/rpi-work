@@ -22,6 +22,23 @@ class MainActivity : FlutterActivity() {
         AndroidUpdates(this).register(
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/android_updates"),
         )
+        val presentation = getSharedPreferences("conversation_presentation", MODE_PRIVATE)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/conversation_presentation")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getAggregateActivity" -> result.success(presentation.getBoolean("aggregate_activity", false))
+                    "setAggregateActivity" -> {
+                        val enabled = call.arguments as? Boolean
+                        if (enabled == null) {
+                            result.error("invalid_preference", null, null)
+                        } else {
+                            presentation.edit().putBoolean("aggregate_activity", enabled).apply()
+                            result.success(null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/clipboard_attachments")
             .setMethodCallHandler { call, result ->
                 if (call.method != "read") {
