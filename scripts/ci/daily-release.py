@@ -83,6 +83,20 @@ def has_changes(commit):
     return bool(output("git", "diff", "--name-only", commit, "HEAD", "--"))
 
 
+def release_notes(tag, published_commit, source_commit, compare):
+    subjects = output("git", "log", "--no-merges", "--format=%s", f"{published_commit}..{source_commit}")
+    bullets = []
+    for subject in subjects.splitlines():
+        if subject and not re.fullmatch(r"Release RPI Work v[0-9.]+", subject):
+            escaped = re.sub(r"([\\`*_{}\[\]()#+!|<>])", r"\\\1", subject)
+            bullets.append(f"- {escaped}")
+    sections = [f"## RPI Work {tag}"]
+    if bullets:
+        sections.append("\n".join(bullets))
+    sections.append(f"[查看完整变更]({compare})")
+    return "\n\n".join(sections) + "\n"
+
+
 def daily_release(repo, apply):
     released = json.loads(output(
         "gh", "release", "view", "--repo", repo, "--json",
@@ -133,7 +147,7 @@ def daily_release(repo, apply):
         MANIFEST: version_edit(MANIFEST, desktop_pattern, desktop_replacement),
         LOCKFILE: version_edit(LOCKFILE, desktop_pattern, desktop_replacement),
         MOBILE: version_edit(MOBILE, rf"^version: {old_version}\+[0-9]+$", f"version: {version}+{android_code}"),
-        NOTES: f"## RPI Work {tag}\n\n[查看本次更新]({compare})\n",
+        NOTES: release_notes(tag, published_commit, source_commit, compare),
     }
     print(f"Prepare {tag} from {source_commit}. Changes: {compare}", flush=True)
     if not apply:
