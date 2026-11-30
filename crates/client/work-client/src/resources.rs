@@ -34,6 +34,37 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn native_session_resources(
+        &self,
+        session: &str,
+    ) -> Result<work_core::api::NativeSessionResources, ClientError> {
+        match self {
+            Self::Remote(client) => client.native_session_resources(session).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_session_resources(session)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_apply(
+        &self,
+        session: &str,
+        request: work_core::api::NativeApply,
+    ) -> Result<work_core::api::NativeOperation, ClientError> {
+        match self {
+            Self::Remote(client) => client.native_apply(session, request).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_apply(session, request)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     pub async fn native_catalog(
         &self,
         project: &str,
@@ -75,6 +106,22 @@ impl WorkspaceClient {
             Self::Local(client) => client
                 .node_owner()
                 .native_apply_project(project, request)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_create(
+        &self,
+        project: &str,
+        request: work_core::api::NativeCreate,
+    ) -> Result<String, ClientError> {
+        match self {
+            Self::Remote(client) => client.native_create(project, request).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_create(project, request)
                 .await
                 .map_err(Into::into),
         }

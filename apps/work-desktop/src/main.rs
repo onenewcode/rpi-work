@@ -95,7 +95,7 @@ fn window_options(cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("RPI Work".into()),
             appears_transparent: cfg!(target_os = "macos"),
-            traffic_light_position: Some(point(px(12.0), px(16.0))),
+            traffic_light_position: Some(point(px(12.0), px(13.0))),
         }),
         ..Default::default()
     }

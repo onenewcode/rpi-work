@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use gpui::BackgroundExecutor;
 use serde_json::json;
 
 use super::{DraftKey, Shell, message_queue, session_storage};
@@ -16,10 +17,11 @@ pub(super) struct Storage {
     entries: HashMap<DraftKey, Checkpoint>,
 }
 
+type DraftWriter = session_storage::CheckpointWriter<(String, bool)>;
+
 struct Checkpoint {
-    path: PathBuf,
-    saved: (Option<u64>, bool),
-    failed: bool,
+    writer: DraftWriter,
+    requested: (Option<u64>, bool),
 }
 
 impl Storage {
@@ -31,7 +33,9 @@ impl Storage {
     }
 
     pub(super) fn save_failed(&self, key: DraftKey) -> bool {
-        self.entries.get(&key).is_some_and(|entry| entry.failed)
+        self.entries
+            .get(&key)
+            .is_some_and(|entry| entry.writer.failed())
     }
 
     pub(super) fn persist(
@@ -42,7 +46,11 @@ impl Storage {
     ) -> bool {
         self.entries
             .get_mut(&key)
-            .is_none_or(|entry| entry.save(drafts.get(&key), enqueue_unconfirmed(queue, key)))
+            .is_none_or(|entry| entry.save(drafts.get(&key), enqueue_unconfirmed(queue, key), None))
+    }
+
+    pub(super) fn writers(&self) -> impl Iterator<Item = DraftWriter> + '_ {
+        self.entries.values().map(|entry| entry.writer.clone())
     }
 }
 
@@ -105,9 +113,12 @@ impl Shell {
         storage.entries.insert(
             key,
             Checkpoint {
-                path,
-                saved,
-                failed: false,
+                writer: DraftWriter::new(
+                    path,
+                    |path, (text, unconfirmed)| write(path, text, *unconfirmed),
+                    "composer draft",
+                ),
+                requested: saved,
             },
         );
     }
@@ -126,17 +137,22 @@ impl Shell {
                 &session.project_id,
                 Some(&session.id),
             );
-            if let Err(error) = write(&path, "", false) {
+            if let Some(entry) = storage.entries.remove(&key) {
+                entry.writer.write_now((String::new(), false));
+            } else if let Err(error) = write(&path, "", false) {
                 eprintln!("Could not remove deleted session draft: {error}");
             }
-            storage.entries.remove(&key);
         }
     }
 
-    pub(super) fn persist_drafts(&mut self) {
+    pub(super) fn persist_drafts(&mut self, executor: &BackgroundExecutor) {
         if let Some(storage) = &mut self.draft_storage {
             for (&key, entry) in &mut storage.entries {
-                entry.save(self.drafts.get(&key), enqueue_unconfirmed(&self.queue, key));
+                entry.save(
+                    self.drafts.get(&key),
+                    enqueue_unconfirmed(&self.queue, key),
+                    Some(executor),
+                );
             }
         }
     }
@@ -166,7 +182,12 @@ fn enqueue_unconfirmed(queue: &message_queue::Panel, key: DraftKey) -> bool {
 }
 
 impl Checkpoint {
-    fn save(&mut self, draft: Option<&Draft>, queued: bool) -> bool {
+    fn save(
+        &mut self,
+        draft: Option<&Draft>,
+        queued: bool,
+        executor: Option<&BackgroundExecutor>,
+    ) -> bool {
         if draft.is_some_and(|draft| !draft.input.is_committed()) {
             return true;
         }
@@ -181,23 +202,19 @@ impl Checkpoint {
             };
             (text, next)
         });
-        if self.saved == next {
-            self.failed = false;
+        if self.requested == next
+            && (executor.is_some() || !self.writer.busy())
+            && !self.writer.failed()
+        {
             return true;
         }
-        match write(&self.path, text, next.1) {
-            Ok(()) => {
-                self.saved = next;
-                self.failed = false;
-                true
-            }
-            Err(error) => {
-                if !self.failed {
-                    eprintln!("Could not save composer draft: {error}");
-                }
-                self.failed = true;
-                false
-            }
+        self.requested = next;
+        let value = (text.to_owned(), next.1);
+        if let Some(executor) = executor {
+            self.writer.enqueue(value, executor);
+            true
+        } else {
+            self.writer.write_now(value)
         }
     }
 }

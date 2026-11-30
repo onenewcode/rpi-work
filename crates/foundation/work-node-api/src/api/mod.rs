@@ -20,8 +20,10 @@ mod project_git;
 pub use packages::*;
 pub use project_git::{GitCommit, GitCommitDraft, ProjectGit, ProjectGitAction};
 mod resources;
+mod slash;
 mod types;
 pub use resources::*;
+pub use slash::*;
 
 pub use access::SessionAccess;
 pub use configuration::SessionConfiguration;

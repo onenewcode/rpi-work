@@ -14,10 +14,14 @@ use work_client::{
 use work_core::api::realtime::{OperationRef, OperationStatus};
 use work_core::api::{
     HostResponse, PendingDialog, ProviderCatalog, ProviderMutation, ProviderReceipt,
-    SessionActivity, SessionSummary,
+    SessionActivity, SessionSlashCommands, SessionSummary,
 };
 use work_core::{ApplyResult, MessageBlock, RunProjection, ToolStatus};
 use work_viewmodel::observability::metrics::{Context, Metrics};
+
+#[path = "resource_skill_files.rs"]
+mod resource_skill_files;
+use resource_skill_files::read_skill_import;
 
 // Dropping a Tokio JoinHandle alone detaches the read.
 pub(super) struct AbortRead(pub(super) AbortHandle);
@@ -290,9 +294,9 @@ pub(super) struct ResourceManagement {
     pub observed: Option<work_core::api::NativeCatalog>,
 }
 
-pub(super) struct ProjectResourceWrite {
+pub(super) struct SessionResourceWrite {
     pub receipt: Result<work_core::api::NativeOperation, ClientError>,
-    pub observed: Option<work_core::api::NativeProjectResources>,
+    pub observed: Option<work_core::api::NativeSessionResources>,
 }
 
 pub(crate) struct NodeAuthorization {
@@ -304,6 +308,10 @@ pub(crate) struct NodeAuthorization {
 #[derive(Clone)]
 pub enum Prompt {
     Text(String),
+    Command {
+        kind: &'static str,
+        payload: Value,
+    },
     Attachments {
         content: Value,
         project_files: Option<(
@@ -311,6 +319,15 @@ pub enum Prompt {
             Vec<crate::shell::attachments::Attachment>,
         )>,
     },
+}
+
+impl Prompt {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Text(_) | Self::Attachments { .. } => "prompt",
+            Self::Command { kind, .. } => kind,
+        }
+    }
 }
 
 pub struct Node {
@@ -450,6 +467,15 @@ impl Node {
                 Ok(Some((snapshot, Self { client, runtime })))
             }
         }
+    }
+
+    pub(super) fn read_remote_health(&self) -> JoinHandle<bool> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.health())
+                .await
+                .is_ok_and(|health| health.is_ok_and(|health| health.ok))
+        })
     }
 
     pub(super) fn local_sharing(
@@ -644,42 +670,66 @@ impl Node {
         })
     }
 
-    pub(super) fn read_project_resources(
+    pub(super) fn import_native_skill(
         &self,
         project: String,
-    ) -> JoinHandle<Option<work_core::api::NativeProjectResources>> {
+        path: std::path::PathBuf,
+    ) -> JoinHandle<Result<ResourceManagement, String>> {
         use work_viewmodel::config_requests::bounded;
-        let client = self.client.clone();
+        let client = self.resource_client();
         self.runtime.spawn(async move {
-            bounded(
-                "读取项目资源配置",
-                client.native_project_resources(&project),
-            )
-            .await
-            .ok()
+            let request = tokio::task::spawn_blocking(move || read_skill_import(&path))
+                .await
+                .map_err(|error| error.to_string())??;
+            let receipt = bounded("导入项目技能", client.native_manage(&project, request)).await;
+            let observed = bounded("回读资源目录", client.native_catalog(&project))
+                .await
+                .ok();
+            Ok(ResourceManagement { receipt, observed })
         })
     }
 
-    pub(super) fn write_project_resources(
+    pub(super) fn read_session_resources(
         &self,
-        project: String,
+        session: String,
+    ) -> JoinHandle<Result<work_core::api::NativeSessionResources, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "读取会话资源配置",
+                client.native_session_resources(&session),
+            )
+            .await
+        })
+    }
+
+    pub(super) fn open_resource_session(
+        &self,
+        session: String,
+    ) -> JoinHandle<Result<SessionSummary, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded("打开原会话", client.open_session(&session))
+                .await
+        })
+    }
+
+    pub(super) fn write_session_resources(
+        &self,
+        session: String,
         request: work_core::api::NativeApply,
-    ) -> JoinHandle<ProjectResourceWrite> {
+    ) -> JoinHandle<SessionResourceWrite> {
         use work_viewmodel::config_requests::bounded;
         let client = self.client.clone();
         self.runtime.spawn(async move {
-            let receipt = bounded(
-                "保存项目资源配置",
-                client.native_apply_project(&project, request),
-            )
-            .await;
+            let receipt = bounded("保存会话资源配置", client.native_apply(&session, request)).await;
             let observed = bounded(
-                "回读项目资源配置",
-                client.native_project_resources(&project),
+                "回读会话资源配置",
+                client.native_session_resources(&session),
             )
             .await
             .ok();
-            ProjectResourceWrite { receipt, observed }
+            SessionResourceWrite { receipt, observed }
         })
     }
 
@@ -958,6 +1008,20 @@ impl Node {
         (receiver, task.abort_handle())
     }
 
+    pub(super) fn read_slash_commands(
+        &self,
+        session: String,
+    ) -> JoinHandle<Result<SessionSlashCommands, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "读取斜杠命令",
+                client.session_slash_commands(&session),
+            )
+            .await
+        })
+    }
+
     pub fn prompt(
         &self,
         id: String,
@@ -967,6 +1031,11 @@ impl Node {
         self.runtime.spawn(async move {
             Ok(match input {
                 Prompt::Text(text) => client.prompt(&id, &text).await,
+                Prompt::Command { kind, payload } => {
+                    client
+                        .command(&id, work_core::api::payload_with_type(kind, payload))
+                        .await
+                }
                 Prompt::Attachments {
                     content,
                     project_files,
@@ -1118,6 +1187,29 @@ pub struct SessionFrame {
 }
 
 impl SessionFrame {
+    // Connection has already applied every event. Consecutive text snapshots can
+    // share one render, while phase boundaries and control events keep their order.
+    pub(super) async fn coalesce_updates(
+        mut self,
+        updates: &mut mpsc::Receiver<Result<Self, ClientError>>,
+        deadline: impl std::future::Future<Output = ()>,
+    ) -> (Self, Option<Result<Self, ClientError>>) {
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut deadline => return (self, None),
+                next = updates.recv() => match next {
+                    Some(Ok(frame)) if frame.event == "message_update"
+                        && frame.projection.connection == self.projection.connection
+                        && frame.projection.phase == self.projection.phase
+                        && frame.pending_resume == self.pending_resume => self = frame,
+                    boundary => return (self, boundary),
+                },
+            }
+        }
+    }
+
     fn capture(
         connection: &SessionConnection,
         access: Option<&SessionAccess>,
@@ -1203,4 +1295,61 @@ async fn watch_session(
         }
     }
     Err(ClientError::Protocol("会话事件流已结束".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(event: &str, sequence: u64) -> SessionFrame {
+        let mut projection = RunProjection::new("session");
+        projection.cursor = Some(sequence);
+        SessionFrame {
+            session_id: "session".into(),
+            history: Default::default(),
+            message_page: Default::default(),
+            projection,
+            access: None,
+            dialogs: Vec::new(),
+            pending_resume: false,
+            event: event.into(),
+            tool_call_id: None,
+            observed_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn streaming_batch_keeps_latest_text_and_delivers_control_events_in_order() {
+        Node::runtime().unwrap().block_on(async {
+            let (sender, mut receiver) = mpsc::channel(4);
+            for (event, sequence) in [
+                ("message_update", 2),
+                ("tool_execution_start", 3),
+                ("message_update", 4),
+            ] {
+                assert!(sender.try_send(Ok(frame(event, sequence))).is_ok());
+            }
+            let (update, boundary) = frame("message_update", 1)
+                .coalesce_updates(&mut receiver, std::future::pending())
+                .await;
+            assert_eq!(update.projection.cursor, Some(2));
+            assert_eq!(boundary.unwrap().unwrap().event, "tool_execution_start");
+            assert_eq!(
+                receiver.recv().await.unwrap().unwrap().projection.cursor,
+                Some(4)
+            );
+        });
+    }
+
+    #[test]
+    fn streaming_batch_publishes_the_last_text_when_the_deadline_is_ready() {
+        Node::runtime().unwrap().block_on(async {
+            let (_sender, mut receiver) = mpsc::channel(1);
+            let (update, boundary) = frame("message_update", 1)
+                .coalesce_updates(&mut receiver, std::future::ready(()))
+                .await;
+            assert_eq!(update.projection.cursor, Some(1));
+            assert!(boundary.is_none());
+        });
+    }
 }

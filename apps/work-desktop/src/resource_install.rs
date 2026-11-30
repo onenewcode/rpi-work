@@ -326,18 +326,18 @@ impl Shell {
         let Some(form) = self.resource_settings.install_form.as_mut() else {
             return;
         };
-        if !self.search.buffer.is_committed() || form.field == field {
+        if !self.resource_search.buffer.is_committed() || form.field == field {
             return;
         }
-        form.values[form.field.index()] = self.search.buffer.text.clone();
+        form.values[form.field.index()] = self.resource_search.buffer.text.clone();
         form.field = field;
         form.error = None;
-        self.search.clear();
-        self.search
+        self.resource_search.clear();
+        self.resource_search
             .buffer
             .replace(None, &form.values[field.index()]);
-        self.search.buffer.select_all();
-        self.search.focus.focus(window);
+        self.resource_search.buffer.select_all();
+        self.resource_search.focus.focus(window);
         cx.notify();
     }
 
@@ -351,12 +351,12 @@ impl Shell {
         let active_kind = if fixed_project {
             Some(NativeKind::Package)
         } else {
-            self.resource_page.map(ResourceTab::kind)
+            self.resource_tab.map(ResourceTab::kind)
         };
         if active_kind != Some(kind)
             || self.resource_settings.install_form.is_some()
             || !self.can_install_resource()
-            || !self.search.buffer.is_committed()
+            || !self.resource_search.buffer.is_committed()
         {
             return;
         }
@@ -377,14 +377,14 @@ impl Shell {
             previous: None,
             values: Default::default(),
             field: Field::Name,
-            query: self.search.buffer.text.clone(),
+            query: self.resource_search.buffer.text.clone(),
             error: None,
         });
-        self.search.clear();
+        self.resource_search.clear();
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
-        self.search.focus.focus(window);
+        self.resource_search.focus.focus(window);
         cx.notify();
     }
 
@@ -395,7 +395,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_change_resource(&resource, action) || !self.search.buffer.is_committed() {
+        if !self.can_change_resource(&resource, action)
+            || !self.resource_search.buffer.is_committed()
+        {
             return;
         }
         let Some(project) = self.resource_project() else {
@@ -407,11 +409,11 @@ impl Shell {
                 .unwrap_or_default()
                 .to_owned()
         });
-        self.search.focus.focus(window);
-        let query = self.search.buffer.text.clone();
-        self.search.clear();
-        self.search.buffer.replace(None, &fields[0]);
-        self.search.buffer.select_all();
+        self.resource_search.focus.focus(window);
+        let query = self.resource_search.buffer.text.clone();
+        self.resource_search.clear();
+        self.resource_search.buffer.replace(None, &fields[0]);
+        self.resource_search.buffer.select_all();
         self.resource_settings.install_form = Some(Form {
             project: Some(project),
             kind: resource.kind,
@@ -430,7 +432,7 @@ impl Shell {
     }
 
     fn can_change_resource(&self, resource: &NativeResource, action: Action) -> bool {
-        self.resource_page.map(ResourceTab::kind) == Some(resource.kind)
+        self.resource_tab.map(ResourceTab::kind) == Some(resource.kind)
             && self.resource_settings.install_form.is_none()
             && !self.resource_install_in_progress()
             && resource.facts["installed"] == true
@@ -473,15 +475,15 @@ impl Shell {
             return false;
         };
         self.resource_settings.destination = None;
-        self.search.clear();
-        self.search.buffer.replace(None, &form.query);
+        self.resource_search.clear();
+        self.resource_search.buffer.replace(None, &form.query);
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
         if let Some(form) = &self.resource_settings.configuration_form {
             form.focus_back(window);
         } else {
-            self.search.focus.focus(window);
+            self.resource_search.focus.focus(window);
         }
         cx.notify();
         true
@@ -499,7 +501,7 @@ impl Shell {
     }
 
     fn submit_resource_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.resource_install_in_progress() || !self.search.buffer.is_committed() {
+        if self.resource_install_in_progress() || !self.resource_search.buffer.is_committed() {
             return;
         }
         let current = self.resource_project();
@@ -531,7 +533,7 @@ impl Shell {
             }
             (project, node.resource_client(), catalog, None)
         };
-        form.values[form.field.index()] = self.search.buffer.text.clone();
+        form.values[form.field.index()] = self.resource_search.buffer.text.clone();
         let [name, source, version] = form.values.each_ref().map(|value| value.trim());
         let target = Target {
             project: project.clone(),
@@ -668,17 +670,9 @@ impl Shell {
         let rebind = current
             .as_ref()
             .is_some_and(|project| project.node == target.project.node)
-            && receipt.is_some_and(|receipt| {
-                receipt.as_ref().ok().is_some_and(|receipt| {
-                    receipt.observation["releasedSessions"]
-                        .as_array()
-                        .is_some_and(|ids| {
-                            self.session.is_some_and(|index| {
-                                ids.iter().any(|id| id == &self.snapshot.sessions[index].id)
-                            })
-                        })
-                })
-            });
+            && receipt
+                .and_then(|receipt| receipt.as_ref().ok())
+                .is_some_and(|receipt| self.resource_receipt_released_session(receipt));
         let same_project = current.as_ref() == Some(&target.project);
         let visible = current
             .as_ref()
@@ -706,6 +700,15 @@ impl Shell {
             self.rebind_session(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn resource_receipt_released_session(&self, receipt: &NativeReceipt) -> bool {
+        self.session.is_some_and(|index| {
+            let session = &self.snapshot.sessions[index].id;
+            receipt.observation["releasedSessions"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == session))
+        })
     }
 
     pub(super) fn resource_install_button(
@@ -766,7 +769,7 @@ impl Shell {
     pub(super) fn resource_install_form(&self, form: &Form, cx: &mut Context<Self>) -> (Div, Div) {
         let palette = self.palette;
         let can_confirm = !self.resource_install_in_progress()
-            && self.search.buffer.is_committed()
+            && self.resource_search.buffer.is_committed()
             && self.resource_settings.destination.as_ref().map_or_else(
                 || matches!(&self.resource_settings.catalog, Some(Ok(_))),
                 |picker| picker.selected().is_some(),
@@ -885,7 +888,7 @@ impl Shell {
                 .child(
                     self.install_action("cancel-resource-install", "取消")
                         .when(form.action == Action::Remove, |button| {
-                            button.track_focus(&self.search.focus)
+                            button.track_focus(&self.resource_search.focus)
                         })
                         .on_click(cx.listener(|shell, _, window, cx| {
                             shell.cancel_resource_install(window, cx);
@@ -925,7 +928,7 @@ impl Shell {
                     .border_1()
                     .border_color(palette.strong_line)
                     .rounded(px(6.0))
-                    .child(self.search_input_element(cx)),
+                    .child(self.resource_search_input(cx)),
             )
         } else {
             let value = &form.values[field.index()];

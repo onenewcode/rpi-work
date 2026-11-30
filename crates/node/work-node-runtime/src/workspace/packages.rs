@@ -92,14 +92,10 @@ fn identity(value: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// Portable paths, including Windows device/ADS/normalization aliases. V1 only
-/// carries Markdown; native libraries, build scripts and archive links have no lane.
-fn source_path(value: &str) -> bool {
+/// Portable paths, including Windows device/ADS/normalization aliases.
+pub(super) fn portable_source_path(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 240
-        && Path::new(value)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         && value.split('/').count() <= 12
         && value.split('/').all(|part| {
             let stem = part
@@ -118,6 +114,13 @@ fn source_path(value: &str) -> bool {
                     && (stem.starts_with("COM") || stem.starts_with("LPT"))
                     && matches!(stem.as_bytes()[3], b'1'..=b'9'))
         })
+}
+
+fn source_path(value: &str) -> bool {
+    portable_source_path(value)
+        && Path::new(value)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
 fn validate(value: &PackageBundle) -> Result<(), WorkspaceError> {

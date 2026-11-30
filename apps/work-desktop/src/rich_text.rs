@@ -3,9 +3,11 @@
 use std::{ops::Range, time::Duration};
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle,
-    IntoElement, MouseButton, RenderOnce, ScrollHandle, SharedString, StrikethroughStyle,
-    StyledText, Task, TextAlign, TextRun, TextStyle, UnderlineStyle, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, ClipboardItem, CursorStyle, DispatchPhase, Div, FocusHandle,
+    FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, MouseButton, MouseMoveEvent,
+    MouseUpEvent, RenderOnce, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task,
+    TextAlign, TextRun, TextStyle, UnderlineStyle, Window, canvas, combine_highlights, div,
+    prelude::*, px,
 };
 use work_viewmodel::conversation::markdown::{CodeToken, Element as Tag, MarkdownView, Node};
 
@@ -110,7 +112,11 @@ impl Shell {
                     div()
                         .when(wrap, |text| text.flex_1().min_w_0())
                         .when(!wrap, |text| text.flex_none())
-                        .child(StyledText::new(display).with_highlights(highlights)),
+                        .child(SelectableCode {
+                            text: display.into(),
+                            highlights,
+                            selection_color: palette.info.opacity(0.24),
+                        }),
                 ),
         }
     }
@@ -460,11 +466,11 @@ impl Markdown {
                                 .child(StyledText::new(numbers)),
                         )
                     })
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(StyledText::new(display).with_highlights(highlights)),
-                    ),
+                    .child(div().flex_none().child(SelectableCode {
+                        text: display,
+                        highlights,
+                        selection_color: self.palette.info.opacity(0.24),
+                    })),
             })
     }
 
@@ -535,6 +541,148 @@ impl RenderOnce for Inline {
                 }
             })
             .into_any_element()
+    }
+}
+
+struct CodeSelection {
+    focus: FocusHandle,
+    source: SharedString,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+}
+
+impl CodeSelection {
+    fn range(&self, text: &str) -> Option<Range<usize>> {
+        let range = self.anchor.min(self.head)..self.anchor.max(self.head);
+        (!range.is_empty() && text.starts_with(self.source.as_ref())).then_some(range)
+    }
+}
+
+#[derive(IntoElement)]
+struct SelectableCode {
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    selection_color: Hsla,
+}
+
+impl RenderOnce for SelectableCode {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state("code-selection", cx, |_, cx| CodeSelection {
+            focus: cx.focus_handle(),
+            source: SharedString::default(),
+            anchor: 0,
+            head: 0,
+            dragging: false,
+        });
+        let selection = state.read(cx);
+        let focus = selection.focus.clone();
+        let selected = focus
+            .is_focused(window)
+            .then(|| selection.range(&self.text))
+            .flatten();
+        let text = StyledText::new(self.text.clone());
+        let text = if let Some(range) = selected {
+            let highlight = HighlightStyle {
+                background_color: Some(self.selection_color),
+                ..Default::default()
+            };
+            text.with_highlights(combine_highlights(self.highlights, [(range, highlight)]))
+        } else {
+            text.with_highlights(self.highlights)
+        };
+        let layout = text.layout().clone();
+        let drag_layout = layout.clone();
+        let click_state = state.clone();
+        let click_text = self.text.clone();
+        let key_state = state.clone();
+        let drag_text = self.text.clone();
+        div()
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                let offset = layout
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|edge| edge);
+                focus.focus(window);
+                click_state.update(cx, |selection, cx| {
+                    if !event.modifiers.shift || !click_text.starts_with(selection.source.as_ref())
+                    {
+                        selection.anchor = offset;
+                    }
+                    selection.head = offset;
+                    selection.source = click_text.clone();
+                    selection.dragging = true;
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
+            .on_key_down(move |event, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !super::primary_modifier(modifiers) || modifiers.shift || modifiers.alt {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "c" => {
+                        let Some(range) = key_state.read(cx).range(&self.text) else {
+                            return;
+                        };
+                        cx.write_to_clipboard(ClipboardItem::new_string(self.text[range].into()));
+                    }
+                    "a" => {
+                        key_state.update(cx, |selection, cx| {
+                            selection.anchor = 0;
+                            selection.head = self.text.len();
+                            selection.source = self.text.clone();
+                            selection.dragging = false;
+                            cx.notify();
+                        });
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(text)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        // Continue the drag outside the text and its scroll viewport.
+                        let drag_state = state.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || !event.dragging() {
+                                return;
+                            }
+                            let current = drag_state.read(cx);
+                            if !current.dragging || !current.focus.is_focused(window) {
+                                return;
+                            }
+                            let head = drag_layout
+                                .index_for_position(event.position)
+                                .unwrap_or_else(|edge| edge);
+                            drag_state.update(cx, |selection, cx| {
+                                if !drag_text.starts_with(selection.source.as_ref()) {
+                                    selection.dragging = false;
+                                } else if selection.head != head {
+                                    selection.head = head;
+                                    selection.source = drag_text.clone();
+                                    cx.notify();
+                                }
+                            });
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                                && state.read(cx).dragging
+                            {
+                                state.update(cx, |selection, _| selection.dragging = false);
+                            }
+                        });
+                    },
+                )
+                .absolute(),
+            )
     }
 }
 

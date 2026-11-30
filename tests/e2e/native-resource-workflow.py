@@ -56,6 +56,10 @@ def api(path,body=None,expected=200,headers=None,anonymous=False):
 def passed(label): checks.append(label); print('PASS',label,flush=True)
 def author(body): return api(f'projects/{project}/authoring',body)
 def state(id):return api(f'sessions/{id}/resources')
+def slash_skills(id):
+    catalog = api(f'sessions/{id}/slash-commands')
+    assert not catalog['incomplete'], catalog
+    return {item['name'] for item in catalog['commands'] if item['kind'] == 'skill'}
 def release():
     report=api(f'projects/{project}/release-idle-resource-hosts',{'scope':'project'}); assert not report['blocked'],report
     return report
@@ -103,6 +107,7 @@ try:
     baseid=api(f'projects/{project}/resource-sessions',{'developer':False,'selection':None})['sessionId']; st=state(baseid)
     assert st['readiness']=='verified' and st['executable'] is True,st
     assert st['configuration']['revision']==1 and st['actual']['loadedSkills']
+    assert slash_skills(baseid) == {'skill:' + skill['name'] for skill in st['actual']['loadedSkills']}
     api(f'sessions/{baseid}/commands',{'type':'prompt','message':'CDE_BASE_FIRST_TURN'})
     wait_idle(baseid); assert any('RPI Work base' in json.dumps(r) for r in requests)
     passed('real shipped base selected/loaded/verified BEFORE first loopback request; authorization preserved')
@@ -193,6 +198,54 @@ try:
     before=len(requests);api(f'sessions/{skill_session}/commands',{'type':'prompt','message':'CDE_SKILL_REUSE_REQUEST'});wait_idle(skill_session)
     assert 'CDE_SKILL_VISIBLE_BEHAVIOR' in json.dumps(requests[before]),requests[before]
     passed('authored standalone Skill DIRECTORY installs, tests with real Completed, publishes and reuses selectable SKILL.md with actual model-input evidence')
+    # Desktop import uploads the files without requiring a path shared with the node.
+    imported_files = {
+        'SKILL.md': list(b'---\nname: project-import\ndescription: PROJECT_IMPORT_MODEL_MARKER\n---\nSee references/check.md.\n'),
+        'references/check.md': list(b'Imported supporting file.\n'),
+    }
+    import_request = {'operation': 'importSkill', 'files': imported_files}
+    api(catalog_path, {**import_request, 'files': {**imported_files, '../escape.md': [1]}}, expected=400)
+    api(catalog_path, {**import_request, 'files': {'SKILL.md': list(b'no metadata')}}, expected=400)
+    imported = api(catalog_path, import_request)
+    assert imported['success'], imported
+    assert skill_session in imported['observation'].get('releasedSessions', []), imported
+    retry = api(catalog_path, import_request)
+    assert retry['observation']['data']['outcome'] == 'unchanged', retry
+    assert imported['observation']['data']['resource']['name'] == 'project-import'
+    api(catalog_path, {**import_request, 'files': {**imported_files, 'references/check.md': [1]}}, expected=409)
+    resource = next(item for item in api(catalog_path)['resources'] if item['name'] == 'project-import')
+    imported_reference = resource['reference']
+    assert (pathlib.Path(resource['facts']['path']) / 'references/check.md').read_bytes() == b'Imported supporting file.\n'
+    default_config = f'projects/{project}/native-resource-config'
+    combination = {**selected, 'skills': [skillref, imported_reference], 'tools': {'mode': 'only', 'names': ['read']}}
+    saved = api(default_config, {'expectedRevision': 0, 'operationId': 'project-desktop-combination', 'target': combination})
+    assert saved['status'] == 'applied' and api(default_config)['selection'] == combination, saved
+    exact_session = api(f'projects/{project}/resource-sessions', {'developer': False, 'selection': combination})['sessionId']
+    inherited_session = api('sessions', {'projectId': project})['sessionId']
+    for created in [exact_session, inherited_session]:
+        assert selection_from(state(created)) == combination, state(created)
+    assert selection_from(state(skill_session))['skills'] == [skillref], state(skill_session)
+    assert 'skill:project-import' in slash_skills(exact_session)
+    assert 'skill:project-import' not in slash_skills(skill_session)
+    before = len(requests)
+    api(f'sessions/{inherited_session}/commands', {'type': 'prompt', 'message': 'PROJECT_IMPORT_REQUEST'})
+    wait_idle(inherited_session)
+    assert 'PROJECT_IMPORT_MODEL_MARKER' in json.dumps(requests[before]), requests[before]
+    passed('uploaded Skill and supporting files imported once, saved as project defaults, and loaded in explicit and ordinary new sessions')
+    updated_skill_selection = {**combination, 'skills': [imported_reference]}
+    mutation = {'expectedRevision': 1, 'operationId': 'session-imported-skill', 'target': updated_skill_selection}
+    applied = api(f'sessions/{skill_session}/resources', mutation)
+    assert applied['status'] == 'applied' and applied['resultRevision'] == 2, applied
+    assert selection_from(state(skill_session)) == updated_skill_selection
+    assert 'skill:project-import' in slash_skills(skill_session)
+    assert selection_from(state(exact_session)) == combination
+    assert api(default_config)['selection'] == combination
+    before = len(requests)
+    api(f'sessions/{skill_session}/commands', {'type': 'prompt', 'message': 'SESSION_IMPORT_REQUEST'})
+    wait_idle(skill_session)
+    assert 'PROJECT_IMPORT_MODEL_MARKER' in json.dumps(requests[before:])
+    assert 'CDE_SKILL_VISIBLE_BEHAVIOR' not in json.dumps(requests[before:])
+    passed('applying an imported Skill to an existing conversation replaces its resource selection only and changes model input')
     # Persisted authoring survives a complete owner restart with same ID/history.
     (ROOT/'before-restart.json').write_text(json.dumps({'base':baseid,'developer':devid,'reused':reused,'draft':later},indent=2),encoding='utf8')
     p.stdin.write('stop\n');p.stdin.flush();p.wait(timeout=30)
@@ -202,7 +255,8 @@ try:
     restored=state(reused);assert restored['configuration']['revision']==2 and restored['readiness']=='verified',restored
     snapshot=api(f'sessions/{reused}/snapshot');assert 'CDE_REUSE_REQUEST' in json.dumps(snapshot)
     assert author({'action':'read'})['drafts'][0]['digest']==later['digest']
-    passed('same-ID node restart preserves exact selection, native history and durable project drafts')
+    assert api(default_config)['selection'] == combination
+    passed('same-ID node restart preserves exact selection, native history, project defaults and durable project drafts')
     (ROOT/'browser-context.json').write_text(json.dumps({'url':base,'projectId':project,'sessionId':reused,'developerId':devid,'draftId':draft['id']}),encoding='utf8')
     if os.environ.get('WORK_CDE_BROWSER_SCRIPT'):
         runenv=env.copy();runenv['WORK_CDE_CONTEXT']=str(ROOT/'browser-context.json');runenv['WORK_CDE_EVIDENCE']=str(ROOT)

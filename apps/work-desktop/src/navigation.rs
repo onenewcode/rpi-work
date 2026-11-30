@@ -19,7 +19,11 @@ use work_core::api::SessionActivity;
 use work_viewmodel::connection::normalize_address;
 
 use super::{DraftKey, Overlay, Shell};
-use crate::{data::SessionItem, icons::icon, theme::Palette};
+use crate::{
+    data::SessionItem,
+    icons::{icon, remote_node_icon},
+    theme::Palette,
+};
 
 #[path = "navigation/display.rs"]
 mod display;
@@ -213,7 +217,7 @@ impl ProjectAction {
             Self::NewConversation => ("compose", locale.text("新建对话", "New Conversation")),
             Self::ResourceConfiguration => (
                 "blocks",
-                locale.text("项目资源配置", "Project Resource Configuration"),
+                locale.text("会话资源配置", "Conversation Resources"),
             ),
             Self::Rename => ("pencil", locale.text("重命名项目", "Rename Project")),
             Self::Pin if pinned => ("pin", locale.text("取消置顶项目", "Unpin Project")),
@@ -321,11 +325,21 @@ impl Shell {
         }
     }
 
-    pub(super) fn navigation_node_icon(&self) -> &'static str {
+    pub(super) fn navigation_node_icon(&self, size: f32) -> Div {
+        let frame = div().size(px(size)).flex_none();
         match &self.node {
-            None => "workspace",
-            Some(node) if node.is_local() => "laptop",
-            Some(_) => "globe",
+            None => frame.child(icon("workspace", size, self.palette.muted)),
+            Some(node) if node.is_local() => frame.child(icon("laptop", size, self.palette.muted)),
+            Some(_) => remote_node_icon(size, self.palette.muted, self.collaboration.remote_online),
+        }
+    }
+
+    pub(super) fn navigation_node_status_tooltip(&self, label: &str) -> String {
+        if self.node.as_ref().is_some_and(|node| !node.is_local()) {
+            let status = self.remote_health_label(self.collaboration.remote_online);
+            format!("{label} · {status}")
+        } else {
+            label.to_owned()
         }
     }
 
@@ -615,9 +629,7 @@ impl Shell {
                                 )
                                 .flex_none(),
                             )
-                            .child(
-                                icon(self.navigation_node_icon(), 13.0, palette.muted).flex_none(),
-                            )
+                            .child(self.navigation_node_icon(13.0))
                             .child(
                                 self.text(label.clone(), 12.0, palette.text)
                                     .flex_1()
@@ -628,7 +640,7 @@ impl Shell {
                                 self.text(projects.len().to_string(), 11.0, palette.muted)
                                     .flex_none(),
                             ),
-                        label,
+                        self.navigation_node_status_tooltip(&label),
                     )
                     .on_click(cx.listener(|shell, _, _, cx| {
                         let node = shell.navigation_node_key();
@@ -862,7 +874,7 @@ impl Shell {
             )
             .when(pinned, |row| row.child(icon("pin", 12.0, palette.muted)))
             .when(navigation.layout == Layout::Projects, |row| {
-                row.child(icon(self.navigation_node_icon(), 12.0, palette.muted))
+                row.child(self.navigation_node_icon(12.0))
             });
         div()
             .on_children_prepainted({
@@ -912,7 +924,7 @@ impl Shell {
                     format!("在 {} 中新建对话", project.name),
                 )
                 .on_click(cx.listener(move |shell, _, window, cx| {
-                    shell.create_project_session(index, window, cx)
+                    shell.create_project_session(index, super::SessionCreation::New, window, cx)
                 })),
             )
             .child(
@@ -1266,7 +1278,9 @@ impl Shell {
     ) {
         self.dismiss_project_menu(window);
         match action {
-            ProjectAction::NewConversation => self.create_project_session(index, window, cx),
+            ProjectAction::NewConversation => {
+                self.create_project_session(index, super::SessionCreation::New, window, cx);
+            }
             ProjectAction::ResourceConfiguration => {
                 self.open_project_resource_configuration(index, window, cx);
             }
@@ -1514,9 +1528,10 @@ impl Shell {
         true
     }
 
-    fn create_project_session(
+    pub(super) fn create_project_session(
         &mut self,
         index: usize,
+        source: super::SessionCreation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1537,7 +1552,7 @@ impl Shell {
         self.dismiss_drawer(window);
         self.inspector_full = false;
         self.open_project_welcome(index, window, cx);
-        self.create_session(super::SessionCreation::New, cx);
+        self.create_session(source, cx);
     }
 
     pub(super) fn open_project_welcome(

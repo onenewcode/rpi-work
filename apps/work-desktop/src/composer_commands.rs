@@ -1,8 +1,11 @@
 use std::ops::Range;
 
-use gpui::{AnyElement, Context, IntoElement, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, IntoElement, ScrollHandle, Task, Window, div, prelude::*, px};
+use serde_json::{Value, json};
+use work_core::api::{SessionSlashCommands, SlashCommandKind, is_slash_name};
 
-use super::{DraftKey, Shell};
+use super::{DraftKey, Prompt, Shell};
+use crate::data::AbortRead;
 use crate::icons::icon;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,16 +13,24 @@ enum Command {
     New,
     Status,
     Review,
+    Compact,
     Template(usize),
+    Native(usize),
 }
 
-type CommandOption<'a> = (Command, &'a str, &'a str, &'static str);
+type CommandOption = (Command, String, String, &'static str);
 
 impl Command {
-    const OPTIONS: [CommandOption<'static>; 3] = [
+    const OPTIONS: [(Self, &str, &str, &str); 4] = [
         (Self::New, "/new", "新对话", "compose"),
         (Self::Status, "/status", "查看会话上下文", "message-circle"),
         (Self::Review, "/review", "审查当前改动", "file-diff"),
+        (
+            Self::Compact,
+            "/compact",
+            "压缩会话上下文",
+            "message-circle",
+        ),
     ];
 }
 
@@ -34,6 +45,12 @@ pub(super) struct Menu {
     draft: Option<(DraftKey, u64)>,
     dismissed: bool,
     pub(super) add: Option<(DraftKey, u64)>,
+}
+
+#[derive(Default)]
+pub(super) struct SessionCatalog {
+    read: Option<(Task<()>, AbortRead)>,
+    result: Option<SessionSlashCommands>,
 }
 
 #[derive(Clone, Copy)]
@@ -53,17 +70,144 @@ fn command_query(text: &str, head: usize) -> Option<(Range<usize>, &str)> {
     let prefix = text.get(..head)?;
     let token = prefix.trim_start();
     let name = token.strip_prefix('/')?;
-    if !name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        || !text[head..].trim().is_empty()
-    {
+    let partial = name.strip_suffix(':').unwrap_or(name);
+    if (!name.is_empty() && !is_slash_name(partial)) || !text[head..].trim().is_empty() {
         return None;
     }
     Some((head - token.len()..head, name))
 }
 
+fn split_command(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim().strip_prefix('/')?;
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let (name, args) = text.split_at(end);
+    is_slash_name(name).then_some((name, args.trim()))
+}
+
 impl Shell {
+    pub(super) fn observe_slash_commands(&mut self, cx: &mut Context<Self>) {
+        let Some((node, frame)) = self.node.as_ref().zip(self.frame.as_ref()) else {
+            return;
+        };
+        if self.slash_catalog.read.is_some() || self.slash_catalog.result.is_some() {
+            return;
+        }
+        let id = frame.session_id.clone();
+        let request = node.read_slash_commands(id.clone());
+        let abort = AbortRead(request.abort_handle());
+        let task = cx.spawn(async move |this, cx| {
+            let result = request
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(SessionSlashCommands {
+                    incomplete: true,
+                    ..Default::default()
+                });
+            let _ = this.update(cx, |shell, cx| {
+                if shell
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.session_id == id)
+                {
+                    shell.slash_catalog.read = None;
+                    shell.slash_catalog.result = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.slash_catalog.read = Some((task, abort));
+    }
+
+    fn supports_slash_rpc(&self, kind: &str) -> bool {
+        self.frame
+            .as_ref()
+            .and_then(|frame| frame.access.as_ref())
+            .is_some_and(|access| access.supports_command(kind))
+    }
+
+    pub(super) fn send_slash_command(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.session else {
+            return false;
+        };
+        let key = self.draft_key();
+        let Some(draft) = self
+            .drafts
+            .get(&key)
+            .filter(|draft| draft.input.is_committed())
+        else {
+            return false;
+        };
+        let Some((name, args)) = split_command(&draft.input.text) else {
+            return false;
+        };
+        let command = self
+            .slash_catalog
+            .result
+            .as_ref()
+            .and_then(|catalog| catalog.commands.iter().find(|entry| entry.name == name));
+        let native_kind = if name == "compact" && self.supports_slash_rpc("compact") {
+            "compact"
+        } else {
+            match command.map(|entry| entry.kind) {
+                Some(SlashCommandKind::Package) => "invoke_package_command",
+                Some(SlashCommandKind::Extension) => "execute_command",
+                Some(SlashCommandKind::Skill) | None => return false,
+            }
+        };
+        let error = if !draft.attachments.is_empty()
+            || !draft.references.is_empty()
+            || !draft.feedback.is_empty()
+        {
+            Some("请先移除草稿中的附件、文件引用或反馈，再运行此命令。")
+        } else if !draft.can_send()
+            || !self.session_controls().send
+            || self.queue.has_deferred(index)
+            || self.selecting_attachments.contains(&key)
+            || !self.supports_slash_rpc(native_kind)
+        {
+            Some("当前会话暂时无法运行此命令，已保留草稿。")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.drafts.entry(key).or_default().notice = Some(error.into());
+            cx.notify();
+            return true;
+        }
+        let payload = match native_kind {
+            "compact" => json!({"customInstructions": (!args.is_empty()).then_some(args)}),
+            "execute_command" => json!({"command": name, "args": args}),
+            _ => {
+                let parsed = if args.is_empty() {
+                    Ok(Default::default())
+                } else {
+                    serde_json::from_str::<serde_json::Map<String, Value>>(args)
+                };
+                let Some(args) = parsed
+                    .ok()
+                    .filter(|args| args.values().all(Value::is_string))
+                else {
+                    self.drafts.entry(key).or_default().notice =
+                        Some("命令参数须为 JSON 对象，且参数值须为字符串。".into());
+                    cx.notify();
+                    return true;
+                };
+                json!({"command": name, "args": args})
+            }
+        };
+        self.submit_prompt(
+            index,
+            Prompt::Command {
+                kind: native_kind,
+                payload,
+            },
+            true,
+            cx,
+        );
+        true
+    }
+
     fn command_draft(&self) -> Option<(DraftKey, u64, Range<usize>, &str)> {
         if !self.navigation_keyboard_enabled() || self.overlay.is_some() {
             return None;
@@ -166,7 +310,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn command_options(&self) -> Option<(Range<usize>, Vec<CommandOption<'_>>)> {
+    fn command_options(&self) -> Option<(Range<usize>, Vec<CommandOption>)> {
         let (key, rev, range, name) = self.command_draft()?;
         if self.composer_commands.add.is_some()
             || self.composer_commands.draft != Some((key, rev))
@@ -175,32 +319,56 @@ impl Shell {
             return None;
         }
         let name = name.to_ascii_lowercase();
-        let templates = self
-            .desktop_plugins
-            .prompts()
-            .enumerate()
-            .map(|(index, prompt)| {
-                (
-                    Command::Template(index),
-                    prompt.token.as_str(),
-                    prompt.label.as_str(),
-                    "blocks",
-                )
-            });
-        let options = Command::OPTIONS
+        let mut options = Vec::new();
+        for (command, token, label, icon) in Command::OPTIONS {
+            let enabled = match command {
+                Command::New => self.project.is_some(),
+                Command::Status => self.session.is_some(),
+                Command::Review => self.can_run_review(),
+                Command::Compact => self.supports_slash_rpc("compact"),
+                _ => unreachable!(),
+            };
+            if enabled && token[1..].starts_with(&name) {
+                options.push((command, token.into(), label.into(), icon));
+            }
+        }
+        let natives = self
+            .slash_catalog
+            .result
+            .as_ref()
             .into_iter()
-            .chain(templates)
-            .filter(|(command, token, _, _)| {
-                token[1..].starts_with(&name)
-                    && match command {
-                        Command::New => self.project.is_some(),
-                        Command::Status => self.session.is_some(),
-                        Command::Review => self.can_run_review(),
-                        Command::Template(_) => true,
+            .flat_map(|catalog| &catalog.commands);
+        for (index, entry) in natives.enumerate() {
+            let token = format!("/{}", entry.name);
+            if !options.iter().any(|option| option.1 == token)
+                && entry.name.to_ascii_lowercase().starts_with(&name)
+            {
+                let label = if entry.description.is_empty() {
+                    match entry.kind {
+                        SlashCommandKind::Skill => self.tr("调用会话技能", "Invoke session skill"),
+                        SlashCommandKind::Extension => self.tr("扩展命令", "Extension command"),
+                        SlashCommandKind::Package => self.tr("包命令", "Package command"),
                     }
-            })
-            .collect::<Vec<_>>();
-        (!options.is_empty()).then_some((range, options))
+                    .to_owned()
+                } else {
+                    entry.description.clone()
+                };
+                options.push((Command::Native(index), token, label, "blocks"));
+            }
+        }
+        for (index, prompt) in self.desktop_plugins.prompts().enumerate() {
+            if prompt.token[1..].starts_with(&name)
+                && !options.iter().any(|option| option.1 == prompt.token)
+            {
+                options.push((
+                    Command::Template(index),
+                    prompt.token.clone(),
+                    prompt.label.clone(),
+                    "blocks",
+                ));
+            }
+        }
+        Some((range, options))
     }
 
     fn run_composer_command(
@@ -220,19 +388,40 @@ impl Shell {
                 let Some(prompt) = self.desktop_plugins.prompts().nth(index) else {
                     return;
                 };
-                prompt.text.as_str()
+                prompt.text.clone()
             }
-            _ => "",
+            Command::Compact => "/compact ".to_owned(),
+            Command::Native(index) => {
+                let Some(entry) = self
+                    .slash_catalog
+                    .result
+                    .as_ref()
+                    .and_then(|catalog| catalog.commands.get(index))
+                else {
+                    return;
+                };
+                if entry.required_args.is_empty() {
+                    format!("/{} ", entry.name)
+                } else {
+                    let args = entry
+                        .required_args
+                        .iter()
+                        .map(|name| (name.clone(), Value::String(String::new())))
+                        .collect::<serde_json::Map<_, _>>();
+                    format!("/{} {}", entry.name, Value::Object(args))
+                }
+            }
+            _ => String::new(),
         };
         let key = self.draft_key();
         let input = &mut self.drafts.entry(key).or_default().input;
-        input.replace_completion(range, replacement);
+        input.replace_completion(range, &replacement);
         self.composer_commands = Menu::default();
         match command {
             Command::New => self.open_new_conversation(window, cx),
             Command::Status => self.open_session_context(window, cx),
             Command::Review => self.run_review(cx),
-            Command::Template(_) => {
+            Command::Template(_) | Command::Native(_) | Command::Compact => {
                 self.composer_commands.draft = Some((key, input.revision));
                 self.composer_commands.dismissed = true;
                 self.focus_composer(window);
@@ -265,6 +454,14 @@ impl Shell {
             return false;
         };
         let len = options.len();
+        if len == 0 {
+            if key == "escape" {
+                self.composer_commands.dismissed = true;
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
         let index = self.composer_commands.selected.min(len - 1);
         match key {
             "up" | "down" => {
@@ -315,7 +512,28 @@ impl Shell {
             );
         }
         let (_, options) = self.command_options()?;
-        let selected = self.composer_commands.selected.min(options.len() - 1);
+        let notice = if self.slash_catalog.read.is_some() {
+            Some(self.tr("正在读取会话命令…", "Loading session commands…"))
+        } else if self
+            .slash_catalog
+            .result
+            .as_ref()
+            .is_some_and(|catalog| catalog.incomplete)
+        {
+            Some(self.tr(
+                "部分会话命令未能读取",
+                "Some session commands could not be loaded",
+            ))
+        } else {
+            None
+        };
+        if options.is_empty() && notice.is_none() {
+            return None;
+        }
+        let selected = self
+            .composer_commands
+            .selected
+            .min(options.len().saturating_sub(1));
         Some(
             div()
                 .id("composer-command-options")
@@ -338,17 +556,16 @@ impl Shell {
                             .when(index == selected, |button| button.bg(palette.subtle))
                             .flex_none()
                             .child(icon(shape, 14.0, palette.muted).flex_none())
-                            .child(self.text(token.to_owned(), 12.0, palette.text).flex_none())
-                            .child(
-                                self.text(label.to_owned(), 12.0, palette.muted)
-                                    .min_w_0()
-                                    .truncate(),
-                            )
+                            .child(self.text(token, 12.0, palette.text).flex_none())
+                            .child(self.text(label, 12.0, palette.muted).min_w_0().truncate())
                             .on_click(cx.listener(move |shell, _, window, cx| {
                                 shell.run_composer_command(command, window, cx)
                             }))
                     },
                 ))
+                .when_some(notice, |menu, notice| {
+                    menu.child(self.text(notice, 12.0, palette.muted).px_2().py_1())
+                })
                 .into_any_element(),
         )
     }
@@ -356,14 +573,33 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::command_query;
+    use super::{command_query, split_command};
 
     #[test]
     fn commands_only_suggest_for_a_standalone_token() {
         assert_eq!(command_query("  /stat", 7), Some((2..7, "stat")));
         assert_eq!(command_query("/test-2", 7), Some((0..7, "test-2")));
+        assert_eq!(command_query("/skill:", 7), Some((0..7, "skill:")));
+        assert_eq!(
+            command_query("/skill:code_review", 18),
+            Some((0..18, "skill:code_review"))
+        );
+        assert_eq!(command_query("/skill::", 8), None);
         assert_eq!(command_query("hello /stat", 11), None);
         assert_eq!(command_query("/status please", 7), None);
         assert_eq!(command_query("/tmp/main.rs", 12), None);
+    }
+
+    #[test]
+    fn command_arguments_are_kept_separate_from_the_token() {
+        assert_eq!(
+            split_command(" /durable status  "),
+            Some(("durable", "status"))
+        );
+        assert_eq!(
+            split_command("/skill:my_skill 中文"),
+            Some(("skill:my_skill", "中文"))
+        );
+        assert_eq!(split_command("/tmp/main.rs"), None);
     }
 }

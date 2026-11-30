@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{AssetSource, Hsla, SharedString, Svg, prelude::*, px, svg};
+use gpui::{AssetSource, Div, Hsla, SharedString, Svg, div, prelude::*, px, svg};
 
 pub struct Icons;
 
@@ -35,6 +35,7 @@ impl AssetSource for Icons {
             "globe" => {
                 r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#
             }
+            "cloud" => r#"<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>"#,
             "code-xml" => {
                 r#"<path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/>"#
             }
@@ -164,4 +165,27 @@ pub fn icon(path: &'static str, size: f32, color: Hsla) -> Svg {
         .size(px(size))
         .flex_none()
         .text_color(color)
+}
+
+pub fn remote_node_icon(size: f32, color: Hsla, online: bool) -> Div {
+    let status = gpui::rgb(if online { 0x13753b } else { 0xbd2429 }).into();
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(icon("cloud", size, color))
+        .child(
+            div()
+                .absolute()
+                .right(px(-4.0))
+                .bottom(px(-4.0))
+                .size(px(9.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(online, |marker| {
+                    marker.child(div().size(px(4.0)).rounded_full().bg(status))
+                })
+                .when(!online, |marker| marker.child(icon("x", 9.0, status))),
+        )
 }

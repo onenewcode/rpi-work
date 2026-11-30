@@ -2,7 +2,10 @@
 
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
 
-use gpui::{App, Bounds, Context, Pixels, ScrollHandle, Task, WeakEntity, Window, point, px};
+use gpui::{
+    App, BackgroundExecutor, Bounds, Context, Pixels, ScrollHandle, Task, WeakEntity, Window,
+    point, px,
+};
 use serde_json::{Value, json};
 
 use super::{Shell, session_storage};
@@ -142,10 +145,11 @@ pub(super) struct Reading {
     save_task: Option<Task<()>>,
 }
 
+type ReadingWriter = session_storage::CheckpointWriter<Value>;
+
 struct Checkpoint {
-    path: PathBuf,
-    saved: Value,
-    failed: bool,
+    writer: ReadingWriter,
+    requested: Value,
 }
 
 impl Reading {
@@ -194,46 +198,45 @@ impl Reading {
         self.checkpoints.insert(
             session,
             Checkpoint {
-                path,
-                saved,
-                failed: false,
+                writer: ReadingWriter::new(
+                    path,
+                    session_storage::write,
+                    "conversation reading state",
+                ),
+                requested: saved,
             },
         );
     }
 
-    pub(super) fn save(&mut self, session: Option<usize>, scroll: &ScrollHandle) {
-        let Some((session, position)) = session.zip(self.position(scroll)) else {
-            return;
-        };
-        let Some(checkpoint) = self.checkpoints.get_mut(&session) else {
-            return;
-        };
+    pub(super) fn writers(&self) -> impl Iterator<Item = ReadingWriter> + '_ {
+        self.checkpoints
+            .values()
+            .map(|checkpoint| checkpoint.writer.clone())
+    }
+
+    fn checkpoint(
+        &mut self,
+        session: Option<usize>,
+        scroll: &ScrollHandle,
+    ) -> Option<(&ReadingWriter, Value)> {
+        let (session, position) = session.zip(self.position(scroll))?;
+        let checkpoint = self.checkpoints.get_mut(&session)?;
         let open = self.open.get(&session);
-        if checkpoint.saved.is_null()
+        if checkpoint.requested.is_null()
             && position == Position::Bottom
             && open.is_none_or(HashMap::is_empty)
         {
-            return;
+            return None;
         }
         let record = json!({
             "position": position.value(),
             "open": open.map_or_else(|| json!({}), |open| json!(open)),
         });
-        if checkpoint.saved == record {
-            return;
+        if checkpoint.requested == record && !checkpoint.writer.failed() {
+            return None;
         }
-        match session_storage::write(&checkpoint.path, &record) {
-            Ok(()) => {
-                checkpoint.saved = record;
-                checkpoint.failed = false;
-            }
-            Err(error) => {
-                if !checkpoint.failed {
-                    eprintln!("Could not save conversation reading state: {error}");
-                }
-                checkpoint.failed = true;
-            }
-        }
+        checkpoint.requested = record.clone();
+        Some((&checkpoint.writer, record))
     }
 
     pub(super) fn switch(
@@ -244,7 +247,6 @@ impl Reading {
         start_at_bottom: bool,
     ) {
         self.save_task.take();
-        self.save(previous, scroll);
         if let Some((previous, position)) = previous.zip(self.position(scroll)) {
             self.positions.insert(previous, position);
         }
@@ -450,8 +452,13 @@ impl Shell {
         self.reading.load(index, path);
     }
 
-    pub(super) fn save_reading_state(&mut self) {
-        self.reading.save(self.session, &self.transcript_scroll);
+    pub(super) fn save_reading_state(&mut self, executor: &BackgroundExecutor) {
+        if let Some((writer, value)) = self
+            .reading
+            .checkpoint(self.session, &self.transcript_scroll)
+        {
+            writer.enqueue(value, executor);
+        }
     }
 
     pub(super) fn schedule_reading_save(&mut self, cx: &mut Context<Self>) {
@@ -465,9 +472,9 @@ impl Shell {
         let timer = cx.background_executor().timer(Duration::from_millis(300));
         self.reading.save_task = Some(cx.spawn(async move |this, cx| {
             timer.await;
-            let _ = this.update(cx, |shell, _| {
+            let _ = this.update(cx, |shell, cx| {
                 shell.reading.save_task.take();
-                shell.save_reading_state();
+                shell.save_reading_state(cx.background_executor());
             });
         }));
     }
@@ -575,7 +582,8 @@ mod tests {
         original.viewport.borrow_mut().restore = Some(anchor.clone());
         original.set_open(Some(0), "tool/read".into(), true);
         original.set_open(Some(0), "activity/tasks".into(), false);
-        original.save(Some(0), &scroll);
+        let (writer, record) = original.checkpoint(Some(0), &scroll).unwrap();
+        assert!(writer.write_now(record));
 
         let mut reopened = Reading::default();
         reopened.load(1, path);

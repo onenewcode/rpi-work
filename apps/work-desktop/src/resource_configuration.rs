@@ -1,75 +1,44 @@
-//! Project defaults for newly created sessions.
+//! Resource selection for an existing conversation.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, Stateful, Task, Window, div, point, prelude::*, px,
+    Context, Div, FocusHandle, PathPromptOptions, Stateful, Task, Window, div, point, prelude::*,
+    px,
 };
-use work_client::ClientError;
+use rpi_extcore::reply::ReplyKind;
+use work_client::{ClientError, LocalError};
 use work_core::api::{
-    NativeApply, NativeCatalog, NativeKind, NativeOperationStatus, NativeProjectResources,
-    NativeResource, NativeScope, NativeSelection, NativeTools,
+    NativeApply, NativeCatalog, NativeKind, NativeOperationStatus, NativeReadiness,
+    NativeReference, NativeResource, NativeScope, NativeSelection, NativeSessionResources,
+    NativeTools,
 };
 use work_viewmodel::resources::catalog::display_name;
 
 use super::Shell;
-use crate::data::ProjectResourceWrite;
+use crate::data::{ResourceManagement, SessionResourceWrite};
+use crate::icons::icon;
 
 #[derive(Default)]
 pub(super) struct Activity {
     pending: Option<Task<()>>,
-    attempts: HashMap<String, Attempt>,
-}
-
-struct Attempt {
-    request: NativeApply,
-    outcome: Outcome,
-}
-
-#[derive(PartialEq, Eq)]
-enum Outcome {
-    Confirmed,
-    Observed,
-    Rejected,
-    Superseded,
-    Unconfirmed,
-}
-
-impl Attempt {
-    fn reconcile(&mut self, observed: &NativeProjectResources) {
-        if self.outcome != Outcome::Unconfirmed
-            || observed.revision <= self.request.expected_revision
-        {
-            return;
-        }
-        self.outcome = if observed.selection.as_ref() == Some(&self.request.target) {
-            Outcome::Observed
-        } else {
-            Outcome::Superseded
-        };
-    }
-
-    fn notice(&self) -> &'static str {
-        match self.outcome {
-            Outcome::Confirmed => "项目资源配置已保存并回读确认。",
-            Outcome::Observed => "节点当前配置与提交的选择一致。",
-            Outcome::Rejected => "节点拒绝保存。请核对当前版本和资源选择。",
-            Outcome::Superseded => "节点已有更新的配置，请核对后再编辑。",
-            Outcome::Unconfirmed => "保存结果待核对。刷新只读取节点配置。",
-        }
-    }
+    importing: Option<Task<()>>,
+    uncertain: HashMap<(String, String), NativeApply>,
 }
 
 pub(super) struct Form {
     project: String,
+    session: String,
     name: String,
     back: FocusHandle,
     kind: NativeKind,
     pending: Option<Task<()>>,
-    baseline: Option<NativeProjectResources>,
+    baseline: Option<NativeSessionResources>,
     draft: NativeSelection,
+    notice: Option<(bool, String)>,
+    import_status: Option<(bool, String)>,
 }
 
 impl Form {
@@ -77,8 +46,14 @@ impl Form {
         self.back.focus(window);
     }
 
-    fn accept(&mut self, state: NativeProjectResources) {
-        self.draft = state.selection.clone().unwrap_or_else(empty_selection);
+    fn accept(&mut self, state: NativeSessionResources, reset_draft: bool) {
+        if reset_draft
+            || self.baseline.as_ref().is_none_or(|previous| {
+                revision(previous) != revision(&state) || !self.changed(previous)
+            })
+        {
+            self.draft = saved_selection(&state).unwrap_or_else(empty_selection);
+        }
         self.baseline = Some(state);
     }
 
@@ -88,7 +63,7 @@ impl Form {
             self.draft.package_instructions = self
                 .baseline
                 .as_ref()
-                .and_then(|base| base.selection.as_ref())
+                .and_then(saved_selection)
                 .filter(|base| base.main_package == reference)
                 .map_or_else(Vec::new, |base| base.package_instructions.clone());
         } else {
@@ -113,11 +88,59 @@ impl Form {
         }
     }
 
-    fn changed(&self) -> bool {
-        self.baseline
-            .as_ref()
-            .is_some_and(|base| base.selection.as_ref() != Some(&self.draft))
+    fn changed(&self, baseline: &NativeSessionResources) -> bool {
+        saved_selection(baseline).is_some_and(|saved| saved != self.draft)
     }
+}
+
+fn revision(state: &NativeSessionResources) -> u64 {
+    state
+        .configuration
+        .as_ref()
+        .map_or(0, |saved| saved.revision)
+}
+
+fn saved_selection(state: &NativeSessionResources) -> Option<NativeSelection> {
+    let Some(saved) = &state.configuration else {
+        return Some(empty_selection());
+    };
+    let desired = &saved.desired;
+    // Unresolved identities stay visible and prevent saving until explicitly replaced or removed.
+    let reference = |entry: &NativeReference| {
+        entry
+            .reference
+            .clone()
+            .unwrap_or_else(|| format!("unresolved:{}", entry.identity))
+    };
+    Some(NativeSelection {
+        main_package: desired
+            .main_package
+            .as_ref()
+            .map_or_else(String::new, reference),
+        package_instructions: desired.package_instructions.clone(),
+        skills: desired.skills.iter().map(reference).collect(),
+        extensions: desired.extensions.iter().map(reference).collect(),
+        tools: desired.tools.clone(),
+        supplementary_instructions: desired.supplementary_instructions.clone()?,
+    })
+}
+
+fn settled_request(state: &NativeSessionResources, request: &NativeApply) -> bool {
+    revision(state) > request.expected_revision
+        || state.operations.iter().any(|op| {
+            op.operation_id == request.operation_id && op.status != NativeOperationStatus::Pending
+        })
+}
+
+fn applied_request(state: &NativeSessionResources, request: &NativeApply) -> bool {
+    request.expected_revision.checked_add(1) == Some(revision(state))
+        && saved_selection(state).as_ref() == Some(&request.target)
+        && state.operations.iter().any(|op| {
+            op.operation_id == request.operation_id
+                && op.status == NativeOperationStatus::Applied
+                && op.expected_revision == request.expected_revision
+                && op.result_revision == Some(revision(state))
+        })
 }
 
 fn empty_selection() -> NativeSelection {
@@ -152,30 +175,25 @@ fn available(catalog: &NativeCatalog, kind: NativeKind, reference: &str) -> bool
         .any(|entry| entry.kind == kind && entry.reference == reference && selectable(entry))
 }
 
-fn receipt_outcome(request: &NativeApply, result: Option<&ProjectResourceWrite>) -> Outcome {
-    let Some(result) = result else {
-        return Outcome::Unconfirmed;
-    };
-    match &result.receipt {
-        Ok(receipt)
-            if receipt.status == NativeOperationStatus::Applied
-                && receipt.operation_id == request.operation_id
-                && receipt.expected_revision == request.expected_revision
-                && request.expected_revision.checked_add(1) == receipt.result_revision
-                && result.observed.as_ref().is_some_and(|observed| {
-                    Some(observed.revision) == receipt.result_revision
-                        && observed.selection.as_ref() == Some(&request.target)
-                        && observed.diagnostic.is_none()
-                }) =>
-        {
-            Outcome::Confirmed
+fn rejected(error: &ClientError) -> bool {
+    match error {
+        ClientError::Unsupported { .. }
+        | ClientError::Local(
+            LocalError::InvalidInput(_) | LocalError::NotFound(_) | LocalError::Unsupported(_),
+        ) => true,
+        ClientError::Api { status, .. } => {
+            matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 413 | 422)
         }
-        Err(ClientError::Api { status, .. })
-            if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 413 | 422) =>
-        {
-            Outcome::Rejected
-        }
-        _ => Outcome::Unconfirmed,
+        ClientError::Local(LocalError::Service { kind, .. }) => matches!(
+            kind,
+            ReplyKind::InvalidInput
+                | ReplyKind::AccessDenied
+                | ReplyKind::Conflict
+                | ReplyKind::NotFound
+                | ReplyKind::Unsupported
+                | ReplyKind::LimitExceeded
+        ),
+        _ => false,
     }
 }
 
@@ -190,10 +208,15 @@ impl Shell {
     ) -> Option<Stateful<Div>> {
         self.configuration_catalog()?;
         Some(
-            self.configuration_button("project-resource-configuration", "项目资源配置")
-                .on_click(cx.listener(|shell, _, window, cx| {
-                    shell.open_resource_configuration(window, cx)
-                })),
+            self.configuration_button(
+                "project-resource-configuration",
+                self.tr("会话资源配置", "Conversation Resources"),
+            )
+            .on_click(cx.listener(|shell, _, window, cx| {
+                if shell.resource_search.buffer.is_committed() {
+                    shell.open_project_resource_settings(window, cx);
+                }
+            })),
         )
     }
 
@@ -210,50 +233,111 @@ impl Shell {
         {
             return;
         }
-        if self.project == Some(index) {
-            if let Some(form) = &self.resource_settings.configuration_form {
-                let back = form.back.clone();
-                self.dismiss_drawer(window);
-                back.focus(window);
-                return;
-            }
-            self.close_resource_page();
-        } else {
+        if self.project != Some(index) {
             self.open_project_welcome(index, window, cx);
         }
-        self.open_resource_page(window, cx);
-        self.switch_portal_tab(false, window, cx);
-        self.open_resource_configuration(window, cx);
+        self.open_project_resource_settings(window, cx);
     }
 
-    fn open_resource_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn resource_session_list(&self, cx: &mut Context<Self>) -> Div {
+        let Some(project) = self
+            .project
+            .and_then(|index| self.snapshot.projects.get(index))
+            .filter(|_| self.node.is_some())
+        else {
+            return div().child(self.text(
+                self.tr(
+                    "打开一个项目后，可配置其中的会话。",
+                    "Open a project to configure its conversations.",
+                ),
+                13.0,
+                self.palette.muted,
+            ));
+        };
+        let mut sessions: Vec<_> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.project_id == project.id && session.visible())
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.text(project.name.clone(), 14.0, self.palette.muted))
+            .when(sessions.is_empty(), |list| {
+                list.child(self.text(
+                    self.tr("暂无会话", "No conversations yet"),
+                    13.0,
+                    self.palette.muted,
+                ))
+            })
+            .children(sessions.into_iter().map(|session| {
+                let id = session.id.clone();
+                let title = if session.title.is_empty() {
+                    self.tr("未命名会话", "Untitled conversation")
+                } else {
+                    &session.title
+                };
+                self.configuration_button(gpui::SharedString::from(id.clone()), "")
+                    .w_full()
+                    .justify_between()
+                    .min_h(px(40.0))
+                    .child(
+                        self.text(title.to_owned(), 13.0, self.palette.text)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(icon("chevron-right", 14.0, self.palette.muted).flex_none())
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.open_session_resource_configuration(&id, window, cx);
+                    }))
+            }))
+    }
+
+    fn open_session_resource_configuration(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = self
             .project
             .and_then(|index| self.snapshot.projects.get(index))
         else {
             return;
         };
-        if self.composer_is_marked() || self.resource_settings.configuration_form.is_some() {
+        let Some(session) = self.snapshot.sessions.iter().find(|session| {
+            session.id == id && session.project_id == project.id && session.visible()
+        }) else {
             return;
-        }
-        let back = cx.focus_handle().tab_stop(true);
-        back.focus(window);
+        };
         self.resource_settings.configuration_form = Some(Form {
             project: project.id.clone(),
-            name: project.name.clone(),
-            back,
+            session: session.id.clone(),
+            name: if session.title.is_empty() {
+                self.tr("未命名会话", "Untitled conversation").to_owned()
+            } else {
+                session.title.clone()
+            },
+            back: cx.focus_handle().tab_stop(false),
             kind: NativeKind::Package,
             pending: None,
             baseline: None,
             draft: empty_selection(),
+            notice: None,
+            import_status: None,
         });
+        self.focus_settings_title(window);
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
+        self.read_resource_catalog(cx);
         self.read_resource_configuration(cx);
     }
 
-    pub(super) fn close_resource_configuration(
+    pub(in crate::shell) fn return_to_resource_sessions(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -264,37 +348,67 @@ impl Shell {
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
-        self.search.focus.focus(window);
+        self.focus_settings_title(window);
         cx.notify();
         true
     }
 
     fn read_resource_configuration(&mut self, cx: &mut Context<Self>) {
+        let node_key = self.navigation_node_key();
         let panel = &mut self.resource_settings;
         let (Some(form), Some(node)) = (&mut panel.configuration_form, &self.node) else {
             return;
         };
-        if form.pending.is_some() || panel.configuration.pending.is_some() {
+        if form.pending.is_some()
+            || panel.configuration.pending.is_some()
+            || panel.configuration.importing.is_some()
+        {
             cx.notify();
             return;
         }
-        let read = node.read_project_resources(form.project.clone());
+        let key = (node_key, form.session.clone());
+        let focus = form.back.clone();
+        let read = node.read_session_resources(key.1.clone());
         form.pending = Some(cx.spawn(async move |this, cx| {
-            let state = read.await.ok().flatten();
+            let result = read
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|state| state.map_err(|error| error.to_string()));
             let _ = this.update(cx, |shell, cx| {
+                if shell.navigation_node_key() != key.0 {
+                    return;
+                }
                 let panel = &mut shell.resource_settings;
-                if let Some(form) = &mut panel.configuration_form {
-                    form.pending = None;
-                    if let Some(state) = state {
-                        if let Some(attempt) = panel.configuration.attempts.get_mut(&form.project) {
-                            attempt.reconcile(&state);
+                let Some(form) = panel
+                    .configuration_form
+                    .as_mut()
+                    .filter(|form| form.back == focus)
+                else {
+                    return;
+                };
+                form.pending = None;
+                let mut rebind = false;
+                match result {
+                    Ok(state) => {
+                        rebind = form.baseline.as_ref().is_some_and(|previous| {
+                            previous.generation != state.generation && state.generation.is_some()
+                        });
+                        if let Some(request) = panel.configuration.uncertain.get(&key)
+                            && settled_request(&state, request)
+                        {
+                            rebind |= applied_request(&state, request);
+                            panel.configuration.uncertain.remove(&key);
                         }
-                        if form.baseline.as_ref() != Some(&state) {
-                            form.accept(state);
-                        }
-                    } else {
-                        form.baseline = None;
+                        form.accept(state, false);
+                        form.notice = None;
                     }
+                    Err(error) => {
+                        form.baseline = None;
+                        form.notice = Some((false, error));
+                    }
+                }
+                if rebind {
+                    shell.rebind_resource_session(&key.1, cx);
                 }
                 cx.notify();
             });
@@ -302,16 +416,63 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_legacy_resource_session(&mut self, cx: &mut Context<Self>) {
+        let (Some(form), Some(node)) = (&mut self.resource_settings.configuration_form, &self.node)
+        else {
+            return;
+        };
+        if form.pending.is_some() {
+            return;
+        }
+        let focus = form.back.clone();
+        let open = node.open_resource_session(form.session.clone());
+        form.pending = Some(cx.spawn(async move |this, cx| {
+            let result = open
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
+            let _ = this.update(cx, |shell, cx| {
+                let Some(form) = shell
+                    .resource_settings
+                    .configuration_form
+                    .as_mut()
+                    .filter(|form| form.back == focus)
+                else {
+                    return;
+                };
+                form.pending = None;
+                match result {
+                    Ok(_) => shell.read_resource_configuration(cx),
+                    Err(error) => form.notice = Some((false, error)),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn rebind_resource_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
+            .session
+            .and_then(|index| self.snapshot.sessions.get(index))
+            .is_some_and(|session| session.id == id)
+        {
+            self.rebind_session(cx);
+        }
+    }
+
     fn can_save_resource_configuration(&self, form: &Form, catalog: &NativeCatalog) -> bool {
         let activity = &self.resource_settings.configuration;
         activity.pending.is_none()
+            && activity.importing.is_none()
             && !self.resource_install_in_progress()
             && !activity
-                .attempts
-                .get(&form.project)
-                .is_some_and(|entry| entry.outcome == Outcome::Unconfirmed)
+                .uncertain
+                .contains_key(&(self.navigation_node_key(), form.session.clone()))
             && form.pending.is_none()
-            && form.changed()
+            && form.baseline.as_ref().is_some_and(|base| {
+                base.readiness != NativeReadiness::Applying && form.changed(base)
+            })
             && [
                 NativeKind::Package,
                 NativeKind::Skill,
@@ -326,18 +487,16 @@ impl Shell {
     }
 
     fn save_resource_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = &self.resource_settings;
-        let (Some(form), Some(catalog), Some(node)) = (
-            &panel.configuration_form,
+        let (Some(form), Some(catalog)) = (
+            &self.resource_settings.configuration_form,
             self.configuration_catalog(),
-            &self.node,
         ) else {
             return;
         };
         if !self.can_save_resource_configuration(form, catalog) {
             return;
         }
-        let Some(baseline) = &form.baseline else {
+        let Some(base) = &form.baseline else {
             return;
         };
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -346,48 +505,201 @@ impl Shell {
             .unwrap_or_default()
             .as_nanos();
         let request = NativeApply {
-            expected_revision: baseline.revision,
+            expected_revision: revision(base),
             operation_id: format!(
                 "gpui-{}-{now}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             target: form.draft.clone(),
-            supersedes_operation_id: None,
+            supersedes_operation_id: base
+                .operations
+                .last()
+                .filter(|operation| operation.status == NativeOperationStatus::Blocked)
+                .map(|operation| operation.operation_id.clone()),
         };
-        let project = form.project.clone();
-        form.back.focus(window);
+        self.apply_resource_configuration(request, window, cx);
+    }
+
+    fn apply_resource_configuration(
+        &mut self,
+        request: NativeApply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = &self.resource_settings;
+        let (Some(form), Some(node)) = (&panel.configuration_form, &self.node) else {
+            return;
+        };
+        if form.pending.is_some()
+            || panel.configuration.pending.is_some()
+            || panel.configuration.importing.is_some()
+            || self.resource_install_in_progress()
+        {
+            return;
+        }
+        let key = (self.navigation_node_key(), form.session.clone());
+        let focus = form.back.clone();
+        form.focus_back(window);
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
-        let write = node.write_project_resources(project.clone(), request.clone());
+        let write = node.write_session_resources(key.1.clone(), request.clone());
         self.resource_settings.configuration.pending = Some(cx.spawn(async move |this, cx| {
             let result = write.await.ok();
-            let outcome = receipt_outcome(&request, result.as_ref());
-            let attempt = Attempt { request, outcome };
-            let observed = result.and_then(|result| result.observed);
-            // A known rejection with a newer baseline needs an explicit re-edit.
             let _ = this.update(cx, |shell, cx| {
-                let panel = &mut shell.resource_settings;
-                panel.configuration.pending = None;
-                let mut read_other = false;
-                if let Some(form) = panel.configuration_form.as_mut() {
-                    if form.project == project {
-                        if let Some(observed) = observed {
-                            let keep_draft = attempt.outcome == Outcome::Rejected
-                                && form.baseline.as_ref() == Some(&observed);
-                            if !keep_draft {
-                                form.accept(observed);
-                            }
+                shell.finish_session_resource_apply(key, focus, request, result, cx)
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_session_resource_apply(
+        &mut self,
+        key: (String, String),
+        focus: FocusHandle,
+        request: NativeApply,
+        result: Option<SessionResourceWrite>,
+        cx: &mut Context<Self>,
+    ) {
+        let same_node = self.navigation_node_key() == key.0;
+        let applied = result
+            .as_ref()
+            .and_then(|result| result.receipt.as_ref().ok())
+            .is_some_and(|receipt| {
+                receipt.operation_id == request.operation_id
+                    && receipt.status == NativeOperationStatus::Applied
+            });
+        let confirmed = result
+            .as_ref()
+            .and_then(|result| result.observed.as_ref())
+            .is_some_and(|state| applied_request(state, &request));
+        let settled = result
+            .as_ref()
+            .and_then(|result| result.observed.as_ref())
+            .is_some_and(|state| settled_request(state, &request));
+        let error = result
+            .as_ref()
+            .and_then(|result| result.receipt.as_ref().err());
+        let uncertain = !settled && !error.is_some_and(rejected);
+        let message = if confirmed {
+            self.tr("会话资源配置已保存。", "Conversation resources saved.")
+                .to_owned()
+        } else if let Some(error) = error {
+            error.to_string()
+        } else if let Some(error) = result
+            .as_ref()
+            .and_then(|result| result.receipt.as_ref().ok())
+            .and_then(|receipt| receipt.error.as_ref())
+        {
+            error.clone()
+        } else {
+            self.tr(
+                "节点尚未确认本次保存。",
+                "The node has not confirmed this save.",
+            )
+            .to_owned()
+        };
+        let panel = &mut self.resource_settings;
+        panel.configuration.pending = None;
+        panel.configuration.uncertain.remove(&key);
+        if uncertain {
+            panel.configuration.uncertain.insert(key.clone(), request);
+        }
+        if same_node
+            && let Some(form) = panel
+                .configuration_form
+                .as_mut()
+                .filter(|form| form.back == focus)
+        {
+            if let Some(observed) = result.and_then(|result| result.observed) {
+                form.accept(observed, confirmed);
+            } else {
+                form.baseline = None;
+            }
+            form.notice = Some((confirmed, message));
+        }
+        if same_node && (applied || confirmed) {
+            self.rebind_resource_session(&key.1, cx);
+        }
+        if self
+            .resource_settings
+            .configuration_form
+            .as_ref()
+            .is_some_and(|form| {
+                form.back != focus && form.baseline.is_none() && form.pending.is_none()
+            })
+        {
+            self.read_resource_configuration(cx);
+        }
+        cx.notify();
+    }
+
+    fn pick_project_skill(&mut self, directory: bool, cx: &mut Context<Self>) {
+        let panel = &self.resource_settings;
+        let (Some(form), Some(_)) = (&panel.configuration_form, &self.node) else {
+            return;
+        };
+        if panel.configuration.importing.is_some()
+            || panel.configuration.pending.is_some()
+            || form.pending.is_some()
+            || self.resource_install_in_progress()
+        {
+            return;
+        }
+        let project = form.project.clone();
+        let form_focus = form.back.clone();
+        let node_key = self.navigation_node_key();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: Some(self.tr("导入到当前项目", "Import into Project").into()),
+        });
+        self.resource_settings.configuration.importing = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let selection = picker
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                let Some(path) = selection.and_then(|paths| paths.into_iter().next()) else {
+                    return Ok(None);
+                };
+                let work = this
+                    .update(cx, |shell, _| {
+                        let same_form = shell
+                            .resource_settings
+                            .configuration_form
+                            .as_ref()
+                            .is_some_and(|form| form.back == form_focus);
+                        if same_form && shell.navigation_node_key() == node_key {
+                            shell
+                                .node
+                                .as_ref()
+                                .map(|node| node.import_native_skill(project.clone(), path))
                         } else {
-                            form.baseline = None;
+                            None
                         }
-                    } else if form.baseline.is_none() && form.pending.is_none() {
-                        read_other = true;
-                    }
+                    })
+                    .ok()
+                    .flatten();
+                match work {
+                    Some(work) => Ok(Some(work.await.map_err(|error| error.to_string())??)),
+                    None => Ok(None),
                 }
-                panel.configuration.attempts.insert(project, attempt);
-                if read_other {
+            }
+            .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.resource_settings.configuration.importing = None;
+                if shell.navigation_node_key() == node_key {
+                    shell.finish_project_skill_import(&project, &form_focus, result, cx);
+                }
+                if shell
+                    .resource_settings
+                    .configuration_form
+                    .as_ref()
+                    .is_some_and(|form| form.baseline.is_none() && form.pending.is_none())
+                {
                     shell.read_resource_configuration(cx);
                 }
                 cx.notify();
@@ -396,103 +708,260 @@ impl Shell {
         cx.notify();
     }
 
+    fn finish_project_skill_import(
+        &mut self,
+        project: &str,
+        form_focus: &FocusHandle,
+        result: Result<Option<ResourceManagement>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut imported = None;
+        let error = match result {
+            Ok(Some(result)) => {
+                let same_project = self
+                    .project
+                    .and_then(|index| self.snapshot.projects.get(index))
+                    .is_some_and(|entry| entry.id == project);
+                let (reference, error) = match result.receipt {
+                    Ok(receipt) => {
+                        if self.resource_receipt_released_session(&receipt) {
+                            self.rebind_session(cx);
+                        }
+                        let resource = &receipt.observation["data"]["resource"];
+                        let entry = result.observed.as_ref().and_then(|catalog| {
+                            catalog.resources.iter().find(|entry| {
+                                receipt.success
+                                    && entry.scope == NativeScope::Project
+                                    && entry.kind == NativeKind::Skill
+                                    && selectable(entry)
+                                    && resource["name"] == entry.name
+                                    && resource["recordedDigest"] == entry.facts["recordedDigest"]
+                            })
+                        });
+                        let message = if entry.is_some() {
+                            None
+                        } else if receipt.success {
+                            Some(self.tr("节点已接收技能，但目录回读未确认。请重新读取节点配置。", "The node accepted the skill, but catalog readback failed. Reload the node configuration.").into())
+                        } else {
+                            Some(
+                                receipt.observation["error"]
+                                    .as_str()
+                                    .filter(|error| !error.is_empty())
+                                    .or_else(|| {
+                                        (!receipt.diagnostics.trim().is_empty())
+                                            .then(|| receipt.diagnostics.trim())
+                                    })
+                                    .unwrap_or(self.tr(
+                                        "节点拒绝导入技能。",
+                                        "The node rejected the skill import.",
+                                    ))
+                                    .to_owned(),
+                            )
+                        };
+                        (entry.map(|entry| entry.reference.clone()), message)
+                    }
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                if same_project
+                    && self.resource_tab.is_some()
+                    && let Some(catalog) = result.observed
+                {
+                    self.resource_settings.pending = None;
+                    self.resource_settings.detail = None;
+                    self.accept_resource_catalog(Ok(catalog));
+                }
+                imported = reference;
+                error
+            }
+            Ok(None) => return,
+            Err(error) => Some(error),
+        };
+        let success = self.tr("技能已导入并选中。", "Skill imported and selected.");
+        if let Some(form) = self.resource_settings.configuration_form.as_mut()
+            && &form.back == form_focus
+        {
+            if let Some(reference) = imported {
+                form.kind = NativeKind::Skill;
+                if !form.draft.skills.contains(&reference) {
+                    form.draft.skills.push(reference);
+                }
+                form.import_status = Some((true, success.into()));
+            } else if let Some(error) = error {
+                form.import_status = Some((false, error));
+            }
+        }
+    }
+
     pub(super) fn resource_configuration_form(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let activity = &self.resource_settings.configuration;
         let setup = div()
+            .track_focus(&form.back)
+            .tab_index(0)
+            .tab_stop(false)
             .flex()
             .flex_col()
             .gap_3()
-            .max_w(px(760.0))
-            .child(
-                self.text("项目资源配置", 22.0, palette.text)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(self.text(
-                format!("为「{}」的新会话选择主包、技能和插件。", form.name),
-                13.0,
-                palette.muted,
-            ))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .child(
-                        self.configuration_button("close-project-resources", "返回资源目录")
-                            .track_focus(&form.back)
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.close_resource_configuration(window, cx);
-                            })),
+                        self.configuration_button(
+                            "return-to-resource-sessions",
+                            self.tr("返回会话列表", "Back to Conversations"),
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.return_to_resource_sessions(window, cx);
+                        })),
                     )
-                    .when(
-                        form.pending.is_none() && activity.pending.is_none(),
-                        |body| {
-                            body.child(
-                                self.configuration_button(
-                                    "refresh-project-resources",
-                                    "读取节点配置",
-                                )
-                                .on_click(cx.listener(
-                                    |shell, _, window, cx| {
-                                        if let Some(form) =
-                                            &shell.resource_settings.configuration_form
-                                        {
-                                            form.back.focus(window);
-                                        }
-                                        shell.read_resource_configuration(cx);
-                                        shell.read_resource_catalog(cx);
-                                    },
-                                )),
-                            )
-                        },
+                    .child(
+                        self.text(form.name.clone(), 15.0, palette.text)
+                            .min_w_0()
+                            .truncate(),
                     ),
             );
-        if form.pending.is_some() || activity.pending.is_some() {
-            let message = if activity.pending.is_some() {
-                "正在保存并回读项目资源配置…"
+        let setup = setup.when(
+            form.pending.is_none() && activity.pending.is_none() && activity.importing.is_none(),
+            |body| {
+                body.child(
+                    div().flex().child(
+                        self.configuration_button(
+                            "refresh-project-resources",
+                            self.tr("读取节点配置", "Reload Node Configuration"),
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.focus_settings_title(window);
+                            shell.read_resource_configuration(cx);
+                            shell.read_resource_catalog(cx);
+                        })),
+                    ),
+                )
+            },
+        );
+        if form.pending.is_some() || activity.pending.is_some() || activity.importing.is_some() {
+            let message = if activity.importing.is_some() {
+                self.tr(
+                    "正在导入并核对项目技能…",
+                    "Importing and checking the project skill…",
+                )
+            } else if activity.pending.is_some() {
+                self.tr(
+                    "正在保存并回读会话资源配置…",
+                    "Saving and checking conversation resources…",
+                )
             } else {
-                "正在读取项目资源配置…"
+                self.tr("正在读取会话资源配置…", "Loading conversation resources…")
             };
             return setup.child(self.text(message, 13.0, palette.muted));
         }
-        let setup = setup.when_some(activity.attempts.get(&form.project), |body, attempt| {
-            body.child(self.text(attempt.notice(), 13.0, palette.muted))
+        let setup = setup.when_some(form.notice.as_ref(), |body, (success, message)| {
+            body.child(self.text(
+                message.clone(),
+                13.0,
+                if *success {
+                    palette.muted
+                } else {
+                    palette.danger
+                },
+            ))
         });
         if self.resource_settings.pending.is_some() {
-            return setup.child(self.text("正在读取节点资源目录…", 13.0, palette.muted));
+            return setup.child(self.text(
+                self.tr(
+                    "正在读取节点资源目录…",
+                    "Loading the node resource catalog…",
+                ),
+                13.0,
+                palette.muted,
+            ));
         }
         let (Some(base), Some(catalog)) = (form.baseline.as_ref(), self.configuration_catalog())
         else {
             return setup.child(self.text(
-                "无法读取项目资源配置。可重新读取。",
+                self.tr(
+                    "无法读取会话资源配置或节点目录。",
+                    "Could not load conversation resources or the node catalog.",
+                ),
                 13.0,
                 palette.danger,
             ));
         };
-        let state = if base.selection.is_none() {
-            "节点尚未保存显式配置。".into()
+        let blocked = base
+            .operations
+            .last()
+            .filter(|op| op.status == NativeOperationStatus::Blocked);
+        let retry = activity
+            .uncertain
+            .get(&(self.navigation_node_key(), form.session.clone()))
+            .or_else(|| blocked.and_then(|op| op.retry.as_ref()));
+        let setup = setup
+            .when_some(blocked.and_then(|op| op.error.as_ref()), |body, error| {
+                body.child(self.text(error.clone(), 13.0, palette.danger))
+            })
+            .when_some(retry, |body, request| {
+                let request = request.clone();
+                body.child(
+                    div().flex().child(
+                        self.configuration_button(
+                            "retry-session-resources",
+                            self.tr("重试保存", "Retry Save"),
+                        )
+                        .on_click(cx.listener(
+                            move |shell, _, window, cx| {
+                                shell.apply_resource_configuration(request.clone(), window, cx)
+                            },
+                        )),
+                    ),
+                )
+            });
+        let setup = setup.when(base.readiness == NativeReadiness::Legacy && base.actual.is_none(), |body| {
+            body.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(self.configuration_button("open-legacy-resource-session", self.tr("打开原会话", "Open Original Conversation"))
+                    .on_click(cx.listener(|shell, _, _, cx| shell.open_legacy_resource_session(cx))))
+                .child(self.text(self.tr("旧会话可能需要先打开一次才能保存资源。", "Older conversations may need to be opened before saving resources."), 13.0, palette.muted)))
+        });
+        let Some(saved) = saved_selection(base) else {
+            return setup.child(self.text(
+                self.tr("节点未能回读会话的附加指引，暂时无法编辑资源。", "The node could not read the conversation's supplementary instructions. Resources cannot be edited yet."),
+                13.0, palette.danger,
+            ));
+        };
+        let state = if base.readiness == NativeReadiness::Applying {
+            self.tr(
+                "节点正在应用会话资源…",
+                "The node is applying conversation resources…",
+            )
+            .into()
+        } else if base.configuration.is_none() {
+            self.tr(
+                "此会话尚未保存资源配置。",
+                "This conversation has no saved resource configuration.",
+            )
+            .into()
         } else {
-            format!("保存版本 {}", base.revision)
+            match self.preferences.locale {
+                super::super::settings::Locale::EnUs => {
+                    format!("Saved revision {}", revision(base))
+                }
+                _ => format!("保存版本 {}", revision(base)),
+            }
         };
         let setup = setup
             .child(self.text(state, 13.0, palette.muted))
-            .when(base.diagnostic.is_some(), |body| {
-                body.child(self.text("节点报告已保存配置包含不可用的资源。", 13.0, palette.danger))
-            })
             .when(
-                base.selection.as_ref().is_some_and(|selection| {
-                    selection.main_package != form.draft.main_package
-                        && !selection.package_instructions.is_empty()
-                }),
+                saved.main_package != form.draft.main_package
+                    && !saved.package_instructions.is_empty(),
                 |body| body.child(self.text("保存后将清除原主包的专属指引。", 13.0, palette.muted)),
             )
             .child(
                 div().flex().flex_wrap().gap_2().children(
                     [
-                        (NativeKind::Package, "主包"),
-                        (NativeKind::Skill, "技能"),
-                        (NativeKind::Extension, "插件"),
+                        (NativeKind::Package, self.tr("主包", "Package")),
+                        (NativeKind::Extension, self.tr("扩展", "Extensions")),
+                        (NativeKind::Skill, self.tr("技能", "Skills")),
                     ]
                     .map(|(kind, label)| {
                         self.configuration_button(label, label)
@@ -510,9 +979,53 @@ impl Shell {
                     }),
                 ),
             );
-        let setup = setup.when(form.kind == NativeKind::Package, |body| {
-            body.children(self.resource_install_notice(Some(NativeKind::Package)))
-        });
+        let setup = setup
+            .when(form.kind == NativeKind::Package, |body| {
+                body.children(self.resource_install_notice(Some(NativeKind::Package)))
+            })
+            .when(form.kind == NativeKind::Skill, |body| {
+                body.child(
+                    div().flex().flex_wrap().gap_2().children(
+                        [
+                            (false, self.tr("导入 SKILL.md", "Import SKILL.md")),
+                            (true, self.tr("导入技能目录", "Import Skill Folder")),
+                        ]
+                        .map(|(directory, label)| {
+                            self.configuration_button(label, label)
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.pick_project_skill(directory, cx)
+                                }))
+                        }),
+                    ),
+                )
+                .when_some(
+                    form.import_status.as_ref(),
+                    |body, (success, message)| {
+                        body.child(self.text(
+                            message.clone(),
+                            13.0,
+                            if *success {
+                                palette.muted
+                            } else {
+                                palette.danger
+                            },
+                        ))
+                    },
+                )
+            })
+            .when(
+                form.changed(base) && form.draft.main_package.is_empty(),
+                |body| {
+                    body.child(self.text(
+                        self.tr(
+                            "选择一个主包后即可保存。",
+                            "Select a package to save this configuration.",
+                        ),
+                        13.0,
+                        palette.muted,
+                    ))
+                },
+            );
         let selected = form.selected(form.kind);
         let entries = catalog
             .resources
@@ -551,7 +1064,8 @@ impl Shell {
                     self.text("原主包不可用。请选择一个已安装主包。", 13.0, palette.danger)
                         .into_any_element()
                 } else {
-                    let short: String = reference.chars().take(12).collect();
+                    let label = reference.strip_prefix("unresolved:").unwrap_or(reference);
+                    let short: String = label.chars().take(160).collect();
                     self.configuration_row(
                         form.kind,
                         reference.clone(),
@@ -568,17 +1082,22 @@ impl Shell {
                 .then(|| self.resource_install_button(NativeKind::Package, cx))
                 .flatten(),
         );
-        setup.child(group).child(actions.when(
+        let actions = actions.when(
             self.can_save_resource_configuration(form, catalog),
             |body| {
                 body.child(
-                    self.configuration_button("save-project-resources", "保存项目配置")
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.save_resource_configuration(window, cx)
-                        })),
+                    self.configuration_button(
+                        "save-session-resources",
+                        self.tr("保存会话配置", "Save Conversation Resources"),
+                    )
+                    .bg(palette.subtle)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.save_resource_configuration(window, cx);
+                    })),
                 )
             },
-        ))
+        );
+        setup.child(actions).child(group)
     }
 
     fn configuration_row(
@@ -643,39 +1162,34 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn unresolved_save_stays_blocked_until_its_revision_is_overtaken() {
-        let mut selection = empty_selection();
-        selection.main_package = "project-package".into();
-        let make_attempt = || Attempt {
-            request: NativeApply {
-                expected_revision: 3,
-                operation_id: "fixture".into(),
-                target: selection.clone(),
-                supersedes_operation_id: None,
-            },
-            outcome: Outcome::Unconfirmed,
-        };
-        let mut attempt = make_attempt();
-        let mut observed = NativeProjectResources {
-            revision: 3,
-            selection: Some(selection.clone()),
-            diagnostic: None,
-        };
-        attempt.reconcile(&observed);
-        assert!(attempt.outcome == Outcome::Unconfirmed);
-        observed.revision = 4;
-        attempt.reconcile(&observed);
-        assert!(attempt.outcome == Outcome::Observed);
-        let mut competing = make_attempt();
-        observed
-            .selection
-            .as_mut()
-            .unwrap()
-            .skills
-            .push("other-skill".into());
-        competing.reconcile(&observed);
-        assert!(competing.outcome == Outcome::Superseded);
+    fn saved_session_selection_preserves_resources_and_unrelated_settings() {
+        let state: NativeSessionResources = serde_json::from_value(json!({
+            "configuration": {"revision": 3, "desired": {
+                "mainPackage": {"reference": "pkg", "identity": "main"},
+                "packageInstructions": ["guide"],
+                "skills": [{"reference": "skill", "identity": "known"}],
+                "extensions": [{"identity": "missing-extension"}],
+                "tools": {"mode": "only", "names": ["read"]},
+                "supplementaryInstructions": "preserve this"
+            }},
+            "operations": [], "readiness": "closed"
+        }))
+        .unwrap();
+        let saved = saved_selection(&state).unwrap();
+        assert_eq!(revision(&state), 3);
+        assert_eq!(saved.main_package, "pkg");
+        assert_eq!(saved.package_instructions, ["guide"]);
+        assert_eq!(saved.skills, ["skill"]);
+        assert_eq!(saved.extensions, ["unresolved:missing-extension"]);
+        assert_eq!(
+            saved.tools,
+            NativeTools::Only {
+                names: vec!["read".into()]
+            }
+        );
+        assert_eq!(saved.supplementary_instructions, "preserve this");
     }
 }

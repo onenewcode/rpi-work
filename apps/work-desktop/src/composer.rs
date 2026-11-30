@@ -196,6 +196,7 @@ impl SearchInput {
 enum InputField {
     Composer,
     Search,
+    ResourceSearch,
     NodeCredential,
     ProviderDefinition(DefinitionField),
     NodeShareAddress,
@@ -214,6 +215,7 @@ impl InputField {
         match self {
             Self::Composer => &shell.focus,
             Self::Search => &shell.search.focus,
+            Self::ResourceSearch => &shell.resource_search.focus,
             Self::NodeCredential => &shell.node_connection.credential.focus,
             Self::ProviderDefinition(field) => {
                 &shell.provider_settings.definition_input(field).focus
@@ -241,7 +243,9 @@ impl Shell {
     }
 
     fn main_input_field(&self) -> InputField {
-        if self.search_input_open() {
+        if self.resource_page_open() {
+            InputField::ResourceSearch
+        } else if self.search_input_open() {
             InputField::Search
         } else {
             InputField::Composer
@@ -268,6 +272,8 @@ impl Shell {
             InputField::NodeShareAddress
         } else if find.open && find.input.focus.is_focused(window) {
             InputField::TranscriptFind
+        } else if self.resource_tab.is_some() && self.resource_search.focus.is_focused(window) {
+            InputField::ResourceSearch
         } else {
             self.main_input_field()
         }
@@ -277,6 +283,7 @@ impl Shell {
         match field {
             InputField::Composer => self.workbench_buffer(),
             InputField::Search => Some(&self.search.buffer),
+            InputField::ResourceSearch => Some(&self.resource_search.buffer),
             InputField::NodeCredential => Some(&self.node_connection.credential.buffer),
             InputField::ProviderDefinition(field) => {
                 Some(&self.provider_settings.definition_input(field).buffer)
@@ -313,6 +320,7 @@ impl Shell {
     fn buffer_mut(&mut self, field: InputField) -> &mut Buffer {
         match field {
             InputField::Search => return &mut self.search.buffer,
+            InputField::ResourceSearch => return &mut self.resource_search.buffer,
             InputField::NodeCredential => return &mut self.node_connection.credential.buffer,
             InputField::ProviderDefinition(field) => {
                 return &mut self.provider_settings.definition_input_mut(field).buffer;
@@ -350,6 +358,10 @@ impl Shell {
 
     pub(super) fn search_input_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.text_input(InputField::Search, cx)
+    }
+
+    pub(super) fn resource_search_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.text_input(InputField::ResourceSearch, cx)
     }
 
     pub(super) fn provider_definition_input(
@@ -391,7 +403,8 @@ impl Shell {
     fn text_input(&self, field: InputField, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = match field {
             InputField::Search => field.focus(self).clone().tab_stop(self.settings.open),
-            InputField::NodeCredential
+            InputField::ResourceSearch
+            | InputField::NodeCredential
             | InputField::ProviderDefinition(_)
             | InputField::NodeShareAddress
             | InputField::TranscriptFind
@@ -448,7 +461,10 @@ impl Shell {
             .when(
                 matches!(
                     field,
-                    InputField::Search | InputField::NodeCredential | InputField::NodeShareAddress
+                    InputField::Search
+                        | InputField::ResourceSearch
+                        | InputField::NodeCredential
+                        | InputField::NodeShareAddress
                 ),
                 |input| {
                     input.on_key_up(cx.listener(
@@ -456,10 +472,17 @@ impl Shell {
                             if event.keystroke.key == "enter"
                                 && std::mem::take(shell.search_enter(field))
                             {
-                                if field == InputField::NodeShareAddress {
-                                    shell.generate_node_qr(window, cx);
-                                } else {
-                                    shell.activate_search(true, window, cx);
+                                match field {
+                                    InputField::NodeShareAddress => {
+                                        shell.generate_node_qr(window, cx)
+                                    }
+                                    InputField::ResourceSearch
+                                        if shell.resource_install_field_label().is_some() =>
+                                    {
+                                        shell.finish_resource_install_field(window, cx)
+                                    }
+                                    InputField::ResourceSearch => shell.search_portal(cx),
+                                    _ => shell.activate_search(true, window, cx),
                                 }
                                 cx.stop_propagation();
                             }
@@ -484,18 +507,6 @@ impl Shell {
                     );
                 }),
             )
-            .when(!provider, |input| {
-                input.on_mouse_move(cx.listener(
-                    move |shell, event: &gpui::MouseMoveEvent, window, cx| {
-                        if event.dragging()
-                            && shell.input_dragging
-                            && field.focus(shell).is_focused(window)
-                        {
-                            shell.select_at(field, event.position, true, 1, cx);
-                        }
-                    },
-                ))
-            })
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|shell, _, _, _| shell.input_dragging = false),
@@ -526,6 +537,7 @@ impl Shell {
 
     fn search_enter(&mut self, field: InputField) -> &mut bool {
         match field {
+            InputField::ResourceSearch => &mut self.resource_search.enter,
             InputField::NodeCredential => &mut self.node_connection.credential.enter,
             InputField::NodeShareAddress => &mut self.node_share.input.enter,
             _ => &mut self.search.enter,
@@ -556,6 +568,7 @@ impl Shell {
         match field {
             InputField::Composer => self.input_layout.as_ref(),
             InputField::Search => self.search.layout.as_ref(),
+            InputField::ResourceSearch => self.resource_search.layout.as_ref(),
             InputField::NodeCredential => self.node_connection.credential.layout.as_ref(),
             InputField::ProviderDefinition(field) => self
                 .provider_settings
@@ -573,6 +586,7 @@ impl Shell {
         match field {
             InputField::Composer => &mut self.input_layout,
             InputField::Search => &mut self.search.layout,
+            InputField::ResourceSearch => &mut self.resource_search.layout,
             InputField::NodeCredential => &mut self.node_connection.credential.layout,
             InputField::ProviderDefinition(field) => {
                 &mut self.provider_settings.definition_input_mut(field).layout
@@ -606,8 +620,11 @@ impl Shell {
         let buffer = self.buffer_mut(field);
         let offset = char_boundary(&buffer.text, offset);
         let previous = (buffer.anchor, buffer.head, buffer.marked.take());
-        if !extend && provider && click_count >= 2 {
-            if click_count >= 3 || field == InputField::ProviderDefinition(DefinitionField::Key) {
+        if !extend && click_count >= 2 {
+            if provider
+                && (click_count >= 3
+                    || field == InputField::ProviderDefinition(DefinitionField::Key))
+            {
                 buffer.select_all();
             } else if let Some((start, word)) = buffer
                 .text
@@ -678,7 +695,11 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        if field == InputField::NodeShareAddress && key == "enter" {
+        if matches!(
+            field,
+            InputField::NodeShareAddress | InputField::ResourceSearch
+        ) && key == "enter"
+        {
             if !event.is_held && !modifiers.modified() {
                 *self.search_enter(field) = true;
             }
@@ -902,7 +923,10 @@ impl EntityInputHandler for Shell {
         let address_revision = self.address_revision(field);
         if matches!(
             field,
-            InputField::TranscriptFind | InputField::NodeCredential | InputField::NodeShareAddress
+            InputField::TranscriptFind
+                | InputField::ResourceSearch
+                | InputField::NodeCredential
+                | InputField::NodeShareAddress
         ) || matches!(field, InputField::ProviderDefinition(_)) && !self.input_is_masked(field)
             || field == InputField::Search
                 && !self.provider_settings.masking_credential()
@@ -1106,6 +1130,17 @@ impl Element for InputElement {
                 shell.tr("输入分支名称", "Enter a branch name").into()
             } else if self.field == InputField::GitMessage {
                 shell.tr("输入提交说明", "Enter a commit message").into()
+            } else if self.field == InputField::ResourceSearch {
+                shell
+                    .resource_install_field_label()
+                    .unwrap_or_else(|| {
+                        if shell.portal_open() {
+                            shell.tr("搜索官网目录", "Search the portal catalog")
+                        } else {
+                            shell.tr("搜索资源", "Search resources")
+                        }
+                    })
+                    .into()
             } else if self.field == InputField::Search {
                 if shell.provider_settings.masking_credential() {
                     shell.tr("输入 API 密钥", "Enter API key")
@@ -1119,12 +1154,6 @@ impl Element for InputElement {
                     shell.tr("输入 Host area 名称", "Enter a Host area name")
                 } else if shell.settings.open {
                     shell.tr("搜索设置", "Search settings")
-                } else if let Some(label) = shell.resource_install_field_label() {
-                    label
-                } else if shell.portal_open() && !shell.workbench_search.open {
-                    shell.tr("搜索官网目录", "Search the portal catalog")
-                } else if shell.resource_page_open() {
-                    shell.tr("搜索资源", "Search resources")
                 } else {
                     shell.tr(
                         "搜索会话、项目或操作",
@@ -1189,7 +1218,7 @@ impl Element for InputElement {
                                 if matches!(self.field, InputField::ProviderDefinition(_)) {
                                     shell.palette.strong_line
                                 } else {
-                                    shell.palette.hover
+                                    shell.palette.info.opacity(0.24)
                                 },
                             ),
                             underline: marked.contains(&start).then_some(UnderlineStyle {
@@ -1340,26 +1369,21 @@ impl Element for InputElement {
             && shell
                 .buffer(self.field)
                 .is_none_or(|buffer| buffer.selection().is_empty());
-        if matches!(self.field, InputField::ProviderDefinition(_)) && focus.is_focused(window) {
-            let entity = self.shell.clone();
-            let field = self.field;
-            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
-                if phase == gpui::DispatchPhase::Bubble && event.dragging() {
-                    entity.update(cx, |shell, cx| {
-                        if shell.input_dragging
-                            && shell
-                                .provider_settings
-                                .focused_definition_field(window)
-                                .is_some_and(|active| {
-                                    field == InputField::ProviderDefinition(active)
-                                })
-                        {
-                            shell.select_at(field, event.position, true, 1, cx);
-                        }
-                    });
-                }
-            });
-        }
+        let entity = self.shell.clone();
+        let field = self.field;
+        let drag_focus = focus.clone();
+        // Follow a selection drag past the input's hitbox, including into its padding.
+        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && event.dragging()
+                && drag_focus.is_focused(window)
+                && entity.read(cx).input_dragging
+            {
+                entity.update(cx, |shell, cx| {
+                    shell.select_at(field, event.position, true, 1, cx);
+                });
+            }
+        });
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.shell.clone()),
@@ -1503,7 +1527,7 @@ mod tests {
     fn marking_existing_text_protects_it_from_a_late_acknowledgement() {
         let mut draft = crate::prompt::Draft::default();
         draft.input.replace(None, "中文");
-        draft.begin(true);
+        draft.begin(true, "prompt");
         draft.input.compose(Some(0..2), "中文", None);
         draft.accept();
         assert_eq!(draft.input.text, "中文");

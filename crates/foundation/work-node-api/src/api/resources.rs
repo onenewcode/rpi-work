@@ -46,9 +46,17 @@ pub struct NativeApply {
     #[serde(default)]
     pub supersedes_operation_id: Option<String>,
 }
+pub const SKILL_IMPORT_MAX_BYTES: usize = 1024 * 1024;
+pub const SKILL_IMPORT_MAX_FILES: usize = 128;
+pub const SKILL_ENTRY_MAX_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 pub enum NativeManagement {
+    /// Explicit desktop import of a project-scoped Skill snapshot.
+    ImportSkill {
+        files: BTreeMap<String, Vec<u8>>,
+    },
     Inspect {
         reference: String,
     },

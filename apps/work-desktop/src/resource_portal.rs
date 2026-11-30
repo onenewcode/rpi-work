@@ -64,7 +64,7 @@ impl ResourceTab {
 
 impl Shell {
     pub(crate) fn portal_open(&self) -> bool {
-        self.resource_settings.portal.online && self.resource_page.is_some()
+        self.resource_settings.portal.online && self.resource_tab.is_some()
     }
 
     pub(super) fn portal_install_pending(&self) -> bool {
@@ -77,6 +77,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_portal_mode(online, cx);
+        self.resource_search.focus.focus(window);
+    }
+
+    pub(super) fn set_portal_mode(&mut self, online: bool, cx: &mut Context<Self>) {
         self.resource_settings.portal = Panel {
             online,
             ..Panel::default()
@@ -86,8 +91,7 @@ impl Shell {
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
-        self.search.clear();
-        self.search.focus.focus(window);
+        self.resource_search.clear();
         if online {
             self.search_portal(cx);
         }
@@ -97,15 +101,15 @@ impl Shell {
     pub(crate) fn search_portal(&mut self, cx: &mut Context<Self>) {
         if !self.portal_open()
             || self.resource_settings.portal.form.is_some()
-            || !self.search.buffer.is_committed()
+            || !self.resource_search.buffer.is_committed()
         {
             return;
         }
-        self.read_portal(1, self.search.buffer.text.trim().to_owned(), cx);
+        self.read_portal(1, self.resource_search.buffer.text.trim().to_owned(), cx);
     }
 
     fn read_portal(&mut self, page: u32, text: String, cx: &mut Context<Self>) {
-        let Some(kind) = self.resource_page.map(ResourceTab::portal_kind) else {
+        let Some(kind) = self.resource_tab.map(ResourceTab::portal_kind) else {
             return;
         };
         let Some(node) = &self.node else { return };
@@ -256,7 +260,7 @@ impl Shell {
             &entry.description_zh
         };
         let installed = self
-            .resource_page
+            .resource_tab
             .and_then(|tab| self.portal_installed(entry, tab.kind()));
         div()
             .flex()
@@ -323,7 +327,7 @@ impl Shell {
     }
 
     fn review_portal(&mut self, entry: PortalPackage, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self.resource_page.map(ResourceTab::kind) else {
+        let Some(kind) = self.resource_tab.map(ResourceTab::kind) else {
             return;
         };
         if !self.portal_install_ready() || entry.build_mode != "prebuilt" {
@@ -358,7 +362,7 @@ impl Shell {
             return false;
         }
         self.resource_settings.destination = None;
-        self.search.focus.focus(window);
+        self.resource_search.focus.focus(window);
         cx.notify();
         true
     }
@@ -375,6 +379,7 @@ impl Shell {
             installed_offer(target.catalog, &form.entry, form.kind, Some(form.scope)).is_some()
         });
         let can_install = self.portal_install_ready() && target.is_some() && !installed;
+        let form_kind = form.kind;
         let body = div()
             .flex()
             .flex_col()
@@ -418,11 +423,12 @@ impl Shell {
                 form.child(self.text("此安装位置已有同名资源。", 13.0, palette.success))
             })
             .when(can_install, |form| {
-                form.child(self.text(
-                    "确认信任此来源后，节点将下载并安装该版本。",
-                    13.0,
-                    palette.muted,
-                ))
+                let guidance = if form_kind == NativeKind::Extension {
+                    "确认信任此来源后，节点将下载并安装该版本。安装可能重新连接空闲会话，旧版运行时未保存的模型和思考等级可能恢复为默认值。"
+                } else {
+                    "确认信任此来源后，节点将下载并安装该版本。"
+                };
+                form.child(self.text(guidance, 13.0, palette.muted))
             });
         let actions = self.resource_form_actions().child(
             self.resource_confirm_button("portal-confirm", "信任并安装", can_install)
@@ -505,27 +511,47 @@ impl Shell {
                 Err(_) => (None, None),
             };
             let release = &target.release;
-            let (feedback, message) = match receipt {
-                Some(Ok(receipt)) if !receipt.native.success => {
-                    let detail = receipt.native.diagnostics;
-                    let message = if detail.trim().is_empty() {
+            let (feedback, message) = match receipt.as_ref() {
+                Some(Ok(receipt))
+                    if receipt.native.observation["data"]["outcome"] == "inUse"
+                        || receipt.native.observation["error"]
+                            .as_str()
+                            .is_some_and(|error| error.contains("resource scope is in use")) =>
+                {
+                    (
+                        InstallFeedback::Failed,
+                        format!(
+                            "安装失败 · {release}。扩展目录正在使用中，请等待相关任务完成后重试。"
+                        ),
+                    )
+                }
+                Some(Ok(receipt))
+                    if !receipt.native.success
+                        && receipt.native.observation["data"]["outcome"] != "unconfirmed" =>
+                {
+                    let detail = receipt.native.observation["error"]
+                        .as_str()
+                        .filter(|detail| !detail.trim().is_empty())
+                        .unwrap_or(receipt.native.diagnostics.trim());
+                    let message = if detail.is_empty() {
                         format!("安装失败 · {release}。节点拒绝安装该资源。")
                     } else {
                         format!("安装失败 · {release}\n{detail}")
                     };
                     (InstallFeedback::Failed, message)
                 }
-                Some(Ok(_))
-                    if observed.as_ref().is_some_and(|catalog| {
-                        catalog.resources.iter().any(|resource| {
-                            resource.scope == scope
-                                && matches_release(resource, kind, &name, &version)
-                        })
-                    }) =>
+                Some(Ok(receipt))
+                    if receipt.native.success
+                        && observed.as_ref().is_some_and(|catalog| {
+                            catalog.resources.iter().any(|resource| {
+                                resource.scope == scope
+                                    && matches_release(resource, kind, &name, &version)
+                            })
+                        }) =>
                 {
                     (InstallFeedback::Success, format!("安装成功 · {release}"))
                 }
-                Some(Err(error)) if resource_install_rejected(&error) => (
+                Some(Err(error)) if resource_install_rejected(error) => (
                     InstallFeedback::Failed,
                     format!("安装失败 · {release}\n{error}"),
                 ),
@@ -540,9 +566,17 @@ impl Shell {
                     .project
                     .and_then(|index| shell.snapshot.projects.get(index))
                     .is_some_and(|selected| selected.id == target.project);
+                let released = receipt.as_ref().and_then(|receipt| receipt.as_ref().ok());
+                if target.node == shell.navigation_node_key()
+                    && released.is_some_and(|receipt| {
+                        shell.resource_receipt_released_session(&receipt.native)
+                    })
+                {
+                    shell.rebind_session(cx);
+                }
                 shell.resource_settings.portal_install.pending = None;
                 shell.resource_settings.portal_install.result = Some((target, feedback, message));
-                if active && shell.resource_page_open() {
+                if active && shell.resource_tab.is_some() {
                     shell.resource_settings.pending = None;
                     if let Some(catalog) = observed.filter(|_| same_project) {
                         shell.accept_resource_catalog(Ok(catalog));
@@ -557,7 +591,7 @@ impl Shell {
             pending: Some((pending_target, task)),
             ..Install::default()
         };
-        self.search.focus.focus(window);
+        self.resource_search.focus.focus(window);
         cx.notify();
     }
 
@@ -576,7 +610,7 @@ impl Shell {
             )
         } else {
             let (target, feedback, message) = install.result.as_ref()?;
-            if self.resource_page.map(ResourceTab::kind) != Some(target.kind) {
+            if self.resource_tab.map(ResourceTab::kind) != Some(target.kind) {
                 return None;
             }
             (target, message.clone(), *feedback)

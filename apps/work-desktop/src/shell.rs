@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
     FontWeight, Hsla, MouseButton, MouseMoveEvent, ScrollHandle, SharedString, Task, Window,
-    WindowControlArea, div, prelude::*, px, relative,
+    WindowControlArea, div, img, prelude::*, px, relative,
 };
 use rpi_extcore::reply::ReplyKind;
 use serde_json::Value;
@@ -192,6 +192,7 @@ const PROGRESS_REPLY_GROUP: &str = "progress-reply";
 const COMPACT_NAVIGATION_WIDTH: f32 = 700.0;
 const EXPANDED_NAVIGATION_WIDTH: f32 = 1200.0;
 const NAVIGATION_WIDTH: f32 = 275.0;
+const WORKBENCH_RAIL_WIDTH: f32 = 42.0;
 const DONATION_URL: &str = "https://rpi.laofu.online/support.html";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,13 +346,14 @@ pub struct Shell {
     collaboration: collaboration::Panel,
     node_connection: node_connection::Form,
     node_share: node_share::Share,
-    resource_page: Option<resource_settings::ResourceTab>,
+    resource_tab: Option<resource_settings::ResourceTab>,
     resource_inspect_focus: FocusHandle,
     resource_settings: resource_settings::Panel,
     provider_settings: provider_settings::Panel,
     chat_integrations: chat_integrations::Panel,
     rpi_hosts: rpi_hosts::Panel,
     search: editor::SearchInput,
+    resource_search: editor::SearchInput,
     workbench_search: workbench_search::Panel,
     session_context: session_context::Panel,
     finish_notice: Option<(SharedString, Task<()>)>,
@@ -387,6 +389,7 @@ pub struct Shell {
     browser: browser::Tabs,
     composer_config: composer_config::Panel,
     composer_commands: composer_commands::Menu,
+    slash_catalog: composer_commands::SessionCatalog,
     desktop_plugins: desktop_plugins::Catalog,
     file_references: file_reference::Panel,
     creating_session: Option<Task<()>>,
@@ -491,13 +494,14 @@ impl Shell {
             collaboration: collaboration::Panel::default(),
             node_connection: node_connection::Form::new(cx),
             node_share: node_share::Share::new(cx),
-            resource_page: None,
+            resource_tab: None,
             resource_inspect_focus: cx.focus_handle().tab_stop(true),
             resource_settings: resource_settings::Panel::default(),
             provider_settings: provider_settings::Panel::default(),
             chat_integrations: chat_integrations::Panel::default(),
             rpi_hosts: rpi_hosts::Panel::default(),
             search: editor::SearchInput::new(cx),
+            resource_search: editor::SearchInput::new(cx),
             workbench_search: workbench_search::Panel::new(cx),
             session_context: session_context::Panel::new(cx),
             finish_notice: None,
@@ -533,6 +537,7 @@ impl Shell {
             browser: browser::Tabs::default(),
             composer_config: composer_config::Panel::default(),
             composer_commands: composer_commands::Menu::default(),
+            slash_catalog: composer_commands::SessionCatalog::default(),
             desktop_plugins: if fixture {
                 desktop_plugins::Catalog::default()
             } else {
@@ -549,14 +554,31 @@ impl Shell {
             reading: transcript::Reading::default(),
             drafts: HashMap::new(),
             draft_storage: (!fixture).then(draft_storage::Storage::new).flatten(),
-            _draft_observer: cx.observe_self(|shell, _| shell.persist_drafts()),
-            _save_on_release: cx.on_release(|shell, _| {
-                shell.persist_drafts();
-                shell.save_reading_state();
+            _draft_observer: cx.observe_self(|shell, cx| {
+                shell.persist_drafts(cx.background_executor());
             }),
-            _save_on_quit: cx.on_app_quit(|shell, _| {
-                shell.save_reading_state();
-                std::future::ready(())
+            _save_on_release: cx.on_release(|shell, cx| {
+                shell.persist_drafts(cx.background_executor());
+                shell.save_reading_state(cx.background_executor());
+            }),
+            _save_on_quit: cx.on_app_quit(|shell, cx| {
+                let executor = cx.background_executor();
+                shell.persist_drafts(executor);
+                shell.save_reading_state(executor);
+                let drafts: Vec<_> = shell
+                    .draft_storage
+                    .iter()
+                    .flat_map(|storage| storage.writers())
+                    .collect();
+                let reading: Vec<_> = shell.reading.writers().collect();
+                executor.spawn(async move {
+                    for writer in drafts {
+                        writer.flush();
+                    }
+                    for writer in reading {
+                        writer.flush();
+                    }
+                })
             }),
             selecting_attachments: HashSet::new(),
             focus: cx.focus_handle(),
@@ -568,6 +590,7 @@ impl Shell {
         shell.apply_appearance(appearance, true);
         if !fixture {
             shell.start_session_catalog(cx);
+            shell.start_remote_health(cx);
             shell.change_session(session, cx);
             shell.show_project_tab(project_files::Tab::Changes, cx);
         }
@@ -832,6 +855,7 @@ impl Shell {
             if let Some(index) = session {
                 self.load_reading_state(index);
             }
+            self.save_reading_state(cx.background_executor());
             self.reading.switch(
                 self.session,
                 session,
@@ -861,6 +885,7 @@ impl Shell {
     }
 
     fn rebind_session(&mut self, cx: &mut Context<Self>) {
+        self.slash_catalog = composer_commands::SessionCatalog::default();
         self.queue.select();
         self.composer_config.reset_observation();
         self.frame = None;
@@ -873,8 +898,27 @@ impl Shell {
         if let Some((node, index)) = self.node.as_ref().zip(self.session) {
             let session_id = self.snapshot.sessions[index].id.clone();
             let (mut updates, cancel) = node.watch(session_id);
+            let executor = cx.background_executor().clone();
             let display = cx.spawn(async move |this, cx| {
-                while let Some(result) = updates.recv().await {
+                let mut pending = None;
+                loop {
+                    let result = match pending.take() {
+                        Some(result) => result,
+                        None => match updates.recv().await {
+                            Some(result) => result,
+                            None => break,
+                        },
+                    };
+                    let result = match result {
+                        Ok(frame) if frame.event == "message_update" => {
+                            let deadline = executor.timer(Duration::from_millis(16));
+                            let (frame, boundary) =
+                                frame.coalesce_updates(&mut updates, deadline).await;
+                            pending = boundary;
+                            Ok(frame)
+                        }
+                        result => result,
+                    };
                     let stop = this
                         .update(cx, |shell, cx| {
                             if shell.session != Some(index) {
@@ -884,6 +928,8 @@ impl Shell {
                                 Ok(frame) => shell.apply_frame(index, frame, cx),
                                 Err(error) => {
                                     shell.frame = None;
+                                    shell.slash_catalog =
+                                        composer_commands::SessionCatalog::default();
                                     shell.run_timing = session_context::RunTiming::default();
                                     shell.tool_timings = tool_timing::ToolTimings::default();
                                     shell.composer_config.close_menu();
@@ -1017,7 +1063,16 @@ impl Shell {
                 && matches!(frame.event.as_str(), "agent_settled" | "connection_online"));
         let refresh_config = final_access;
         let clear_config = frame.access.is_none();
+        if matches!(
+            frame.event.as_str(),
+            "connection_reconnecting" | "resync_required"
+        ) {
+            self.slash_catalog = composer_commands::SessionCatalog::default();
+        }
         self.frame = Some(frame);
+        if final_access && !clear_config {
+            self.observe_slash_commands(cx);
+        }
         if refresh_queue {
             self.refresh_queue(cx);
         }
@@ -1114,6 +1169,9 @@ impl Shell {
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
+        if self.send_slash_command(cx) {
+            return;
+        }
         if self.welcome_can_send() {
             let draft = &self.drafts[&self.draft_key()];
             self.create_session(
@@ -1215,7 +1273,8 @@ impl Shell {
             self.actions.remove(&index);
         }
         self.queue.clear_notice(index);
-        draft.begin(include_draft);
+        let kind = input.kind();
+        draft.begin(include_draft, kind);
         if include_draft && let Some(storage) = &mut self.draft_storage {
             storage.persist(key, &self.drafts, &self.queue);
         }
@@ -1225,11 +1284,26 @@ impl Shell {
             this.update(cx, |shell, cx| {
                 let draft = shell.drafts.entry(DraftKey::Session(index)).or_default();
                 match result {
-                    Ok(Ok(Ok(reply))) => match command_admission(reply, Some("prompt"), false) {
-                        Some(Ok(())) => shell.finish_prompt(index, Ok(())),
-                        Some(Err(reason)) => shell.finish_prompt(index, Err(reason)),
-                        None => draft.unknown(None),
-                    },
+                    Ok(Ok(Ok(reply))) => {
+                        let output =
+                            (kind == "execute_command").then(|| slash_output(reply.data.as_ref()));
+                        match command_admission(
+                            reply,
+                            Some(kind),
+                            matches!(kind, "compact" | "invoke_package_command"),
+                        ) {
+                            Some(Ok(())) => {
+                                shell.finish_prompt(index, Ok(()));
+                                shell
+                                    .drafts
+                                    .entry(DraftKey::Session(index))
+                                    .or_default()
+                                    .notice = output;
+                            }
+                            Some(Err(reason)) => shell.finish_prompt(index, Err(reason)),
+                            None => draft.unknown(None),
+                        }
+                    }
                     Ok(Ok(Err(ClientError::OperationOutcomeUnknown { operation }))) => {
                         draft.unknown(Some(operation))
                     }
@@ -1245,7 +1319,7 @@ impl Shell {
                         "prompt acknowledgement: {}",
                         if draft.pending().uncertain {
                             "unknown"
-                        } else if draft.notice.is_some() {
+                        } else if kind != "execute_command" && draft.notice.is_some() {
                             "rejected"
                         } else {
                             "accepted"
@@ -1277,11 +1351,10 @@ impl Shell {
         if !self.session_controls().online || self.checking_receipts.contains(&index) {
             return;
         }
-        let Some(operation) = self
+        let Some((operation, kind)) = self
             .drafts
             .get(&DraftKey::Session(index))
-            .and_then(Draft::receipt)
-            .cloned()
+            .and_then(|draft| Some((draft.receipt()?.clone(), draft.request_kind()?)))
         else {
             return;
         };
@@ -1292,11 +1365,13 @@ impl Shell {
             this.update(cx, |shell, cx| {
                 shell.checking_receipts.remove(&index);
                 let draft = shell.drafts.entry(DraftKey::Session(index)).or_default();
-                match result
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|status| interpret_receipt(status, Some("prompt"), false))
-                {
+                match result.ok().and_then(Result::ok).and_then(|status| {
+                    interpret_receipt(
+                        status,
+                        Some(kind),
+                        matches!(kind, "compact" | "invoke_package_command"),
+                    )
+                }) {
                     Some(Ok(())) => shell.finish_prompt(index, Ok(())),
                     Some(Err(reason)) => shell.finish_prompt(index, Err(reason)),
                     None => draft.notice = Some("暂无可验证的发送回执，草稿已保留".into()),
@@ -1475,8 +1550,15 @@ impl Shell {
                     .pl(px(7.0))
                     .flex_none()
                     .child(
-                        self.text("RPI Work", 16.0, palette.text)
-                            .font_weight(FontWeight::SEMIBOLD),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(img("branding/rpi-256.png").size(px(24.0)).flex_none())
+                            .child(
+                                self.text("rpi", 16.0, palette.text)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            ),
                     )
                     .child(
                         div()
@@ -1549,10 +1631,10 @@ impl Shell {
                                         shell.close_resource_page();
                                         shell.dismiss_drawer(window);
                                         shell.focus_composer(window);
-                                        shell.create_session(SessionCreation::New, cx);
                                     } else {
                                         shell.open_new_conversation(window, cx);
                                     }
+                                    shell.create_session(SessionCreation::New, cx);
                                 }))
                             })
                             .when(!enabled, |button| button.opacity(0.6).cursor_default()),
@@ -1997,7 +2079,7 @@ impl Shell {
                 return true;
             }
             if self.resource_page_open() {
-                self.search.focus.focus(window);
+                self.resource_search.focus.focus(window);
             } else {
                 self.focus_composer(window);
             }
@@ -2098,7 +2180,7 @@ impl Shell {
             .flex_col()
             .items_center()
             .flex_none()
-            .w(px(52.0))
+            .w(px(WORKBENCH_RAIL_WIDTH))
             .py(px(8.0))
             .gap(px(5.0))
             .bg(palette.titlebar)
@@ -2177,7 +2259,7 @@ impl Shell {
             .flex_none()
             .items_center()
             .justify_between()
-            .h(px(if compact { 44.0 } else { 46.0 }))
+            .h(px(38.0))
             .bg(palette.titlebar)
             .pr(px(if compact { 5.0 } else { 12.0 }))
             .pl(px(if cfg!(target_os = "macos") {
@@ -2307,11 +2389,10 @@ impl Shell {
                             actions.child(
                                 self.navigation_tooltip(
                                     self.navigation_control(
-                                        self.icon_button(
-                                            "header-node",
-                                            self.navigation_node_icon(),
-                                            28.0,
-                                        ),
+                                        self.button("header-node", "")
+                                            .w(px(28.0))
+                                            .px_0()
+                                            .child(self.navigation_node_icon(16.0)),
                                         true,
                                     )
                                     .on_click(cx.listener(
@@ -2319,7 +2400,9 @@ impl Shell {
                                             shell.open_collaboration_settings(window, cx);
                                         },
                                     )),
-                                    self.navigation_node_label(),
+                                    self.navigation_node_status_tooltip(
+                                        &self.navigation_node_label(),
+                                    ),
                                 ),
                             )
                         })
@@ -3667,7 +3750,7 @@ impl Shell {
             )
     }
 
-    fn composer(&self, inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn composer(&self, inset: f32, reading_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let key = self.draft_key();
         let draft = self.drafts.get(&key);
@@ -3760,8 +3843,8 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
-                    .w_full()
-                    .max_w(px(READING_WIDTH))
+                    // Give percentage-width children the clamped width during layout.
+                    .w(px(reading_width.clamp(0.0, READING_WIDTH)))
                     .mx_auto()
                     .children(self.fork_status(cx))
                     .child(self.approvals(&controls, cx))
@@ -4019,7 +4102,11 @@ impl Render for Shell {
         }
         let compact = navigation_layout == NavigationLayout::Drawer;
         let overlay = width <= 900.0;
-        let rail = if compact || self.immersive { 0.0 } else { 52.0 };
+        let rail = if compact || self.immersive {
+            0.0
+        } else {
+            WORKBENCH_RAIL_WIDTH
+        };
         let navigation = if !compact && !self.immersive && self.desktop_navigation_open() {
             NAVIGATION_WIDTH
         } else {
@@ -4162,9 +4249,10 @@ impl Render for Shell {
                     .when(navigation > 0.0, |body| {
                         body.child(self.sidebar(window, cx))
                     })
-                    .when_some(self.resource_page, |body, tab| {
-                        body.child(self.resource_page(tab, remaining, window, cx))
-                    })
+                    .when_some(
+                        self.resource_tab.filter(|_| self.resource_page_open()),
+                        |body, tab| body.child(self.resource_page(tab, remaining, window, cx)),
+                    )
                     .when(!full && !self.resource_page_open(), |body| {
                         body.child(
                             div()
@@ -4188,7 +4276,7 @@ impl Render for Shell {
                                         )
                                     },
                                 )
-                                .child(self.composer(inset, cx)),
+                                .child(self.composer(inset, reading_width, cx)),
                         )
                     })
                     .when(docked, |body| {
@@ -4353,6 +4441,22 @@ impl Render for Shell {
                 )
             })
     }
+}
+
+fn slash_output(data: Option<&Value>) -> String {
+    let Some(data) = data.filter(|value| !value.is_null()) else {
+        return "命令已完成。".into();
+    };
+    let text = data
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| data.to_string());
+    let mut chars = text.chars();
+    let mut preview = chars.by_ref().take(400).collect::<String>();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
 }
 
 fn rejected(error: &ClientError) -> bool {

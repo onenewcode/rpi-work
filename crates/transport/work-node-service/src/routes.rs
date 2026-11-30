@@ -526,6 +526,7 @@ async fn perform(
         ("GET", ["agent-backends"]) => json!({"backends":w.agent_backends().await?}),
         ("GET", ["sessions", id, "agent-binding"]) => json!(w.session_agent_binding(id).await?),
         ("GET", ["sessions", id, "access"]) => json!(w.session_access(id).await?),
+        ("GET", ["sessions", id, "slash-commands"]) => json!(w.session_slash_commands(id).await?),
         ("GET", ["sessions", id, "message-summaries"]) => {
             w.command_data::<Value>(
                 id,

@@ -7,7 +7,7 @@ use fs2::FileExt;
 use rpi_extcore::resources::{
     ApplyResourcesRequest, MainPackage, NativeBinding, ResourceError, ResourceErrorKind,
     ResourceHistoryCursor, ResourceHistoryRequest, ResourceObservation, ResourceOperation,
-    ResourceOperationStatus, ResourceScope, ResourceSelection, ResourceTools,
+    ResourceOperationStatus, ResourceResult, ResourceScope, ResourceSelection, ResourceTools,
     local::{
         LocalResourceOperation, LocalResourceRequest, LocalResourceResult, ResourceKind,
         capabilities,
@@ -23,6 +23,7 @@ use work_node_api::api::{
 };
 
 mod legacy_extensions;
+mod skill_import;
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -414,9 +415,18 @@ impl LocalWorkspace {
         project: &str,
         request: NativeManagement,
     ) -> Result<NativeReceipt, WorkspaceError> {
+        self.manage_resource_request(project, request, false).await
+    }
+
+    pub(super) async fn manage_resource_request(
+        &self,
+        project: &str,
+        request: NativeManagement,
+        retry_after_idle_release: bool,
+    ) -> Result<NativeReceipt, WorkspaceError> {
         if matches!(request, NativeManagement::Inspect { .. }) {
             let _lease = self.inner.lifecycle.read().await;
-            return self.manage_resource(project, request).await;
+            return self.manage_resource(project, request, false).await;
         }
         let lease = self.inner.lifecycle.clone().write_owned().await;
         let owner = self.clone();
@@ -424,7 +434,9 @@ impl LocalWorkspace {
         // Keep the lease until the native worker settles, even if the caller disconnects.
         tokio::spawn(async move {
             let _lease = lease;
-            owner.manage_resource(&project, request).await
+            owner
+                .manage_resource(&project, request, retry_after_idle_release)
+                .await
         })
         .await
         .map_err(|_| {
@@ -437,10 +449,14 @@ impl LocalWorkspace {
         &self,
         project: &str,
         request: NativeManagement,
+        retry_after_idle_release: bool,
     ) -> Result<NativeReceipt, WorkspaceError> {
         let service = self.project_service(project)?;
         let catalog = self.catalog_for(&service).await?;
         let (s, operation) = match request {
+            NativeManagement::ImportSkill { files } => {
+                return self.import_skill(project, &service, &catalog, files).await;
+            }
             NativeManagement::Recover { scope: s } => (s, LocalResourceOperation::Recover),
             NativeManagement::Inspect { ref reference } => {
                 let r = Self::resolve(&catalog, reference, None)?;
@@ -535,23 +551,19 @@ impl LocalWorkspace {
                 (r.scope, op)
             }
         };
-        let result = self
-            .manage_local_resource(
+        let run = || {
+            self.manage_local_resource(
                 &service,
                 LocalResourceRequest {
                     project_id: project.into(),
                     scope: scope(s),
-                    operation,
+                    operation: operation.clone(),
                 },
                 Some(&catalog.profile),
             )
+        };
+        self.run_resource_mutation(project, s, retry_after_idle_release, run)
             .await
-            .map_err(resource_error)?;
-        Ok(NativeReceipt {
-            success: result.success,
-            observation: result.observation,
-            diagnostics: result.diagnostics,
-        })
     }
     async fn remove_installed_extension(
         &self,
@@ -565,7 +577,7 @@ impl LocalWorkspace {
         } else {
             None
         };
-        let run = async || {
+        let run = || async {
             if let Some(package) = legacy_package {
                 return legacy_extensions::uninstall(service, resource, package).await;
             }
@@ -583,11 +595,24 @@ impl LocalWorkspace {
             )
             .await
         };
+        self.run_resource_mutation(project, resource.scope, true, run)
+            .await
+    }
+
+    async fn run_resource_mutation<Fut>(
+        &self,
+        project: &str,
+        scope: NativeScope,
+        retry_after_idle_release: bool,
+        run: impl Fn() -> Fut,
+    ) -> Result<NativeReceipt, WorkspaceError>
+    where
+        Fut: Future<Output = ResourceResult<LocalResourceResult>>,
+    {
         let mut result = run().await.map_err(resource_error)?;
-        if extension_scope_busy(&result) {
-            // The native CLI holds the exclusive store lease during removal. Only
-            // retire idle Work hosts after the CLI has reported a lease conflict.
-            let release = self.release_resource_hosts(project, resource.scope).await?;
+        if retry_after_idle_release && extension_scope_busy(&result) {
+            // Retire idle Work hosts only after native management reports a lease conflict.
+            let release = self.release_resource_hosts(project, scope).await?;
             if release.blocked.is_empty() && !release.released.is_empty() {
                 result = run().await.unwrap_or_else(|_| LocalResourceResult {
                     success: false,
@@ -599,7 +624,7 @@ impl LocalWorkspace {
                 result.observation["releasedSessions"] = json!(release.released);
             }
         }
-        if extension_scope_busy(&result) {
+        if retry_after_idle_release && extension_scope_busy(&result) {
             result.observation["data"] = json!({"outcome": "inUse"});
         }
         Ok(NativeReceipt {

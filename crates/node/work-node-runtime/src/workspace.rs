@@ -43,6 +43,7 @@ mod portal;
 mod project_git;
 mod providers;
 mod resources;
+mod slash;
 use migration::{load_aliases, migrate_registries};
 
 #[derive(Debug, thiserror::Error)]
@@ -1150,6 +1151,9 @@ impl LocalWorkspace {
         if !command_allowlist::allowed_commands().any(|allowed| allowed == command.kind) {
             return Err(WorkspaceError::Local(LocalError::Unsupported(command.kind)));
         }
+        if command_allowlist::is_slash_invocation(&command.kind) {
+            slash::validate_invocation(&command.kind, &payload)?;
+        }
         let lease = self.inner.lifecycle.read().await;
         let service = self.session_service(session_id)?;
         let _: SessionSummary = decode(service::open_session(&service, session_id.into()).await)?;
@@ -1184,18 +1188,16 @@ impl LocalWorkspace {
         // The host is guaranteed live after open, but waiting for its response
         // must not prevent shutdown from stopping an unresponsive child.
         drop(lease);
-        // extcore's raw command gate predates these two bounded reads. Use the
-        // same live host, never a second process or a transcript fallback.
-        if command_allowlist::is_timeline_read(&command.kind)
-            && !rpi_extcore::protocol::SUPPORTED_COMMANDS.contains(&command.kind.as_str())
-        {
+        // Send explicitly supported newer RPCs to the host admitted above.
+        if command_allowlist::requires_compatibility_bridge(&command.kind) {
+            service.touch_session(session_id).await;
             let request_id = rpi_extcore::protocol::command_id(&command);
             let mut value = local(serde_json::to_value(&command).map_err(LocalError::from))?;
             value["id"] = request_id;
             let response = host.send(value).await.map_err(|_| {
                 WorkspaceError::Local(LocalError::Service {
                     kind: ReplyKind::HostUnavailable,
-                    message: "native message query unavailable".into(),
+                    message: format!("native {} unavailable", command.kind),
                 })
             })?;
             return local(serde_json::from_value(response).map_err(LocalError::from));

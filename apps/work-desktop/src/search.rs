@@ -223,14 +223,6 @@ impl Shell {
             }
         } else if self.collaboration_modal_focus().is_none() && self.settings.open {
             self.activate_settings_search(select, window, cx);
-        } else if self.resource_install_field_label().is_some() {
-            if select {
-                self.finish_resource_install_field(window, cx);
-            }
-        } else if self.portal_open() && !self.workbench_search.open {
-            if select {
-                self.search_portal(cx);
-            }
         } else if self.workbench_search.open
             && self.search.buffer.is_committed()
             && let Some(target) = self

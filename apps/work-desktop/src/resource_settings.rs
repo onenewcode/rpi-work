@@ -71,7 +71,24 @@ enum Inspection {
 
 impl Shell {
     pub(super) fn resource_page_open(&self) -> bool {
-        self.resource_page.is_some()
+        self.resource_tab.is_some() && !self.settings.open
+    }
+
+    pub(super) fn open_resource_catalog(
+        &mut self,
+        scroll: Option<ScrollHandle>,
+        online: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resource_tab.is_some() {
+            return;
+        }
+        self.resource_tab = Some(ResourceTab::Packages);
+        if let Some(scroll) = scroll {
+            self.resource_settings.scroll = scroll;
+        }
+        self.read_resource_catalog(cx);
+        self.set_portal_mode(online, cx);
     }
 
     pub(super) fn extension_status(&self, name: &str) -> &'static str {
@@ -116,26 +133,30 @@ impl Shell {
         self.overlay = None;
         self.input_dragging = false;
         self.browser.restore_composer_focus();
-        if self.resource_page.is_none() {
+        if self.resource_tab.is_none() {
             self.user_history.reset();
-            self.search.clear();
             self.navigation_revision += 1;
-            self.resource_page = Some(ResourceTab::Packages);
-            self.read_resource_catalog(cx);
-            self.switch_portal_tab(true, window, cx);
+            self.open_resource_catalog(None, true, cx);
         }
-        self.search.focus.focus(window);
+        self.resource_search.focus.focus(window);
         cx.notify();
     }
 
     pub(super) fn close_resource_page(&mut self) -> bool {
-        if self.resource_page.take().is_none() {
+        if self.resource_tab.take().is_none() {
             return false;
         }
         self.reset_resource_catalog();
-        self.search.clear();
         self.input_dragging = false;
         true
+    }
+
+    pub(super) fn dismiss_resource_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cancel_portal_install(window, cx) || self.cancel_resource_install(window, cx)
     }
 
     pub(super) fn return_from_resources(
@@ -143,10 +164,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.cancel_portal_install(window, cx)
-            || self.cancel_resource_install(window, cx)
-            || self.close_resource_configuration(window, cx)
-        {
+        if self.dismiss_resource_form(window, cx) {
             return true;
         }
         let closed = self.close_resource_page();
@@ -158,13 +176,13 @@ impl Shell {
     }
 
     pub(super) fn reveal_resource_focus(&self, window: &Window) {
-        if !self.resource_page_open() {
+        if self.resource_tab.is_none() {
             return;
         }
         let scroll = &self.resource_settings.scroll;
         if self.resource_inspect_focus.is_focused(window) {
             scroll.scroll_to_bottom();
-        } else if self.search.focus.is_focused(window)
+        } else if self.resource_search.focus.is_focused(window)
             && self.resource_settings.install_form.is_none()
         {
             scroll.set_offset(point(px(0.0), px(0.0)));
@@ -193,6 +211,7 @@ impl Shell {
     }
 
     pub(super) fn reset_resource_catalog(&mut self) {
+        self.resource_search.clear();
         self.resource_settings = Panel {
             install: std::mem::take(&mut self.resource_settings.install),
             portal_install: std::mem::take(&mut self.resource_settings.portal_install),
@@ -254,27 +273,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let viewport_width = f32::from(window.viewport_size().width);
-        let compact = viewport_width <= 700.0;
-        let stacked = compact || width < 650.0;
+        let compact = viewport_width <= super::COMPACT_NAVIGATION_WIDTH;
         let inset = px(if compact {
             17.0
         } else {
             (viewport_width * 0.04).clamp(20.0, 64.0)
         });
-        let (body, actions) = if let Some(form) = &self.resource_settings.install_form {
-            let (body, actions) = self.resource_install_form(form, cx);
-            (body, Some(actions))
-        } else if let Some(form) = &self.resource_settings.configuration_form {
-            (self.resource_configuration_form(form, cx), None)
-        } else if self.resource_settings.portal.form.is_some() {
-            let (body, actions) = self.portal_install_form(cx);
-            (body, Some(actions))
-        } else {
-            (
-                self.resource_page_body(tab, viewport_width, stacked, window, cx),
-                None,
-            )
-        };
+        let (body, actions) = self.resource_content(tab, width, window, cx);
         div()
             .flex()
             .flex_col()
@@ -304,6 +309,65 @@ impl Shell {
                         .bg(self.palette.bg),
                 )
             })
+    }
+
+    pub(super) fn resource_catalog_settings(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(tab) = self.resource_tab else {
+            return div();
+        };
+        let (body, actions) = self.resource_content(tab, width, window, cx);
+        div()
+            .child(body)
+            .children(actions.map(|actions| actions.mt_4()))
+    }
+
+    pub(super) fn project_resources_settings(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.resource_settings.configuration_form.is_some() {
+            self.resource_catalog_settings(width, window, cx)
+        } else {
+            self.resource_session_list(cx)
+        }
+    }
+
+    fn resource_content(
+        &self,
+        tab: ResourceTab,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, Option<Div>) {
+        if let Some(form) = &self.resource_settings.install_form {
+            let (body, actions) = self.resource_install_form(form, cx);
+            return (body, Some(actions));
+        }
+        if let Some(form) = &self.resource_settings.configuration_form {
+            return (self.resource_configuration_form(form, cx), None);
+        }
+        if self.resource_settings.portal.form.is_some() {
+            let (body, actions) = self.portal_install_form(cx);
+            return (body, Some(actions));
+        }
+        let viewport_width = f32::from(window.viewport_size().width);
+        let stacked = viewport_width <= super::COMPACT_NAVIGATION_WIDTH || width < 650.0;
+        let narrow = if self.settings.open {
+            width
+        } else {
+            viewport_width
+        } <= 1200.0;
+        (
+            self.resource_page_body(tab, narrow, stacked, window, cx),
+            None,
+        )
     }
 
     fn resource_form_actions(&self) -> Div {
@@ -339,44 +403,56 @@ impl Shell {
     fn resource_page_body(
         &self,
         tab: ResourceTab,
-        viewport_width: f32,
+        narrow: bool,
         stacked: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let compact = window.viewport_size().width <= px(700.0);
+        let compact = window.viewport_size().width <= px(super::COMPACT_NAVIGATION_WIDTH);
         let project = self
             .project
             .and_then(|index| self.snapshot.projects.get(index));
+        let in_settings = self.settings.open;
+        let refresh = project.is_some() && self.node.is_some() && !self.portal_open();
         div()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(if compact { 10.0 } else { 20.0 }))
-                    .mb(px(if compact { 22.0 } else { 29.0 }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(
-                                self.text(
-                                    "资源目录",
-                                    if compact { 22.0 } else { 26.0 },
-                                    palette.text,
-                                )
-                                .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .children(project.map(|project| {
-                                self.text(project.name.clone(), 13.0, palette.muted).mt_1()
-                            })),
-                    )
-                    .when(
-                        project.is_some() && self.node.is_some() && !self.portal_open(),
-                        |heading| heading.child(self.resource_refresh(cx).h(px(34.0))),
-                    ),
-            )
+            .when(!in_settings || project.is_some(), |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(if compact { 10.0 } else { 20.0 }))
+                        .mb(px(if in_settings {
+                            12.0
+                        } else if compact {
+                            22.0
+                        } else {
+                            29.0
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(!in_settings, |heading| {
+                                    heading.child(
+                                        self.text(
+                                            self.tr("资源目录", "Resource Catalog"),
+                                            if compact { 22.0 } else { 26.0 },
+                                            palette.text,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                })
+                                .children(project.map(|project| {
+                                    self.text(project.name.clone(), 13.0, palette.muted)
+                                        .when(!in_settings, |label| label.mt_1())
+                                })),
+                        )
+                        .when(refresh, |heading| {
+                            heading.child(self.resource_refresh(cx).h(px(34.0)))
+                        }),
+                )
+            })
             .children(self.resource_install_notice(Some(tab.kind())))
             .children(self.portal_install_notice())
             .child(self.resource_toolbar(tab, stacked, window, cx))
@@ -384,7 +460,7 @@ impl Shell {
             .child(if self.portal_open() {
                 self.portal_catalog(cx)
             } else {
-                self.resource_page_content(tab.kind(), viewport_width <= 1200.0, stacked, cx)
+                self.resource_page_content(tab.kind(), narrow, stacked, cx)
             })
             .when(self.node.is_some() && !self.portal_open(), |body| {
                 body.child(self.resource_more_actions(tab.kind(), cx))
@@ -473,8 +549,8 @@ impl Shell {
                                 },
                             ))
                             .on_click(cx.listener(move |shell, _, window, cx| {
-                                if shell.resource_page != Some(entry) {
-                                    shell.resource_page = Some(entry);
+                                if shell.resource_tab != Some(entry) {
+                                    shell.resource_tab = Some(entry);
                                     shell.switch_portal_tab(shell.portal_open(), window, cx);
                                 }
                             }))
@@ -490,14 +566,14 @@ impl Shell {
                     .when(stacked, |field| field.w_full())
                     .when(!stacked, |field| field.w(px(190.0)))
                     .border_1()
-                    .border_color(if self.search.focus.is_focused(window) {
+                    .border_color(if self.resource_search.focus.is_focused(window) {
                         palette.strong_line
                     } else {
                         palette.line
                     })
                     .rounded(px(7.0))
                     .child(icon("search", 14.0, palette.muted))
-                    .child(self.search_input_element(cx))
+                    .child(self.resource_search_input(cx))
                     .when(self.portal_open(), |field| {
                         field.child(
                             self.button("search-portal", "搜索")
@@ -543,7 +619,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let query = self.search.buffer.text.trim().to_lowercase();
+        let query = self.resource_search.buffer.text.trim().to_lowercase();
         let resources = installed_resources(catalog, false);
         const PAGE_SIZE: usize = 10;
         let matching = resources
@@ -905,7 +981,7 @@ impl Shell {
             .child(
                 self.button("inspect-native-resource", "从节点检查")
                     .h(px(44.0))
-                    .when(self.resource_page_open(), |button| {
+                    .when(self.resource_tab.is_some(), |button| {
                         button.track_focus(&self.resource_inspect_focus)
                     })
                     .bg(palette.bg)

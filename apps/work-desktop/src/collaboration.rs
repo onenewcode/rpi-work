@@ -1,5 +1,7 @@
 //! The connected node and credential-free nearby discovery.
 
+use std::time::Duration;
+
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, FontWeight, SharedString, Task, Window,
     WindowHandle, div, prelude::*, px,
@@ -8,12 +10,14 @@ use work_client::DiscoveredNode;
 use work_viewmodel::connection::normalize_address;
 
 use super::{Shell, feature_entries::WEB_PACKAGE};
-use crate::data::Node;
-use crate::icons::icon;
+use crate::data::{AbortRead, Node};
+use crate::icons::{icon, remote_node_icon};
 
 #[derive(Default)]
 pub(super) struct Panel {
     connections: Option<ConnectionList>,
+    pub(super) remote_online: bool,
+    health_poll: Option<Task<()>>,
     discovery: Option<Task<()>>,
     nearby: Option<Result<Vec<DiscoveredNode>, ()>>,
     copied: Option<String>,
@@ -38,6 +42,7 @@ enum Modal {
 struct OpenNode {
     window: WindowHandle<Shell>,
     local: bool,
+    online: bool,
     address: Option<String>,
     identity: Option<String>,
 }
@@ -66,6 +71,7 @@ fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
             Some(OpenNode {
                 window,
                 local,
+                online: shell.collaboration.remote_online,
                 address: shell.collaboration_address(),
                 identity: shell.collaboration_identity().map(str::to_owned),
             })
@@ -99,6 +105,55 @@ pub(super) fn activate_open_node(
 }
 
 impl Shell {
+    pub(super) fn start_remote_health(&mut self, cx: &mut Context<Self>) {
+        if self.node.as_ref().is_none_or(Node::is_local) {
+            return;
+        }
+        self.collaboration.remote_online = true;
+        let background = cx.background_executor().clone();
+        self.collaboration.health_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                background.timer(Duration::from_secs(10)).await;
+                let Ok(Some(read)) = this.update(cx, |shell, _| {
+                    shell.node.as_ref().map(Node::read_remote_health)
+                }) else {
+                    break;
+                };
+                let abort = AbortRead(read.abort_handle());
+                let online = read.await.unwrap_or(false);
+                drop(abort);
+                let result = this.update(cx, |shell, cx| {
+                    if shell.collaboration.remote_online != online {
+                        shell.collaboration.remote_online = online;
+                        cx.notify();
+                        cx.defer(|cx| {
+                            for handle in cx
+                                .windows()
+                                .into_iter()
+                                .filter_map(|handle| handle.downcast::<Shell>())
+                            {
+                                if handle.read(cx).is_ok_and(|other| other.settings.open) {
+                                    let _ = handle.update(cx, |_, window, _| window.refresh());
+                                }
+                            }
+                        });
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(super) fn remote_health_label(&self, online: bool) -> &'static str {
+        if online {
+            self.tr("在线", "Online")
+        } else {
+            self.tr("离线", "Offline")
+        }
+    }
+
     pub(super) fn is_current_node(&self, address: &str, identity: Option<&str>) -> bool {
         self.node.is_some()
             && matches_node(
@@ -774,10 +829,10 @@ impl Shell {
     fn current_node_card(&self, windows: Vec<OpenNode>, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let local = self.node.as_ref().is_some_and(Node::is_local);
-        let (title, glyph) = match &self.node {
-            Some(_) if local => (self.tr("这台电脑", "This Computer"), "laptop"),
-            Some(_) => (self.tr("远程节点", "Remote Node"), "workspace"),
-            None => (self.tr("未连接", "Disconnected"), "workspace"),
+        let title = match &self.node {
+            Some(_) if local => self.tr("这台电脑", "This Computer"),
+            Some(_) => self.tr("远程节点", "Remote Node"),
+            None => self.tr("未连接", "Disconnected"),
         };
         div()
             .flex()
@@ -794,7 +849,10 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(glyph, 18.0, palette.muted).flex_none())
+                    .child(self.navigation_tooltip(
+                        self.navigation_node_icon(18.0).id("current-node-status"),
+                        self.navigation_node_status_tooltip(title),
+                    ))
                     .child(self.text(title, 14.0, palette.text)),
             )
             .when(!local, |body| {
@@ -825,7 +883,7 @@ impl Shell {
                         .border_t_1()
                         .border_color(palette.line)
                         .child(self.text(self.tr("其他窗口", "Other Windows"), 12.0, palette.muted))
-                        .children(windows.into_iter().map(|node| {
+                        .children(windows.into_iter().enumerate().map(|(index, node)| {
                             let target = node.window;
                             let handle: gpui::AnyWindowHandle = target.into();
                             div()
@@ -833,6 +891,18 @@ impl Shell {
                                 .items_center()
                                 .gap_2()
                                 .py_1()
+                                .child(if node.local {
+                                    div()
+                                        .child(icon("laptop", 16.0, palette.muted))
+                                        .into_any_element()
+                                } else {
+                                    self.navigation_tooltip(
+                                        remote_node_icon(16.0, palette.muted, node.online)
+                                            .id(("other-node-status", index)),
+                                        self.remote_health_label(node.online),
+                                    )
+                                    .into_any_element()
+                                })
                                 .child(div().flex_1().min_w_0().child(if node.local {
                                     self.text(
                                         self.tr("这台电脑", "This Computer"),

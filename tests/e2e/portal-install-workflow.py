@@ -115,9 +115,13 @@ try:
     api(prefix + '/portal/install', {**install, 'trusted': True, 'repository': 'https://evil.invalid/x/y'}, expected=400)
     api(prefix + '/portal/install', {**install, 'trusted': True, 'version': '9999.0.0'}, expected=400)
     passed('rejects missing trust, arbitrary repository and changed version before native install')
+    idle_session = api('sessions', {'projectId': project})['sessionId']
+    api(f'sessions/{idle_session}/configuration')
     receipt = api(prefix + '/portal/install', {**install, 'trusted': True})
     (ROOT / 'install-receipt.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     assert receipt['native']['success'] is True, receipt
+    assert idle_session in receipt['native']['observation']['releasedSessions'], receipt
+    passed('online install retries after releasing the idle host')
     resources = api(prefix + '/native-resources')['resources']
     extension = next(r for r in resources if r['kind'] == 'extension' and r['name'] == 'rpi-todo'
                      and r['scope'] == 'project' and r['facts']['installed'] is True)
@@ -161,6 +165,8 @@ try:
     final = api(f'sessions/{session}/resources')
     assert final['readiness'] == 'verified' and final['executable'] is True, final
     passed('session remains executable after extension tool roundtrip; native settlement is Completed')
+    assert api(f'sessions/{idle_session}/open', {})['sessionId'] == idle_session
+    passed('the released session reopens with the same ID')
     browser_script = os.environ.get('WORK_PORTAL_BROWSER_SCRIPT')
     if browser_script:
         context = ROOT / 'browser-context.json'

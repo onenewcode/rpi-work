@@ -56,6 +56,7 @@ pub(crate) struct SubmittedDraft {
 }
 
 struct Submission {
+    kind: &'static str,
     stage: Stage,
     draft: Option<SubmittedDraft>,
     saw_activity: bool,
@@ -245,12 +246,13 @@ impl Draft {
         self.message_parts().collect::<Vec<_>>().join("\n\n")
     }
 
-    pub fn begin(&mut self, include_draft: bool) {
+    pub fn begin(&mut self, include_draft: bool, kind: &'static str) {
         self.notice = None;
         if include_draft {
             self.attachment_notice = None;
         }
         self.request = Some(Submission {
+            kind,
             stage: Stage::Sending,
             draft: include_draft.then(|| self.submitted()),
             saw_activity: false,
@@ -292,7 +294,7 @@ impl Draft {
         };
         let submitted = request.draft.take();
         request.stage = Stage::Accepted;
-        if request.settled {
+        if request.settled || request.kind == "execute_command" {
             self.request = None;
         }
         if let Some(submitted) = submitted {
@@ -317,6 +319,10 @@ impl Draft {
         self.request.as_ref().is_some_and(|request| {
             request.draft.is_some() && matches!(request.stage, Stage::Sending | Stage::Unknown(_))
         })
+    }
+
+    pub fn request_kind(&self) -> Option<&'static str> {
+        self.request.as_ref().map(|request| request.kind)
     }
 
     pub fn receipt(&self) -> Option<&OperationRef> {
@@ -372,7 +378,7 @@ mod tests {
     fn acceptance_requires_new_activity_and_settlement() {
         let mut draft = Draft::default();
         draft.input.replace(None, "hello");
-        draft.begin(true);
+        draft.begin(true, "prompt");
         draft.accept();
         draft.observe("", &RunPhase::Accepted, &ONLINE);
         draft.observe("connection_online", &COMPLETED, &ONLINE);
@@ -393,10 +399,10 @@ mod tests {
         let mut draft = Draft::default();
         assert!(draft.add_feedback(feedback("first")));
         assert!(draft.can_send());
-        draft.begin(false);
+        draft.begin(false, "prompt");
         draft.accept();
         assert_eq!(draft.feedback.len(), 1);
-        draft.begin(true);
+        draft.begin(true, "prompt");
         assert!(draft.add_feedback(feedback("later")));
         draft.accept();
         assert_eq!(draft.feedback.len(), 1);
@@ -414,7 +420,7 @@ mod tests {
             draft.message(),
             "请检查\n\n引用项目文件 · \"src/my file.rs\""
         );
-        draft.begin(true);
+        draft.begin(true, "prompt");
         assert!(draft.add_file_reference("src/second.rs"));
         draft.accept();
         assert_eq!(draft.input.text, "");
@@ -430,7 +436,7 @@ mod tests {
         let mut draft = Draft::default();
         draft.add_attachments(vec![item("first")]);
         assert!(draft.can_send());
-        draft.begin(true);
+        draft.begin(true, "prompt");
         draft.add_attachments(vec![item("later")]);
         draft.unknown(None);
         assert_eq!(draft.attachments.len(), 2);
@@ -443,7 +449,7 @@ mod tests {
     fn late_acceptance_preserves_edits_and_observed_settlement() {
         let mut draft = Draft::default();
         draft.input.replace(None, "hello");
-        draft.begin(true);
+        draft.begin(true, "prompt");
         draft.input.replace(None, " again");
         draft.observe("agent_start", &RunPhase::Accepted, &ONLINE);
         draft.observe("connection_online", &COMPLETED, &ONLINE);

@@ -199,6 +199,7 @@ enum Section {
     Archives,
     Skills,
     ResourceCatalog,
+    ConversationResources,
     FeatureEntries,
     ChatIntegrations,
     Collaboration,
@@ -236,6 +237,11 @@ impl Section {
             &[
                 (Self::Skills, "settings-skills", "list-checks"),
                 (Self::ResourceCatalog, "settings-resource-catalog", "blocks"),
+                (
+                    Self::ConversationResources,
+                    "settings-conversation-resources",
+                    "folder",
+                ),
                 (Self::FeatureEntries, "settings-feature-entries", "settings"),
                 (
                     Self::ChatIntegrations,
@@ -257,6 +263,7 @@ impl Section {
             Self::Archives => locale.text("已归档的聊天", "Archived Chats"),
             Self::Skills => locale.text("技能", "Skills"),
             Self::ResourceCatalog => locale.text("资源目录", "Resource Catalog"),
+            Self::ConversationResources => locale.text("会话资源配置", "Conversation Resources"),
             Self::FeatureEntries => locale.text("扩展功能入口", "Extension Feature Visibility"),
             Self::ChatIntegrations => locale.text("接入聊天软件", "Chat Integrations"),
             Self::Collaboration => locale.text("工作协同", "Collaboration"),
@@ -283,6 +290,9 @@ impl Section {
             Self::Archives => "归档 恢复 archive",
             Self::Skills => "skill",
             Self::ResourceCatalog => "技能 扩展 软件包 skill extension package",
+            Self::ConversationResources => {
+                "项目资源配置 主包 扩展 导入技能 project resource configuration package extension import skill"
+            }
             Self::FeatureEntries => {
                 "目标模式 goal 功能开关 菜单 Host 模式 共享宿主 持久化 area Agent native-host"
             }
@@ -960,6 +970,47 @@ impl Shell {
         self.open_settings(window, cx);
     }
 
+    pub(super) fn open_project_resource_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.open {
+            self.select_settings_destination(
+                Destination {
+                    section: Section::ConversationResources,
+                    field: None,
+                },
+                window,
+                cx,
+            );
+        } else {
+            if !self.navigation_keyboard_enabled() {
+                return;
+            }
+            self.dismiss_drawer(window);
+            self.settings.section = Section::ConversationResources;
+            self.open_settings(window, cx);
+            self.settings.browse = false;
+            self.focus_settings_title(window);
+            cx.notify();
+        }
+    }
+
+    fn prepare_settings_resources(&mut self, cx: &mut Context<Self>) {
+        let scroll = Some(self.settings.content_scroll.clone());
+        match self.settings.section {
+            Section::ResourceCatalog => self.open_resource_catalog(scroll, true, cx),
+            Section::ConversationResources => {
+                if self.node.is_some() && self.project.is_some() {
+                    self.open_resource_catalog(scroll, false, cx);
+                }
+            }
+            section if !section.resource_kinds().is_empty() => self.read_resource_catalog(cx),
+            _ => (),
+        }
+    }
+
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.open || !self.navigation_keyboard_enabled() {
             return;
@@ -987,9 +1038,7 @@ impl Shell {
             self.read_connection_history();
             self.read_collaboration_status(cx);
         }
-        if !self.settings.section.resource_kinds().is_empty() {
-            self.read_resource_catalog(cx);
-        }
+        self.prepare_settings_resources(cx);
         if self.settings.section == Section::Configuration {
             self.read_provider_catalog(cx);
         }
@@ -1008,12 +1057,14 @@ impl Shell {
         cx.notify();
     }
 
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_node_connection();
         self.reset_node_share();
         self.reset_collaboration_modal();
         self.reset_rpi_host_modal();
-        self.reset_resource_catalog();
+        if !self.close_resource_page() {
+            self.reset_resource_catalog();
+        }
         self.provider_settings.leave();
         self.chat_integrations = Default::default();
         self.settings.open = false;
@@ -1040,13 +1091,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if destination.section == Section::ResourceCatalog {
-            window.prevent_default();
-            self.close_settings(window, cx);
-            self.open_resource_page(window, cx);
-            return;
-        }
-        if self.settings.section != destination.section {
+        if self.settings.section != destination.section && !self.close_resource_page() {
             self.clear_resource_detail();
         }
         let panel = &mut self.settings;
@@ -1064,15 +1109,15 @@ impl Shell {
             self.read_connection_history();
             self.read_collaboration_status(cx);
         }
-        if !destination.section.resource_kinds().is_empty() {
-            self.read_resource_catalog(cx);
-        }
+        self.prepare_settings_resources(cx);
         if destination.section == Section::FeatureEntries {
             self.read_feature_status(cx);
         } else if destination.section == Section::ChatIntegrations {
             self.read_chat_integrations(cx);
-        } else if destination.section != Section::Collaboration
-            && destination.section.resource_kinds().is_empty()
+        } else if !matches!(
+            destination.section,
+            Section::Collaboration | Section::ResourceCatalog | Section::ConversationResources
+        ) && destination.section.resource_kinds().is_empty()
         {
             self.reset_resource_catalog();
         }
@@ -1423,6 +1468,7 @@ impl Shell {
             "escape" => {
                 if (self.settings.json_focus.is_focused(window)
                     || self.search.focus.is_focused(window)
+                    || self.resource_search.focus.is_focused(window)
                     || self
                         .provider_settings
                         .focused_definition_field(window)
@@ -1444,13 +1490,21 @@ impl Shell {
                     // Focus is restored by the modal close handler.
                 } else if self.settings_form_open() {
                     self.dismiss_settings_form(window, cx);
+                } else if matches!(
+                    self.settings.section,
+                    Section::ResourceCatalog | Section::ConversationResources
+                ) && self.dismiss_resource_form(window, cx)
+                {
+                    // The catalog form restores focus to its parent view.
                 } else if !self.search.buffer.text.is_empty() {
                     self.search.clear();
                     self.search.focus.focus(window);
                     cx.notify();
                 } else if self.settings.compact && self.settings.browse {
                     self.toggle_settings_browse(window, cx);
-                } else {
+                } else if self.settings.section != Section::ConversationResources
+                    || !self.return_to_resource_sessions(window, cx)
+                {
                     self.close_settings(window, cx);
                 }
             }
@@ -1478,6 +1532,7 @@ impl Shell {
                     }
                 } else {
                     self.settings.tab(key.modifiers.shift, window, cx);
+                    self.reveal_resource_focus(window);
                 }
                 cx.notify();
             }
@@ -1582,6 +1637,15 @@ impl Shell {
         };
         let titlebar_height = if cfg!(target_os = "macos") { 38.0 } else { 0.0 };
         let content_width = if connection_form { 500.0 } else { 720.0 };
+        let nav_width = (width * 0.205).clamp(218.0, 320.0);
+        let content_inset = if connection_form || compact {
+            18.0
+        } else {
+            28.0
+        };
+        let available_content =
+            dialog_width - if stacked { 0.0 } else { nav_width } - content_inset * 2.0;
+        let catalog_width = available_content.clamp(0.0, content_width);
         let surface = if !connection_form && self.dark && self.preferences.theme == "codex" {
             palette.titlebar
         } else {
@@ -1606,7 +1670,16 @@ impl Shell {
                     self.resource_settings(section.resource_kinds(), cx)
                         .into_any_element(),
                 )],
-                Section::ResourceCatalog => Vec::new(),
+                Section::ResourceCatalog => vec![SettingsRow(
+                    None,
+                    self.resource_catalog_settings(catalog_width, window, cx)
+                        .into_any_element(),
+                )],
+                Section::ConversationResources => vec![SettingsRow(
+                    None,
+                    self.project_resources_settings(catalog_width, window, cx)
+                        .into_any_element(),
+                )],
                 Section::FeatureEntries => vec![SettingsRow(
                     None,
                     self.feature_entry_settings(cx).into_any_element(),
@@ -1641,6 +1714,13 @@ impl Shell {
                     .id(("settings-field", index))
                     .w_full()
                     .max_w(px(content_width))
+                    .when(
+                        matches!(
+                            section,
+                            Section::ResourceCatalog | Section::ConversationResources
+                        ),
+                        |row| row.w(px(catalog_width)),
+                    )
                     .flex_none();
                 if let Some((_, focus)) = self
                     .settings
@@ -1669,9 +1749,7 @@ impl Shell {
             .when(!connection_form, |nav| nav.pt(px(titlebar_height + 12.0)))
             .when(browse, |nav| nav.flex_1())
             .when(!stacked, |nav| {
-                nav.w(px((width * 0.205).clamp(218.0, 320.0)))
-                    .border_r_1()
-                    .border_color(palette.line)
+                nav.w(px(nav_width)).border_r_1().border_color(palette.line)
             })
             .when(stacked && !browse, |nav| {
                 nav.border_b_1().border_color(palette.line)
@@ -1855,11 +1933,7 @@ impl Shell {
                                         .when(section == Section::About, |content| {
                                             content.items_start()
                                         })
-                                        .px(px(if connection_form || compact {
-                                            18.0
-                                        } else {
-                                            28.0
-                                        }))
+                                        .px(px(content_inset))
                                         .pb(px(if connection_form { 16.0 } else { 28.0 }))
                                         .pt(px(if connection_form {
                                             16.0
@@ -3220,6 +3294,18 @@ mod tests {
             ("Provider Management", Section::Configuration, None),
             ("资源目录", Section::ResourceCatalog, None),
             ("Resource Catalog", Section::ResourceCatalog, None),
+            ("会话资源配置", Section::ConversationResources, None),
+            (
+                "Conversation Resources",
+                Section::ConversationResources,
+                None,
+            ),
+            ("项目资源配置", Section::ConversationResources, None),
+            (
+                "Project Resource Configuration",
+                Section::ConversationResources,
+                None,
+            ),
             ("扩展功能入口", Section::FeatureEntries, None),
             ("功能入口", Section::FeatureEntries, None),
             (

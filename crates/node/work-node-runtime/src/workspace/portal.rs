@@ -513,7 +513,7 @@ impl LocalWorkspace {
         .await
         .map_err(|_| unavailable("prebuilt verification worker failed"))??;
         let native = self
-            .native_manage(
+            .manage_resource_request(
                 project,
                 NativeManagement::Install {
                     scope: request.scope,
@@ -523,6 +523,7 @@ impl LocalWorkspace {
                     version: Some(request.version),
                     trusted: true,
                 },
+                kind == NativeKind::Extension,
             )
             .await?;
         let receipt = PortalInstallReceipt { native, provenance };

@@ -26,6 +26,8 @@ async fn session_access_and_typed_dialogs_share_owner_and_security() {
         let id = legacy_fixture::seed_legacy(&root.path().join("data"),&project.id,"legacy-services-fixture");
         let access_url = format!("{base}/sessions/{id}/access");
         let dialog_url = format!("{base}/sessions/{id}/dialogs");
+        let slash_url = format!("{base}/sessions/{id}/slash-commands");
+        assert_eq!(client.get(&slash_url).send().await.unwrap().status(), 401);
         assert_eq!(client.get(&access_url).send().await.unwrap().status(), 401);
         assert_eq!(client.post(&dialog_url).json(&json!({"requestId":"x","cancelled":true})).send().await.unwrap().status(), 401);
         assert!(client.post(format!("{base}/auth")).json(&json!({"password":"fixture-password"})).send().await.unwrap().status().is_success());
@@ -40,6 +42,11 @@ async fn session_access_and_typed_dialogs_share_owner_and_security() {
         assert!(!access.supports_command("get_commands")); // advertised, outside service allowlist
         assert!(access.snapshot_limit);
         assert!(access.dialog_reply);
+        // Older hosts do not supply executable extensions or a live skill catalog.
+        let response = client.get(&slash_url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[reqwest::header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.json::<Value>().await.unwrap(), json!({"commands":[],"incomplete":false}));
         let response = client.get(&access_url).send().await.unwrap();
         assert_eq!(response.headers()[reqwest::header::CACHE_CONTROL], "no-store");
         assert_eq!(response.json::<Value>().await.unwrap(), serde_json::to_value(access).unwrap());
@@ -67,6 +74,7 @@ async fn session_access_and_typed_dialogs_share_owner_and_security() {
         }
         assert_eq!(client.get(format!("{base}/sessions/missing/access")).send().await.unwrap().status(), 404);
         server.sharing_control().set_enabled(false);
+        assert_eq!(client.get(&slash_url).send().await.unwrap().status(), 403);
         assert_eq!(client.get(&access_url).send().await.unwrap().status(), 403);
         assert_eq!(client.post(&dialog_url).json(&json!({"requestId":"x","cancelled":true})).send().await.unwrap().status(), 403);
         assert!(owner.session_access(&id).await.is_ok());
