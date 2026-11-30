@@ -94,8 +94,46 @@ impl Shell {
         self.resource_search.clear();
         if online {
             self.search_portal(cx);
+        } else {
+            self.read_extension_descriptions(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn read_extension_descriptions(&mut self, cx: &mut Context<Self>) {
+        let panel = &mut self.resource_settings;
+        if self.resource_tab != Some(ResourceTab::Extensions)
+            || panel.extension_descriptions.is_some()
+            || panel.description_read.is_some()
+        {
+            return;
+        }
+        let Some(node) = &self.node else { return };
+        let read = node.read_extension_descriptions();
+        let cancel = crate::data::AbortRead(read.abort_handle());
+        panel.description_read = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
+            let entries = read.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |shell, cx| {
+                shell.resource_settings.description_read = None;
+                shell.resource_settings.extension_descriptions = entries;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn resource_description<'a>(
+        &'a self,
+        resource: &'a NativeResource,
+    ) -> Option<&'a str> {
+        resource_description(
+            resource,
+            self.resource_settings
+                .extension_descriptions
+                .as_deref()
+                .unwrap_or_default(),
+            self.tr("zh", "en") == "zh",
+        )
     }
 
     pub(crate) fn search_portal(&mut self, cx: &mut Context<Self>) {
@@ -106,6 +144,17 @@ impl Shell {
             return;
         }
         self.read_portal(1, self.resource_search.buffer.text.trim().to_owned(), cx);
+    }
+
+    pub(super) fn portal_read_pending(&self) -> bool {
+        self.resource_settings.portal.read.is_some()
+    }
+
+    pub(super) fn refresh_portal_catalog(&mut self, cx: &mut Context<Self>) {
+        if !self.portal_read_pending() {
+            let query = &self.resource_settings.portal.query;
+            self.read_portal(query.page, query.q.clone(), cx);
+        }
     }
 
     fn read_portal(&mut self, page: u32, text: String, cx: &mut Context<Self>) {
@@ -137,31 +186,10 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn portal_mode_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let online = self.portal_open();
-        div().flex().flex_wrap().gap_2().mb_4().children(
-            [("online", "官网目录", true), ("installed", "已安装", false)].map(
-                |(id, label, show_online)| {
-                    self.button(id, label)
-                        .tab_index(0)
-                        .when(online == show_online, |button| {
-                            button.bg(self.palette.subtle)
-                        })
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            if shell.portal_open() == show_online {
-                                return;
-                            }
-                            shell.switch_portal_tab(show_online, window, cx);
-                        }))
-                },
-            ),
-        )
-    }
-
-    pub(super) fn portal_catalog(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn portal_catalog(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let panel = &self.resource_settings.portal;
         let palette = self.palette;
-        let mut body = div().flex().flex_col().gap_3().min_w_0();
+        let mut body = div().flex().flex_col().gap_2().min_w_0();
         if self.node.is_none() {
             return body.child(self.text("连接节点后可查询官网目录。", 14.0, palette.muted));
         }
@@ -170,16 +198,7 @@ impl Shell {
         };
         let catalog = match catalog {
             Ok(catalog) => catalog,
-            Err(error) => {
-                return body
-                    .child(self.text(error.clone(), 14.0, palette.danger))
-                    .child(self.button("portal-retry", "重试").tab_index(0).on_click(
-                        cx.listener(|shell, _, _, cx| {
-                            let query = shell.resource_settings.portal.query.clone();
-                            shell.read_portal(query.page, query.q, cx);
-                        }),
-                    ));
-            }
+            Err(error) => return body.child(self.text(error.clone(), 14.0, palette.danger)),
         };
         let page = catalog.meta.page;
         let pages = catalog
@@ -192,19 +211,26 @@ impl Shell {
         body.when(self.project.is_some(), |body| {
             match &self.resource_settings.catalog {
                 None => body.child(self.text("正在核对已安装资源…", 13.0, palette.muted)),
-                Some(Err(())) => body.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(self.text("无法确认已安装资源。", 13.0, palette.danger))
-                        .child(self.resource_refresh(cx)),
-                ),
+                Some(Err(())) => {
+                    body.child(self.text("无法确认已安装资源。", 13.0, palette.danger))
+                }
                 Some(Ok(_)) => body,
             }
         })
-        .children(catalog.items.iter().map(|entry| self.portal_row(entry, cx)))
+        .child({
+            let columns = (width / 510.0).floor().clamp(1.0, 3.0);
+            let gap = 8.0;
+            let card_width = ((width - gap * (columns - 1.0)) / columns).floor();
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(gap))
+                .children(catalog.items.iter().map(|entry| {
+                    self.portal_row(entry, cx)
+                        .when(columns == 1.0, |card| card.w_full())
+                        .when(columns > 1.0, |card| card.w(px(card_width)))
+                }))
+        })
         .when(pages > 1 || page > 1, |body| {
             body.child(
                 div()
@@ -254,39 +280,29 @@ impl Shell {
 
     fn portal_row(&self, entry: &PortalPackage, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
-        let description = if entry.description_zh.is_empty() {
-            &entry.description
-        } else {
-            &entry.description_zh
-        };
+        let description = portal_description(entry, self.tr("zh", "en") == "zh");
         let installed = self
             .resource_tab
             .and_then(|tab| self.portal_installed(entry, tab.kind()));
-        div()
+        let header = div()
             .flex()
-            .items_start()
-            .gap_3()
-            .min_w_0()
-            .p_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(palette.line)
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1()
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_baseline()
+                    .gap_2()
                     .child(
                         self.text(entry.name.clone(), 15.0, palette.text)
                             .font_weight(FontWeight::MEDIUM)
                             .truncate(),
                     )
-                    .child(self.text(format!("v{}", entry.version), 13.0, palette.muted))
-                    .when(!description.is_empty(), |row| {
-                        row.child(self.text(description.clone(), 13.0, palette.muted))
-                    }),
+                    .child(self.text(format!("v{}", entry.version), 12.0, palette.muted)),
             )
             .when_some(installed, |row, resource| {
                 let label = match resource.facts["version"].as_str() {
@@ -323,7 +339,21 @@ impl Shell {
                         )),
                     )
                 },
-            )
+            );
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette.line)
+            .child(header)
+            .when_some(description, |card, description| {
+                card.child(self.text(description.to_owned(), 13.0, palette.muted))
+            })
     }
 
     fn review_portal(&mut self, entry: PortalPackage, window: &mut Window, cx: &mut Context<Self>) {
@@ -623,6 +653,47 @@ impl Shell {
     }
 }
 
+fn resource_description<'a>(
+    resource: &'a NativeResource,
+    entries: &'a [PortalPackage],
+    chinese: bool,
+) -> Option<&'a str> {
+    resource.facts["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .or_else(|| {
+            if resource.kind != NativeKind::Extension {
+                return None;
+            }
+            let mut extensions = entries.iter().filter(|entry| entry.kind == "extension");
+            extensions
+                .clone()
+                .find(|entry| resource.name.eq_ignore_ascii_case(&entry.name))
+                .or_else(|| {
+                    extensions.find(|entry| {
+                        matches_extension_name(
+                            resource,
+                            &entry.name.replace('_', "-").to_ascii_lowercase(),
+                        )
+                    })
+                })
+                .and_then(|entry| portal_description(entry, chinese))
+        })
+}
+
+fn portal_description(entry: &PortalPackage, chinese: bool) -> Option<&str> {
+    let (preferred, alternate) = if chinese {
+        (&entry.description_zh, &entry.description_en)
+    } else {
+        (&entry.description_en, &entry.description_zh)
+    };
+    [preferred, &entry.description, alternate]
+        .into_iter()
+        .map(|description| description.trim())
+        .find(|description| !description.is_empty())
+}
+
 fn installed_offer<'a>(
     catalog: &'a NativeCatalog,
     entry: &PortalPackage,
@@ -650,4 +721,47 @@ fn matches_release(
         && resource.name.eq_ignore_ascii_case(name)
         && resource.facts["installed"] == true
         && resource.facts["version"] == version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn installed_extension_description_prefers_node_copy_and_matches_legacy_names() {
+        let entry = serde_json::from_value(json!({
+            "name": "rpi-web",
+            "version": "0.1.100",
+            "type": "extension",
+            "repository": "https://github.com/pi-rust/rpi-extension",
+            "descriptionZh": "网页工作台",
+            "descriptionEn": "Browser workbench"
+        }))
+        .unwrap();
+        let entries = [entry];
+        let mut resource = NativeResource {
+            reference: "fixture".into(),
+            scope: NativeScope::Global,
+            kind: NativeKind::Extension,
+            name: "librpi_web_extension-v0.1.99".into(),
+            facts: json!({ "description": "  " }),
+        };
+        assert_eq!(
+            resource_description(&resource, &entries, true),
+            Some("网页工作台")
+        );
+        assert_eq!(
+            resource_description(&resource, &entries, false),
+            Some("Browser workbench")
+        );
+        resource.facts["description"] = json!(" Node description ");
+        assert_eq!(
+            resource_description(&resource, &entries, true),
+            Some("Node description")
+        );
+        resource.facts = json!({});
+        resource.name = "local-only-extension".into();
+        assert_eq!(resource_description(&resource, &entries, true), None);
+    }
 }

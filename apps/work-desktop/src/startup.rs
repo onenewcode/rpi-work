@@ -24,7 +24,10 @@ pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
     cx.open_window(crate::window_options(cx), |window, cx| {
         let view = cx.new(|cx| Shell::new(Snapshot::disconnected(), None, window.appearance(), cx));
         crate::prepare_workbench(&view, window, cx, false);
-        view.update(cx, |shell, cx| shell.start_runtime(setup, window, cx));
+        view.update(cx, |shell, cx| {
+            shell.show_startup_changelog(window, cx);
+            shell.start_runtime(setup, window, cx);
+        });
         view
     })?;
     Ok(())
@@ -175,6 +178,12 @@ impl Shell {
             read_error: None,
             _updates: task,
         });
+        if self.changelog.is_none() {
+            self.begin_automatic_runtime();
+        }
+    }
+
+    pub(super) fn begin_automatic_runtime(&mut self) {
         if let Some(setup) = &mut self.startup {
             setup.begin(Selection::AutomaticInstall);
         }

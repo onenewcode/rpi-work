@@ -47,7 +47,7 @@ struct ResultRow<'a> {
 
 impl Shell {
     pub(super) fn search_input_open(&self) -> bool {
-        self.settings.open || self.workbench_search.open || self.resource_page_open()
+        self.settings.open || self.workbench_search.open
     }
 
     pub(super) fn open_workbench_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -55,7 +55,7 @@ impl Shell {
             return;
         }
         self.close_sidebar_display();
-        self.close_resource_page();
+        self.close_resource_catalog();
         if self.overlay == Some(super::Overlay::Navigation) {
             self.dismiss_drawer(window);
         }

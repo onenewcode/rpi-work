@@ -1,7 +1,11 @@
 //! Device preferences and the workbench settings dialog.
 
+#[path = "settings/avatars.rs"]
+mod avatars;
 #[path = "settings/file.rs"]
 mod file;
+#[path = "settings/theme_files.rs"]
+mod theme_files;
 
 use std::{io, path::PathBuf, time::Duration};
 
@@ -11,8 +15,14 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use work_core::api::NativeKind;
+use work_viewmodel::theme::theme_contract::Theme;
 
-use self::file::SettingsFile;
+pub(super) use self::avatars::AvatarRole;
+use self::{
+    avatars::{AvatarPicker, Avatars},
+    file::SettingsFile,
+    theme_files::ThemeFiles,
+};
 use super::{
     InstallFeedback, Shell,
     editor::{Buffer, Layout},
@@ -20,11 +30,11 @@ use super::{
 };
 use crate::{
     icons::icon,
-    theme::Palette,
+    theme::{self, CustomThemes, Palette},
     updates::{Status as UpdateStatus, Updates, VERSION},
 };
 
-const ABOUT_REPOSITORIES: [(&str, &str, &str, &str); 3] = [
+const ABOUT_LINKS: [(&str, &str, &str, &str); 5] = [
     (
         "work-repo",
         "RPI Work 仓库",
@@ -43,6 +53,13 @@ const ABOUT_REPOSITORIES: [(&str, &str, &str, &str); 3] = [
         "RPI Extensions",
         "https://github.com/pi-rust/rpi-extension",
     ),
+    (
+        "release-page",
+        "发布页",
+        "Releases",
+        work_update::RELEASES_URL,
+    ),
+    ("open-donation-page", "捐赠", "Donate", super::DONATION_URL),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -51,6 +68,24 @@ enum ColorMode {
     #[default]
     Light,
     Dark,
+}
+
+impl ColorMode {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_id(id: &str) -> Self {
+        match id {
+            "system" => Self::System,
+            "dark" => Self::Dark,
+            _ => Self::Light,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -83,6 +118,8 @@ pub(super) struct Preferences {
     pub(super) locale: Locale,
     color: ColorMode,
     theme: String,
+    custom_themes: CustomThemes,
+    avatars: Avatars,
     pub(super) classic: bool,
     large_text: bool,
     pub(super) compact: bool,
@@ -102,6 +139,8 @@ impl Default for Preferences {
             locale: Locale::default(),
             color: ColorMode::default(),
             theme: "codex".into(),
+            custom_themes: CustomThemes::default(),
+            avatars: Avatars::default(),
             classic: false,
             large_text: false,
             compact: false,
@@ -130,15 +169,16 @@ impl Preferences {
                 .into_iter()
                 .find(|locale| value["locale"].as_str() == Some(locale.id()))
                 .unwrap_or_default(),
-            color: match value["color"].as_str() {
-                Some("system") => ColorMode::System,
-                Some("dark") => ColorMode::Dark,
-                _ => ColorMode::Light,
-            },
+            color: value["color"]
+                .as_str()
+                .map(ColorMode::from_id)
+                .unwrap_or_default(),
             theme: value["theme"]
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or(default.theme),
+            custom_themes: CustomThemes::parse(value.get("customThemes")).unwrap_or_default(),
+            avatars: Avatars::parse(value.get("avatars")).unwrap_or_default(),
             classic: value["classic"].as_bool().unwrap_or(default.classic),
             large_text: value["largeText"].as_bool().unwrap_or(default.large_text),
             compact: value["compact"].as_bool().unwrap_or(default.compact),
@@ -164,8 +204,10 @@ impl Preferences {
     fn value(&self) -> Value {
         json!({
             "locale": self.locale.id(),
-            "color": match self.color { ColorMode::System => "system", ColorMode::Light => "light", ColorMode::Dark => "dark" },
+            "color": self.color.id(),
             "theme": self.theme,
+            "customThemes": self.custom_themes.value(),
+            "avatars": self.avatars.value(),
             "classic": self.classic,
             "largeText": self.large_text,
             "compact": self.compact,
@@ -180,12 +222,40 @@ impl Preferences {
         })
     }
 
+    pub(super) fn theme_definition(&self) -> &Theme {
+        theme::preset(&self.theme)
+            .or_else(|| self.custom_themes.get(&self.theme))
+            .unwrap_or_else(|| theme::preset("codex").expect("default theme"))
+    }
+
     pub(super) fn font_size(&self) -> f32 {
-        if self.large_text { 18.0 } else { 16.0 }
+        let base = self
+            .theme_definition()
+            .design
+            .as_ref()
+            .map_or(16.0, |design| {
+                let size = design.typography.message_size - u16::from(self.compact);
+                f32::from(size) * design.typography.scale as f32
+            });
+        base + if self.large_text { 2.0 } else { 0.0 }
     }
 
     pub(super) fn line_height(&self) -> f32 {
-        self.font_size() * if self.compact { 1.55 } else { 1.65 }
+        let ratio = self
+            .theme_definition()
+            .design
+            .as_ref()
+            .map_or(if self.compact { 1.55 } else { 1.65 }, |design| {
+                design.typography.message_line_height as f32
+            });
+        self.font_size() * ratio
+    }
+
+    pub(super) fn code_size(&self) -> f32 {
+        self.theme_definition().design.as_ref().map_or_else(
+            || self.font_size() - 3.0,
+            |design| f32::from(design.typography.code_size) * design.typography.scale as f32,
+        )
     }
 }
 
@@ -318,6 +388,8 @@ enum Field {
     ProjectGrouping,
     Color,
     Theme,
+    UserAvatar,
+    AssistantAvatar,
     CollaborationShortcut,
     NearbyDiscovery,
     WebEntry,
@@ -332,12 +404,14 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Language,
         Self::Context,
         Self::ProjectGrouping,
         Self::Color,
         Self::Theme,
+        Self::UserAvatar,
+        Self::AssistantAvatar,
         Self::CollaborationShortcut,
         Self::NearbyDiscovery,
         Self::WebEntry,
@@ -358,6 +432,8 @@ impl Field {
             Self::ProjectGrouping => locale.text("项目列表显示", "Project list layout"),
             Self::Color => locale.text("颜色模式", "Color mode"),
             Self::Theme => locale.text("主题方案", "Theme"),
+            Self::UserAvatar => locale.text("用户头像", "User avatar"),
+            Self::AssistantAvatar => locale.text("RPI 回复头像", "RPI reply avatar"),
             Self::CollaborationShortcut => Entry::Collaboration.label(locale),
             Self::NearbyDiscovery => locale.text("可以被发现", "Allow Discovery"),
             Self::WebEntry => locale.text("Web 访问", "Web Access"),
@@ -381,6 +457,8 @@ impl Field {
             Self::NearbyDiscovery | Self::WebEntry => Section::Collaboration,
             Self::Color
             | Self::Theme
+            | Self::UserAvatar
+            | Self::AssistantAvatar
             | Self::CollaborationShortcut
             | Self::Layout
             | Self::FontSize
@@ -409,9 +487,11 @@ impl Field {
                 "Follow the system appearance or select a fixed color mode.",
             ),
             Self::Theme => locale.text(
-                "选中的配色会立即应用到整个工作台。",
-                "Apply a color theme across the workbench.",
+                "主题会立即应用。可将当前主题导出为 JSON，也可导入自己的主题。",
+                "Themes apply immediately. Import a theme or export the current one as JSON.",
             ),
+            Self::UserAvatar => locale.text("在你发送的消息旁显示。", "Show next to messages you send."),
+            Self::AssistantAvatar => locale.text("在 RPI 的回复旁显示。", "Show next to replies from RPI."),
             Self::CollaborationShortcut => locale.text(
                 "在桌面侧栏和窄窗导航中显示工作协同快捷入口。",
                 "Show the Collaboration shortcut in the sidebar and compact navigation.",
@@ -464,7 +544,9 @@ impl Field {
             Self::Context => "上下文 context",
             Self::ProjectGrouping => "项目 分组 平铺 project",
             Self::Color => "跟随系统 浅色 深色 暗色 黑暗 夜间 dark light system",
-            Self::Theme => "配色 色板 theme",
+            Self::Theme => "配色 色板 导入主题 导出主题 theme color import export",
+            Self::UserAvatar => "头像 我的 自定义 avatar user profile picture",
+            Self::AssistantAvatar => "头像 助手 回复 AI 自定义 avatar assistant profile picture",
             Self::CollaborationShortcut => "侧栏 工作协作 shortcut sidebar",
             Self::NearbyDiscovery => "发现附近节点 附近节点 局域网发现 nearby discovery",
             Self::WebEntry => "外部访问入口 浏览器访问 external access browser",
@@ -477,7 +559,9 @@ impl Field {
             Self::SettingsFile => {
                 "自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json"
             }
-            Self::AppUpdate => "自动更新 检查 下载 安装 重启 版本 update version",
+            Self::AppUpdate => {
+                "自动更新 更新日志 检查 下载 安装 重启 版本 update version changelog"
+            }
         }
     }
 
@@ -488,6 +572,8 @@ impl Field {
             Self::ProjectGrouping => "settings-projects-grouped".into(),
             Self::Color => "settings-system".into(),
             Self::Theme => ("settings-preset", 0usize).into(),
+            Self::UserAvatar => AvatarRole::User.switch_id().into(),
+            Self::AssistantAvatar => AvatarRole::Assistant.switch_id().into(),
             Self::CollaborationShortcut => Entry::Collaboration.key().into(),
             Self::NearbyDiscovery => Entry::Discovery.key().into(),
             Self::WebEntry => Entry::Web.key().into(),
@@ -498,7 +584,7 @@ impl Field {
             Self::CodeNumbers => "settings-code-numbers".into(),
             Self::NotifyFinish => "settings-notify-finish".into(),
             Self::SettingsFile => "settings-edit-json".into(),
-            Self::AppUpdate => "settings-check-update".into(),
+            Self::AppUpdate => "settings-changelog".into(),
         }
     }
 }
@@ -538,9 +624,9 @@ fn search_destinations(query: &str) -> Vec<Destination> {
                     Locale::OPTIONS.map(|locale| field.label(locale)),
                     field.search_terms(),
                 ) || (field == Field::Theme
-                    && Palette::presets()
+                    && theme::presets()
                         .iter()
-                        .any(|(id, name)| matches([name, ""], id)))))
+                        .any(|theme| matches([&theme.name, ""], &theme.id)))))
             .then_some(Destination {
                 section,
                 field: Some(field),
@@ -609,6 +695,8 @@ pub(super) struct Panel {
     _file_watcher: Option<Task<()>>,
     file_open_error: Option<String>,
     appearance_dirty: bool,
+    theme_files: ThemeFiles,
+    avatar_picker: AvatarPicker,
 }
 
 impl Panel {
@@ -686,6 +774,8 @@ impl Panel {
             _file_watcher: watcher,
             file_open_error: None,
             appearance_dirty: false,
+            theme_files: ThemeFiles::default(),
+            avatar_picker: AvatarPicker::default(),
         };
         (panel, preferences)
     }
@@ -787,8 +877,11 @@ impl Shell {
         let dirty = std::mem::take(&mut self.settings.appearance_dirty);
         if force || dirty || self.dark != dark {
             self.dark = dark;
-            self.palette =
-                Palette::from_preset(&self.preferences.theme, dark, self.preferences.compact);
+            self.palette = Palette::from_theme(
+                self.preferences.theme_definition(),
+                dark,
+                self.preferences.compact,
+            );
         }
     }
 
@@ -970,6 +1063,22 @@ impl Shell {
         self.open_settings(window, cx);
     }
 
+    pub(super) fn open_resource_catalog_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.navigation_keyboard_enabled() || self.composer_is_marked() {
+            return;
+        }
+        self.dismiss_drawer(window);
+        self.settings.section = Section::ResourceCatalog;
+        self.open_settings(window, cx);
+        self.settings.browse = false;
+        self.focus_settings_title(window);
+        cx.notify();
+    }
+
     pub(super) fn open_project_resource_settings(
         &mut self,
         window: &mut Window,
@@ -1016,7 +1125,7 @@ impl Shell {
             return;
         }
         self.close_sidebar_display();
-        self.close_resource_page();
+        self.close_resource_catalog();
         self.project_menu = None;
         self.close_session_filter_menu();
         self.welcome_project_picker = false;
@@ -1062,7 +1171,7 @@ impl Shell {
         self.reset_node_share();
         self.reset_collaboration_modal();
         self.reset_rpi_host_modal();
-        if !self.close_resource_page() {
+        if !self.close_resource_catalog() {
             self.reset_resource_catalog();
         }
         self.provider_settings.leave();
@@ -1091,7 +1200,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.section != destination.section && !self.close_resource_page() {
+        if self.settings.section != destination.section && !self.close_resource_catalog() {
             self.clear_resource_detail();
         }
         let panel = &mut self.settings;
@@ -1404,32 +1513,21 @@ impl Shell {
         div()
             .flex()
             .flex_col()
-            .items_start()
-            .children(ABOUT_REPOSITORIES.map(|(id, chinese, english, url)| {
-                self.button_frame(id)
-                    .gap_1()
-                    .px_0()
-                    .tab_index(0)
-                    .hover(move |link| link.bg(palette.hover))
-                    .focus(|link| link.bg(palette.hover))
-                    .child(self.text(self.tr(chinese, english), 14.0, palette.info))
-                    .child(icon("arrow-up-right", 14.0, palette.info))
-                    .on_click(move |_, _, cx| cx.open_url(url))
-            }))
+            .gap_2()
+            .border_t_1()
+            .border_color(palette.line)
+            .py_3()
             .child(
-                self.dialog_button(
-                    "open-donation-page",
-                    self.tr("前往捐赠页面", "Donate"),
-                    true,
-                    true,
-                )
-                .mt_3()
-                .px_4()
-                .h(px(40.0))
-                .tab_index(0)
-                .child(icon("arrow-up-right", 15.0, self.palette.bg))
-                .on_click(|_, _, cx| cx.open_url(super::DONATION_URL)),
+                self.text(self.tr("项目链接", "Project links"), 14.0, palette.text)
+                    .font_weight(FontWeight::MEDIUM),
             )
+            .child(div().flex().flex_wrap().gap_2().children(ABOUT_LINKS.map(
+                |(id, chinese, english, url)| {
+                    self.setting_choice(id, self.tr(chinese, english), false)
+                        .child(icon("arrow-up-right", 13.0, palette.muted))
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                },
+            )))
     }
 
     fn settings_form_open(&self) -> bool {
@@ -1644,7 +1742,13 @@ impl Shell {
         };
         let available_content =
             dialog_width - if stacked { 0.0 } else { nav_width } - content_inset * 2.0;
-        let catalog_width = available_content.clamp(0.0, content_width);
+        let catalog_browse =
+            section == Section::ResourceCatalog && !form_open && !self.resource_catalog_form_open();
+        let catalog_width = if catalog_browse {
+            available_content.max(0.0)
+        } else {
+            available_content.clamp(0.0, content_width)
+        };
         let surface = if !connection_form && self.dark && self.preferences.theme == "codex" {
             palette.titlebar
         } else {
@@ -1694,7 +1798,7 @@ impl Shell {
                         .into_any_element(),
                 )],
                 Section::About => vec![
-                    self.update_setting(cx),
+                    self.update_setting(available_content < 580.0, cx),
                     SettingsRow(None, self.about_settings().into_any_element()),
                 ],
             }
@@ -1718,7 +1822,7 @@ impl Shell {
                             section,
                             Section::ResourceCatalog | Section::ConversationResources
                         ),
-                        |row| row.w(px(catalog_width)),
+                        |row| row.w(px(catalog_width)).max_w(px(catalog_width)),
                     )
                     .flex_none();
                 if let Some((_, focus)) = self
@@ -1833,7 +1937,7 @@ impl Shell {
             .max_w(px(content_width))
             .flex_none()
             .when(!title_in_header && section != Section::About, |title| {
-                title.mb_6().child(
+                title.mb(px(if catalog_browse { 12.0 } else { 24.0 })).child(
                     self.text(section.label(self.preferences.locale), 28.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
@@ -1841,23 +1945,33 @@ impl Shell {
             .when(section == Section::About, |title| {
                 title
                     .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_2()
+                    .items_center()
+                    .gap_3()
                     .mb_4()
-                    .child(img("branding/rpi-256.png").size(px(84.0)).flex_none())
+                    .child(img("branding/rpi-256.png").size(px(60.0)).flex_none())
                     .child(
-                        self.text("RPI Work", 22.0, palette.text)
-                            .font_weight(FontWeight::SEMIBOLD),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_baseline()
+                                    .gap_x_2()
+                                    .child(self.text("RPI Work", 22.0, palette.text)
+                                        .font_weight(FontWeight::SEMIBOLD))
+                                    .child(self.text(format!("v{VERSION}"), 13.0, palette.muted)),
+                            )
+                            .child(self.text(
+                                self.tr(
+                                    "基于 rpi 的开源 AI 编程工作台，支持本机和远程节点。",
+                                    "An open-source AI coding workspace built on rpi for local and remote nodes.",
+                                ),
+                                13.0,
+                                palette.muted,
+                            ).mt_1()),
                     )
-                    .child(self.text(
-                        self.tr(
-                            "RPI Work 是基于 rpi 的开源 AI 编程工作台，支持在本机或远程节点上运行与管理编程会话。",
-                            "RPI Work is an open-source AI coding workspace built on rpi. Run and manage coding sessions locally or on a remote node.",
-                        ),
-                        14.0,
-                        palette.muted,
-                    ))
             })
             .when(section == Section::Configuration && !form_open, |title| {
                 title.when_some(self.node.as_ref(), |title, node| {
@@ -1929,15 +2043,18 @@ impl Shell {
                                         .flex()
                                         .flex_col()
                                         .items_center()
-                                        .when(section == Section::About, |content| {
-                                            content.items_start()
-                                        })
+                                        .when(
+                                            section == Section::About || catalog_browse,
+                                            |content| content.items_start(),
+                                        )
                                         .px(px(content_inset))
                                         .pb(px(if connection_form { 16.0 } else { 28.0 }))
                                         .pt(px(if connection_form {
                                             16.0
                                         } else if stacked {
                                             20.0
+                                        } else if catalog_browse {
+                                            titlebar_height + 16.0
                                         } else {
                                             titlebar_height + 28.0
                                         }))
@@ -2214,7 +2331,8 @@ impl Shell {
         ]
     }
 
-    fn update_setting(&self, cx: &mut Context<Self>) -> SettingsRow {
+    fn update_setting(&self, stacked: bool, cx: &mut Context<Self>) -> SettingsRow {
+        let palette = self.palette;
         let update = cx.global::<Updates>();
         let (message, feedback) = match &update.status {
             UpdateStatus::Idle if !update.enabled => (
@@ -2312,16 +2430,42 @@ impl Shell {
                         }).detach();
                     })))
             })
-            .child(self.setting_choice("settings-update-releases", self.tr("发布记录", "Release Notes"), false)
-                .on_click(cx.listener(|_, _, _, cx| cx.open_url(work_update::RELEASES_URL))));
-        self.settings_row(
-            Field::AppUpdate,
+            .child(self.setting_choice("settings-changelog", self.tr("更新日志", "Changelog"), false)
+                .on_click(cx.listener(|shell, _, window, cx| shell.open_changelog(false, window, cx))));
+        SettingsRow(
+            Some(Field::AppUpdate),
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(self.text(format!("当前版本 v{VERSION}"), 13.0, self.palette.text))
-                .child(status)
+                .border_t_1()
+                .border_color(palette.line)
+                .py_3()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .when(stacked, |row| row.flex_col())
+                        .when(!stacked, |row| row.items_center().justify_between())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .min_w_0()
+                                .when(!stacked, |summary| summary.flex_1())
+                                .child(
+                                    self.text(
+                                        Field::AppUpdate.label(self.preferences.locale),
+                                        14.0,
+                                        palette.text,
+                                    )
+                                    .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(status),
+                        )
+                        .child(actions.flex_none()),
+                )
                 .when_some(progress, |control, percent| {
                     control.child(self.install_progress_bar(percent))
                 })
@@ -2330,6 +2474,7 @@ impl Shell {
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
                             .child(self.text(
                                 self.tr(
@@ -2359,7 +2504,7 @@ impl Shell {
                             ),
                     )
                 })
-                .child(actions),
+                .into_any_element(),
         )
     }
 
@@ -2864,6 +3009,16 @@ impl Shell {
     }
 
     fn appearance_settings(&self, cx: &mut Context<Self>) -> Vec<SettingsRow> {
+        let (default_font, larger_font, font_button_width) =
+            if self.preferences.theme_definition().design.is_some() {
+                (
+                    self.tr("主题默认", "Theme Default"),
+                    self.tr("加大", "Larger"),
+                    110.0,
+                )
+            } else {
+                ("16 px", "18 px", 56.0)
+            };
         let mut rows = vec![
             self.settings_heading(self.tr("主题", "Theme"), false),
             self.settings_row(
@@ -2887,7 +3042,33 @@ impl Shell {
                     }),
                 ),
             ),
-            self.settings_row(Field::Theme, self.theme_choices(cx)),
+            self.settings_row(
+                Field::Theme,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.theme_choices(cx))
+                    .child(self.theme_file_controls(cx)),
+            ),
+            self.settings_heading(self.tr("对话头像", "Conversation Avatars"), true),
+            self.settings_row(
+                Field::UserAvatar,
+                self.avatar_controls(AvatarRole::User, cx),
+            ),
+            self.settings_row(
+                Field::AssistantAvatar,
+                self.avatar_controls(AvatarRole::Assistant, cx),
+            ),
+        ];
+        if let Some(error) = self.avatar_error() {
+            rows.push(SettingsRow(
+                None,
+                self.text(error.to_owned(), 12.0, self.palette.danger)
+                    .into_any_element(),
+            ));
+        }
+        rows.extend([
             self.settings_heading(self.tr("菜单与侧栏", "Menu and Sidebar"), true),
             self.settings_row(
                 Field::CollaborationShortcut,
@@ -2902,7 +3083,7 @@ impl Shell {
                 })),
             ),
             self.settings_heading(self.tr("字体与阅读", "Typography and Reading"), true),
-        ];
+        ]);
         rows.extend(
             [
                 (
@@ -2917,9 +3098,9 @@ impl Shell {
                 (
                     "settings-font-size",
                     Field::FontSize,
-                    "16 px",
-                    "18 px",
-                    56.0,
+                    default_font,
+                    larger_font,
+                    font_button_width,
                     self.preferences.large_text,
                     |p, v| p.large_text = v,
                 ),
@@ -2980,51 +3161,56 @@ impl Shell {
 
     fn theme_choices(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(
-                Palette::presets()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (id, label))| {
-                        let preview =
-                            Palette::from_preset(&id, self.dark, self.preferences.compact);
-                        let selected = self.preferences.theme == id;
-                        self.setting_choice(("settings-preset", index), "", selected)
-                            .w(px(if self.settings.compact { 140.0 } else { 104.0 }))
-                            .h(px(62.0))
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .w_full()
-                                    .h(px(24.0))
-                                    .px_2()
-                                    .rounded(px(4.0))
-                                    .bg(preview.bg)
-                                    .border_1()
-                                    .border_color(preview.line)
-                                    .child(div().flex().gap_1().children(
+        div().flex().flex_wrap().gap_2().children(
+            theme::presets()
+                .iter()
+                .chain(self.preferences.custom_themes.iter())
+                .enumerate()
+                .map(|(index, definition)| {
+                    let preview =
+                        Palette::from_theme(definition, self.dark, self.preferences.compact);
+                    let selected = self.preferences.theme == definition.id;
+                    let id = definition.id.clone();
+                    self.setting_choice(("settings-preset", index), "", selected)
+                        .w(px(if self.settings.compact { 140.0 } else { 104.0 }))
+                        .h(px(62.0))
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .h(px(24.0))
+                                .px_2()
+                                .rounded(px(4.0))
+                                .bg(preview.bg)
+                                .border_1()
+                                .border_color(preview.line)
+                                .child(
+                                    div().flex().gap_1().children(
                                         [preview.side, preview.keyword, preview.text].map(
                                             |color| div().size(px(9.0)).rounded_full().bg(color),
                                         ),
-                                    ))
-                                    .when(selected, |swatch| {
-                                        swatch.child(icon("check", 13.0, preview.text))
-                                    }),
-                            )
-                            .child(self.text(label, 12.0, palette.text))
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                shell.preferences.theme.clone_from(&id);
-                                shell.save_preferences(window, cx);
-                            }))
-                    }),
-            )
+                                    ),
+                                )
+                                .when(selected, |swatch| {
+                                    swatch.child(icon("check", 13.0, preview.text))
+                                }),
+                        )
+                        .child(
+                            self.text(definition.name.clone(), 12.0, palette.text)
+                                .w_full()
+                                .truncate()
+                                .text_center(),
+                        )
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.preferences.theme.clone_from(&id);
+                            shell.save_preferences(window, cx);
+                        }))
+                }),
+        )
     }
 
     fn shortcut_settings(&self) -> Vec<SettingsRow> {
@@ -3143,7 +3329,7 @@ impl Shell {
     }
 
     fn settings_row(&self, field: Field, control: impl IntoElement) -> SettingsRow {
-        let stacked = matches!(field, Field::Theme | Field::AppUpdate)
+        let stacked = field == Field::Theme
             || (self.settings.compact
                 && field != Field::Context
                 && field != Field::CodeNumbers

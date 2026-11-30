@@ -5,6 +5,8 @@
 pub(crate) mod attachments;
 #[path = "browser.rs"]
 mod browser;
+#[path = "changelog.rs"]
+mod changelog;
 #[path = "chat_integrations.rs"]
 mod chat_integrations;
 #[path = "collaboration.rs"]
@@ -343,6 +345,7 @@ pub struct Shell {
     palette: Palette,
     preferences: settings::Preferences,
     settings: settings::Panel,
+    changelog: Option<changelog::Dialog>,
     collaboration: collaboration::Panel,
     node_connection: node_connection::Form,
     node_share: node_share::Share,
@@ -488,9 +491,14 @@ impl Shell {
             load_error: None,
             run_timing: session_context::RunTiming::default(),
             tool_timings: tool_timing::ToolTimings::default(),
-            palette: Palette::from_preset("codex", false, false),
+            palette: Palette::from_theme(
+                preferences.theme_definition(),
+                false,
+                preferences.compact,
+            ),
             preferences,
             settings,
+            changelog: None,
             collaboration: collaboration::Panel::default(),
             node_connection: node_connection::Form::new(cx),
             node_share: node_share::Share::new(cx),
@@ -654,7 +662,7 @@ impl Shell {
     }
 
     fn navigate_session(&mut self, session: Option<usize>, cx: &mut Context<Self>) {
-        self.close_resource_page();
+        self.close_resource_catalog();
         let target = (self.project, session);
         if self.session_history[self.history_position] != target {
             self.session_history.truncate(self.history_position + 1);
@@ -677,11 +685,10 @@ impl Shell {
         }
     }
 
-    fn step_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_history(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(position) = self.history_target(forward) else {
             return;
         };
-        self.return_from_resources(window, cx);
         self.history_position = position;
         let (project, session) = self.session_history[self.history_position];
         self.set_project(project, cx);
@@ -1628,7 +1635,7 @@ impl Shell {
                             .when(enabled, |button| {
                                 button.on_click(cx.listener(move |shell, _, window, cx| {
                                     if checking {
-                                        shell.close_resource_page();
+                                        shell.close_resource_catalog();
                                         shell.dismiss_drawer(window);
                                         shell.focus_composer(window);
                                     } else {
@@ -1670,7 +1677,7 @@ impl Shell {
                                 palette.text,
                             ))
                             .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.open_resource_page(window, cx);
+                                shell.open_resource_catalog_settings(window, cx);
                             })),
                     )
                     .when(
@@ -2049,7 +2056,6 @@ impl Shell {
     }
 
     fn open_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.return_from_resources(window, cx);
         self.dismiss_drawer(window);
         self.inspector_full = false;
         if let Some(project) = self.project {
@@ -2078,11 +2084,7 @@ impl Shell {
                 self.navigation.toggle.focus(window);
                 return true;
             }
-            if self.resource_page_open() {
-                self.resource_search.focus.focus(window);
-            } else {
-                self.focus_composer(window);
-            }
+            self.focus_composer(window);
         }
         visible
     }
@@ -2142,7 +2144,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let returning = self.return_from_resources(window, cx);
         self.exit_immersive(window);
         let same = self.files.tab == tab;
         if narrow {
@@ -2153,7 +2154,7 @@ impl Shell {
                 self.inspector_focus.focus(window);
             }
         } else {
-            self.overview_open = returning || !same || !self.desktop_inspector_open();
+            self.overview_open = !same || !self.desktop_inspector_open();
             self.auto_hide_empty_changes = false;
             if self.overview_open {
                 self.inspector_focus.focus(window);
@@ -2191,10 +2192,8 @@ impl Shell {
                     self.tr("对话", "Chat"),
                     false,
                 )
-                .on_click(cx.listener(|shell, _, window, cx| {
-                    if !shell.return_from_resources(window, cx) {
-                        shell.focus_composer(window);
-                    }
+                .on_click(cx.listener(|shell, _, window, _| {
+                    shell.focus_composer(window);
                 })),
             )
             .child(
@@ -2202,10 +2201,10 @@ impl Shell {
                     "rail-resources",
                     "blocks",
                     self.tr("资源目录", "Resource Catalog"),
-                    self.resource_page_open(),
+                    false,
                 )
                 .on_click(cx.listener(|shell, _, window, cx| {
-                    shell.open_resource_page(window, cx);
+                    shell.open_resource_catalog_settings(window, cx);
                 })),
             )
             .when(
@@ -2295,8 +2294,8 @@ impl Shell {
                                     .h(px(26.0))
                                     .when(!enabled, |button| button.opacity(0.35).cursor_default())
                                     .when(enabled, |button| {
-                                        button.on_click(cx.listener(move |this, _, window, cx| {
-                                            this.step_history(forward, window, cx)
+                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.step_history(forward, cx)
                                         }))
                                     }),
                                 if forward {
@@ -2348,123 +2347,100 @@ impl Shell {
                             .window_control_area(WindowControlArea::Drag),
                     )
                     .child(
-                        self.text(
-                            if self.resource_page_open() {
-                                self.tr("资源目录", "Resource Catalog").to_owned()
-                            } else {
-                                self.title().to_owned()
-                            },
-                            14.0,
-                            palette.text,
-                        )
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate(),
+                        self.text(self.title().to_owned(), 14.0, palette.text)
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate(),
                     )
-                    .when(
-                        !self.resource_page_open() && self.node.is_some() && self.session.is_some(),
-                        |header| header.child(self.session_actions_button(cx)),
-                    ),
+                    .when(self.node.is_some() && self.session.is_some(), |header| {
+                        header.child(self.session_actions_button(cx))
+                    }),
             )
-            .when(self.resource_page_open(), |header| {
-                header.child(
-                    self.button("resource-return", self.tr("返回对话", "Back to Chat"))
-                        .tab_index(0)
-                        .focus(|button| button.bg(palette.hover))
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.return_from_resources(window, cx);
-                        })),
-                )
-            })
-            .when(!self.resource_page_open(), |header| {
+            .child({
                 let immersive = self.immersive;
                 let show_history = self.transcript_search_visible(
                     inspector_visible && !overlay && self.inspector_full,
                 );
-                header.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .when(self.node.is_some(), |actions| {
-                            actions.child(
-                                self.navigation_tooltip(
-                                    self.navigation_control(
-                                        self.button("header-node", "")
-                                            .w(px(28.0))
-                                            .px_0()
-                                            .child(self.navigation_node_icon(16.0)),
-                                        true,
-                                    )
-                                    .on_click(cx.listener(
-                                        |shell, _, window, cx| {
-                                            shell.open_collaboration_settings(window, cx);
-                                        },
-                                    )),
-                                    self.navigation_node_status_tooltip(
-                                        &self.navigation_node_label(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(self.node.is_some(), |actions| {
+                        actions.child(
+                            self.navigation_tooltip(
+                                self.navigation_control(
+                                    self.button("header-node", "")
+                                        .w(px(28.0))
+                                        .px_0()
+                                        .child(self.navigation_node_icon(16.0)),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |shell, _, window, cx| {
+                                        shell.open_collaboration_settings(window, cx);
+                                    },
+                                )),
+                                self.navigation_node_status_tooltip(&self.navigation_node_label()),
+                            ),
+                        )
+                    })
+                    .when(self.session.is_some(), |actions| {
+                        actions.child(
+                            self.navigation_tooltip(
+                                self.navigation_control(
+                                    self.icon_button(
+                                        "header-immersive",
+                                        if immersive { "minimize" } else { "maximize" },
+                                        28.0,
                                     ),
-                                ),
-                            )
-                        })
-                        .when(self.session.is_some(), |actions| {
-                            actions.child(
-                                self.navigation_tooltip(
-                                    self.navigation_control(
-                                        self.icon_button(
-                                            "header-immersive",
-                                            if immersive { "minimize" } else { "maximize" },
-                                            28.0,
-                                        ),
-                                        true,
-                                    )
-                                    .track_focus(
-                                        &self
-                                            .immersive_toggle
-                                            .clone()
-                                            .tab_stop(self.navigation_keyboard_enabled()),
-                                    )
-                                    .when(immersive, |button| button.bg(palette.subtle))
-                                    .on_click(cx.listener(
-                                        |shell, _, window, cx| shell.toggle_immersive(window, cx),
-                                    )),
-                                    if immersive {
-                                        self.tr("退出全屏查看", "Exit Full Screen")
-                                    } else {
-                                        self.tr("全屏查看", "Full Screen")
+                                    true,
+                                )
+                                .track_focus(
+                                    &self
+                                        .immersive_toggle
+                                        .clone()
+                                        .tab_stop(self.navigation_keyboard_enabled()),
+                                )
+                                .when(immersive, |button| button.bg(palette.subtle))
+                                .on_click(cx.listener(
+                                    |shell, _, window, cx| shell.toggle_immersive(window, cx),
+                                )),
+                                if immersive {
+                                    self.tr("退出全屏查看", "Exit Full Screen")
+                                } else {
+                                    self.tr("全屏查看", "Full Screen")
+                                },
+                            ),
+                        )
+                    })
+                    .when(show_history, |actions| {
+                        actions.child(self.user_history_button(cx))
+                    })
+                    .when(!immersive, |actions| {
+                        actions.child(
+                            self.navigation_tooltip(
+                                self.navigation_control(
+                                    self.icon_button("header-inspector", "panel-right", 28.0),
+                                    true,
+                                )
+                                .when(inspector_visible, |button| button.bg(palette.subtle))
+                                .on_click(cx.listener(
+                                    move |shell, _, window, cx| {
+                                        shell.toggle_inspector(
+                                            shell.files.tab,
+                                            overlay,
+                                            window,
+                                            cx,
+                                        );
                                     },
-                                ),
-                            )
-                        })
-                        .when(show_history, |actions| {
-                            actions.child(self.user_history_button(cx))
-                        })
-                        .when(!immersive, |actions| {
-                            actions.child(
-                                self.navigation_tooltip(
-                                    self.navigation_control(
-                                        self.icon_button("header-inspector", "panel-right", 28.0),
-                                        true,
-                                    )
-                                    .when(inspector_visible, |button| button.bg(palette.subtle))
-                                    .on_click(cx.listener(
-                                        move |shell, _, window, cx| {
-                                            shell.toggle_inspector(
-                                                shell.files.tab,
-                                                overlay,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                    if inspector_visible {
-                                        self.tr("关闭右侧边栏", "Close Right Sidebar")
-                                    } else {
-                                        self.tr("打开右侧边栏", "Open Right Sidebar")
-                                    },
-                                ),
-                            )
-                        }),
-                )
+                                )),
+                                if inspector_visible {
+                                    self.tr("关闭右侧边栏", "Close Right Sidebar")
+                                } else {
+                                    self.tr("打开右侧边栏", "Open Right Sidebar")
+                                },
+                            ),
+                        )
+                    })
             })
     }
 
@@ -2693,6 +2669,7 @@ impl Shell {
         &mut self,
         inset: f32,
         reading_width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
@@ -2701,7 +2678,9 @@ impl Shell {
         {
             return self.project_welcome(project, cx).into_any_element();
         }
-        let history_rail = self.user_history_rail(cx);
+        let (history_rail, history_preview) = self
+            .user_history_rail(window, cx)
+            .map_or((None, None), |(rail, preview)| (Some(rail), preview));
         let left_inset = if history_rail.is_some() { 3.0 } else { inset };
         let rail_width = history_rail
             .as_ref()
@@ -2761,6 +2740,17 @@ impl Shell {
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let rendered_rows = rows.iter().enumerate().map(|(index, row)| {
             let previous = index.checked_sub(1).and_then(|index| rows.get(index));
+            let avatar = match row {
+                Row::User { .. } => self.conversation_avatar(settings::AvatarRole::User),
+                Row::Assistant { .. } => self.conversation_avatar(settings::AvatarRole::Assistant),
+                Row::Activity { .. } => None,
+            };
+            let message_width = if avatar.is_some() {
+                (reading_width - 34.0).max(0.0)
+            } else {
+                reading_width
+            };
+            let prompt_width = prompt_width.min(message_width);
             let content = match row {
                 Row::User {
                     text, attachments, ..
@@ -2816,7 +2806,7 @@ impl Shell {
                             row.child(self.rich_answer(key, view, progress))
                         })
                         .when(!attachments.is_empty(), |row| {
-                            row.child(self.attachment_cards(history, attachments, reading_width))
+                            row.child(self.attachment_cards(history, attachments, message_width))
                         })
                         .when_some(reply.as_ref().filter(|_| !browsing), |row, reply| {
                             row.child(
@@ -2850,6 +2840,20 @@ impl Shell {
                         .into_any_element()
                 }
                 Row::Activity { key, items } => self.activity_group(key, items, cx),
+            };
+            let content = match avatar {
+                Some(avatar) => div()
+                    .flex()
+                    .items_start()
+                    .min_w_0()
+                    .gap_2()
+                    .when(matches!(row, Row::User { .. }) && !classic, |row| {
+                        row.flex_row_reverse()
+                    })
+                    .child(avatar.mt_1())
+                    .child(div().flex_1().min_w_0().child(content))
+                    .into_any_element(),
+                None => content,
             };
             div()
                 .id(SharedString::from(row.key().to_owned()))
@@ -2991,6 +2995,7 @@ impl Shell {
                     .children(history_rail)
                     .child(transcript),
             )
+            .children(history_preview)
             .when(
                 !browsing && has_messages && self.reading.later_content(),
                 |region| {
@@ -4117,10 +4122,7 @@ impl Render for Shell {
             .inspector_width
             .unwrap_or((width * 0.38).round())
             .clamp(320.0, (remaining - 350.0).max(320.0));
-        let docked = self.desktop_inspector_open()
-            && !overlay
-            && !self.resource_page_open()
-            && !self.immersive;
+        let docked = self.desktop_inspector_open() && !overlay && !self.immersive;
         let full = docked && self.inspector_full;
         let transcript_visible = self.transcript_search_visible(full);
         self.sync_transcript_search(
@@ -4129,6 +4131,7 @@ impl Render for Shell {
             cx,
         );
         if full
+            || self.changelog.is_some()
             || self.search_input_open()
             || self.session_context.open
             || self.comment.is_some()
@@ -4144,6 +4147,7 @@ impl Render for Shell {
         self.browser.hide_inactive(
             self.files.tab.browser_id().filter(|_| {
                 inspector_visible
+                    && self.changelog.is_none()
                     && !self.search_input_open()
                     && !self.session_context.open
                     && self.comment.is_none()
@@ -4222,7 +4226,6 @@ impl Render for Shell {
                             || shell.navigation.clear_project_preview()
                             || std::mem::take(&mut shell.welcome_project_picker)
                             || shell.dismiss_drawer(window)
-                            || shell.return_from_resources(window, cx)
                             || shell.exit_immersive(window))
                     {
                         cx.stop_propagation();
@@ -4249,18 +4252,14 @@ impl Render for Shell {
                     .when(navigation > 0.0, |body| {
                         body.child(self.sidebar(window, cx))
                     })
-                    .when_some(
-                        self.resource_tab.filter(|_| self.resource_page_open()),
-                        |body, tab| body.child(self.resource_page(tab, remaining, window, cx)),
-                    )
-                    .when(!full && !self.resource_page_open(), |body| {
+                    .when(!full, |body| {
                         body.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .child(self.transcript(inset, reading_width, cx))
+                                .child(self.transcript(inset, reading_width, window, cx))
                                 .when(
                                     navigation == 0.0
                                         && self.overlay != Some(Overlay::Navigation)
@@ -4379,6 +4378,9 @@ impl Render for Shell {
             })
             .when(self.runtime_dialog_open(), |body| {
                 body.child(gpui::deferred(self.runtime_dialog(cx)).with_priority(130))
+            })
+            .when_some(self.changelog_dialog(height, cx), |body, dialog| {
+                body.child(gpui::deferred(dialog).with_priority(140))
             })
             .when_some(self.session_management_dialog(cx), |body, dialog| {
                 body.child(

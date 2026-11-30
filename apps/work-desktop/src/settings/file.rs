@@ -7,8 +7,8 @@ use std::{
 use serde_json::{Value, json};
 
 use super::super::navigation::{Layout, SessionOrder};
-use super::{Locale, Preferences};
-use crate::theme::Palette;
+use super::{Locale, Preferences, avatars::Avatars};
+use crate::theme::{self, CustomThemes};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -63,8 +63,15 @@ impl SettingsFile {
         if self.problem.is_none() && read.as_ref().is_ok_and(|bytes| *bytes == self.contents) {
             return false;
         }
-        let document = read.and_then(|bytes| parse(bytes.as_deref()).map(|value| (bytes, value)));
-        let (bytes, value) = match document {
+        let document = read.and_then(|bytes| {
+            let value = parse(bytes.as_deref())?;
+            let baseline = Preferences::from_value(&value).value();
+            let mut effective = baseline.clone();
+            merge_changes(&mut effective, &self.baseline, &preferences.value());
+            validate(&effective)?;
+            Ok((bytes, baseline, Preferences::from_value(&effective)))
+        });
+        let (bytes, baseline, effective) = match document {
             Ok(document) => document,
             Err(error) => {
                 let problem = error.to_string();
@@ -73,10 +80,7 @@ impl SettingsFile {
                 return changed;
             }
         };
-        let baseline = Preferences::from_value(&value).value();
-        let mut effective = baseline.clone();
-        merge_changes(&mut effective, &self.baseline, &preferences.value());
-        *preferences = Preferences::from_value(&effective);
+        *preferences = effective;
         self.baseline = baseline;
         self.contents = bytes;
         self.problem = None;
@@ -118,6 +122,7 @@ impl SettingsFile {
             Preferences::default().value()
         };
         merge_changes(&mut document, &self.baseline, &preferences.value());
+        validate(&document)?;
         let bytes = if let Some(bytes) = original.as_ref().filter(|_| current == document) {
             bytes.clone()
         } else {
@@ -167,6 +172,11 @@ fn parse(bytes: Option<&[u8]>) -> io::Result<Value> {
             error.column()
         ))
     })?;
+    validate(&value)?;
+    Ok(value)
+}
+
+fn validate(value: &Value) -> io::Result<()> {
     let object = value
         .as_object()
         .ok_or_else(|| invalid("设置文件必须是 JSON 对象。"))?;
@@ -185,12 +195,14 @@ fn parse(bytes: Option<&[u8]>) -> io::Result<Value> {
             return Err(invalid(format!("{key} 必须是 true 或 false。")));
         }
     }
-    one_of(&value, "color", &["system", "light", "dark"])?;
-    one_of(&value, "locale", &Locale::OPTIONS.map(Locale::id))?;
-    if let Some(theme) = value.get("theme")
-        && !Palette::presets()
-            .iter()
-            .any(|(id, _)| theme.as_str() == Some(id))
+    one_of(value, "color", &["system", "light", "dark"])?;
+    one_of(value, "locale", &Locale::OPTIONS.map(Locale::id))?;
+    Avatars::parse(value.get("avatars")).map_err(invalid)?;
+    let themes = CustomThemes::parse(value.get("customThemes")).map_err(invalid)?;
+    if let Some(selected) = value.get("theme")
+        && !selected
+            .as_str()
+            .is_some_and(|id| theme::preset(id).is_some() || themes.get(id).is_some())
     {
         return Err(invalid("theme 必须是有效的主题 ID。"));
     }
@@ -221,7 +233,7 @@ fn parse(bytes: Option<&[u8]>) -> io::Result<Value> {
             }
         }
     }
-    Ok(value)
+    Ok(())
 }
 
 fn one_of(object: &Value, key: &str, options: &[&str]) -> io::Result<()> {
@@ -283,7 +295,7 @@ fn merge_changes(document: &mut Value, baseline: &Value, edited: &Value) {
     if baseline == edited {
         return;
     }
-    // The arrays written by the UI are sets of navigation IDs.
+    // Merge navigation sets and custom theme definitions as whole entries.
     if let Some(edited) = edited.as_array() {
         let baseline = baseline.as_array().map_or(&[][..], Vec::as_slice);
         let mut values = document.as_array().cloned().unwrap_or_default();
@@ -322,6 +334,60 @@ fn merge_changes(document: &mut Value, baseline: &Value, edited: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use work_viewmodel::theme::theme_contract;
+
+    #[test]
+    fn custom_theme_persists_and_invalid_external_edits_keep_the_active_theme() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gpui-settings.json");
+        fs::write(&path, br#"{"theme":"ocean","future":{"value":7}}"#).unwrap();
+        let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
+        let mut custom = theme::preset("paper").unwrap().clone();
+        custom.id = "mocha".into();
+        preferences.custom_themes.insert(custom.clone()).unwrap();
+        preferences.theme.clone_from(&custom.id);
+        file.save(&mut preferences).unwrap();
+        let persisted = fs::read(&path).unwrap();
+        let value = parse(Some(&persisted)).unwrap();
+        assert_eq!(value["future"]["value"], 7);
+        assert_eq!(
+            value["customThemes"][0],
+            theme_contract::theme_value(&custom)
+        );
+        let (mut file, mut preferences) = SettingsFile::load(Some(path));
+        assert_eq!(preferences.theme_definition(), &custom);
+
+        let mut invalid = value.clone();
+        invalid["customThemes"] = json!([]);
+        assert!(file.reload(Ok(Some(encode(&invalid).unwrap())), &mut preferences));
+        assert!(file.problem.is_some());
+        assert_eq!(preferences.theme_definition(), &custom);
+
+        let mut edited = value;
+        edited["customThemes"][0]["name"] = json!("Mocha");
+        assert!(file.reload(Ok(Some(encode(&edited).unwrap())), &mut preferences));
+        assert!(file.problem.is_none());
+        assert_eq!(preferences.theme_definition().name, "Mocha");
+    }
+
+    #[test]
+    fn simultaneous_imports_with_the_same_id_cannot_corrupt_the_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gpui-settings.json");
+        let (mut first, mut a) = SettingsFile::load(Some(path.clone()));
+        let (mut second, mut b) = SettingsFile::load(Some(path.clone()));
+        let mut custom = theme::preset("paper").unwrap().clone();
+        custom.id = "mocha".into();
+        a.custom_themes.insert(custom.clone()).unwrap();
+        a.theme.clone_from(&custom.id);
+        first.save(&mut a).unwrap();
+        let original = fs::read(&path).unwrap();
+        custom.name = "Another Mocha".into();
+        b.custom_themes.insert(custom.clone()).unwrap();
+        b.theme = custom.id;
+        assert!(second.save(&mut b).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
 
     #[test]
     fn locale_persists_and_legacy_settings_default_to_chinese() {

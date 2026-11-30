@@ -1,7 +1,7 @@
 //! Browse online resources and inspect the selected project's installed resources.
 
 use gpui::{Context, Div, FontWeight, ScrollHandle, Task, Window, div, point, prelude::*, px};
-use work_core::api::{NativeCatalog, NativeKind, NativeResource};
+use work_core::api::{NativeCatalog, NativeKind, NativeResource, PortalPackage};
 use work_viewmodel::resources::catalog::{display_name, installation_origin, installed_resources};
 
 use super::{
@@ -56,6 +56,8 @@ pub(super) struct Panel {
     configuration_form: Option<configuration::Form>,
     portal: portal::Panel,
     portal_install: portal::Install,
+    extension_descriptions: Option<Vec<PortalPackage>>,
+    description_read: Option<Task<()>>,
 }
 
 struct Detail {
@@ -70,10 +72,6 @@ enum Inspection {
 }
 
 impl Shell {
-    pub(super) fn resource_page_open(&self) -> bool {
-        self.resource_tab.is_some() && !self.settings.open
-    }
-
     pub(super) fn open_resource_catalog(
         &mut self,
         scroll: Option<ScrollHandle>,
@@ -123,26 +121,7 @@ impl Shell {
             })
     }
 
-    pub(super) fn open_resource_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.navigation_keyboard_enabled() || self.composer_is_marked() {
-            return;
-        }
-        self.close_session_filter_menu();
-        self.project_menu = None;
-        self.welcome_project_picker = false;
-        self.overlay = None;
-        self.input_dragging = false;
-        self.browser.restore_composer_focus();
-        if self.resource_tab.is_none() {
-            self.user_history.reset();
-            self.navigation_revision += 1;
-            self.open_resource_catalog(None, true, cx);
-        }
-        self.resource_search.focus.focus(window);
-        cx.notify();
-    }
-
-    pub(super) fn close_resource_page(&mut self) -> bool {
+    pub(super) fn close_resource_catalog(&mut self) -> bool {
         if self.resource_tab.take().is_none() {
             return false;
         }
@@ -157,22 +136,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.cancel_portal_install(window, cx) || self.cancel_resource_install(window, cx)
-    }
-
-    pub(super) fn return_from_resources(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.dismiss_resource_form(window, cx) {
-            return true;
-        }
-        let closed = self.close_resource_page();
-        if closed {
-            self.focus_composer(window);
-            cx.notify();
-        }
-        closed
     }
 
     pub(super) fn reveal_resource_focus(&self, window: &Window) {
@@ -265,52 +228,6 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn resource_page(
-        &self,
-        tab: ResourceTab,
-        width: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let viewport_width = f32::from(window.viewport_size().width);
-        let compact = viewport_width <= super::COMPACT_NAVIGATION_WIDTH;
-        let inset = px(if compact {
-            17.0
-        } else {
-            (viewport_width * 0.04).clamp(20.0, 64.0)
-        });
-        let (body, actions) = self.resource_content(tab, width, window, cx);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(
-                div()
-                    .id("resource-page")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.resource_settings.scroll)
-                    .px(inset)
-                    .py(px(if compact { 24.0 } else { 35.0 }))
-                    .child(body),
-            )
-            .when_some(actions, |page, actions| {
-                page.child(
-                    actions
-                        .flex_none()
-                        .px(inset)
-                        .py_3()
-                        .border_t_1()
-                        .border_color(self.palette.line)
-                        .bg(self.palette.bg),
-                )
-            })
-    }
-
     pub(super) fn resource_catalog_settings(
         &self,
         width: f32,
@@ -324,6 +241,12 @@ impl Shell {
         div()
             .child(body)
             .children(actions.map(|actions| actions.mt_4()))
+    }
+
+    pub(super) fn resource_catalog_form_open(&self) -> bool {
+        self.resource_settings.install_form.is_some()
+            || self.resource_settings.configuration_form.is_some()
+            || self.resource_settings.portal.form.is_some()
     }
 
     pub(super) fn project_resources_settings(
@@ -357,17 +280,7 @@ impl Shell {
             let (body, actions) = self.portal_install_form(cx);
             return (body, Some(actions));
         }
-        let viewport_width = f32::from(window.viewport_size().width);
-        let stacked = viewport_width <= super::COMPACT_NAVIGATION_WIDTH || width < 650.0;
-        let narrow = if self.settings.open {
-            width
-        } else {
-            viewport_width
-        } <= 1200.0;
-        (
-            self.resource_page_body(tab, narrow, stacked, window, cx),
-            None,
-        )
+        (self.resource_page_body(tab, width, window, cx), None)
     }
 
     fn resource_form_actions(&self) -> Div {
@@ -403,64 +316,46 @@ impl Shell {
     fn resource_page_body(
         &self,
         tab: ResourceTab,
-        narrow: bool,
-        stacked: bool,
+        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let compact = window.viewport_size().width <= px(super::COMPACT_NAVIGATION_WIDTH);
+        let stacked = width < 640.0;
         let project = self
             .project
             .and_then(|index| self.snapshot.projects.get(index));
-        let in_settings = self.settings.open;
-        let refresh = project.is_some() && self.node.is_some() && !self.portal_open();
+        let connected = self.node.is_some();
         div()
-            .when(!in_settings || project.is_some(), |body| {
+            .when(project.is_some() || connected, |body| {
                 body.child(
                     div()
                         .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(if compact { 10.0 } else { 20.0 }))
-                        .mb(px(if in_settings {
-                            12.0
-                        } else if compact {
-                            22.0
-                        } else {
-                            29.0
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .when(!in_settings, |heading| {
-                                    heading.child(
-                                        self.text(
-                                            self.tr("资源目录", "Resource Catalog"),
-                                            if compact { 22.0 } else { 26.0 },
-                                            palette.text,
-                                        )
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                    )
-                                })
-                                .children(project.map(|project| {
-                                    self.text(project.name.clone(), 13.0, palette.muted)
-                                        .when(!in_settings, |label| label.mt_1())
-                                })),
-                        )
-                        .when(refresh, |heading| {
-                            heading.child(self.resource_refresh(cx).h(px(34.0)))
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .mb_2()
+                        .h(px(28.0))
+                        .when_some(project, |heading, project| {
+                            heading.child(
+                                self.text(project.name.clone(), 13.0, palette.muted)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                        })
+                        .when(connected, |heading| {
+                            heading.child(self.resource_refresh(cx))
                         }),
                 )
             })
+            .child(self.resource_toolbar(tab, width < 520.0, window, cx))
             .children(self.resource_install_notice(Some(tab.kind())))
             .children(self.portal_install_notice())
-            .child(self.resource_toolbar(tab, stacked, window, cx))
-            .child(self.portal_mode_buttons(cx))
             .child(if self.portal_open() {
-                self.portal_catalog(cx)
+                self.portal_catalog(width, cx)
             } else {
-                self.resource_page_content(tab.kind(), narrow, stacked, cx)
+                self.resource_page_content(tab.kind(), stacked, cx)
             })
             .when(self.node.is_some() && !self.portal_open(), |body| {
                 body.child(self.resource_more_actions(tab.kind(), cx))
@@ -479,7 +374,7 @@ impl Shell {
             .flex_col()
             .items_start()
             .gap_2()
-            .mt_4()
+            .mt_2()
             .child(
                 self.button("resource-more-actions", "更多操作")
                     .gap_1()
@@ -506,6 +401,45 @@ impl Shell {
             })
     }
 
+    fn resource_segments(&self, buttons: impl IntoIterator<Item = gpui::Stateful<Div>>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(self.palette.subtle)
+            .children(buttons)
+    }
+
+    fn resource_segment(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        selected: bool,
+    ) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        self.button_frame(id)
+            .px_3()
+            .tab_index(0)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(selected, |button| button.bg(palette.bg).shadow_sm())
+            .when(!selected, |button| {
+                button.hover(|style| style.bg(palette.hover))
+            })
+            .focus(|button| button.border_color(palette.strong_line))
+            .child(self.text(
+                label.to_owned(),
+                13.0,
+                if selected {
+                    palette.text
+                } else {
+                    palette.muted
+                },
+            ))
+    }
+
     fn resource_toolbar(
         &self,
         tab: ResourceTab,
@@ -514,52 +448,55 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let tabs = [ResourceTab::Packages, ResourceTab::Extensions];
+        let online = self.portal_open();
+        let kinds = self.resource_segments([ResourceTab::Packages, ResourceTab::Extensions].map(
+            |entry| {
+                self.resource_segment(
+                    ("resource-tab", entry as usize),
+                    entry.label(),
+                    tab == entry,
+                )
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    if shell.resource_tab != Some(entry) {
+                        shell.resource_tab = Some(entry);
+                        shell.switch_portal_tab(shell.portal_open(), window, cx);
+                    }
+                }))
+            },
+        ));
+        let sources = self.resource_segments(
+            [("online", "官网目录", true), ("installed", "已安装", false)].map(
+                |(id, label, show_online)| {
+                    self.resource_segment(id, label, online == show_online)
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            if shell.portal_open() != show_online {
+                                shell.switch_portal_tab(show_online, window, cx);
+                            }
+                        }))
+                },
+            ),
+        );
         div()
             .flex()
-            .gap_3()
-            .mb(px(22.0))
-            .when(stacked, |toolbar| toolbar.flex_col().items_start())
+            .gap_2()
+            .mb_2()
+            .when(stacked, |toolbar| toolbar.flex_col())
             .when(!stacked, |toolbar| toolbar.items_center().justify_between())
             .child(
                 div()
                     .flex()
-                    .flex_none()
-                    .gap(px(3.0))
                     .flex_wrap()
-                    .max_w_full()
-                    .p(px(3.0))
-                    .rounded(px(8.0))
-                    .bg(palette.subtle)
-                    .children(tabs.into_iter().map(|entry| {
-                        self.button(("resource-tab", entry as usize), "")
-                            .px_3()
-                            .tab_index(0)
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .when(tab == entry, |button| button.bg(palette.bg).shadow_sm())
-                            .focus(|button| button.border_color(palette.strong_line))
-                            .child(self.text(
-                                entry.label(),
-                                13.0,
-                                if tab == entry {
-                                    palette.text
-                                } else {
-                                    palette.muted
-                                },
-                            ))
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                if shell.resource_tab != Some(entry) {
-                                    shell.resource_tab = Some(entry);
-                                    shell.switch_portal_tab(shell.portal_open(), window, cx);
-                                }
-                            }))
-                    })),
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(kinds)
+                    .child(sources),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .flex_none()
                     .gap_1()
                     .h(px(34.0))
                     .px_2()
@@ -574,21 +511,22 @@ impl Shell {
                     .rounded(px(7.0))
                     .child(icon("search", 14.0, palette.muted))
                     .child(self.resource_search_input(cx))
-                    .when(self.portal_open(), |field| {
-                        field.child(
-                            self.button("search-portal", "搜索")
-                                .h(px(28.0))
-                                .tab_index(0)
-                                .on_click(cx.listener(|shell, _, _, cx| shell.search_portal(cx))),
-                        )
-                    }),
+                    .child(
+                        self.button("search-resources", "搜索")
+                            .h(px(26.0))
+                            .tab_index(0)
+                            .focus(|button| button.bg(palette.hover))
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.resource_search.focus.focus(window);
+                                shell.search_portal(cx);
+                            })),
+                    ),
             )
     }
 
     fn resource_page_content(
         &self,
         kind: NativeKind,
-        narrow: bool,
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -604,7 +542,7 @@ impl Shell {
                 ));
             }
             Some(Ok(catalog)) => {
-                return self.resource_page_catalog(kind, catalog, narrow, stacked, cx);
+                return self.resource_page_catalog(kind, catalog, stacked, cx);
             }
         };
         div().child(self.text(message, 14.0, self.palette.muted))
@@ -614,7 +552,6 @@ impl Shell {
         &self,
         kind: NativeKind,
         catalog: &NativeCatalog,
-        narrow: bool,
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -622,9 +559,14 @@ impl Shell {
         let query = self.resource_search.buffer.text.trim().to_lowercase();
         let resources = installed_resources(catalog, false);
         const PAGE_SIZE: usize = 10;
-        let matching = resources
-            .iter()
-            .filter(|resource| resource.kind == kind && resource_matches(resource, &query));
+        let matching = resources.iter().filter(|resource| {
+            resource.kind == kind
+                && (query.is_empty()
+                    || resource.name.to_lowercase().contains(&query)
+                    || self
+                        .resource_description(resource)
+                        .is_some_and(|description| description.to_lowercase().contains(&query)))
+        });
         let pages = matching.clone().count().div_ceil(PAGE_SIZE);
         let (page_query, requested) = &self.resource_settings.installed_page;
         let page = if page_query == &query {
@@ -655,15 +597,13 @@ impl Shell {
         let layout = div()
             .flex()
             .items_start()
-            .when(stacked, |layout| layout.flex_col().gap(px(22.0)))
-            .when(!stacked, |layout| {
-                layout.gap(px(if narrow { 18.0 } else { 35.0 }))
-            })
+            .gap_3()
+            .when(stacked, |layout| layout.flex_col())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap_1()
                     .min_w_0()
                     .when(stacked, |list| list.w_full())
                     .when(!stacked, |list| list.flex_1())
@@ -681,22 +621,27 @@ impl Shell {
                     .min_w_0()
                     .flex_none()
                     .border_color(palette.line)
-                    .when(stacked, |detail| detail.border_t_1().w_full().pt(px(18.0)))
-                    .when(!stacked, |detail| {
-                        detail
-                            .border_l_1()
-                            .w(px(if narrow { 220.0 } else { 270.0 }))
-                            .pl(px(if narrow { 18.0 } else { 25.0 }))
-                    })
-                    .child(self.resource_mark(48.0))
+                    .when(stacked, |detail| detail.border_t_1().w_full().pt_3())
+                    .when(!stacked, |detail| detail.border_l_1().w(px(300.0)).pl_3())
                     .child(
-                        self.text(display_name(&selected.name), 18.0, palette.text)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .mt_2(),
-                    )
-                    .child(
-                        self.text(resource_caption(selected, catalog), 13.0, palette.muted)
-                            .mt_1(),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.resource_mark(34.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .child(
+                                        self.text(display_name(&selected.name), 16.0, palette.text)
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(self.text(
+                                        resource_caption(selected, catalog),
+                                        12.0,
+                                        palette.muted,
+                                    )),
+                            ),
                     )
                     .child(self.resource_detail(selected, inspection, cx)),
             );
@@ -760,11 +705,11 @@ impl Shell {
         self.button(gpui::SharedString::from(reference.clone()), "")
             .h_auto()
             .w_full()
-            .min_h(px(73.0))
-            .py(px(17.0))
-            .px_3()
-            .rounded(px(9.0))
-            .gap(px(13.0))
+            .min_h(px(42.0))
+            .py_1()
+            .px_2()
+            .rounded(px(7.0))
+            .gap_2()
             .justify_start()
             .tab_index(0)
             .border_1()
@@ -773,20 +718,33 @@ impl Shell {
                 row.bg(palette.subtle).border_color(palette.line)
             })
             .focus(|row| row.border_color(palette.strong_line))
-            .child(self.resource_mark(37.0))
+            .child(self.resource_mark(28.0))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(
-                        self.text(display_name(&resource.name), 15.0, palette.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                self.text(display_name(&resource.name), 14.0, palette.text)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            )
+                            .child(
+                                self.text(resource_caption(resource, catalog), 12.0, palette.muted)
+                                    .truncate(),
+                            ),
                     )
-                    .child(
-                        self.text(resource_caption(resource, catalog), 13.0, palette.muted)
-                            .truncate(),
-                    ),
+                    .when_some(self.resource_description(resource), |row, description| {
+                        row.child(
+                            self.text(description.to_owned(), 13.0, palette.muted)
+                                .truncate(),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
                 shell.select_resource(reference.clone());
@@ -816,10 +774,18 @@ impl Shell {
             .border_color(palette.line)
             .tab_index(0)
             .focus(|button| button.bg(palette.hover))
-            .when(self.resource_settings.pending.is_some(), |button| {
-                button.opacity(0.6)
-            })
-            .on_click(cx.listener(|shell, _, _, cx| shell.read_resource_catalog(cx)))
+            .when(
+                self.resource_settings.pending.is_some() || self.portal_read_pending(),
+                |button| button.opacity(0.6),
+            )
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.read_resource_catalog(cx);
+                if shell.portal_open() {
+                    shell.refresh_portal_catalog(cx);
+                } else {
+                    shell.read_extension_descriptions(cx);
+                }
+            }))
     }
 
     pub(super) fn resource_settings(&self, kinds: &[NativeKind], cx: &mut Context<Self>) -> Div {
@@ -970,14 +936,9 @@ impl Shell {
                     body.child(self.text(format!("节点来源 · {source}"), 12.0, palette.muted))
                 },
             )
-            .when_some(
-                resource.facts["description"]
-                    .as_str()
-                    .filter(|text| !text.trim().is_empty()),
-                |body, description| {
-                    body.child(self.text(description.to_owned(), 13.0, palette.text))
-                },
-            )
+            .when_some(self.resource_description(resource), |body, description| {
+                body.child(self.text(description.to_owned(), 13.0, palette.text))
+            })
             .child(
                 self.button("inspect-native-resource", "从节点检查")
                     .h(px(44.0))
@@ -1008,14 +969,6 @@ impl Shell {
                 }
             })
     }
-}
-
-fn resource_matches(resource: &NativeResource, query: &str) -> bool {
-    query.is_empty()
-        || resource.name.to_lowercase().contains(query)
-        || resource.facts["description"]
-            .as_str()
-            .is_some_and(|description| description.to_lowercase().contains(query))
 }
 
 fn resource_caption(resource: &NativeResource, catalog: &NativeCatalog) -> String {

@@ -624,6 +624,36 @@ impl Node {
             .spawn(async move { client.portal_packages(query).await })
     }
 
+    pub(super) fn read_extension_descriptions(
+        &self,
+    ) -> JoinHandle<Result<Vec<work_core::api::PortalPackage>, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded("读取扩展说明", async {
+                let mut query = work_core::api::PortalQuery {
+                    kind: "extension".into(),
+                    per_page: 100,
+                    ..Default::default()
+                };
+                let mut extensions = Vec::new();
+                loop {
+                    let catalog = client.portal_packages(query.clone()).await?;
+                    let pages = catalog
+                        .meta
+                        .total
+                        .div_ceil(u64::from(catalog.meta.per_page.max(1)));
+                    let empty = catalog.items.is_empty();
+                    extensions.extend(catalog.items);
+                    if empty || u64::from(query.page) >= pages || query.page == 10_000 {
+                        return Ok(extensions);
+                    }
+                    query.page += 1;
+                }
+            })
+            .await
+        })
+    }
+
     pub(super) fn install_portal_resource(
         &self,
         client: WorkspaceClient,

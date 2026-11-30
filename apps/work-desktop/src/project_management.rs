@@ -417,7 +417,7 @@ impl Shell {
     }
 
     fn open_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_resource_page();
+        self.close_resource_catalog();
         if self.overlay == Some(Overlay::Navigation) {
             self.dismiss_drawer(window);
         }

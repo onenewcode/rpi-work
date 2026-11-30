@@ -1,10 +1,71 @@
-//! Theme tokens for the prototype, taken from `work-viewmodel::theme`.
-//!
-//! The Dioxus client injects these tokens as CSS variables; a native renderer
-//! can parse the same map into colors. Nothing here duplicates the palette.
+//! Portable theme definitions and their native GPUI palette.
+
+use std::sync::OnceLock;
 
 use gpui::{Hsla, rgb, rgba};
-use work_viewmodel::theme::theme_contract;
+use serde_json::Value;
+use work_viewmodel::theme::theme_contract::{self, MAX_CUSTOM_THEMES, Theme};
+
+pub fn presets() -> &'static [Theme] {
+    static PRESETS: OnceLock<Vec<Theme>> = OnceLock::new();
+    PRESETS.get_or_init(theme_contract::presets)
+}
+
+pub fn preset(id: &str) -> Option<&'static Theme> {
+    presets().iter().find(|theme| theme.id == id)
+}
+
+#[derive(Clone, Default)]
+pub struct CustomThemes(Vec<Theme>);
+
+impl CustomThemes {
+    pub fn parse(value: Option<&Value>) -> Result<Self, String> {
+        let mut catalog = Self::default();
+        if let Some(value) = value {
+            let themes = value
+                .as_array()
+                .ok_or("customThemes 必须是主题定义数组。")?;
+            for definition in themes {
+                let theme = theme_contract::parse_theme(definition)?;
+                if preset(&theme.id).is_some() || catalog.get(&theme.id).is_some() {
+                    return Err(format!("customThemes 中的主题 ID {} 已被使用。", theme.id));
+                }
+                catalog.insert(theme)?;
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub fn insert(&mut self, theme: Theme) -> Result<(), String> {
+        if let Some(existing) = preset(&theme.id).or_else(|| self.get(&theme.id)) {
+            return if *existing == theme {
+                Ok(())
+            } else {
+                Err(format!(
+                    "主题 ID {} 已被使用。请修改 JSON 中的 theme.id 再导入。",
+                    theme.id
+                ))
+            };
+        }
+        if self.0.len() >= MAX_CUSTOM_THEMES {
+            return Err(format!("最多可保存 {MAX_CUSTOM_THEMES} 个自定义主题。"));
+        }
+        self.0.push(theme);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Theme> {
+        self.iter().find(|theme| theme.id == id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Theme> {
+        self.0.iter()
+    }
+
+    pub fn value(&self) -> Value {
+        Value::Array(self.iter().map(theme_contract::theme_value).collect())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -26,6 +87,7 @@ pub struct Palette {
     pub diff_remove_bg: Hsla,
     /// Code token colors, mapped from the same token contract.
     pub keyword: Hsla,
+    pub markdown_keyword: Hsla,
     pub string: Hsla,
     pub comment: Hsla,
     pub number: Hsla,
@@ -34,14 +96,8 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Build any preset exactly as the shipped client does.
-    pub fn from_preset(id: &str, dark: bool, compact: bool) -> Self {
-        let theme = theme_contract::presets()
-            .into_iter()
-            .find(|theme| theme.id == id)
-            .or_else(|| theme_contract::presets().into_iter().next())
-            .expect("at least one preset");
-        let tokens = theme_contract::build_tokens(&theme, dark, compact);
+    pub fn from_theme(theme: &Theme, dark: bool, compact: bool) -> Self {
+        let tokens = theme_contract::build_tokens(theme, dark, compact);
         let color = |key: &str, fallback: u32| {
             tokens
                 .get(key)
@@ -49,7 +105,7 @@ impl Palette {
                 .unwrap_or_else(|| rgb(fallback).into())
         };
         let chrome = |key, light, dark_value| {
-            if id == "codex" {
+            if theme.id == "codex" {
                 rgb(if dark { dark_value } else { light }).into()
             } else {
                 color(key, light)
@@ -74,20 +130,17 @@ impl Palette {
             diff_add_bg: chrome("diff-add-bg", 0xedf8ef, 0x263c2d),
             diff_remove_bg: chrome("diff-del-bg", 0xfff0f0, 0x412c2c),
             keyword: color("accent", 0x202020),
+            markdown_keyword: if preset(&theme.id).is_some() {
+                rgb(if dark { 0xc7b2f5 } else { 0x684a9e }).into()
+            } else {
+                color("code-keyword", 0x202020)
+            },
             string: color("success", 0x2d694d),
             comment: color("muted", 0x6b6b6b),
             number: info,
             function: color("text", 0x202020),
             plain: color("body-text", 0x2b2b2b),
         }
-    }
-
-    /// Preset ids and names for the header chip.
-    pub fn presets() -> Vec<(String, String)> {
-        theme_contract::presets()
-            .into_iter()
-            .map(|theme| (theme.id, theme.name))
-            .collect()
     }
 
     /// Token color for a lexer class name from `conversation::code_tokens`.
@@ -155,7 +208,7 @@ mod tests {
 
     #[test]
     fn codex_light_palette_is_not_cyan() {
-        let palette = Palette::from_preset("codex", false, false);
+        let palette = Palette::from_theme(preset("codex").unwrap(), false, false);
         assert_eq!(palette.bg, rgb(0xffffff).into());
         assert_eq!(palette.text, rgb(0x1f1f1f).into());
     }

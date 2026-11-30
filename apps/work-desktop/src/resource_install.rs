@@ -457,11 +457,10 @@ impl Shell {
                 .children(actions.map(|action| {
                     let label = action.label(resource.kind);
                     let resource = resource.clone();
-                    self.install_action(label, label).on_click(cx.listener(
-                        move |shell, _, window, cx| {
+                    self.resource_action_button(label, label)
+                        .on_click(cx.listener(move |shell, _, window, cx| {
                             shell.begin_resource_change(resource.clone(), action, window, cx);
-                        },
-                    ))
+                        }))
                 }))
         })
     }
@@ -717,7 +716,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         self.can_install_resource().then(|| {
-            self.install_action("install-resource", install_label(kind))
+            self.resource_action_button("install-resource", install_label(kind))
                 .on_click(cx.listener(move |shell, _, window, cx| {
                     shell.begin_resource_install(kind, window, cx)
                 }))
@@ -852,7 +851,7 @@ impl Shell {
                                 (NativeScope::Global, "节点全局"),
                             ]
                             .map(|(scope, label)| {
-                                self.install_action(label, label)
+                                self.resource_action_button(label, label)
                                     .when(scope == form.scope, |button| {
                                         button.bg(palette.subtle).border_color(palette.strong_line)
                                     })
@@ -886,7 +885,7 @@ impl Shell {
         let actions =
             self.resource_form_actions()
                 .child(
-                    self.install_action("cancel-resource-install", "取消")
+                    self.resource_action_button("cancel-resource-install", "取消")
                         .when(form.action == Action::Remove, |button| {
                             button.track_focus(&self.resource_search.focus)
                         })
@@ -933,7 +932,7 @@ impl Shell {
         } else {
             let value = &form.values[field.index()];
             row.child(
-                self.install_action(field.label(), "")
+                self.resource_action_button(field.label(), "")
                     .flex_1()
                     .min_w_0()
                     .justify_start()
@@ -956,7 +955,11 @@ impl Shell {
         }
     }
 
-    fn install_action(&self, id: &'static str, label: &'static str) -> Stateful<Div> {
+    pub(super) fn resource_action_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+    ) -> Stateful<Div> {
         self.button(id, label)
             .h(px(44.0))
             .px_3()

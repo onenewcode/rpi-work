@@ -1,9 +1,15 @@
 //! User-message navigation and bounded, read-only history for the current conversation.
 
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use std::{
+    collections::HashSet,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, ScrollHandle, Task, Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Div, FocusHandle, FontWeight, Pixels, Point,
+    ScrollHandle, Task, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use serde_json::Value;
 use work_client::{
@@ -21,6 +27,8 @@ pub(super) struct History {
     active_tick: Option<String>,
     list_scroll: ScrollHandle,
     row_focus: Vec<FocusHandle>,
+    hovered: Option<usize>,
+    motion: Option<RailMotion>,
     list: Option<ListPage>,
     list_error: Option<(HistoryQuery, String)>,
     list_read: Option<(Task<()>, AbortRead)>,
@@ -39,6 +47,8 @@ impl History {
             active_tick: None,
             list_scroll: ScrollHandle::new(),
             row_focus: Vec::new(),
+            hovered: None,
+            motion: None,
             list: None,
             list_error: None,
             list_read: None,
@@ -61,6 +71,38 @@ impl History {
         self.list = None;
         self.list_scroll = ScrollHandle::new();
         self.active_tick = None;
+        self.hovered = None;
+        self.motion = None;
+    }
+
+    fn tick_at(&self, position: Point<Pixels>) -> Option<usize> {
+        if !self.list_scroll.bounds().contains(&position) {
+            return None;
+        }
+        let top = self.list_scroll.bounds_for_item(0)?.top() + self.list_scroll.offset().y;
+        let index = (f32::from(position.y - top) / TICK_HEIGHT).floor();
+        (index >= 0.0 && (index as usize) < self.row_focus.len()).then_some(index as usize)
+    }
+
+    fn animate_ticks(&mut self, target: Option<usize>, window: &Window) -> (f32, f32) {
+        let now = Instant::now();
+        if self.motion.as_ref().and_then(|motion| motion.target) != target {
+            let from = self.motion.as_ref().map_or_else(
+                || (target.unwrap_or_default() as f32, 0.0),
+                |motion| motion.value(now),
+            );
+            self.motion = Some(RailMotion {
+                from,
+                target,
+                start: now,
+            });
+        }
+        self.motion.as_ref().map_or((0.0, 0.0), |motion| {
+            if now.duration_since(motion.start) < RAIL_ANIMATION {
+                window.request_animation_frame();
+            }
+            motion.value(now)
+        })
     }
 
     fn clear_context(&mut self) {
@@ -80,7 +122,29 @@ enum ListPage {
 }
 
 const TICK_HEIGHT: f32 = 15.0;
+const RAIL_ANIMATION: Duration = Duration::from_millis(140);
 pub(super) const HISTORY_RAIL_WIDTH: f32 = 32.0;
+
+struct RailMotion {
+    from: (f32, f32),
+    target: Option<usize>,
+    start: Instant,
+}
+
+impl RailMotion {
+    fn value(&self, now: Instant) -> (f32, f32) {
+        let elapsed = now.duration_since(self.start).as_secs_f32();
+        let progress = (elapsed / RAIL_ANIMATION.as_secs_f32()).min(1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let (center, strength) = self.from;
+        let next = self.target.map_or(center, |index| index as f32);
+        let next_strength = if self.target.is_some() { 1.0 } else { 0.0 };
+        (
+            center + (next - center) * eased,
+            strength + (next_strength - strength) * eased,
+        )
+    }
+}
 
 struct Tick {
     id: String,
@@ -170,24 +234,39 @@ impl ContextPage {
     }
 }
 
-fn preview(text: &str, attachment: bool) -> String {
+fn summary(text: &str, limit: usize) -> Option<String> {
     let mut words = text.split_whitespace();
-    let Some(first) = words.next() else {
-        return if attachment {
+    let mut chars = words
+        .next()?
+        .chars()
+        .chain(words.flat_map(|word| [' '].into_iter().chain(word.chars())));
+    let mut text: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    Some(text)
+}
+
+fn preview(text: &str, attachment: bool) -> String {
+    summary(text, 110).unwrap_or_else(|| {
+        if attachment {
             "附件消息"
         } else {
             "用户消息"
         }
-        .into();
-    };
-    let mut chars = first
-        .chars()
-        .chain(words.flat_map(|word| [' '].into_iter().chain(word.chars())));
-    let mut text: String = chars.by_ref().take(110).collect();
-    if chars.next().is_some() {
-        text.push('…');
-    }
-    text
+        .into()
+    })
+}
+
+fn reply_summary(rows: &[Row], key: &str) -> Option<String> {
+    let index = rows.iter().position(|row| row.key() == key)?;
+    rows[index + 1..]
+        .iter()
+        .take_while(|row| !matches!(row, Row::User { .. }))
+        .find_map(|row| match row {
+            Row::Assistant { view, .. } => summary(&view.copy_text, 180),
+            _ => None,
+        })
 }
 
 fn unsupported(error: &ClientError) -> bool {
@@ -278,6 +357,8 @@ impl Shell {
     fn close_user_history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.user_history.open = false;
         self.user_history.list_read = None;
+        self.user_history.hovered = None;
+        self.user_history.motion = None;
         if self.user_history.scope.contains_focused(window, cx) {
             self.user_history.toggle.focus(window);
         }
@@ -538,7 +619,11 @@ impl Shell {
         ticks
     }
 
-    pub(super) fn user_history_rail(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn user_history_rail(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Div, Option<AnyElement>)> {
         if !self.user_history.open
             || self.session.is_none()
             || self.session != self.transcript_session
@@ -547,6 +632,7 @@ impl Shell {
         }
         let ticks = self.history_ticks();
         let earlier = self.older_user_messages();
+        let interactive = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let history = &mut self.user_history;
         let busy = history.list_read.is_some();
         let failure = history.list_error.clone();
@@ -571,6 +657,28 @@ impl Shell {
             .row_focus
             .resize_with(ticks.len(), || cx.focus_handle());
         let target = active.or_else(|| (!ticks.is_empty()).then_some(0));
+        let selected = if !interactive {
+            history.hovered = None;
+            None
+        } else if history.hovered.is_some() {
+            history.tick_at(window.mouse_position())
+        } else if self.reading_keyboard_focus {
+            let focused = history
+                .row_focus
+                .iter()
+                .position(|focus| focus.is_focused(window));
+            if let Some(index) = focused
+                && history.motion.as_ref().and_then(|motion| motion.target) != focused
+            {
+                history.list_scroll.scroll_to_item(index);
+            }
+            focused
+        } else {
+            None
+        };
+        let (center, strength) = history.animate_ticks(selected, window);
+        let preview =
+            selected.and_then(|index| self.history_tick_preview(index, &ticks[index], window));
         let palette = self.palette;
         let actions = div()
             .flex()
@@ -624,17 +732,42 @@ impl Shell {
             .track_scroll(&self.user_history.list_scroll)
             .max_h(px(TICK_HEIGHT * 10.0))
             .min_h_0()
-            .w(px(24.0))
+            .w(px(30.0))
+            .on_hover(cx.listener(|shell, hovered, _, cx| {
+                if !hovered && shell.user_history.hovered.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
+                let history = &mut shell.user_history;
+                let hovered = if event.dragging() {
+                    None
+                } else {
+                    history.tick_at(event.position)
+                };
+                if history.hovered != hovered {
+                    history.hovered = hovered;
+                    cx.notify();
+                }
+            }))
             .children(ticks.into_iter().enumerate().map(|(index, tick)| {
-                self.history_tick(
-                    index,
-                    tick,
-                    active == Some(index),
-                    target == Some(index),
-                    cx,
-                )
+                let proximity = (1.0 - (index as f32 - center).abs() / 3.0).max(0.0);
+                let emphasis = strength * proximity.powi(2);
+                let active = active == Some(index);
+                let base_width = if active { 13.0 } else { 6.0 };
+                let color = if active {
+                    palette.text
+                } else {
+                    palette.muted.blend(palette.text.opacity(emphasis))
+                };
+                let mark = div()
+                    .rounded(px(1.0))
+                    .w(px(base_width + (24.0 - base_width) * emphasis))
+                    .h(px(2.0))
+                    .bg(color);
+                self.history_tick(index, tick, mark, target == Some(index), cx)
             }));
-        Some(
+        Some((
             div()
                 .flex()
                 .flex_none()
@@ -654,6 +787,72 @@ impl Shell {
                         .child(actions)
                         .child(rail),
                 ),
+            preview,
+        ))
+    }
+
+    fn history_tick_preview(
+        &self,
+        index: usize,
+        tick: &Tick,
+        window: &Window,
+    ) -> Option<AnyElement> {
+        let history = &self.user_history;
+        let rail = history.list_scroll.bounds();
+        let y =
+            history.list_scroll.bounds_for_item(index)?.center().y + history.list_scroll.offset().y;
+        if y < rail.top() || y > rail.bottom() {
+            return None;
+        }
+        let reply = match &tick.target {
+            Target::Live(key) => reply_summary(&self.rows, key),
+            Target::Legacy(page, key) => reply_summary(&page.rows, key),
+            Target::Native(id, _) => history.context.as_ref().and_then(|page| {
+                let message = page
+                    .messages
+                    .iter()
+                    .find(|message| work_client::canonical_entry_id(message) == Some(id))?;
+                let key = work_viewmodel::transcript::message_id(message).unwrap_or(id);
+                reply_summary(&page.rows, &format!("user/{key}"))
+            }),
+        };
+        let palette = self.palette;
+        let width =
+            (window.viewport_size().width - rail.right() - px(16.0)).clamp(px(160.0), px(320.0));
+        let card = div()
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py(px(7.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(palette.strong_line)
+            .bg(palette.subtle)
+            .shadow_md()
+            .child(
+                self.text(tick.preview.clone(), 13.0, palette.text)
+                    .line_clamp(2)
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .when_some(reply, |card, reply| {
+                card.child(self.text(reply, 12.0, palette.muted).line_clamp(3))
+            })
+            .with_animation(
+                "history-preview",
+                Animation::new(RAIL_ANIMATION),
+                |card, progress| card.opacity(1.0 - (1.0 - progress).powi(3)),
+            );
+        Some(
+            deferred(
+                anchored()
+                    .position(point(rail.right() + px(6.0), y - px(16.0)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(card),
+            )
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 
@@ -661,78 +860,73 @@ impl Shell {
         &self,
         index: usize,
         tick: Tick,
-        active: bool,
+        mark: Div,
         tab_stop: bool,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let palette = self.palette;
-        let button = self
-            .navigation_control(
-                self.button(
-                    gpui::SharedString::from(format!("user-history-tick/{}", tick.id)),
-                    "",
-                ),
-                true,
-            )
-            .track_focus(&self.user_history.row_focus[index])
-            .tab_stop(tab_stop && self.navigation_keyboard_enabled())
-            .group("user-history-tick")
-            .w_full()
-            .h(px(TICK_HEIGHT))
-            .px_0()
-            .rounded(px(4.0))
-            .child(
-                div()
-                    .rounded_full()
-                    .w(px(if active { 16.0 } else { 10.0 }))
-                    .h(px(if active { 3.0 } else { 2.0 }))
-                    .bg(if active { palette.text } else { palette.muted })
-                    .group_hover("user-history-tick", move |mark| {
-                        mark.w(px(16.0)).bg(palette.text)
-                    }),
-            )
-            .on_key_down(
-                cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
+        self.navigation_control(
+            self.button_frame(gpui::SharedString::from(format!(
+                "user-history-tick/{}",
+                tick.id
+            ))),
+            true,
+        )
+        .track_focus(
+            &self.user_history.row_focus[index]
+                .clone()
+                .tab_stop(tab_stop && self.navigation_keyboard_enabled()),
+        )
+        .w_full()
+        .h(px(TICK_HEIGHT))
+        .pl(px(2.0))
+        .pr_0()
+        .justify_start()
+        .rounded(px(4.0))
+        .child(mark)
+        .on_key_down(
+            cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let history = &shell.user_history;
+                let last = history.row_focus.len().saturating_sub(1);
+                let next = match event.keystroke.key.as_str() {
+                    "up" => index.saturating_sub(1),
+                    "down" => (index + 1).min(last),
+                    "home" => 0,
+                    "end" => last,
+                    _ => return,
+                };
+                if let Some(focus) = history.row_focus.get(next) {
+                    focus.focus(window);
+                    history.list_scroll.scroll_to_item(next);
+                    shell.user_history.hovered = None;
+                    shell.reading_keyboard_focus = true;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .on_click(
+            cx.listener(move |shell, event: &gpui::ClickEvent, window, cx| {
+                shell.reading_keyboard_focus = event.mouse_position().is_none();
+                shell.user_history.hovered = None;
+                match &tick.target {
+                    Target::Live(key) => shell.jump_to_live_user(key.clone(), window, cx),
+                    Target::Native(id, leaf) => {
+                        shell.open_native_user(id.clone(), leaf.clone(), window, cx)
                     }
-                    let history = &shell.user_history;
-                    let last = history.row_focus.len().saturating_sub(1);
-                    let next = match event.keystroke.key.as_str() {
-                        "up" => index.saturating_sub(1),
-                        "down" => (index + 1).min(last),
-                        "home" => 0,
-                        "end" => last,
-                        _ => return,
-                    };
-                    if let Some(focus) = history.row_focus.get(next) {
-                        focus.focus(window);
-                        history.list_scroll.scroll_to_item(next);
+                    Target::Legacy(page, key) => {
+                        shell.user_history.clear_context();
+                        shell.user_history.context =
+                            Some(Rc::new(ContextPage::select_legacy(page, key.clone())));
+                        shell.transcript_focus.focus(window);
+                        cx.notify();
                     }
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_click(
-                cx.listener(move |shell, event: &gpui::ClickEvent, window, cx| {
-                    shell.reading_keyboard_focus = event.mouse_position().is_none();
-                    match &tick.target {
-                        Target::Live(key) => shell.jump_to_live_user(key.clone(), window, cx),
-                        Target::Native(id, leaf) => {
-                            shell.open_native_user(id.clone(), leaf.clone(), window, cx)
-                        }
-                        Target::Legacy(page, key) => {
-                            shell.user_history.clear_context();
-                            shell.user_history.context =
-                                Some(Rc::new(ContextPage::select_legacy(page, key.clone())));
-                            shell.transcript_focus.focus(window);
-                            cx.notify();
-                        }
-                    }
-                }),
-            );
-        self.navigation_tooltip(button, tick.preview)
+                }
+            }),
+        )
     }
 
     fn history_action(&self, id: &'static str, label: &str) -> gpui::Stateful<Div> {

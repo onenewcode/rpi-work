@@ -241,9 +241,7 @@ impl Shell {
     }
 
     fn main_input_field(&self) -> InputField {
-        if self.resource_page_open() {
-            InputField::ResourceSearch
-        } else if self.search_input_open() {
+        if self.search_input_open() {
             InputField::Search
         } else {
             InputField::Composer

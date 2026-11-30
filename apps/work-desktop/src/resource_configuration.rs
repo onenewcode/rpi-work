@@ -208,7 +208,7 @@ impl Shell {
     ) -> Option<Stateful<Div>> {
         self.configuration_catalog()?;
         Some(
-            self.configuration_button(
+            self.resource_action_button(
                 "project-resource-configuration",
                 self.tr("会话资源配置", "Conversation Resources"),
             )

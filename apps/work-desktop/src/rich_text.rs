@@ -28,13 +28,28 @@ impl Shell {
         view: &MarkdownView,
         progress: bool,
     ) -> impl IntoElement {
+        self.render_markdown(
+            key,
+            view,
+            progress,
+            self.navigation_keyboard_enabled() && self.overlay.is_none(),
+        )
+    }
+
+    pub(super) fn render_markdown(
+        &self,
+        key: &str,
+        view: &MarkdownView,
+        progress: bool,
+        keyboard: bool,
+    ) -> impl IntoElement {
         let render = Markdown {
             palette: self.palette,
             font_size: self.preferences.font_size(),
+            code_size: self.preferences.code_size(),
             code_numbers: self.preferences.code_numbers,
-            keyboard: self.navigation_keyboard_enabled() && self.overlay.is_none(),
+            keyboard,
             keyboard_focus: self.reading_keyboard_focus,
-            keyword: gpui::rgb(if self.dark { 0xc7b2f5 } else { 0x684a9e }).into(),
             spacing: if self.preferences.compact { 10.0 } else { 15.0 },
         };
         div()
@@ -125,10 +140,10 @@ impl Shell {
 struct Markdown {
     palette: Palette,
     font_size: f32,
+    code_size: f32,
     code_numbers: bool,
     keyboard: bool,
     keyboard_focus: bool,
-    keyword: gpui::Hsla,
     spacing: f32,
 }
 
@@ -381,7 +396,7 @@ impl Markdown {
                     start..end,
                     HighlightStyle {
                         color: Some(match token.class {
-                            "code-token-keyword" => self.keyword,
+                            "code-token-keyword" => self.palette.markdown_keyword,
                             "code-token-number" | "code-token-literal" => self.palette.warning,
                             "code-token-function" | "code-token-type" => self.palette.info,
                             class => self.palette.code_token(class),
@@ -392,7 +407,7 @@ impl Markdown {
             })
             .collect();
         let display = SharedString::from(display.to_owned());
-        let code_font_size = self.font_size - 3.0;
+        let code_font_size = self.code_size;
         let language = match language {
             "" | "text" => "纯文本",
             language => language,
@@ -903,7 +918,7 @@ mod tests {
         let Node::Element { children, .. } = &view.nodes[0] else {
             panic!("expected paragraph");
         };
-        let palette = Palette::from_preset("codex", false, false);
+        let palette = Palette::from_theme(crate::theme::preset("codex").unwrap(), false, false);
         let mut inline = Inline::default();
         for node in children {
             inline.push(node, InlineStyle::default(), palette);

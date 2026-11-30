@@ -373,7 +373,7 @@ impl Shell {
         if self.project_form.open || self.question.is_some() || self.comment.is_some() {
             return;
         }
-        self.close_resource_page();
+        self.close_resource_catalog();
         if self.overlay == Some(super::Overlay::Navigation) {
             self.dismiss_drawer(window);
         }

@@ -81,8 +81,12 @@ fn open_workbench(
     cx: &mut App,
 ) -> gpui::Result<gpui::WindowHandle<Shell>> {
     cx.open_window(window_options(cx), |window, cx| {
+        let connected = node.is_some();
         let view = cx.new(|cx| Shell::new(snapshot, node, window.appearance(), cx));
         prepare_workbench(&view, window, cx, true);
+        if connected {
+            view.update(cx, |shell, cx| shell.show_startup_changelog(window, cx));
+        }
         view
     })
 }

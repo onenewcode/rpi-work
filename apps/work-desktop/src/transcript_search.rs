@@ -94,7 +94,6 @@ impl Shell {
     pub(super) fn transcript_search_visible(&self, full_inspector: bool) -> bool {
         self.session.is_some()
             && !full_inspector
-            && !self.resource_page_open()
             && self.overlay.is_none()
             && self.navigation_keyboard_enabled()
     }

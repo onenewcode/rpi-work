@@ -360,7 +360,8 @@ impl Shell {
     }
 
     pub(super) fn navigation_keyboard_enabled(&self) -> bool {
-        !self.runtime_dialog_open()
+        self.changelog.is_none()
+            && !self.runtime_dialog_open()
             && !self.settings.open
             && !self.workbench_search.open
             && !self.session_context.open
@@ -581,7 +582,7 @@ impl Shell {
         let node_open = !navigation.collapsed_nodes.contains(&node);
         let show_projects = navigation.layout != Layout::Merged && !collapsed(Section::Projects);
         let tree_open = show_projects && (navigation.layout == Layout::Projects || node_open);
-        let current = self.session.filter(|_| !self.resource_page_open());
+        let current = self.session;
         let project_selection = current.and_then(|index| {
             let session = self.snapshot.sessions.get(index)?;
             let section = if session.pinned {
@@ -852,7 +853,7 @@ impl Shell {
             .gap_1()
             .h(px(30.0))
             .when(
-                !self.resource_page_open() && self.session.is_none() && self.project == Some(index),
+                self.session.is_none() && self.project == Some(index),
                 |row| row.bg(palette.subtle).border_color(palette.line),
             )
             .child(icon(
@@ -1548,7 +1549,7 @@ impl Shell {
         {
             return;
         }
-        self.close_resource_page();
+        self.close_resource_catalog();
         self.dismiss_drawer(window);
         self.inspector_full = false;
         self.open_project_welcome(index, window, cx);
