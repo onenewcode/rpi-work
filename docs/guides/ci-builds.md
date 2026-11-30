@@ -23,6 +23,10 @@ Android 客户端可在配对页右上角或「工作台设置 → 应用更新�
 
 ## 发布桌面版和 Android APK
 
+**Daily release** 每天北京时间 09:17 检查 `main`。如果当天还没有正式发布，且 `main` 相比最新正式版本有文件变化，工作流会更新版本与发布说明，推送版本提交和标签，再启动下方的完整发布验证。版本号按补丁版本递增。构建失败时，下次定时检查会重试待发布标签。如果 `main` 已有新改动，就递增版本并构建新的提交。手动运行 **Daily release** 可以预览。如需立即重试当前待发布标签，可在 **GPUI desktop and Rust checks** 中选择该标签。 [每日发布工作流](../../.github/workflows/daily-release.yml)
+
+也可以手动准备新版本。
+
 1. 更新 `apps/work-desktop/Cargo.toml`、同目录的 `Cargo.lock` 和发布说明。 [发布说明](../../apps/work-desktop/RELEASE.md)
 2. 在提交上创建并推送匹配的 `v<版本>` 标签。Android 构建从标签读取版本名，并按 `major × 1000000 + minor × 10000 + patch × 100 + 1` 生成递增的基础版本号，其中次版本和修订版本各支持两位数字。Flutter 为 ARM64 APK 追加固定的 `2000` 偏移。
 3. 六个桌面平台、Flutter Android 和共享 Rust 检查通过后，发布任务复验 SHA-256，再将桌面压缩包、`rpi-work-android-arm64.apk` 和校验文件上传到草稿 Release。附件核对通过后公开发布。APK 可在 Release 的 **Assets** 下直接下载。 [GitHub Releases](https://github.com/pi-rust/rpi-work/releases/latest)
