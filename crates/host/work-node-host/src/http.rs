@@ -276,6 +276,31 @@ pub fn issue_mobile_authorization(address: &str) -> Result<MobileAuthorization, 
     })
 }
 
+fn start_discovery(
+    client: &NodeConnection,
+    servers: &[HttpServer],
+    info: &mut Sharing,
+    preference: Result<bool, String>,
+) -> Option<MdnsState> {
+    let enabled = preference == Ok(true);
+    let discovery = servers.first().filter(|_| info.listening).map(|server| {
+        let mut discovery = MdnsState::new(
+            info.node_id.clone(),
+            client.remote_operations().owner_epoch().to_owned(),
+            server.address().port(),
+        );
+        if let Err(error) = discovery.set_enabled(info.enabled && enabled) {
+            info.warning = format!("局域网节点发现不可用：{error}");
+        }
+        discovery
+    });
+    if let Err(error) = preference {
+        info.warning = error;
+    }
+    info.discovery_enabled = Some(enabled);
+    discovery
+}
+
 pub(crate) fn start(
     client: &NodeConnection,
     data: &Path,
@@ -311,22 +336,7 @@ pub(crate) fn start(
                 .last()
                 .filter(|_| info.web.listening)
                 .map(HttpServer::sharing_control);
-            let mut discovery = servers.first().filter(|_| info.listening).map(|server| {
-                MdnsState::new(
-                    info.node_id.clone(),
-                    client.remote_operations().owner_epoch().to_owned(),
-                    server.address().port(),
-                )
-            });
-            if let Some(state) = discovery.as_mut()
-                && let Err(error) = state.set_enabled(info.enabled && discovery_pref == Ok(true))
-            {
-                info.warning = format!("局域网节点发现不可用：{error}");
-            }
-            if let Err(error) = &discovery_pref {
-                info.warning.clone_from(error);
-            }
-            info.discovery_enabled = Some(discovery_pref.unwrap_or(false));
+            let discovery = start_discovery(client, &servers, &mut info, discovery_pref);
             web_port.listening = servers
                 .last()
                 .filter(|_| info.web.listening)

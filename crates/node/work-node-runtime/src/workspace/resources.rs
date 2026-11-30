@@ -1411,6 +1411,7 @@ fn commit_project_resource_intent(
             LocalError::from(error).into()
         }
     })?;
+    let _lock = super::WorkspaceFileLock(lock);
     let current = read_project_resource_intent(path)?;
     if let Some(current) = current
         .as_ref()

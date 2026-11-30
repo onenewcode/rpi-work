@@ -84,6 +84,15 @@ pub enum WorkspaceError {
     Runtime(#[from] RuntimeError),
 }
 
+struct WorkspaceFileLock(std::fs::File);
+
+impl Drop for WorkspaceFileLock {
+    fn drop(&mut self) {
+        // A subprocess forked by another thread may briefly inherit the descriptor.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 pub type WorkspaceEventStream =
     Pin<Box<dyn futures_core::Stream<Item = Result<WireEvent, WorkspaceError>> + Send>>;
 pub use agents::PreparedAgent;

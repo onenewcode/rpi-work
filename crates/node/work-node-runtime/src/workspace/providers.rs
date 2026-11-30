@@ -1,7 +1,7 @@
 //! Native models.json/auth.json adapter. No resolver, network, shell or second
 //! provider registry: new native hosts read these same documented agent files.
 use super::resources::{conflict, invalid, plain_directory};
-use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError};
+use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError, WorkspaceFileLock};
 use fs2::FileExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -499,16 +499,8 @@ fn write_one(
     let _ = std::fs::remove_file(stage);
     result
 }
-struct ProviderFileLock(File);
 
-impl Drop for ProviderFileLock {
-    fn drop(&mut self) {
-        // A subprocess forked by another thread may briefly inherit the descriptor.
-        let _ = FileExt::unlock(&self.0);
-    }
-}
-
-fn lock_provider_files(store: &Store) -> Result<ProviderFileLock, WorkspaceError> {
+fn lock_provider_files(store: &Store) -> Result<WorkspaceFileLock, WorkspaceError> {
     let root = store.root()?;
     plain_directory(root, true).map_err(|_| storage())?;
     let lock_path = root.join(".rpi-work-provider.lock");
@@ -527,7 +519,7 @@ fn lock_provider_files(store: &Store) -> Result<ProviderFileLock, WorkspaceError
     let lock = options.open(&lock_path).map_err(|_| storage())?;
     lock.try_lock_exclusive()
         .map_err(|_| conflict("provider configuration is busy"))?;
-    Ok(ProviderFileLock(lock))
+    Ok(WorkspaceFileLock(lock))
 }
 
 fn mutate(store: &Store, request: &ProviderMutation) -> Result<ProviderReceipt, WorkspaceError> {

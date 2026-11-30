@@ -99,6 +99,7 @@ fn trusted_client(der: &[u8]) -> reqwest::ClientBuilder {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The two listeners share one owner throughout the revocation scenario.
 async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");

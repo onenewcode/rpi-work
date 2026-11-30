@@ -53,8 +53,8 @@ impl MobileTlsIdentity {
     /// Returns an error if the owner data directory or identity is inaccessible,
     /// the identity lacks private permissions, or its certificate or key is invalid.
     pub fn load_or_create(data: &Path) -> Result<Self, String> {
-        fs::create_dir_all(data).map_err(storage_error)?;
-        let data = data.canonicalize().map_err(storage_error)?;
+        fs::create_dir_all(data).map_err(|error| storage_error(&error))?;
+        let data = data.canonicalize().map_err(|error| storage_error(&error))?;
         let path = data.join(IDENTITY_FILE);
         if let Some(identity) = read_identity(&path)? {
             return Self::from_stored(identity);
@@ -70,18 +70,21 @@ impl MobileTlsIdentity {
             certificate_der: cert.der().to_vec(),
             private_key_pkcs8_der: key_pair.serialize_der(),
         };
-        let mut temporary = private_tempfile(&data).map_err(storage_error)?;
+        let mut temporary = private_tempfile(&data).map_err(|error| storage_error(&error))?;
         serde_json::to_writer(&mut temporary, &stored)
             .map_err(|error| format!("Could not write mobile TLS identity: {error}"))?;
-        temporary.flush().map_err(storage_error)?;
-        temporary.as_file().sync_all().map_err(storage_error)?;
+        temporary.flush().map_err(|error| storage_error(&error))?;
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|error| storage_error(&error))?;
         let identity = Self::from_stored(stored)?;
         match temporary.persist_noclobber(&path) {
             Ok(_) => {
                 #[cfg(unix)]
                 File::open(data)
                     .and_then(|dir| dir.sync_all())
-                    .map_err(storage_error)?;
+                    .map_err(|error| storage_error(&error))?;
                 Ok(identity)
             }
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -89,7 +92,7 @@ impl MobileTlsIdentity {
                 let stored = read_identity(&path)?.ok_or("Mobile TLS identity disappeared")?;
                 Self::from_stored(stored)
             }
-            Err(error) => Err(storage_error(error.error)),
+            Err(error) => Err(storage_error(&error.error)),
         }
     }
 
@@ -126,17 +129,19 @@ fn read_identity(path: &Path) -> Result<Option<StoredIdentity>, String> {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err("Mobile TLS identity must be a regular file".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(storage_error(error)),
+        Err(error) => return Err(storage_error(&error)),
     }
-    let file = File::open(path).map_err(storage_error)?;
-    let metadata = file.metadata().map_err(storage_error)?;
-    if !metadata.is_file() || !private_permissions(&file, &metadata).map_err(storage_error)? {
+    let file = File::open(path).map_err(|error| storage_error(&error))?;
+    let metadata = file.metadata().map_err(|error| storage_error(&error))?;
+    if !metadata.is_file()
+        || !private_permissions(&file, &metadata).map_err(|error| storage_error(&error))?
+    {
         return Err("Mobile TLS identity must have private file permissions".into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_IDENTITY_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(storage_error)?;
+        .map_err(|error| storage_error(&error))?;
     if bytes.len() as u64 > MAX_IDENTITY_BYTES {
         return Err("Mobile TLS identity is too large".into());
     }
@@ -145,7 +150,7 @@ fn read_identity(path: &Path) -> Result<Option<StoredIdentity>, String> {
         .map_err(|_| "Invalid mobile TLS identity file".into())
 }
 
-fn storage_error(error: io::Error) -> String {
+fn storage_error(error: &io::Error) -> String {
     format!("Mobile TLS identity storage failed: {error}")
 }
 
@@ -161,7 +166,7 @@ fn private_tempfile(data: &Path) -> io::Result<tempfile::NamedTempFile> {
 #[allow(clippy::unnecessary_wraps)] // The Windows ACL query can fail.
 fn private_permissions(_file: &File, metadata: &fs::Metadata) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    Ok(metadata.permissions().mode() & 0o077 == 0)
+    Ok(metadata.permissions().mode().trailing_zeros() >= 6)
 }
 
 #[cfg(windows)]
