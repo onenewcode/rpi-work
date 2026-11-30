@@ -9,6 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/src/conversation/message_queue.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 
+import 'support/node_tls.dart';
+
 const _session = 'queue-fixture';
 const _message = '  queued text\nwith formatting';
 
@@ -208,43 +210,35 @@ Json _reply(Object? command, Json? data) => {
 Future<WorkNode> _node(Json Function(Json) command) async {
   const nodeId = 'queue-test-node';
   final nodeHash = sha256
-      .convert(utf8.encode(nodeId))
+      .convert(utf8.encode('mobile-tls:$nodeId'))
       .toString()
       .substring(0, 16);
-  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  final tls = await NodeTls.start();
+  final server = tls.server;
   addTearDown(() => server.close(force: true));
   server.listen((request) async {
     final response = request.response;
     final payload = switch (request.uri.path) {
       '/api/v1/health' => {'sharingEnabled': true, 'nodeId': nodeId},
-      '/api/v1/auth' => {'authenticated': true},
+      '/api/v1/auth' || '/api/v1/auth/qr/redeem' => {'authenticated': true},
       '/api/v1/sessions/$_session/commands' => command(
         jsonDecode(await utf8.decoder.bind(request).join()) as Json,
       ),
       _ => throw StateError('Unexpected endpoint: ${request.uri}'),
     };
-    if (request.uri.path == '/api/v1/auth' && request.method == 'POST') {
+    if (request.uri.path == '/api/v1/auth/qr/redeem') {
       await request.drain<void>();
       response.cookies.add(
-        Cookie('rpi_work_desktop_$nodeHash', 'a' * 64)..path = '/',
+        Cookie('rpi_work_desktop_$nodeHash', 'a' * 64)
+          ..path = '/'
+          ..secure = true,
       );
     }
     response.headers.contentType = ContentType.json;
     response.write(jsonEncode(payload));
     await response.close();
   });
-  final node = await HttpOverrides.runWithHttpOverrides(
-    () => WorkNode.login('http://192.0.2.1:${server.port}', 'work', 'fixture'),
-    _LocalNode(),
-  );
+  final node = await tls.connect(nodeId);
   addTearDown(node.close);
   return node;
-}
-
-class _LocalNode extends HttpOverrides {
-  @override
-  HttpClient createHttpClient(SecurityContext? context) =>
-      super.createHttpClient(context)
-        ..connectionFactory = (uri, _, _) =>
-            Socket.startConnect(InternetAddress.loopbackIPv4, uri.port);
 }

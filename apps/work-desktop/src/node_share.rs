@@ -9,15 +9,16 @@ use gpui::{
     Bounds, Context, FocusHandle, FontWeight, Pixels, Task, Window, canvas, div, fill, point,
     prelude::*, px, size,
 };
+use work_host::http::MobileAuthorization;
+#[cfg(any(target_os = "macos", test))]
 use work_viewmodel::connection::normalize_address;
 
-use super::{Shell, editor::SearchInput};
+use super::Shell;
 #[cfg(any(target_os = "macos", test))]
 use crate::data::NodeAuthorization;
 
 pub(super) struct Share {
     pub(super) open: bool,
-    pub(super) input: SearchInput,
     pub(super) trigger: FocusHandle,
     pub(super) scope: FocusHandle,
     pending: Option<Task<()>>,
@@ -30,7 +31,6 @@ impl Share {
     pub(super) fn new(cx: &Context<Shell>) -> Self {
         Self {
             open: false,
-            input: SearchInput::new(cx),
             trigger: cx.focus_handle(),
             scope: cx.focus_handle(),
             pending: None,
@@ -57,7 +57,6 @@ fn encode_qr(payload: &str) -> Option<Qr> {
             capacity: usize,
         ) -> usize;
     }
-    let payload = work_viewmodel::qr::seal(payload);
     const MAX_SIDE: usize = 185;
     let mut modules = vec![0; MAX_SIDE * MAX_SIDE];
     // The native encoder fills at most `capacity` bytes and borrows both buffers for this call.
@@ -128,12 +127,17 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
     }
     let value: serde_json::Value =
         serde_json::from_str(&decoded).map_err(|_| "无法解析节点二维码。")?;
+    let version = value["v"].as_u64();
+    let kind = value["type"].as_str();
+    if (version, kind) == (Some(2), Some("rpi-work-node-auth")) {
+        return Err("请使用 RPI Work App 扫描此授权二维码。".into());
+    }
     let address = normalize_address(
         value["address"].as_str().ok_or("二维码缺少节点地址。")?,
         true,
     )?;
     let fields = value.as_object().map(|object| object.len());
-    match (value["v"].as_u64(), value["type"].as_str(), fields) {
+    match (version, kind, fields) {
         (Some(1), Some("rpi-work-node-address"), Some(3)) => Ok(NodeCode::Address(address)),
         (Some(1), Some("rpi-work-node-auth"), Some(6)) => {
             let ticket = value["ticket"]
@@ -211,7 +215,7 @@ fn unix_seconds() -> u64 {
 fn authorization_payload(
     address: &str,
     expected: &str,
-    grant: work_client::QrAuthorization,
+    grant: MobileAuthorization,
     now: u64,
 ) -> Result<String, String> {
     if grant.node_id != expected {
@@ -224,8 +228,13 @@ fn authorization_payload(
         return Err("授权已过期或有效期无效。".into());
     }
     Ok(serde_json::json!({
-        "v": 1, "type": "rpi-work-node-auth", "address": address,
-        "ticket": grant.ticket, "expiresAt": grant.expires_at, "nodeId": grant.node_id,
+        "v": 2,
+        "type": "rpi-work-node-auth",
+        "address": address,
+        "ticket": grant.ticket,
+        "expiresAt": grant.expires_at,
+        "nodeId": grant.node_id,
+        "certSha256": grant.cert_sha256,
     })
     .to_string())
 }
@@ -233,19 +242,14 @@ fn authorization_payload(
 impl Shell {
     pub(super) fn show_node_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_node_share();
-        let address = self.collaboration_address().unwrap_or_default();
-        let share = &mut self.node_share;
-        share.open = true;
-        share.input.buffer.replace(None, &address);
-        share.input.buffer.select_all();
-        share.input.focus.focus(window);
+        self.node_share.open = true;
+        self.node_share.scope.focus(window);
         cx.notify();
     }
 
     pub(super) fn reset_node_share(&mut self) {
         let share = &mut self.node_share;
         share.open = false;
-        share.input.clear();
         share.pending = None;
         share.ready = None;
         share.expiry = None;
@@ -263,30 +267,18 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn generate_node_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.node_share.open
-            || self.node_share.ready.is_some()
-            || self.node_share_busy()
-            || !self.node_share.input.buffer.is_committed()
-        {
+    fn generate_node_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.node_share.open || self.node_share.ready.is_some() || self.node_share_busy() {
             return;
         }
-        let (Some(node), Some(expected)) =
-            (&self.node, self.collaboration_identity().map(str::to_owned))
+        let (Some(node), Some((address, expected))) = (&self.node, self.app_authorization_target())
         else {
             return;
         };
-        let address = match normalize_address(&self.node_share.input.buffer.text, true) {
-            Ok(address) => address,
-            Err(error) => {
-                self.node_share.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
+        let expected = expected.to_owned();
+        let issuance = node.issue_mobile_authorization(address.clone());
         self.node_share.error = None;
         window.prevent_default();
-        let issuance = node.issue_node_authorization(address.clone(), expected.clone());
         self.node_share.scope.focus(window);
         self.node_share.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = issuance
@@ -333,17 +325,30 @@ impl Shell {
         let share = &self.node_share;
         let busy = self.node_share_busy();
         let ready = share.ready.is_some();
-        let summary = if ready {
-            "请在可信设备的 RPI Work 登录页扫码。授权仅可使用一次，最多有效两分钟。"
-        } else {
-            "供可信设备免输节点密码。授权仅可使用一次，最多有效两分钟。"
-        };
+        let target = self.app_authorization_target();
+        let can_issue = target.is_some() && !busy;
+        let summary = self.tr(
+            "请使用可信设备上的 RPI Work App 扫码。授权仅可使用一次，最多有效两分钟。",
+            "Scan with the RPI Work App on a trusted device. The code can be used once and expires within two minutes.",
+        );
         let dialog = div()
             .id("node-share-dialog")
             .track_focus(&share.scope)
             .tab_index(0)
             .tab_stop(false)
             .tab_group()
+            .on_key_down(
+                cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
+                    if shell.node_share.scope.is_focused(window)
+                        && event.keystroke.key == "enter"
+                        && !event.is_held
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        shell.generate_node_qr(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .w_full()
             .max_w(px(440.0))
             .max_h_full()
@@ -358,8 +363,12 @@ impl Shell {
             .bg(palette.bg)
             .shadow_lg()
             .child(
-                self.text("一次性授权", 17.0, palette.text)
-                    .font_weight(FontWeight::SEMIBOLD),
+                self.text(
+                    self.tr("App 扫码授权", "App QR Authorization"),
+                    17.0,
+                    palette.text,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
             )
             .child(self.text(summary, 13.0, palette.muted))
             .when_some(share.ready.as_ref(), |dialog, (address, code)| {
@@ -367,21 +376,22 @@ impl Shell {
                     .child(code.element())
                     .child(self.text(address.clone(), 12.0, palette.muted).truncate())
             })
-            .when(!ready, |dialog| {
-                dialog
-                    .child(self.text("对方可访问的节点地址", 13.0, palette.text))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(36.0))
-                            .flex_none()
-                            .px_2()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(palette.strong_line)
-                            .child(self.node_share_address_input(cx)),
-                    )
+            .when(!ready, |dialog| match target {
+                Some((address, _)) => dialog
+                    .child(self.text(
+                        self.tr("App HTTPS 地址", "App HTTPS Address"),
+                        13.0,
+                        palette.text,
+                    ))
+                    .child(self.text(address, 12.0, palette.muted)),
+                None => dialog.child(self.text(
+                    self.tr(
+                        "本机 App HTTPS 地址不可用。",
+                        "The local App HTTPS address is unavailable.",
+                    ),
+                    13.0,
+                    palette.muted,
+                )),
             })
             .when_some(share.error.as_ref(), |dialog, error| {
                 dialog.child(self.text(error.clone(), 13.0, palette.danger))
@@ -394,7 +404,11 @@ impl Shell {
                     .child(
                         self.dialog_button(
                             "close-node-authorization",
-                            if ready { "完成" } else { "取消" },
+                            if ready {
+                                self.tr("完成", "Done")
+                            } else {
+                                self.tr("取消", "Cancel")
+                            },
                             true,
                             ready,
                         )
@@ -405,13 +419,13 @@ impl Shell {
                     )
                     .when(!ready, |actions| {
                         let label = if busy {
-                            "正在验证…"
+                            self.tr("正在签发…", "Issuing…")
                         } else {
-                            "签发授权"
+                            self.tr("签发授权", "Issue Code")
                         };
                         actions.child(
-                            self.dialog_button("issue-node-authorization", label, !busy, true)
-                                .when(!busy, |button| {
+                            self.dialog_button("issue-node-authorization", label, can_issue, true)
+                                .when(can_issue, |button| {
                                     button.tab_index(0).on_click(cx.listener(
                                         |shell, _, window, cx| shell.generate_node_qr(window, cx),
                                     ))
@@ -435,34 +449,67 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeCode, authorization_payload, parse_node_code};
-    use work_client::QrAuthorization;
+    use super::{MobileAuthorization, NodeCode, authorization_payload, parse_node_code};
 
     #[test]
-    fn authorization_qr_requires_the_verified_node_and_a_short_expiry() {
-        let grant = |node: &str, expires_at| QrAuthorization {
+    fn app_authorization_qr_includes_the_pin_and_requires_a_matching_node_and_short_expiry() {
+        let grant = |node: &str, expires_at| MobileAuthorization {
             ticket: "a".repeat(64),
             expires_at,
             node_id: node.into(),
+            cert_sha256: "b".repeat(64),
         };
-        let address = "https://work.example.invalid";
+        let address = "https://work.example.invalid:13032";
         let payload = authorization_payload(address, "node-a", grant("node-a", 120), 60).unwrap();
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["type"], "rpi-work-node-auth");
-        assert_eq!(value["nodeId"], "node-a");
-        assert_eq!(value["address"], address);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "v": 2,
+                "type": "rpi-work-node-auth",
+                "address": address,
+                "ticket": "a".repeat(64),
+                "expiresAt": 120,
+                "nodeId": "node-a",
+                "certSha256": "b".repeat(64),
+            })
+        );
         let encoded = work_viewmodel::qr::seal(&payload);
-        let Ok(NodeCode::Authorization(scanned, code)) = parse_node_code(&encoded, 60) else {
-            panic!("expected an authorization QR");
-        };
-        assert_eq!(scanned, address);
-        assert_eq!(code.node_id, "node-a");
-        assert_eq!(code.expires_at, 120);
-        assert_eq!(code.ticket, "a".repeat(64));
-        assert!(parse_node_code(&encoded, 120).is_err());
+        for raw in [&payload, &encoded] {
+            assert_eq!(
+                parse_node_code(raw, 60).err().as_deref(),
+                Some("请使用 RPI Work App 扫描此授权二维码。")
+            );
+        }
         assert!(authorization_payload(address, "node-a", grant("node-b", 120), 60).is_err());
         assert!(authorization_payload(address, "node-a", grant("node-a", 60), 60).is_err());
+        assert!(authorization_payload(address, "node-a", grant("node-a", 180), 60).is_ok());
         assert!(authorization_payload(address, "node-a", grant("node-a", 181), 60).is_err());
+    }
+
+    #[test]
+    fn previously_generated_authorization_codes_can_still_be_imported() {
+        let address = "http://work.example.invalid:13031";
+        let payload = serde_json::json!({
+            "v": 1,
+            "type": "rpi-work-node-auth",
+            "address": address,
+            "ticket": "a".repeat(64),
+            "expiresAt": 120,
+            "nodeId": "node-a",
+        })
+        .to_string();
+        let encoded = work_viewmodel::qr::seal(&payload);
+        for raw in [&payload, &encoded] {
+            let Ok(NodeCode::Authorization(scanned, code)) = parse_node_code(raw, 60) else {
+                panic!("expected a desktop authorization QR");
+            };
+            assert_eq!(scanned, address);
+            assert_eq!(code.node_id, "node-a");
+            assert_eq!(code.expires_at, 120);
+            assert_eq!(code.ticket, "a".repeat(64));
+            assert!(parse_node_code(raw, 120).is_err());
+        }
     }
 
     #[test]

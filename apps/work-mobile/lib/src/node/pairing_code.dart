@@ -1,12 +1,19 @@
 part of 'work_node.dart';
 
 final class PairingCode {
-  PairingCode._(this.origin, this.nodeId, this.expiresAt, this._ticket);
+  PairingCode._(
+    this.origin,
+    this.nodeId,
+    this.expiresAt,
+    this._ticket,
+    this._certSha256,
+  );
 
   final Uri origin;
   final String nodeId;
   final DateTime expiresAt;
   final String _ticket;
+  final String _certSha256;
 
   static PairingCode parse(String raw, {DateTime? now}) {
     final text = raw.trim();
@@ -18,20 +25,23 @@ final class PairingCode {
       if (payload['type'] == 'rpi-work-qr') {
         payload = _object(jsonDecode(_openPairingEnvelope(payload)));
       }
-      if (payload.length != 6 ||
+      if (payload.length != 7 ||
           payload['v'] is! int ||
-          payload['v'] != 1 ||
+          payload['v'] != 2 ||
           payload['type'] != 'rpi-work-node-auth') {
         throw const FormatException();
       }
       final ticket = _string(payload['ticket']);
       final nodeId = _string(payload['nodeId']);
+      final certSha256 = _string(payload['certSha256']);
       final seconds = _integer(payload['expiresAt']);
       final nowSeconds = (now ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000;
-      if (!_secretPattern.hasMatch(ticket) || !_validRealtimeId(nodeId)) {
+      if (!_secretPattern.hasMatch(ticket) ||
+          !_secretPattern.hasMatch(certSha256) ||
+          !_validRealtimeId(nodeId)) {
         throw const FormatException();
       }
-      final origin = _normalizePairingOrigin(_string(payload['address']));
+      final origin = _normalizeNodeOrigin(_string(payload['address']));
       if (seconds > nowSeconds + 180) throw const FormatException();
       if (seconds <= nowSeconds) throw const ExpiredPairingCode();
       return PairingCode._(
@@ -39,6 +49,7 @@ final class PairingCode {
         nodeId,
         DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true),
         ticket,
+        certSha256,
       );
     } on ExpiredPairingCode {
       rethrow;
@@ -61,7 +72,7 @@ bool _validRealtimeId(String id) =>
     utf8.encode(id).length <= 256 &&
     !_controlPattern.hasMatch(id);
 
-Uri _normalizePairingOrigin(String address) {
+Uri _normalizeNodeOrigin(String address) {
   final text = address.trim();
   if (text.length > 2048 ||
       _controlPattern.hasMatch(text) ||
@@ -69,13 +80,12 @@ Uri _normalizePairingOrigin(String address) {
     throw const FormatException();
   }
   final match = RegExp(
-    r'^(https?)://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?/?$',
+    r'^https://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?/?$',
     caseSensitive: false,
   ).firstMatch(text);
   if (match == null) throw const FormatException();
-  final scheme = match[1]!.toLowerCase();
-  final host = match[2]!.toLowerCase();
-  final portText = match[3];
+  final host = match[1]!.toLowerCase();
+  final portText = match[2];
   final port = portText == null ? null : int.tryParse(portText);
   if (portText != null && (port == null || port < 1 || port > 65535)) {
     throw const FormatException();
@@ -121,7 +131,7 @@ Uri _normalizePairingOrigin(String address) {
       }
     }
   }
-  return Uri(scheme: scheme, host: host, port: port);
+  return Uri(scheme: 'https', host: host, port: port);
 }
 
 // The Rust envelope uses a public client key. The node enforces authorization.

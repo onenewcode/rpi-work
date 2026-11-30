@@ -300,10 +300,10 @@ String workNodeErrorLabel(BuildContext context, NodeException error) {
     ),
     '共享登录的用户名为 work。' => (message, 'The shared username is work.'),
     '请输入共享密码。' => (message, 'Enter the shared password.'),
-    '请输入完整的节点地址，包含 http:// 或 https://。' => (
-      message,
-      'Enter the full node address, including http:// or https://.',
-    ),
+    '请输入完整的 HTTPS 节点地址。' => (message, 'Enter the full HTTPS node address.'),
+    'The node certificate could not be verified. Scan a new code on the computer.' =>
+      ('无法核验节点证书。请在电脑上重新签发二维码并扫码。', message),
+    'The node certificate could not be verified.' => ('无法核验节点证书。', message),
     '请使用已开启「工作协同」的 RPI Work 节点地址。' => (
       message,
       'Enter the address of an RPI Work node with Work Collaboration enabled.',

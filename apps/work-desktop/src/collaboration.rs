@@ -59,6 +59,18 @@ fn matches_node(
     }
 }
 
+fn app_authorization_target(sharing: &work_host::http::Sharing) -> Option<(String, &str)> {
+    if !sharing.listening || !sharing.enabled {
+        return None;
+    }
+    let address = normalize_address(&sharing.app_url, true).ok()?;
+    let node_id = sharing.node_id.as_str();
+    (address.starts_with("https://")
+        && !node_id.trim().is_empty()
+        && !node_id.chars().any(char::is_control))
+    .then_some((address, node_id))
+}
+
 fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
     let mut nodes = cx
         .windows()
@@ -223,10 +235,17 @@ impl Shell {
                 .local
                 .as_ref()
                 .filter(|sharing| sharing.enabled)?;
-            normalize_address(&sharing.app_url, true).ok()
+            normalize_address(&sharing.public_url, true).ok()
         } else {
             normalize_address(&self.snapshot.node, false).ok()
         }
+    }
+
+    pub(super) fn app_authorization_target(&self) -> Option<(String, &str)> {
+        if !self.node.as_ref()?.is_local() {
+            return None;
+        }
+        app_authorization_target(self.collaboration.local.as_ref()?)
     }
 
     pub(super) fn collaboration_identity(&self) -> Option<&str> {
@@ -339,7 +358,7 @@ impl Shell {
                             group.child(self.text(sharing.warning.clone(), 12.0, palette.danger))
                         })
                         .when(sharing.listening && sharing.enabled, |group| {
-                            group.child(self.app_entry(cx))
+                            group.child(self.node_sharing_entry(cx))
                         }),
                 )
             })
@@ -1184,9 +1203,12 @@ impl Shell {
             })
     }
 
-    fn app_entry(&self, cx: &Context<Self>) -> Div {
+    fn node_sharing_entry(&self, cx: &Context<Self>) -> Div {
         let address = self.collaboration_address();
-        let can_authorize = cfg!(target_os = "macos") && self.collaboration_identity().is_some();
+        let can_authorize = cfg!(target_os = "macos") && self.app_authorization_target().is_some();
+        let app_unavailable = self.collaboration.local.as_ref().filter(|sharing| {
+            cfg!(target_os = "macos") && !can_authorize && !sharing.address_hint.is_empty()
+        });
         div()
             .flex()
             .flex_col()
@@ -1196,14 +1218,16 @@ impl Shell {
             })
             .when(address.is_none(), |body| {
                 body.child(self.text(
-                    if can_authorize {
-                        self.tr("暂无可分享的地址。签发授权时可填写对方能访问的节点地址。", "No shareable address is available. Enter a reachable address when issuing an authorization.")
-                    } else {
-                        self.tr("暂无可分享的节点地址。", "No shareable node address is available.")
-                    },
+                    self.tr(
+                        "暂无可分享的节点地址。",
+                        "No shareable node address is available.",
+                    ),
                     12.0,
                     self.palette.muted,
                 ))
+            })
+            .when_some(app_unavailable, |body, sharing| {
+                body.child(self.text(sharing.address_hint.clone(), 12.0, self.palette.muted))
             })
             .when(address.is_some() || can_authorize, |body| {
                 body.child(
@@ -1213,7 +1237,7 @@ impl Shell {
                         .gap_2()
                         .when_some(address.as_deref(), |row, address| {
                             row.child(self.copy_node_address(
-                                "copy-app",
+                                "copy-node",
                                 self.tr("复制节点地址", "Copy Node Address"),
                                 address,
                                 cx,
@@ -1221,11 +1245,14 @@ impl Shell {
                         })
                         .when(can_authorize, |row| {
                             row.child(
-                                self.collaboration_button("authorize-device", self.tr("一次性授权", "One-Time Authorization"))
-                                    .track_focus(&self.node_share.trigger)
-                                    .on_click(cx.listener(|shell, _, window, cx| {
-                                        shell.show_node_share(window, cx)
-                                    })),
+                                self.collaboration_button(
+                                    "authorize-device",
+                                    self.tr("App 扫码授权", "App QR Authorization"),
+                                )
+                                .track_focus(&self.node_share.trigger)
+                                .on_click(cx.listener(
+                                    |shell, _, window, cx| shell.show_node_share(window, cx),
+                                )),
                             )
                         }),
                 )
@@ -1284,7 +1311,28 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_node;
+    use super::{app_authorization_target, matches_node};
+
+    #[test]
+    fn app_authorization_requires_enabled_sharing_and_its_own_https_origin() {
+        let mut sharing = work_host::http::Sharing {
+            listening: true,
+            enabled: true,
+            public_url: "http://computer:13031".into(),
+            node_id: "node-a".into(),
+            ..Default::default()
+        };
+        assert!(app_authorization_target(&sharing).is_none());
+        sharing.app_url = sharing.public_url.clone();
+        assert!(app_authorization_target(&sharing).is_none());
+        sharing.app_url = "https://computer:13032/".into();
+        assert_eq!(
+            app_authorization_target(&sharing),
+            Some(("https://computer:13032".into(), "node-a"))
+        );
+        sharing.enabled = false;
+        assert!(app_authorization_target(&sharing).is_none());
+    }
 
     #[test]
     fn verified_identity_joins_aliases_and_distinguishes_reassigned_addresses() {

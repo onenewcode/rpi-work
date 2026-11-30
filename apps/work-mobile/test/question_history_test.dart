@@ -11,6 +11,8 @@ import 'package:work_mobile/src/conversation/question_history.dart';
 import 'package:work_mobile/src/conversation/transcript.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 
+import 'support/node_tls.dart';
+
 void main() {
   test(
     'native history sends opaque cursors and rejects a changed leaf',
@@ -217,17 +219,22 @@ Future<WorkNode> _historyNode([
 ]) async {
   const nodeId = 'node-fixture';
   final cookieName =
-      'rpi_work_desktop_${sha256.convert(utf8.encode(nodeId)).toString().substring(0, 16)}';
+      'rpi_work_desktop_${sha256.convert(utf8.encode('mobile-tls:$nodeId')).toString().substring(0, 16)}';
   final token = 'a' * 64;
-  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  final tls = await NodeTls.start();
+  final server = tls.server;
   addTearDown(() => server.close(force: true));
   server.listen((request) async {
     final response = request.response;
     final endpoint = request.uri.pathSegments.last;
     final query = request.uri.queryParameters;
-    if (endpoint == 'auth' && request.method == 'POST') {
+    if (endpoint == 'redeem') {
       await request.drain<void>();
-      response.cookies.add(Cookie(cookieName, token)..path = '/');
+      response.cookies.add(
+        Cookie(cookieName, token)
+          ..path = '/'
+          ..secure = true,
+      );
     }
     if (endpoint.startsWith('message-')) {
       requests?.add(query);
@@ -242,7 +249,7 @@ Future<WorkNode> _historyNode([
     const older = 'older';
     final payload = switch (endpoint) {
       'health' => {'sharingEnabled': true, 'nodeId': nodeId},
-      'auth' => {'authenticated': true},
+      'auth' || 'redeem' => {'authenticated': true},
       'message-summaries' => {
         'filtered': true,
         'role': 'user',
@@ -293,20 +300,9 @@ Future<WorkNode> _historyNode([
     await response.close();
   });
 
-  final node = await HttpOverrides.runWithHttpOverrides(
-    () => WorkNode.login('http://192.0.2.1:${server.port}', 'work', 'fixture'),
-    _LocalNode(),
-  );
+  final node = await tls.connect(nodeId);
   addTearDown(node.close);
   return node;
 }
 
 class _UnusedNode extends Fake implements WorkNode {}
-
-class _LocalNode extends HttpOverrides {
-  @override
-  HttpClient createHttpClient(SecurityContext? context) =>
-      super.createHttpClient(context)
-        ..connectionFactory = (uri, _, _) =>
-            Socket.startConnect(InternetAddress.loopbackIPv4, uri.port);
-}

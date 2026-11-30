@@ -9,7 +9,7 @@ use work_node_runtime::workspace::LocalWorkspace;
 type NodeConnection = Arc<LocalWorkspace>;
 use rpi_node::{MdnsAdvertisement, MdnsDiscoveryProvider};
 use rpi_node_core::NodeIdentity;
-use work_node_service::{HttpServer, ServerConfig, SharingControl};
+use work_node_service::{HttpServer, MobileTlsIdentity, ServerConfig, SharingControl};
 #[path = "local_http_address.rs"]
 mod address;
 #[path = "http_configuration.rs"]
@@ -35,7 +35,7 @@ pub struct Sharing {
     pub status: String,
     pub warning: String,
     pub public_url: String,
-    /// Authenticated API entrance for native Android; does not require Web assets.
+    /// Advertised HTTPS origin of the dedicated App listener.
     pub app_url: String,
     pub address_hint: String,
     pub password: String,
@@ -50,9 +50,32 @@ pub struct Sharing {
     pub web_port: Option<WebPort>,
 }
 type QrIssuer = Arc<dyn Fn() -> Result<work_node_service::QrAuthorization, String> + Send + Sync>;
+/// A one-time App ticket bound to this owner's TLS certificate. Keep the ticket private.
+pub struct MobileAuthorization {
+    pub ticket: String,
+    /// Unix epoch seconds.
+    pub expires_at: u64,
+    pub node_id: String,
+    pub cert_sha256: String,
+}
+
+struct MobileIssuer {
+    issue: QrIssuer,
+    cert_sha256: String,
+}
+
+struct PreparedSharing {
+    servers: Vec<HttpServer>,
+    info: Sharing,
+    mobile_issuer: Result<MobileIssuer, String>,
+    preference: PathBuf,
+    configuration: Configuration,
+}
+
 struct OwnedSharing {
     info: Sharing,
     issuer: Option<QrIssuer>,
+    mobile_issuer: Result<MobileIssuer, String>,
     control: Option<SharingControl>,
     web_control: Option<SharingControl>,
     discovery: Option<MdnsState>,
@@ -227,6 +250,32 @@ pub fn issue_qr_authorization() -> Result<work_node_service::QrAuthorization, St
     state.issuer.as_ref().ok_or("桌面授权入口不可用")?()
 }
 
+/// Issue a ticket for the configured App HTTPS origin from the in-process owner.
+pub fn issue_mobile_authorization(address: &str) -> Result<MobileAuthorization, String> {
+    let state = SHARING
+        .get()
+        .ok_or("App TLS 入口不可用：本机节点尚未准备好")?
+        .lock()
+        .map_err(|_| "共享状态不可用")?;
+    let issuer = state.mobile_issuer.as_ref().map_err(Clone::clone)?;
+    if state.info.app_url.is_empty() {
+        return Err(state.info.address_hint.clone());
+    }
+    if address::mobile_https_origin(address)?.0 != state.info.app_url {
+        return Err("App 授权地址必须与本机配置的 App HTTPS 地址一致".into());
+    }
+    if !state.info.enabled {
+        return Err("请先开启这台电脑的共享".into());
+    }
+    let grant = (issuer.issue)()?;
+    Ok(MobileAuthorization {
+        ticket: grant.ticket,
+        expires_at: grant.expires_at,
+        node_id: grant.node_id,
+        cert_sha256: issuer.cert_sha256.clone(),
+    })
+}
+
 pub(crate) fn start(
     client: &NodeConnection,
     data: &Path,
@@ -247,7 +296,13 @@ pub(crate) fn start(
     };
     let result = prepare(client, data, options, saved_web_port);
     match result {
-        Ok((servers, mut info, preference, configuration)) => {
+        Ok(PreparedSharing {
+            servers,
+            mut info,
+            mobile_issuer,
+            preference,
+            configuration,
+        }) => {
             let control = servers
                 .first()
                 .filter(|_| info.listening)
@@ -282,6 +337,7 @@ pub(crate) fn start(
                     .first()
                     .filter(|_| info.listening)
                     .map(HttpServer::qr_authorization_issuer),
+                mobile_issuer,
                 info,
                 control,
                 web_control,
@@ -298,9 +354,11 @@ pub(crate) fn start(
             servers
         }
         Err(error) => {
+            let mobile_error = format!("App TLS 入口不可用：{error}");
             let _ = SHARING.set(Mutex::new(OwnedSharing {
                 info: Sharing {
                     status: error.clone(),
+                    address_hint: mobile_error.clone(),
                     web: work_http_component::WebAccess {
                         status: error,
                         ..Default::default()
@@ -315,6 +373,7 @@ pub(crate) fn start(
                 discovery_preference,
                 startup_web_port,
                 issuer: None,
+                mobile_issuer: Err(mobile_error),
                 preference: None,
                 configuration_file: data.join("http-component.json"),
                 configuration: configuration::load(&data.join("http-component.json"))
@@ -353,7 +412,7 @@ fn prepare(
     data: &Path,
     options: &LaunchOverrides,
     saved_web_port: Result<Option<u16>, String>,
-) -> Result<(Vec<HttpServer>, Sharing, PathBuf, Configuration), String> {
+) -> Result<PreparedSharing, String> {
     let workspace = client;
     let saved = configuration::load(&data.join("http-component.json"))?;
     let bind = options
@@ -440,13 +499,13 @@ fn prepare(
         _ => None,
     };
     let routed_ip = address::routed_lan_ipv4();
-    let app_address = address::suggest_app(
+    let legacy_address = address::suggest_remote(
         (!public_url.is_empty()).then_some(public_url.as_str()),
         SocketAddr::new(bind, port),
         None,
         routed_ip,
     )?;
-    if let Some(host) = &app_address.direct_host {
+    if let Some(host) = &legacy_address.direct_host {
         allowed_hosts.push(host.clone());
     }
     if bind.is_unspecified() && bind.is_ipv4() {
@@ -455,10 +514,6 @@ fn prepare(
         allowed_hosts.push(format!("127.0.0.1:{port}"));
         allowed_hosts.push(format!("localhost:{port}"));
     }
-    let address_hint = format!(
-        "{} App 授权连接远程协作入口，浏览器使用独立的 Web 入口。",
-        app_address.hint
-    );
     let web_hosted = assets.is_some() || web_port.is_some();
     let web_config = ServerConfig {
         bind: SocketAddr::new(bind, port),
@@ -477,21 +532,21 @@ fn prepare(
         .and_then(|s| s.password_digest)
         .filter(|_| options.password.is_none());
     let remote = if let Some(digest) = password_digest {
-        HttpServer::start_with_password_digest(workspace.clone(), config, digest)
+        HttpServer::start_with_password_digest(workspace.clone(), config.clone(), digest)
     } else {
-        HttpServer::start(workspace.clone(), config)
+        HttpServer::start(workspace.clone(), config.clone())
     };
-    let app_address = if let Ok(server) = &remote
+    let legacy_address = if let Ok(server) = &remote
         && port == 0
     {
-        address::suggest_app(
+        address::suggest_remote(
             (!public_url.is_empty()).then_some(public_url.as_str()),
             SocketAddr::new(bind, server.address().port()),
             None,
             routed_ip,
         )?
     } else {
-        app_address
+        legacy_address
     };
     let listening = remote.is_ok();
     let (status, bound_address) = match &remote {
@@ -504,7 +559,7 @@ fn prepare(
         ),
         Err(error) => (error.clone(), String::new()),
     };
-    let mut servers: Vec<_> = remote.into_iter().collect();
+    // Bind Web first so the new default App port cannot displace an existing Web entrance.
     let web_result = match asset_error {
         Some(error) => Err(error),
         None => prepare_web(
@@ -516,6 +571,26 @@ fn prepare(
             saved_web_port,
         ),
     };
+    let mobile_result = remote
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|main| prepare_mobile(client, data, config, password_digest, main, routed_ip));
+    let mut servers: Vec<_> = remote.into_iter().collect();
+    let (app_url, address_hint, mobile_issuer) = match mobile_result {
+        Ok((server, url, issuer)) => {
+            servers.push(server);
+            let hint = if url.is_empty() {
+                "未找到可用于 App TLS 的局域网地址，请配置 RPI_WORK_APP_TLS_PUBLIC_URL。"
+            } else {
+                "App 授权使用独立的 HTTPS 入口，请确认手机可以访问该地址。"
+            };
+            (url, hint.into(), Ok(issuer))
+        }
+        Err(error) => {
+            let error = format!("App TLS 入口不可用：{error}");
+            (String::new(), error.clone(), Err(error))
+        }
+    };
     let web = match web_result {
         Ok((server, web)) => {
             servers.push(server);
@@ -526,15 +601,15 @@ fn prepare(
             ..WebAccess::default()
         },
     };
-    Ok((
+    Ok(PreparedSharing {
         servers,
-        Sharing {
+        info: Sharing {
             listening,
             enabled: listening && enabled,
             status,
             warning: preference_warning,
-            public_url: app_address.url.clone(),
-            app_url: app_address.url,
+            public_url: legacy_address.url,
+            app_url,
             address_hint,
             password,
             address: bound_address,
@@ -543,13 +618,60 @@ fn prepare(
             web,
             ..Sharing::default()
         },
-        preference_file,
-        Configuration {
+        mobile_issuer,
+        preference: preference_file,
+        configuration: Configuration {
             bind: bind.to_string(),
             port,
             public_url,
         },
-    ))
+    })
+}
+
+fn prepare_mobile(
+    client: &NodeConnection,
+    data: &Path,
+    mut config: ServerConfig,
+    digest: Option<[u8; 32]>,
+    main: &HttpServer,
+    routed_ip: Option<std::net::Ipv4Addr>,
+) -> Result<(HttpServer, String, MobileIssuer), String> {
+    let port = match std::env::var("RPI_WORK_APP_TLS_PORT") {
+        Err(std::env::VarError::NotPresent) => 13033,
+        value => value
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or("RPI_WORK_APP_TLS_PORT must be a nonzero port")?,
+    };
+    config.bind.set_port(port);
+    let public_url = match std::env::var("RPI_WORK_APP_TLS_PUBLIC_URL") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("RPI_WORK_APP_TLS_PUBLIC_URL must be an HTTPS origin".into());
+        }
+    };
+    let origin = address::suggest_mobile_tls(public_url.as_deref(), config.bind, routed_ip)?;
+    let (url, allowed_hosts) = origin.map_or_else(
+        || (String::new(), Vec::new()),
+        |(url, authority)| (url, vec![authority]),
+    );
+    config.allowed_hosts = allowed_hosts;
+    let identity = MobileTlsIdentity::load_or_create(data)?;
+    let cert_sha256 = identity.certificate_sha256().to_owned();
+    let server = HttpServer::start_mobile_tls(
+        client.clone(),
+        config,
+        digest,
+        main.sharing_control(),
+        identity,
+    )?;
+    let issuer = MobileIssuer {
+        issue: server.qr_authorization_issuer(),
+        cert_sha256,
+    };
+    Ok((server, url, issuer))
 }
 
 fn bundled_web_assets() -> Option<PathBuf> {
@@ -680,6 +802,9 @@ pub(crate) fn mark_stopped() {
             state.control = None;
             state.web_control = None;
             state.issuer = None;
+            state.info.app_url.clear();
+            state.info.address_hint = "App TLS 入口已停止".into();
+            state.mobile_issuer = Err(state.info.address_hint.clone());
         }
     }
 }

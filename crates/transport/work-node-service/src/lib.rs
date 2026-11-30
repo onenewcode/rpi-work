@@ -4,9 +4,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::compression::CompressionLayer;
 use work_node_runtime::workspace::LocalWorkspace;
 mod executor;
+mod mobile_tls;
 mod node_discovery;
 mod realtime;
 mod routes;
+pub use mobile_tls::MobileTlsIdentity;
 pub(crate) use work_http_runtime::access;
 pub(crate) use work_http_runtime::security;
 pub use work_http_runtime::{QrAuthorization, SharingControl, public_address, random_secret};
@@ -55,7 +57,7 @@ impl HttpServer {
     /// # Errors
     /// Returns an error for invalid configuration, unavailable assets or bind failure.
     pub fn start(workspace: Arc<LocalWorkspace>, config: ServerConfig) -> Result<Self, String> {
-        Self::start_inner(workspace, config, None, None, false)
+        Self::start_inner(workspace, config, None, None, false, None)
     }
     /// A separately controlled browser entrance over the same workspace owner.
     /// Disabled Web access also blocks static assets and hosted-entry discovery.
@@ -76,7 +78,7 @@ impl HttpServer {
         {
             return Err("Work Web 资源不完整，缺少 index.html".into());
         }
-        Self::start_inner(workspace, config, None, digest, true)
+        Self::start_inner(workspace, config, None, digest, true, None)
     }
     /// Start public transport using a saved password verifier.
     ///
@@ -87,7 +89,7 @@ impl HttpServer {
         config: ServerConfig,
         digest: [u8; 32],
     ) -> Result<Self, String> {
-        Self::start_inner(workspace, config, None, Some(digest), false)
+        Self::start_inner(workspace, config, None, Some(digest), false, None)
     }
     /// Private parent/client entrance to the SAME owner. Public sharing policy
     /// cannot disable this listener or grant its component privileges.
@@ -103,7 +105,28 @@ impl HttpServer {
         if !config.bind.ip().is_loopback() || config.assets.is_some() || config.web_proxy {
             return Err("Local control must bind loopback without Web assets".into());
         }
-        Self::start_inner(workspace, config, Some(capability), None, false)
+        Self::start_inner(workspace, config, Some(capability), None, false, None)
+    }
+    /// Start the App HTTPS entrance with its own credentials and pairing tickets.
+    /// Pass the main HTTP server's sharing control to share enable and revoke decisions.
+    ///
+    /// # Errors
+    /// Returns an error if the listener cannot bind or initialize.
+    pub fn start_mobile_tls(
+        workspace: Arc<LocalWorkspace>,
+        config: ServerConfig,
+        digest: Option<[u8; 32]>,
+        sharing: SharingControl,
+        identity: MobileTlsIdentity,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            workspace,
+            config,
+            None,
+            digest,
+            false,
+            Some((sharing, identity)),
+        )
     }
     #[allow(clippy::too_many_lines)] // Listener setup retains one cleanup owner.
     fn start_inner(
@@ -112,6 +135,7 @@ impl HttpServer {
         control: Option<String>,
         password_digest: Option<[u8; 32]>,
         web_entrance: bool,
+        mobile_tls: Option<(SharingControl, MobileTlsIdentity)>,
     ) -> Result<Self, String> {
         if config.password.is_empty() && password_digest.is_none() {
             return Err("HTTP password must not be empty".into());
@@ -128,7 +152,11 @@ impl HttpServer {
             }
             config.assets = Some(root);
         }
-        let sharing = SharingControl::new(control.is_some() || config.allow_sharing);
+        let sharing = mobile_tls.as_ref().map_or_else(
+            || SharingControl::new(control.is_some() || config.allow_sharing),
+            |(sharing, _)| sharing.clone(),
+        );
+        let mobile_identity = mobile_tls.map(|(_, identity)| identity);
         let access = sharing.clone();
         let pairing = Arc::new(access::Pairing::new(config.node_id.clone()));
         let pairing_state = pairing.clone();
@@ -153,9 +181,13 @@ impl HttpServer {
                 config.allowed_hosts.push(address.to_string());
                 if config.bind.port()==0 {for host in &mut config.allowed_hosts {if let Some(name)=host.strip_suffix(":0"){*host=format!("{name}:{}",address.port());}}}
                 if address.ip().is_loopback(){config.allowed_hosts.push(format!("localhost:{}",address.port()));}
+                // Cookies scope to the host instead of the port. Use a distinct name
+                // on mobile TLS, while pairing and discovery retain the owner node ID.
+                let mobile_cookie_scope = mobile_identity.as_ref().map(|_| format!("mobile-tls:{}", config.node_id));
+                let cookie_scope = mobile_cookie_scope.as_deref().unwrap_or(&config.node_id);
                 let security=match control {
                     Some(capability)=>security::Security::new_control(&capability,config.allowed_hosts,&config.node_id,access.snapshot()),
-                    None=>match password_digest {Some(digest)=>security::Security::from_password_digest(digest,config.allowed_hosts,&config.node_id),None=>security::Security::new(&config.password,config.allowed_hosts,&config.node_id)},
+                    None=>match password_digest {Some(digest)=>security::Security::from_password_digest(digest,config.allowed_hosts,cookie_scope),None=>security::Security::new(&config.password,config.allowed_hosts,cookie_scope)},
                 };
                 let security=match security{Ok(s)=>s,Err(e)=>{let _=ready.send(Err(e));return;}};
                 let (requests,mut pending)=mpsc::channel::<executor::ExecutorRequest>(128);
@@ -188,12 +220,22 @@ impl HttpServer {
                     .layer(axum::middleware::from_fn_with_state(state.access.clone(),security::guard))
                     .layer(axum::middleware::from_fn_with_state((web_entrance,state.access.clone()),web_access))
                     .with_state(state);
-                let serving=tokio::spawn(async move {
-                    let mut stopped=stopped;
-                    let _=axum::serve(listener,app).with_graceful_shutdown(async move {
-                        if !*stopped.borrow(){let _=stopped.changed().await;}
-                    }).await;
-                    let _=listener_done.send(true);
+                let serving = tokio::spawn(async move {
+                    let mut stopped = stopped;
+                    let shutdown_signal = async move {
+                        if !*stopped.borrow() {
+                            let _ = stopped.changed().await;
+                        }
+                    };
+                    let _ = match mobile_identity {
+                        Some(identity) => {
+                            let listener = mobile_tls::MobileTlsListener::new(listener, identity);
+                            let app = app.layer(axum::middleware::from_fn(mobile_tls::secure_cookies));
+                            axum::serve(listener, app).with_graceful_shutdown(shutdown_signal).await
+                        }
+                        None => axum::serve(listener, app).with_graceful_shutdown(shutdown_signal).await,
+                    };
+                    let _ = listener_done.send(true);
                 });
                 let _=ready.send(Ok(address));
                 let _=finished.await;

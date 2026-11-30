@@ -36,6 +36,28 @@ fn child(mode: &str) {
             "RPI_SETUP_FIXTURE_MARKER",
             directory.path().join("probe-location"),
         );
+    if matches!(mode, "app-tls" | "app-tls-conflict") {
+        // Keep all reservations live while selecting addresses. Otherwise an
+        // auto-bound HTTP or Web listener can take the App port first.
+        let reserve_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (http, app, web) = (reserve_port(), reserve_port(), reserve_port());
+        let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+        let app_port = port(&app);
+        let web_port = if mode == "app-tls-conflict" {
+            app_port
+        } else {
+            port(&web)
+        };
+        command
+            .env("RPI_WORK_HTTP_PORT", port(&http).to_string())
+            .env("RPI_WORK_HTTP_PUBLIC_URL", "http://legacy.example")
+            .env("RPI_WORK_HTTP_ALLOWED_HOSTS", "legacy.example")
+            .env("RPI_WORK_HTTP_WEB_PORT", "1")
+            .env_remove("RPI_WORK_WEB_PUBLIC_URL")
+            .env("RPI_WORK_APP_TLS_PUBLIC_URL", "https://app.example")
+            .env("RPI_WORK_APP_TLS_PORT", app_port.to_string())
+            .env("RPI_WORK_WEB_LISTEN_PORT", web_port.to_string());
+    }
     if matches!(mode, "missing" | "cancel-download") {
         command
             .env_remove("RPI_WORK_RPI_BIN")
@@ -103,6 +125,12 @@ fn failed_host_preparation_is_retryable_and_never_creates_two_owners() {
 }
 
 #[test]
+fn app_tls_uses_its_own_origin_and_issuer_and_preserves_the_web_port() {
+    child("app-tls");
+    child("app-tls-conflict");
+}
+
+#[test]
 #[ignore = "downloads the official release into an isolated user directory"]
 fn official_release_download_bootstraps_without_restart() {
     child("download");
@@ -141,6 +169,10 @@ fn setup_worker() {
         .enable_all()
         .build()
         .unwrap();
+    if matches!(mode.as_str(), "app-tls" | "app-tls-conflict") {
+        runtime.block_on(check_app_tls(executable, mode == "app-tls-conflict"));
+        return;
+    }
     runtime.block_on(async {
         let setup = DesktopSetup::new();
         if matches!(mode.as_str(), "missing" | "cancel-download") {
@@ -255,6 +287,47 @@ fn setup_worker() {
         }
         setup.shutdown();
     });
+}
+
+async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
+    use work_host::http::{issue_mobile_authorization, issue_qr_authorization, sharing};
+
+    const APP_URL: &str = "https://app.example/";
+    let guard = work_host::try_start_with(work_host::LaunchOverrides {
+        rpi_bin: Some(executable),
+        ..Default::default()
+    })
+    .unwrap();
+    let info = sharing().await;
+    assert!(info.listening && info.web.listening);
+    assert_eq!(info.public_url, "http://legacy.example/");
+    assert!(issue_mobile_authorization(APP_URL).is_err());
+    work_node_host::http::set_discovery_enabled(false).unwrap();
+    work_node_host::http::set_shared(true).unwrap();
+    let legacy = issue_qr_authorization().await.unwrap();
+    let remote = work_client::WorkClient::new(&info.address).unwrap();
+    if port_conflict {
+        assert!(info.app_url.is_empty());
+        let error = issue_mobile_authorization(APP_URL).err().unwrap();
+        assert!(error.contains("App TLS"), "{error}");
+    } else {
+        assert_eq!(info.app_url, APP_URL, "{}", info.address_hint);
+        assert!(issue_mobile_authorization(&info.public_url).is_err());
+        assert!(issue_mobile_authorization("https://other.example/").is_err());
+        let grant = issue_mobile_authorization("HTTPS://App.Example:443").unwrap();
+        assert_eq!(grant.node_id, info.node_id);
+        assert_eq!(grant.cert_sha256.len(), 64);
+        assert!(remote.redeem_qr_authorization(&grant.ticket).await.is_err());
+    }
+    remote
+        .redeem_qr_authorization(&legacy.ticket)
+        .await
+        .unwrap();
+    work_node_host::http::set_shared(false).unwrap();
+    assert!(issue_mobile_authorization(APP_URL).is_err());
+    guard.checked_shutdown().unwrap();
+    assert!(sharing().await.app_url.is_empty());
+    assert!(issue_mobile_authorization(APP_URL).is_err());
 }
 
 async fn wait(setup: &DesktopSetup, phase: Phase) {

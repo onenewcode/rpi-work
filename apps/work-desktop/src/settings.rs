@@ -1473,7 +1473,6 @@ impl Shell {
                         .provider_settings
                         .focused_definition_field(window)
                         .is_some()
-                    || (self.node_share.open && self.node_share.input.focus.is_focused(window))
                     || (self.node_connection.open
                         && self.node_connection.credential.focus.is_focused(window)))
                     && self.focused_input_is_marked(window)

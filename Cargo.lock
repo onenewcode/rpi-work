@@ -1427,6 +1427,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2762,18 +2774,22 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "rcgen",
  "reqwest",
  "rpi-node-core",
  "rpi-tts",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "tower-http",
  "url",
+ "windows-sys 0.61.2",
  "work-client",
  "work-component-api",
  "work-core",
@@ -2847,6 +2863,15 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
 ]
 
 [[package]]

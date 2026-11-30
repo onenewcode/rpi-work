@@ -199,7 +199,6 @@ enum InputField {
     ResourceSearch,
     NodeCredential,
     ProviderDefinition(DefinitionField),
-    NodeShareAddress,
     TranscriptFind,
     SettingsJson,
     GitBranch,
@@ -220,7 +219,6 @@ impl InputField {
             Self::ProviderDefinition(field) => {
                 &shell.provider_settings.definition_input(field).focus
             }
-            Self::NodeShareAddress => &shell.node_share.input.focus,
             Self::TranscriptFind => &shell.transcript_search.input.focus,
             Self::SettingsJson => &shell.settings.json_focus,
             Self::GitBranch | Self::GitMessage => &shell.git_plugin.input.focus,
@@ -268,8 +266,6 @@ impl Shell {
             && self.node_connection.credential.focus.is_focused(window)
         {
             InputField::NodeCredential
-        } else if self.node_share.open && self.node_share.input.focus.is_focused(window) {
-            InputField::NodeShareAddress
         } else if find.open && find.input.focus.is_focused(window) {
             InputField::TranscriptFind
         } else if self.resource_tab.is_some() && self.resource_search.focus.is_focused(window) {
@@ -288,7 +284,6 @@ impl Shell {
             InputField::ProviderDefinition(field) => {
                 Some(&self.provider_settings.definition_input(field).buffer)
             }
-            InputField::NodeShareAddress => Some(&self.node_share.input.buffer),
             InputField::TranscriptFind => Some(&self.transcript_search.input.buffer),
             InputField::SettingsJson => Some(&self.settings.json_input),
             InputField::GitBranch | InputField::GitMessage => Some(&self.git_plugin.input.buffer),
@@ -325,7 +320,6 @@ impl Shell {
             InputField::ProviderDefinition(field) => {
                 return &mut self.provider_settings.definition_input_mut(field).buffer;
             }
-            InputField::NodeShareAddress => return &mut self.node_share.input.buffer,
             InputField::TranscriptFind => return &mut self.transcript_search.input.buffer,
             InputField::SettingsJson => return &mut self.settings.json_input,
             InputField::GitBranch | InputField::GitMessage => {
@@ -376,10 +370,6 @@ impl Shell {
         self.text_input(InputField::NodeCredential, cx)
     }
 
-    pub(super) fn node_share_address_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.text_input(InputField::NodeShareAddress, cx)
-    }
-
     pub(super) fn transcript_find_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.text_input(InputField::TranscriptFind, cx)
     }
@@ -406,7 +396,6 @@ impl Shell {
             InputField::ResourceSearch
             | InputField::NodeCredential
             | InputField::ProviderDefinition(_)
-            | InputField::NodeShareAddress
             | InputField::TranscriptFind
             | InputField::SettingsJson
             | InputField::GitBranch
@@ -461,10 +450,7 @@ impl Shell {
             .when(
                 matches!(
                     field,
-                    InputField::Search
-                        | InputField::ResourceSearch
-                        | InputField::NodeCredential
-                        | InputField::NodeShareAddress
+                    InputField::Search | InputField::ResourceSearch | InputField::NodeCredential
                 ),
                 |input| {
                     input.on_key_up(cx.listener(
@@ -473,9 +459,6 @@ impl Shell {
                                 && std::mem::take(shell.search_enter(field))
                             {
                                 match field {
-                                    InputField::NodeShareAddress => {
-                                        shell.generate_node_qr(window, cx)
-                                    }
                                     InputField::ResourceSearch
                                         if shell.resource_install_field_label().is_some() =>
                                     {
@@ -539,7 +522,6 @@ impl Shell {
         match field {
             InputField::ResourceSearch => &mut self.resource_search.enter,
             InputField::NodeCredential => &mut self.node_connection.credential.enter,
-            InputField::NodeShareAddress => &mut self.node_share.input.enter,
             _ => &mut self.search.enter,
         }
     }
@@ -575,7 +557,6 @@ impl Shell {
                 .definition_input(field)
                 .layout
                 .as_ref(),
-            InputField::NodeShareAddress => self.node_share.input.layout.as_ref(),
             InputField::TranscriptFind => self.transcript_search.input.layout.as_ref(),
             InputField::SettingsJson => self.settings.json_layout.as_ref(),
             InputField::GitBranch | InputField::GitMessage => self.git_plugin.input.layout.as_ref(),
@@ -591,7 +572,6 @@ impl Shell {
             InputField::ProviderDefinition(field) => {
                 &mut self.provider_settings.definition_input_mut(field).layout
             }
-            InputField::NodeShareAddress => &mut self.node_share.input.layout,
             InputField::TranscriptFind => &mut self.transcript_search.input.layout,
             InputField::SettingsJson => &mut self.settings.json_layout,
             InputField::GitBranch | InputField::GitMessage => &mut self.git_plugin.input.layout,
@@ -695,11 +675,7 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        if matches!(
-            field,
-            InputField::NodeShareAddress | InputField::ResourceSearch
-        ) && key == "enter"
-        {
+        if field == InputField::ResourceSearch && key == "enter" {
             if !event.is_held && !modifiers.modified() {
                 *self.search_enter(field) = true;
             }
@@ -923,10 +899,7 @@ impl EntityInputHandler for Shell {
         let address_revision = self.address_revision(field);
         if matches!(
             field,
-            InputField::TranscriptFind
-                | InputField::ResourceSearch
-                | InputField::NodeCredential
-                | InputField::NodeShareAddress
+            InputField::TranscriptFind | InputField::ResourceSearch | InputField::NodeCredential
         ) || matches!(field, InputField::ProviderDefinition(_)) && !self.input_is_masked(field)
             || field == InputField::Search
                 && !self.provider_settings.masking_credential()
@@ -1122,10 +1095,6 @@ impl Element for InputElement {
                 .into()
             } else if self.field == InputField::NodeCredential {
                 shell.node_credential_placeholder().into()
-            } else if self.field == InputField::NodeShareAddress {
-                shell
-                    .tr("https://电脑地址:13030", "https://computer-address:13030")
-                    .into()
             } else if self.field == InputField::GitBranch {
                 shell.tr("输入分支名称", "Enter a branch name").into()
             } else if self.field == InputField::GitMessage {

@@ -70,11 +70,9 @@ upgrade. See [project structure](../guides/project-structure.md),
   accesses it in-process without an HTTP login. `work-host::http` attaches
   `work-node-service` to that same owner; `app/local_http.rs` is only a UI adapter.
   Explicit `--connect`/remote environment startup does not create a local owner. With no
-  explicit configuration it listens on `0.0.0.0:13031`; a missing sharing preference
-  defaults to enabled. Saved disabled or invalid/unreadable preferences remain
-  disabled. Explicit bind/proxy configuration is authoritative; no firewall rules
-  are changed. A workspace-global, one-shot startup offer issues an Android App
-  authorization QR only after credential-free health/node-identity verification.
+  explicit configuration it listens on `0.0.0.0:13031`. Missing, disabled, or
+  unreadable sharing preferences keep remote access disabled. Explicit bind/proxy configuration is authoritative. Sharing can be enabled
+  from the local desktop, which issues App authorization codes in its sharing settings.
 - Hosted Web is identified by `/.well-known/rpi-work-entry` when assets are
   configured. Authentication precedes workspace mounting and catalog reads;
   an existing valid Cookie may restore access. The initial owner is the page's
@@ -82,21 +80,20 @@ upgrade. See [project structure](../guides/project-structure.md),
   available after entering the workspace.
 - Independent Web receives an explicit 404 at that metadata path and retains
   node selection and authentication. Discovery failures do not bypass the gate.
-- Android native entry requires a dedicated single-use authorization QR and
-  explicit target confirmation. A phone browser still uses the Web password
-  gate; responsive layout does not select an authentication scheme.
+- Flutter uses a dedicated node-terminated TLS 1.3 listener for scan authorization.
+  Its v2 QR binds the HTTPS origin and node ID to the SHA-256 fingerprint of
+  the desktop's persistent leaf certificate. The App verifies the leaf before
+  transmitting a ticket and reuses that check on new sockets, including WebSocket
+  upgrades. HTTPS password login uses platform certificate validation.
 
-The authorization ticket expires after 120 seconds, is redeemable once and is
-bound to the issuing node's sharing generation. Ordinary address-sharing QR
-codes do not authorize access. Host/Origin checks, request markers and rate
-limits remain enforced. Closing sharing revokes external access without
-stopping owner tasks. Native App authorization needs only the authenticated API,
-not browser assets. Its LAN address is resolved separately from the ordinary Web
-share address and added as an exact allowed Host. Web assets remain opt-in via
-`RPI_WORK_HTTP_ASSETS`; a listening API port alone is not a complete browser entry.
-The startup authorization component survives Settings/layout remounts and never
-renews a ticket on expiry, failure, dismissal or reconnect; explicit regeneration
-is required. This source/build behavior does not replace an already-running app.
+The mobile listener has its own ticket and Cookie stores and shares the main
+remote listener's enable and revocation policy. A ticket expires after 120
+seconds, is redeemable once and is bound to the issuing sharing generation.
+HTTP resource requests and WebSocket events use the same authenticated TLS
+transport. The desktop owner decrypts and processes the requests, and forwards
+model inputs through its separately configured provider connections. The App
+listener requires no Web assets. A routed App origin can use TCP passthrough
+while retaining TLS termination at the owner.
 
 ## Protocol boundaries
 

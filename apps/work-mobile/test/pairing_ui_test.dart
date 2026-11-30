@@ -16,12 +16,13 @@ const _expired = '授权码已过期，请在电脑上生成新二维码。';
 const _scanner = MethodChannel('dev.steenbakker.mobile_scanner/scanner/method');
 
 String _code(int seconds) => jsonEncode({
-  'v': 1,
+  'v': 2,
   'type': 'rpi-work-node-auth',
   'address': _origin,
   'ticket': 'ab' * 32,
   'expiresAt': DateTime.now().millisecondsSinceEpoch ~/ 1000 + seconds,
   'nodeId': 'studio-01',
+  'certSha256': '12' * 32,
 });
 
 class _Pairing {

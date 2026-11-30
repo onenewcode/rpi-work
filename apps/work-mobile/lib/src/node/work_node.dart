@@ -21,10 +21,10 @@ const _invalidResponse = 'The node returned an invalid response.';
 class WorkNode {
   static const sharedUsername = 'work';
 
-  WorkNode._(this.origin, this.nodeId)
-    : _cookieName =
-          'rpi_work_desktop_${sha256.convert(utf8.encode(nodeId)).toString().substring(0, 16)}',
-      _http = HttpClient()
+  WorkNode._(this.origin, this.nodeId, {PairingCode? pairing})
+    : _cookieName = _nodeCookieName(nodeId, paired: pairing != null),
+      _requiresSecureCookie = pairing != null,
+      _http = (pairing == null ? HttpClient() : _pinnedHttpClient(pairing))
         ..connectionTimeout = _timeout
         ..findProxy = ((_) => 'DIRECT');
 
@@ -32,6 +32,7 @@ class WorkNode {
   final String nodeId;
   final HttpClient _http;
   final String _cookieName;
+  final bool _requiresSecureCookie;
   Cookie? _cookie;
   DateTime? _cookieExpiresAt;
   final _sockets = <WebSocket>{};
@@ -41,7 +42,7 @@ class WorkNode {
     PairingCode code, {
     bool Function()? isCurrent,
   }) async {
-    final node = WorkNode._(code.origin, code.nodeId);
+    final node = WorkNode._(code.origin, code.nodeId, pairing: code);
     try {
       void checkCode() {
         if (isCurrent?.call() == false) {
@@ -86,9 +87,9 @@ class WorkNode {
     if (password.isEmpty) throw const NodeException('请输入共享密码。');
     final Uri origin;
     try {
-      origin = _normalizePairingOrigin(address);
+      origin = _normalizeNodeOrigin(address);
     } on FormatException {
-      throw const NodeException('请输入完整的节点地址，包含 http:// 或 https://。');
+      throw const NodeException('请输入完整的 HTTPS 节点地址。');
     }
     final probe = WorkNode._(origin, '');
     final Json health;
@@ -507,6 +508,13 @@ class WorkNode {
         'The node did not respond in time.',
         outcomeUnknown: mutation && sent,
       );
+    } on HandshakeException {
+      throw NodeException(
+        _requiresSecureCookie
+            ? 'The node certificate could not be verified. Scan a new code on the computer.'
+            : 'The node certificate could not be verified.',
+        outcomeUnknown: mutation && sent,
+      );
     } on IOException {
       throw NodeException(
         'The connection to the node failed.',
@@ -520,7 +528,7 @@ class WorkNode {
       if (cookie.name == _cookieName &&
           (cookie.domain == null || cookie.domain == origin.host) &&
           cookie.path == '/' &&
-          (!cookie.secure || origin.scheme == 'https') &&
+          (!_requiresSecureCookie || cookie.secure) &&
           (cookie.maxAge == null || cookie.maxAge! > 0) &&
           _secretPattern.hasMatch(cookie.value)) {
         final age = cookie.maxAge;
@@ -533,6 +541,48 @@ class WorkNode {
     }
     throw const FormatException();
   }
+}
+
+String _nodeCookieName(String nodeId, {required bool paired}) {
+  // A Cookie's scope does not include its port. Mirror the server's App namespace.
+  final scope = paired ? 'mobile-tls:$nodeId' : nodeId;
+  final hash = sha256.convert(utf8.encode(scope)).toString().substring(0, 16);
+  return 'rpi_work_desktop_$hash';
+}
+
+HttpClient _pinnedHttpClient(PairingCode code) {
+  final context = SecurityContext(withTrustedRoots: false);
+  return HttpClient(context: context)
+    ..connectionFactory = (uri, proxyHost, proxyPort) async {
+      if (uri.origin != code.origin.origin ||
+          proxyHost != null ||
+          proxyPort != null) {
+        throw const HandshakeException('Unexpected pairing endpoint.');
+      }
+
+      bool badCertificateCallback(X509Certificate certificate) =>
+          sha256.convert(certificate.der).toString() == code._certSha256;
+
+      final task = await SecureSocket.startConnect(
+        uri.host,
+        uri.port,
+        context: context,
+        onBadCertificate: badCertificateCallback,
+      );
+      return ConnectionTask.fromSocket(
+        task.socket.then((socket) {
+          // The callback only runs on trust failure. Check the leaf even if the
+          // platform accepted it, before handing the socket to HTTP.
+          final leaf = socket.peerCertificate;
+          if (leaf == null || !badCertificateCallback(leaf)) {
+            socket.destroy();
+            throw const HandshakeException('Unexpected pairing certificate.');
+          }
+          return socket;
+        }),
+        task.cancel,
+      );
+    };
 }
 
 List<String> _session(String id, [String? action]) {

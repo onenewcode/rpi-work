@@ -526,21 +526,16 @@ impl Node {
             .map_err(|error| error.to_string())
     }
 
-    pub(super) fn issue_node_authorization(
+    pub(super) fn issue_mobile_authorization(
         &self,
         address: String,
-        expected: String,
-    ) -> JoinHandle<Result<work_client::QrAuthorization, String>> {
+    ) -> JoinHandle<Result<work_host::http::MobileAuthorization, String>> {
         let local = self.is_local();
         self.runtime.spawn(async move {
             if !local {
                 return Err("请在所属电脑签发授权。".into());
             }
-            let observed = work_host::http::authorization_endpoint_node(&address).await?;
-            if observed != expected {
-                return Err("分享地址与当前节点不匹配。".into());
-            }
-            work_host::http::issue_qr_authorization().await
+            work_host::http::issue_mobile_authorization(&address)
         })
     }
 

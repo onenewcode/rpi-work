@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 import 'package:work_mobile/src/project_browser.dart';
 
+import 'support/node_tls.dart';
+
 const _nodeId = 'node-fixture';
 const _sessionId = 'session-fixture';
 const _protocol = 'rpi-work.realtime.v1';
@@ -20,7 +22,7 @@ const _capabilities = <String, Object>{
 final _ticket = 'ab' * 32;
 final _token = 'cd' * 32;
 final _nodeHash = sha256
-    .convert(utf8.encode(_nodeId))
+    .convert(utf8.encode('mobile-tls:$_nodeId'))
     .toString()
     .substring(0, 16);
 final _cookie = 'rpi_work_desktop_$_nodeHash=$_token';
@@ -183,6 +185,43 @@ void main() {
       expect(redeem.contentType, 'application/json');
       expect(jsonDecode(redeem.body), {'ticket': _ticket});
       expect(auth.cookie, _cookie);
+    },
+  );
+
+  test('a wrong pin fails the TLS handshake before any HTTP request', () async {
+    final fixture = await _Fixture.start();
+    final pin = fixture.tls.certSha256;
+    final wrongPin = '${pin.startsWith('0') ? '1' : '0'}${pin.substring(1)}';
+    await expectLater(
+      fixture.connect(pin: wrongPin),
+      throwsA(
+        isA<NodeException>().having(
+          (error) => error.message,
+          'message',
+          contains('certificate could not be verified'),
+        ),
+      ),
+    );
+    expect(fixture.requests, isEmpty);
+    await fixture.connect();
+    expect(fixture.requests.first.path, '/api/v1/health');
+  });
+
+  test(
+    'manual sign-in rejects HTTP and the untrusted pairing certificate',
+    () async {
+      final fixture = await _Fixture.start();
+      for (final scheme in ['http', 'https']) {
+        await expectLater(
+          WorkNode.login(
+            fixture.tls.address.replace(scheme: scheme).toString(),
+            'work',
+            'fixture',
+          ),
+          throwsA(isA<NodeException>()),
+        );
+        expect(fixture.requests, isEmpty);
+      }
     },
   );
 
@@ -371,7 +410,7 @@ void _sendEvents(WebSocket socket, Json request, List<Json> events) {
 
 class _Fixture {
   _Fixture(
-    this.server,
+    this.tls,
     this.healthNodeId,
     this.discoveryNodeId,
     this.helloEpoch,
@@ -388,9 +427,10 @@ class _Fixture {
     void Function(WebSocket, Json)? onSubscribe,
     Json? Function(Uri, String)? reply,
   }) async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final tls = await NodeTls.start();
+    final server = tls.server;
     final fixture = _Fixture(
-      server,
+      tls,
       healthNodeId,
       discoveryNodeId,
       helloEpoch,
@@ -408,7 +448,7 @@ class _Fixture {
     return fixture;
   }
 
-  final HttpServer server;
+  final NodeTls tls;
   final String healthNodeId;
   final String discoveryNodeId;
   final String helloEpoch;
@@ -433,20 +473,9 @@ class _Fixture {
   Json? subscription;
   List<int>? speechAudio;
 
-  Future<WorkNode> connect() async {
-    final node = await _LoopbackOverride().run(
-      () => WorkNode.connect(
-        PairingCode.parse(
-          jsonEncode({
-            'v': 1,
-            'type': 'rpi-work-node-auth',
-            'address': 'http://192.0.2.1:${server.port}',
-            'nodeId': _nodeId,
-            'expiresAt': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 120,
-            'ticket': _ticket,
-          }),
-        ),
-      ),
+  Future<WorkNode> connect({String? pin}) async {
+    final node = await WorkNode.connect(
+      tls.code(_nodeId, ticket: _ticket, pin: pin),
     );
     addTearDown(node.close);
     return node;
@@ -516,7 +545,7 @@ class _Fixture {
     if (path == '/api/v1/auth/qr/redeem') {
       response.headers.add(
         HttpHeaders.setCookieHeader,
-        '$_cookie; HttpOnly; SameSite=Strict; Path=/; Max-Age=600',
+        '$_cookie; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=600',
       );
     }
     final payload = switch (path) {
@@ -537,16 +566,4 @@ class _Fixture {
     response.write(jsonEncode(payload));
     await response.close();
   }
-}
-
-// Pairing rejects loopback origins. Map the fixture origin to its local server.
-class _LoopbackOverride extends HttpOverrides {
-  Future<T> run<T>(Future<T> Function() action) =>
-      HttpOverrides.runWithHttpOverrides(action, this);
-
-  @override
-  HttpClient createHttpClient(SecurityContext? context) =>
-      super.createHttpClient(context)
-        ..connectionFactory = (uri, _, _) =>
-            Socket.startConnect(InternetAddress.loopbackIPv4, uri.port);
 }

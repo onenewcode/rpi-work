@@ -1,12 +1,10 @@
-//! Suggest a LAN Web origin without opening ports or contacting another host.
+//! Suggest sharing origins without opening ports or contacting another host.
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 pub(super) const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-/// Native App authorization needs the authenticated API, not browser assets.
-/// Keep the Web suggestion separate so an API-only listener is never advertised
-/// as a browser UI. The same explicit proxy, private-IP and exact-Host rules apply.
-pub(super) fn suggest_app(
+/// Legacy HTTP sharing may advertise the API even without browser assets.
+pub(super) fn suggest_remote(
     explicit: Option<&str>,
     listener: SocketAddr,
     web_port: Option<u16>,
@@ -15,10 +13,44 @@ pub(super) fn suggest_app(
     suggest(explicit, listener, true, web_port, routed_ip)
 }
 
+pub(super) fn mobile_https_origin(value: &str) -> Result<(String, String), String> {
+    let origin = work_node_service::public_address(value)?;
+    if !origin.0.starts_with("https://") {
+        return Err("App 授权地址必须使用 HTTPS".into());
+    }
+    if origin.1.ends_with(":0") {
+        return Err("App 授权地址必须使用非零端口".into());
+    }
+    Ok(origin)
+}
+
+pub(super) fn suggest_mobile_tls(
+    explicit: Option<&str>,
+    listener: SocketAddr,
+    routed_ip: Option<Ipv4Addr>,
+) -> Result<Option<(String, String)>, String> {
+    if let Some(value) = explicit {
+        return mobile_https_origin(value)
+            .map(Some)
+            .map_err(|error| format!("RPI_WORK_APP_TLS_PUBLIC_URL 无效：{error}"));
+    }
+    let ip = match listener.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            routed_ip.filter(Ipv4Addr::is_private).map(IpAddr::V4)
+        }
+        ip if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    };
+    ip.map(|ip| {
+        let address = SocketAddr::new(ip, listener.port());
+        mobile_https_origin(&format!("https://{address}"))
+    })
+    .transpose()
+}
+
 #[derive(Default)]
 pub(super) struct AddressSuggestion {
     pub url: String,
-    pub hint: String,
     /// Only the exact automatic direct-Web authority, never a wildcard.
     pub direct_host: Option<String>,
 }
@@ -45,7 +77,6 @@ pub(super) fn suggest(
         let (url, _) = work_node_service::public_address(value)?;
         return Ok(AddressSuggestion {
             url,
-            hint: "使用已配置的分享入口；请确认对方网络可达。".into(),
             direct_host: None,
         });
     }
@@ -55,10 +86,7 @@ pub(super) fn suggest(
     } else if !listener.ip().is_loopback() && assets {
         listener.port()
     } else {
-        return Ok(AddressSuggestion {
-            hint: "未配置局域网 Web 入口，无法自动生成可用二维码。可配置同源 Web 代理端口，或显式监听局域网并提供 Web 资源；也可手动填写同一节点的可达地址。".into(),
-            ..AddressSuggestion::default()
-        });
+        return Ok(AddressSuggestion::default());
     };
     // A proxy has its own listener; never derive its host from the API bind.
     let ip = if direct {
@@ -71,16 +99,11 @@ pub(super) fn suggest(
         routed_ip.filter(Ipv4Addr::is_private)
     };
     let Some(ip) = ip.filter(|_| port != 0) else {
-        return Ok(AddressSuggestion {
-            hint: "未找到可用于分享入口的局域网 IPv4 地址；请手动填写对方可达的同源 Web 地址。"
-                .into(),
-            ..AddressSuggestion::default()
-        });
+        return Ok(AddressSuggestion::default());
     };
     let (url, authority) = work_node_service::public_address(&format!("http://{ip}:{port}"))?;
     Ok(AddressSuggestion {
         url,
-        hint: "已自动选择局域网地址；多网卡/VPN 可改地址后重新生成。请确认 Web 入口已启动、对方在可达网络且防火墙允许访问；未自动修改监听或防火墙。".into(),
         direct_host: direct.then_some(authority),
     })
 }
@@ -137,7 +160,6 @@ mod tests {
         ] {
             let result = suggest(None, listener(bind), assets, None, lan()).unwrap();
             assert_eq!(result.url, "");
-            assert_ne!(result.hint, "");
         }
         let result = suggest(None, listener("0.0.0.0:3031"), true, None, lan()).unwrap();
         assert_eq!(result.url, "http://192.168.1.8:3031/");
@@ -153,27 +175,27 @@ mod tests {
     }
 
     #[test]
-    fn default_listener_supports_native_app_without_claiming_a_web_ui() {
+    fn default_listener_suggests_remote_api_without_web_assets() {
         assert_eq!(DEFAULT_BIND, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let bind = SocketAddr::new(DEFAULT_BIND, 3031);
-        let app = suggest_app(None, bind, None, lan()).unwrap();
-        assert_eq!(app.url, "http://192.168.1.8:3031/");
-        assert_eq!(app.direct_host.as_deref(), Some("192.168.1.8:3031"));
+        let remote = suggest_remote(None, bind, None, lan()).unwrap();
+        assert_eq!(remote.url, "http://192.168.1.8:3031/");
+        assert_eq!(remote.direct_host.as_deref(), Some("192.168.1.8:3031"));
         assert_eq!(suggest(None, bind, false, None, lan()).unwrap().url, "");
     }
 
     #[test]
-    fn app_address_respects_explicit_loopback_and_proxy_configuration() {
+    fn remote_address_respects_explicit_loopback_and_proxy_configuration() {
         assert_eq!(
-            suggest_app(None, listener("127.0.0.1:3031"), None, lan())
+            suggest_remote(None, listener("127.0.0.1:3031"), None, lan())
                 .unwrap()
                 .url,
             ""
         );
-        let app = suggest_app(None, listener("127.0.0.1:3031"), Some(4180), lan()).unwrap();
-        assert_eq!(app.url, "http://192.168.1.8:4180/");
-        assert!(app.direct_host.is_none());
-        let explicit = suggest_app(
+        let remote = suggest_remote(None, listener("127.0.0.1:3031"), Some(4180), lan()).unwrap();
+        assert_eq!(remote.url, "http://192.168.1.8:4180/");
+        assert!(remote.direct_host.is_none());
+        let explicit = suggest_remote(
             Some("https://node.example"),
             listener("127.0.0.1:3031"),
             None,
@@ -182,17 +204,69 @@ mod tests {
         .unwrap();
         assert_eq!(explicit.url, "https://node.example/");
         assert_eq!(
-            suggest_app(None, listener("0.0.0.0:3031"), None, None)
+            suggest_remote(None, listener("0.0.0.0:3031"), None, None)
                 .unwrap()
                 .url,
             ""
         );
         assert_eq!(
-            suggest_app(None, listener("0.0.0.0:0"), None, lan())
+            suggest_remote(None, listener("0.0.0.0:0"), None, lan())
                 .unwrap()
                 .url,
             ""
         );
+    }
+
+    #[test]
+    fn app_tls_suggests_the_listener_port_on_the_bound_or_routed_address() {
+        for (bind, url, authority) in [
+            (
+                "0.0.0.0:13033",
+                "https://192.168.1.8:13033/",
+                "192.168.1.8:13033",
+            ),
+            (
+                "10.2.3.4:23456",
+                "https://10.2.3.4:23456/",
+                "10.2.3.4:23456",
+            ),
+            (
+                "[fd00::1]:13033",
+                "https://[fd00::1]:13033/",
+                "[fd00::1]:13033",
+            ),
+        ] {
+            assert_eq!(
+                suggest_mobile_tls(None, listener(bind), lan()).unwrap(),
+                Some((url.into(), authority.into())),
+            );
+        }
+        assert_eq!(
+            suggest_mobile_tls(None, listener("127.0.0.1:13033"), lan()).unwrap(),
+            None,
+        );
+        assert_eq!(
+            suggest_mobile_tls(None, listener("0.0.0.0:13033"), None).unwrap(),
+            None,
+        );
+    }
+
+    #[test]
+    fn app_tls_public_url_is_a_normalized_https_origin_with_an_exact_authority() {
+        let bind = listener("127.0.0.1:13033");
+        assert_eq!(
+            suggest_mobile_tls(Some(" HTTPS://Node.Example:443 "), bind, None).unwrap(),
+            Some(("https://node.example/".into(), "node.example".into())),
+        );
+        for invalid in [
+            "http://node.example",
+            "https://node.example/api",
+            "https://node.example/?query",
+            "https://node.example:0/",
+            "https://user@node.example",
+        ] {
+            assert!(suggest_mobile_tls(Some(invalid), bind, lan()).is_err());
+        }
     }
 
     #[test]
