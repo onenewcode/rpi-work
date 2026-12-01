@@ -647,10 +647,12 @@ async fn perform(
         (method.as_str(), parts.as_slice()),
         (
             "GET",
-            ["sessions"] | ["projects", _, "files"] | ["projects", _, "git", "diff" | "status"]
+            ["sessions"]
+                | ["projects", _, "files"]
+                | ["projects", _, "git", "diff" | "status"]
+                | ["providers", "install-extension"]
         ) | (_, ["sessions", _, "configuration" | "access" | "dialogs"])
             | ("POST", ["providers", "subscription", _])
-            | ("GET", ["providers", "install-extension"])
     ) {
         response
             .headers_mut()

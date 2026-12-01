@@ -34,6 +34,8 @@ impl WorkClient {
 
     /// `None` means an older node has no project catalog to check.
     pub async fn provider_extension_installed(&self) -> Result<Option<bool>, ClientError> {
+        const NAME: &str = "rpi-providers";
+
         #[derive(serde::Deserialize)]
         struct Response {
             installed: bool,
@@ -64,7 +66,6 @@ impl WorkClient {
             }
             Err(error) => return Err(provider_error(error)),
         };
-        const NAME: &str = "rpi-providers";
         Ok(Some(catalog.resources.iter().any(|entry| {
             entry.scope == NativeScope::Global
                 && entry.kind == NativeKind::Extension

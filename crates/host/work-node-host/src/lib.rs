@@ -136,7 +136,7 @@ fn start_claimed(
         .map(|capability| start_control(&client, &node_id, capability))
         .transpose()?;
     #[cfg(not(feature = "plugin"))]
-    let _ = control;
+    drop(control);
     let mut guard = LocalGuard {
         lock: Some(runtime),
         http: Vec::new(),
