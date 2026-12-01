@@ -482,6 +482,12 @@ impl LocalWorkspace {
         Ok(receipt)
     }
 
+    pub async fn provider_extension_installed(&self) -> Result<bool, WorkspaceError> {
+        let _lease = self.inner.lifecycle.read().await;
+        let service = self.service_for_root(&self.inner.control_root)?;
+        self.global_extension_exists(&service, PROVIDERS).await
+    }
+
     pub async fn provider_extension_install(
         &self,
         request: ProviderExtensionInstall,

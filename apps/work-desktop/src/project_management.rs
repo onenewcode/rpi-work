@@ -1,7 +1,7 @@
 //! Register existing directories on the connected node.
 
 use gpui::{Context, Div, PathPromptOptions, Task, Window, div, prelude::*, px};
-use work_client::{Project, ProjectFolders, WorkspaceClient};
+use work_client::{ClientError, Project, ProjectFolders, WorkspaceClient};
 use work_viewmodel::config_requests::bounded;
 
 use super::{Overlay, Shell, editor::Buffer, rejected};
@@ -14,10 +14,13 @@ enum Field {
 }
 
 impl Field {
-    fn placeholder(self) -> &'static str {
+    fn placeholder(self, shell: &Shell) -> &'static str {
         match self {
             Self::Name => "my-project",
-            Self::Path => "目标节点上的已有目录路径",
+            Self::Path => shell.tr(
+                "目标节点上的已有目录路径",
+                "Existing folder on the selected node",
+            ),
         }
     }
 }
@@ -56,8 +59,8 @@ impl Form {
         }
     }
 
-    pub(super) fn placeholder(&self) -> &'static str {
-        self.field.placeholder()
+    pub(super) fn placeholder(&self, shell: &Shell) -> &'static str {
+        self.field.placeholder(shell)
     }
 
     fn editable(&self) -> bool {
@@ -89,7 +92,8 @@ pub(crate) struct Lookup {
 pub(crate) enum ResultState {
     Registered(Project),
     Rejected(String),
-    Unverified(Lookup, String),
+    InvalidDirectory,
+    Unverified(Lookup, Option<String>),
 }
 
 impl Registration {
@@ -102,6 +106,12 @@ impl Registration {
                         id: Some(project.id),
                         path: project.path,
                     },
+                    Err(ClientError::Local(work_client::LocalError::InvalidInput(_))) => {
+                        return ResultState::InvalidDirectory;
+                    }
+                    Err(ClientError::Api { status, .. }) if status.as_u16() == 400 => {
+                        return ResultState::InvalidDirectory;
+                    }
                     Err(error) if rejected(&error) => {
                         return ResultState::Rejected(error.to_string());
                     }
@@ -129,10 +139,10 @@ impl Registration {
                     }
                 })
                 .map_or_else(
-                    || ResultState::Unverified(lookup, "项目尚未出现在节点列表中。".into()),
+                    || ResultState::Unverified(lookup, None),
                     ResultState::Registered,
                 ),
-            Err(error) => ResultState::Unverified(lookup, error.to_string()),
+            Err(error) => ResultState::Unverified(lookup, Some(error.to_string())),
         }
     }
 }
@@ -201,11 +211,19 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择项目文件夹".into()),
+            prompt: Some(self.tr("选择项目文件夹", "Choose a Project Folder").into()),
         });
         self.project_form.browsing = Some(cx.spawn(async move |this, cx| {
             let result = selection.await;
             let _ = this.update(cx, |shell, cx| {
+                let invalid_path = shell.tr(
+                    "所选目录的路径无法作为文本使用。",
+                    "The selected folder’s path cannot be used as text.",
+                );
+                let picker_failed = shell.tr(
+                    "无法打开项目文件夹选择器。",
+                    "Could not open the project folder picker.",
+                );
                 let form = &mut shell.project_form;
                 form.browsing = None;
                 if !form.open || form.path.revision != path_revision {
@@ -228,12 +246,12 @@ impl Shell {
                                 form.error = None;
                                 shell.select_project_field(Field::Path, cx);
                             } else {
-                                form.error = Some("所选目录的路径无法作为文本使用。".into());
+                                form.error = Some(invalid_path.into());
                             }
                         }
                     }
                     Ok(Ok(None)) => {}
-                    _ => form.error = Some("无法打开项目文件夹选择器。".into()),
+                    _ => form.error = Some(picker_failed.into()),
                 }
                 cx.notify();
             });
@@ -264,6 +282,7 @@ impl Shell {
     }
 
     pub(super) fn submit_project_form(&mut self, cx: &mut Context<Self>) {
+        let invalid_fields = self.tr("请填写名称（最多 50 字）和已有目录路径（最多 300 字）。", "Enter a name (up to 50 characters) and an existing folder path (up to 300 characters).");
         let Some(node) = self.node.as_ref() else {
             return;
         };
@@ -283,7 +302,7 @@ impl Shell {
                 path: form.path.text.trim().into(),
             }
         } else {
-            form.error = Some("请填写名称（最多 50 字）和已有目录路径（最多 300 字）。".into());
+            form.error = Some(invalid_fields.into());
             cx.notify();
             return;
         };
@@ -322,9 +341,25 @@ impl Shell {
                         }
                     }
                     Ok(ResultState::Rejected(message)) => shell.project_form.error = Some(message),
+                    Ok(ResultState::InvalidDirectory) => {
+                        shell.project_form.error = Some(
+                            shell
+                                .tr(
+                                    "请选择节点可以访问的已有文件夹。",
+                                    "Choose an existing folder the node can access.",
+                                )
+                                .into(),
+                        );
+                        shell.select_project_field(Field::Path, cx);
+                        shell.project_form.path.select_all();
+                    }
                     Ok(ResultState::Unverified(lookup, message)) => {
                         shell.project_form.unverified = Some(lookup);
-                        shell.project_form.error = Some(message);
+                        let missing = shell.tr(
+                            "项目尚未出现在节点列表中。",
+                            "The project is still missing from the node’s project list.",
+                        );
+                        shell.project_form.error = Some(message.unwrap_or_else(|| missing.into()));
                     }
                     Err(error) => {
                         let form = &mut shell.project_form;
@@ -365,13 +400,17 @@ impl Shell {
     }
 
     fn submit_project_rename(&mut self, id: String, cx: &mut Context<Self>) {
+        let invalid_name = self.tr(
+            "请输入有效的项目名称（最多 50 字）。",
+            "Enter a valid project name (up to 50 characters).",
+        );
         let Some(node) = &self.node else { return };
         let form = &mut self.project_form;
         if !form.name.can_send()
             || form.name.text.trim().chars().count() > 50
             || form.name.text.chars().any(char::is_control)
         {
-            form.error = Some("请输入有效的项目名称（最多 50 字）。".into());
+            form.error = Some(invalid_name.into());
             cx.notify();
             return;
         }
@@ -416,6 +455,16 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_node_unavailable() {
+            return;
+        }
+        if self.project_form.rename.is_some() && !self.project_form.registering {
+            self.project_form = Form::default();
+        }
+        self.open_project_form(window, cx);
+    }
+
     fn open_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_resource_catalog();
         if self.overlay == Some(Overlay::Navigation) {
@@ -434,16 +483,15 @@ impl Shell {
     }
 
     pub(super) fn add_project_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let available = !self.local_node_unavailable();
         self.navigation_tooltip(
-            self.navigation_control(self.icon_button("add-project", "plus", 28.0), true),
-            "添加项目",
+            self.navigation_control(self.icon_button("add-project", "plus", 28.0), available),
+            self.tr("添加项目", "Add Project"),
         )
-        .on_click(cx.listener(|shell, _, window: &mut Window, cx| {
-            if shell.project_form.rename.is_some() && !shell.project_form.registering {
-                shell.project_form = Form::default();
-            }
-            shell.open_project_form(window, cx);
-        }))
+        .when(available, |button| {
+            button.on_click(cx.listener(|shell, _, window, cx| shell.open_add_project(window, cx)))
+        })
+        .when(!available, |button| button.opacity(0.5).cursor_default())
     }
 
     pub(super) fn render_project_form(&self, cx: &mut Context<Self>) -> Div {
@@ -452,19 +500,22 @@ impl Shell {
         let local = self.node.as_ref().is_some_and(|node| node.is_local());
         let renaming = form.rename.is_some();
         let heading = if renaming {
-            "重命名项目"
+            self.tr("重命名项目", "Rename Project")
         } else {
-            "添加项目"
+            self.tr("添加项目", "Add Project")
         };
         let mut fields = Vec::new();
-        for (field, label) in [(Field::Name, "名称"), (Field::Path, "项目路径")] {
+        for (field, label) in [
+            (Field::Name, self.tr("名称", "Name")),
+            (Field::Path, self.tr("项目路径", "Project Path")),
+        ] {
             if renaming && field == Field::Path {
                 continue;
             }
             let buffer = form.field(field);
             let active = form.editable() && form.field == field;
             let value = if buffer.text.is_empty() {
-                field.placeholder()
+                field.placeholder(self)
             } else {
                 &buffer.text
             };
@@ -521,9 +572,9 @@ impl Shell {
                                 self.dialog_button(
                                     "browse-project-folders",
                                     if local {
-                                        "选择文件夹"
+                                        self.tr("选择文件夹", "Choose Folder")
                                     } else {
-                                        "浏览节点目录"
+                                        self.tr("浏览节点目录", "Browse Node Folders")
                                     },
                                     enabled,
                                     false,
@@ -549,13 +600,13 @@ impl Shell {
             cx.notify();
         });
         let label = if form.registering {
-            "正在核对…"
+            self.tr("正在核对…", "Verifying…")
         } else if form.unverified.is_some() {
-            "核对项目列表"
+            self.tr("核对项目列表", "Verify Project List")
         } else if renaming {
-            "保存名称"
+            self.tr("保存名称", "Save Name")
         } else {
-            "添加项目"
+            self.tr("添加项目", "Add Project")
         };
         div()
             .absolute()
@@ -599,7 +650,7 @@ impl Shell {
                     )
                     .when(!renaming, |dialog| {
                         dialog.child(self.text(
-                            "将已有项目加入工作台，添加后即可开始对话。",
+                            self.tr("将已有项目加入工作台，添加后即可开始对话。", "Add an existing project to start a conversation."),
                             12.0,
                             palette.muted,
                         ))
@@ -611,7 +662,7 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(self.text("所属节点", 13.0, palette.text))
+                                .child(self.text(self.tr("所属节点", "Node"), 13.0, palette.text))
                                 .child(
                                     div()
                                         .flex()
@@ -625,7 +676,7 @@ impl Shell {
                                         .child(
                                             self.text(
                                                 if local {
-                                                    "此电脑".into()
+                                                    self.tr("此电脑", "This Computer").into()
                                                 } else {
                                                     self.snapshot.node.clone()
                                                 },
@@ -641,9 +692,9 @@ impl Shell {
                     .when(form.browsing.is_some(), |dialog| {
                         dialog.child(self.text(
                             if local {
-                                "正在选择文件夹…"
+                                self.tr("正在选择文件夹…", "Choosing a folder…")
                             } else {
-                                "正在读取节点目录…"
+                                self.tr("正在读取节点目录…", "Reading node folders…")
                             },
                             12.0,
                             palette.muted,
@@ -663,7 +714,7 @@ impl Shell {
                                             .flex_1(),
                                     )
                                     .child(
-                                        self.button("use-project-folder", "使用此目录").on_click(
+                                        self.button("use-project-folder", self.tr("使用此目录", "Use This Folder")).on_click(
                                             cx.listener(move |shell, _, _, cx| {
                                                 shell.project_form.path = Buffer::default();
                                                 shell.project_form.path.replace(None, &path);
@@ -699,7 +750,7 @@ impl Shell {
                     })
                     .when(form.unverified.is_some(), |dialog| {
                         dialog.child(self.text(
-                            "添加结果待确认。可重新核对节点列表。",
+                            self.tr("添加结果待确认。可重新核对节点列表。", "The result is pending confirmation. You can check the node’s project list."),
                             12.0,
                             palette.muted,
                         ))
@@ -713,12 +764,22 @@ impl Shell {
                             .justify_end()
                             .gap_2()
                             .child(
-                                self.dialog_button("cancel-add-project", "取消", true, false)
+                                self.dialog_button("cancel-add-project", self.tr("取消", "Cancel"), true, false)
                                     .on_click(cx.listener(|shell, _, _, cx| {
                                         shell.dismiss_project_form();
                                         cx.notify();
                                     })),
                             )
+                            .when(form.unverified.is_some() && !form.registering, |actions| {
+                                actions.child(self.dialog_button(
+                                    "edit-unverified-project", self.tr("修改信息", "Edit Details"), true, false,
+                                ).on_click(cx.listener(|shell, _, window, cx| {
+                                    shell.project_form.unverified = None;
+                                    shell.project_form.error = None;
+                                    shell.select_project_field(Field::Path, cx);
+                                    shell.focus_composer(window);
+                                })))
+                            })
                             .child({
                                 let enabled = !form.registering && form.browsing.is_none();
                                 self.dialog_button("submit-add-project", label, enabled, true)

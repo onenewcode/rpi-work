@@ -164,7 +164,7 @@ impl Shell {
             source: session.id.clone(),
             project: session.project_id.clone(),
             anchor,
-            title: fork_title(session.display_title()),
+            title: fork_title(self.session_title(session)),
         };
         self.session_fork.follow = true;
         self.submit_fork(request, None, cx);

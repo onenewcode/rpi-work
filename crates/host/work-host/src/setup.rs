@@ -66,6 +66,7 @@ pub enum Selection {
     AutomaticInstall,
     Managed,
     File(PathBuf),
+    Reconnect(PathBuf),
 }
 
 enum Owner {
@@ -216,49 +217,107 @@ impl DesktopSetup {
         }
         let (cancel, receiver) = watch::channel(false);
         control.cancel = Some(cancel);
-        self.status.send_replace(Status {
-            message: "正在检查 rpi 运行环境…".into(),
-            ..Status::default()
-        });
+        let mut status = if matches!(selection, Selection::Reconnect(_)) {
+            self.snapshot()
+        } else {
+            Status::default()
+        };
+        status.phase = Phase::Checking;
+        status.message = "正在检查 rpi 运行环境…".into();
+        self.status.send_replace(status);
         let setup = Arc::clone(self);
-        control.worker = Some(std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| Failure::startup(format!("无法创建运行环境准备任务：{error}")))
-                .and_then(|runtime| runtime.block_on(setup.prepare(selection, receiver)));
-            let mut control = setup
+        control.worker =
+            Some(std::thread::spawn(
+                move || match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(setup.run(selection, receiver)),
+                    Err(error) => {
+                        setup.finish_failure(Failure::startup(format!(
+                            "无法创建运行环境准备任务：{error}"
+                        )));
+                    }
+                },
+            ));
+    }
+
+    async fn run(&self, selection: Selection, mut cancel: watch::Receiver<bool>) {
+        let (guard, installed) = match self.prepare(selection, cancel.clone()).await {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.finish_failure(error);
+                return;
+            }
+        };
+        let supervised = matches!(guard, Owner::Extension(_));
+        {
+            let mut control = self
                 .control
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            control.cancel = None;
-            match result {
-                Ok((guard, installed)) if !control.closed => {
-                    control.guard = Some(guard);
-                    let mut status = setup.snapshot();
-                    status.phase = Phase::Ready;
-                    status.installed = installed;
-                    status.message = if installed {
-                        "rpi 安装成功，本机运行环境已就绪。".into()
-                    } else {
-                        "本机运行环境已就绪".into()
-                    };
-                    setup.status.send_replace(status);
-                }
-                Ok((guard, _)) => {
-                    drop(control);
-                    guard.shutdown();
-                }
-                Err(error) if !control.closed => {
-                    let mut status = setup.snapshot();
-                    status.phase = error.phase;
-                    status.message = error.message;
-                    status.can_install = error.can_install;
-                    setup.status.send_replace(status);
-                }
-                Err(_) => {}
+            if control.closed {
+                drop(control);
+                guard.shutdown();
+                return;
             }
-        }));
+            control.guard = Some(guard);
+            if !supervised {
+                control.cancel = None;
+            }
+            let mut status = self.snapshot();
+            status.phase = Phase::Ready;
+            status.installed = installed;
+            status.message = if installed {
+                "rpi 安装成功，本机运行环境已就绪。".into()
+            } else {
+                "本机运行环境已就绪".into()
+            };
+            self.status.send_replace(status);
+        }
+        if !supervised {
+            return;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                () = tokio::time::sleep(Duration::from_millis(400)) => {}
+            }
+            let exited = {
+                let mut control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(Owner::Extension(guard)) = &mut control.guard
+                    && guard.has_exited()
+                {
+                    control.guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(guard) = exited {
+                guard.shutdown();
+                self.finish_failure(Failure::startup("本机 Work 节点已退出。".into()));
+                return;
+            }
+        }
+    }
+
+    fn finish_failure(&self, error: Failure) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        control.cancel = None;
+        if !control.closed {
+            let mut status = self.snapshot();
+            status.phase = error.phase;
+            status.message = error.message;
+            status.can_install = error.can_install;
+            self.status.send_replace(status);
+        }
     }
 
     pub fn cancel(&self) {
@@ -538,7 +597,7 @@ fn resolve(selection: &Selection) -> Result<Option<PathBuf>, String> {
         Selection::File(path) if path.is_dir() => {
             Some(path.join(if cfg!(windows) { "rpi.exe" } else { "rpi" }))
         }
-        Selection::File(path) => Some(path.clone()),
+        Selection::File(path) | Selection::Reconnect(path) => Some(path.clone()),
         Selection::Managed => return Ok(None),
         Selection::Automatic | Selection::AutomaticInstall => {
             if let Some(path) = configured_runtime_path() {

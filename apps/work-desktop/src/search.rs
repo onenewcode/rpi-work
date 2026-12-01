@@ -110,7 +110,7 @@ impl Shell {
                     .projects
                     .iter()
                     .find(|project| project.id == session.project_id);
-                let title = session.display_title();
+                let title = self.session_title(session);
                 let detail = project.map_or("", |project| project.name.as_str());
                 matches(title, detail).then_some(ResultRow {
                     target: Target::Session(index),

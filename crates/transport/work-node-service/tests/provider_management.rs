@@ -187,8 +187,85 @@ async fn isolated_provider_worker() {
     }).await;
     #[cfg(unix)]
     tokio::task::LocalSet::new()
-        .run_until(subscription_flow(&root))
+        .run_until(async {
+            extension_status(&root).await;
+            subscription_flow(&root).await;
+        })
         .await;
+}
+
+#[cfg(unix)]
+async fn extension_status(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    use work_core::api::{ProviderExtensionInstall, ProviderExtensionStatus};
+
+    let executable = root.join("rpi-provider-status-fixture");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    --help) printf '%s\n' '--resource-capabilities' ;;
+    --resource-capabilities)
+        printf '%s\n' '{"version":1,"type":"resource_capabilities","loadedFacts":false,"management":{"version":1,"operations":["list"],"commands":{"package":"package","skill":"skill","extension":"extension"},"scopes":["project","global"],"kinds":["package","skill","extension"],"explicitScopeRequired":true,"localSnapshotsOnly":true,"build":false,"network":false}}'
+        ;;
+    'extension list --scope global'|'package list --scope global'|'skill list --scope global')
+        resources='[]'
+        if [ "$1" = extension ] && [ -f "$0.installed" ]; then
+            resources='[{"name":"rpi-providers","scope":"global","kind":"extension","installed":true}]'
+        fi
+        printf '{"version":1,"success":true,"operation":"list","scope":"global","kind":"%s","name":null,"data":{"resources":%s}}\n' "$1" "$resources"
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let local = Arc::new(
+        LocalWorkspace::with_session_dir(
+            executable,
+            root.join("provider-status-node"),
+            Some(root.join("provider-status-transcripts")),
+        )
+        .unwrap(),
+    );
+    let local_port = WorkspaceClient::Local(local.clone());
+    let mut server = HttpServer::start(local.node_owner(), config()).unwrap();
+    let http = WorkClient::new(&format!("http://{}/", server.address())).unwrap();
+    assert!(matches!(
+        http.provider_extension_installed().await,
+        Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 401
+    ));
+    http.login("isolated-provider-test").await.unwrap();
+    let remote = WorkspaceClient::Remote(http);
+    assert_eq!(
+        local_port.provider_extension_installed().await.unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        remote.provider_extension_installed().await.unwrap(),
+        Some(false)
+    );
+
+    std::fs::write(root.join("rpi-provider-status-fixture.installed"), b"").unwrap();
+    assert_eq!(
+        local_port.provider_extension_installed().await.unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        remote.provider_extension_installed().await.unwrap(),
+        Some(true)
+    );
+    assert!(matches!(
+        remote
+            .provider_extension_install(ProviderExtensionInstall { trusted: true })
+            .await
+            .unwrap(),
+        ProviderExtensionStatus::AlreadyInstalled
+    ));
+    server.drain().await.unwrap();
+    local.shutdown().await;
 }
 
 #[cfg(unix)]

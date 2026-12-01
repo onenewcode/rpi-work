@@ -334,6 +334,7 @@ pub struct Shell {
     snapshot: Snapshot,
     node: Option<Node>,
     startup: Option<startup::Setup>,
+    local_recovery: Option<startup::LocalRecovery>,
     watcher: Option<(Task<()>, tokio::task::AbortHandle)>,
     frame: Option<SessionFrame>,
     actions: HashMap<usize, session_action::Request>,
@@ -483,6 +484,7 @@ impl Shell {
             snapshot,
             node,
             startup: None,
+            local_recovery: None,
             watcher: None,
             frame: None,
             actions: HashMap::new(),
@@ -697,6 +699,7 @@ impl Shell {
 
     fn can_create_session(&self) -> bool {
         self.node.is_some()
+            && !self.local_node_unavailable()
             && self.project.is_some()
             && self.creating_session.is_none()
             && !self.selecting_attachments.contains(&self.draft_key())
@@ -1140,6 +1143,9 @@ impl Shell {
     }
 
     fn session_controls(&self) -> SessionControls {
+        if self.local_node_unavailable() {
+            return SessionControls::default();
+        }
         let config = self.composer_config.observed.as_ref();
         controls(&SessionObservation {
             projection: self.frame.as_ref().map(|frame| &frame.projection),
@@ -1751,6 +1757,14 @@ impl Shell {
             })
     }
 
+    fn session_title<'a>(&self, session: &'a crate::data::SessionItem) -> &'a str {
+        if session.title.is_empty() {
+            self.tr("未命名会话", "Untitled conversation")
+        } else {
+            &session.title
+        }
+    }
+
     fn session_row(
         &self,
         index: usize,
@@ -1761,7 +1775,7 @@ impl Shell {
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let palette = self.palette;
-        let title = session.display_title();
+        let title = self.session_title(session);
         let activity = self.live_session_activity(index).or(session.activity);
         let running = activity == Some(work_core::api::SessionActivity::Running);
         let status = match activity {
@@ -2668,6 +2682,56 @@ impl Shell {
             })))
     }
 
+    fn empty_workbench(&self) -> bool {
+        self.node.is_some() && self.session.is_none() && self.snapshot.projects.is_empty()
+    }
+
+    fn empty_workbench_view(&self, cx: &Context<Self>) -> Div {
+        let available = !self.local_node_unavailable();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .px_4()
+            .child(
+                self.text(
+                    self.tr("添加你的第一个项目", "Add your first project"),
+                    22.0,
+                    self.palette.text,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(self.text(
+                self.tr(
+                    "选择一个已有文件夹，开始对话。",
+                    "Choose an existing folder to start a conversation.",
+                ),
+                13.0,
+                self.palette.muted,
+            ))
+            .child(
+                self.dialog_button(
+                    "empty-add-project",
+                    self.tr("添加项目", "Add Project"),
+                    available,
+                    true,
+                )
+                .mt_2()
+                .h(px(34.0))
+                .tab_index(0)
+                .tab_stop(available && self.navigation_keyboard_enabled())
+                .when(available, |button| {
+                    button.on_click(
+                        cx.listener(|shell, _, window, cx| shell.open_add_project(window, cx)),
+                    )
+                }),
+            )
+    }
+
     fn transcript(
         &mut self,
         inset: f32,
@@ -2676,6 +2740,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
+        if self.empty_workbench() {
+            return self.empty_workbench_view(cx).into_any_element();
+        }
         if self.session.is_none()
             && let Some(project) = self.project
         {
@@ -3758,6 +3825,45 @@ impl Shell {
             )
     }
 
+    fn localize_session_reason<'a>(&self, reason: &'a str) -> &'a str {
+        let (chinese, english) = match reason {
+            "会话尚未同步，请重新核对" => (
+                "会话尚未同步，请重新核对",
+                "The conversation has not synced yet. Check again.",
+            ),
+            "会话连接恢复中，当前操作已锁定" => (
+                "会话连接恢复中，当前操作已锁定",
+                "Reconnecting to the conversation…",
+            ),
+            "未取得当前会话能力，请重新核对" => (
+                "未取得当前会话能力，请重新核对",
+                "Could not read the conversation’s capabilities. Check again.",
+            ),
+            "上次请求结果未知，不能自动重试" => (
+                "上次请求结果未知，不能自动重试",
+                "The previous request could not be confirmed. Automatic retry is unavailable.",
+            ),
+            "正在提交并核对会话配置" => (
+                "正在提交并核对会话配置",
+                "Submitting and verifying conversation settings…",
+            ),
+            "正在等待节点受理" => (
+                "正在等待节点受理",
+                "Waiting for the node to accept the request…",
+            ),
+            "请先回答当前会话的待处理请求" => (
+                "请先回答当前会话的待处理请求",
+                "Answer the pending requests in this conversation first.",
+            ),
+            "当前会话未声明发送能力" => (
+                "当前会话未声明发送能力",
+                "Sending messages is unavailable for this conversation.",
+            ),
+            _ => return reason,
+        };
+        self.tr(chinese, english)
+    }
+
     fn composer(&self, inset: f32, reading_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let key = self.draft_key();
@@ -3820,7 +3926,7 @@ impl Shell {
                         "示例 · 草稿保存在当前窗口",
                         "Demo · Drafts stay in this window",
                     ))
-                } else if welcome {
+                } else if self.session.is_none() || self.local_node_unavailable() {
                     None
                 } else if controls.online
                     && self
@@ -3837,7 +3943,7 @@ impl Shell {
                     (!queue_status_visible
                         && !controls.reason.is_empty()
                         && controls.reason != UNSETTLED_REASON)
-                        .then_some(controls.reason.as_str())
+                        .then(|| self.localize_session_reason(&controls.reason))
                 }
             })
         };
@@ -4172,9 +4278,10 @@ impl Render for Shell {
         let palette = self.palette;
         div()
             .id("workbench")
-            .when(full && self.navigation_keyboard_enabled(), |body| {
-                body.track_focus(&self.focus)
-            })
+            .when(
+                (full || self.empty_workbench()) && self.navigation_keyboard_enabled(),
+                |body| body.track_focus(&self.focus),
+            )
             .relative()
             .capture_any_mouse_down(cx.listener(|shell, _, _, cx| {
                 if std::mem::take(&mut shell.reading_keyboard_focus) {
@@ -4241,6 +4348,9 @@ impl Render for Shell {
             .size(relative(1.0))
             .bg(palette.bg)
             .child(self.header(width, inspector_visible, cx))
+            .when_some(self.local_node_recovery_banner(cx), |body, banner| {
+                body.child(div().px_3().py_1().child(banner))
+            })
             .when_some(self.update_notice(cx), |body, notice| {
                 body.child(div().flex().justify_end().px_3().py_1().child(notice))
             })
@@ -4278,7 +4388,9 @@ impl Render for Shell {
                                         )
                                     },
                                 )
-                                .child(self.composer(inset, reading_width, cx)),
+                                .when(!self.empty_workbench(), |area| {
+                                    area.child(self.composer(inset, reading_width, cx))
+                                }),
                         )
                     })
                     .when(docked, |body| {

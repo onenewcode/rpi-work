@@ -2,9 +2,9 @@
 use crate::{ClientError, WorkClient, WorkspaceClient};
 use serde_json::json;
 use work_core::api::{
-    NativeReleaseReport, ProviderCatalog, ProviderExtensionInstall, ProviderExtensionStatus,
-    ProviderMutation, ProviderReceipt, SubscriptionCancel, SubscriptionChallenge,
-    SubscriptionExchange, SubscriptionStart,
+    NativeKind, NativeReleaseReport, NativeScope, ProviderCatalog, ProviderExtensionInstall,
+    ProviderExtensionStatus, ProviderMutation, ProviderReceipt, SubscriptionCancel,
+    SubscriptionChallenge, SubscriptionExchange, SubscriptionStart,
 };
 
 // A peer may echo a write-only key in its error body; never expose that body.
@@ -30,6 +30,47 @@ impl WorkClient {
         self.post("api/v1/providers", json!(request))
             .await
             .map_err(provider_error)
+    }
+
+    /// `None` means an older node has no project catalog to check.
+    pub async fn provider_extension_installed(&self) -> Result<Option<bool>, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            installed: bool,
+        }
+        match self
+            .get::<Response>("api/v1/providers/install-extension")
+            .await
+        {
+            Ok(status) => return Ok(Some(status.installed)),
+            Err(ClientError::Api { status, .. }) if matches!(status.as_u16(), 404 | 405) => {}
+            Err(error) => return Err(provider_error(error)),
+        }
+
+        // The global entries in a project's native catalog are node-wide.
+        let Some(project) = self
+            .projects()
+            .await
+            .map_err(provider_error)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let catalog = match self.native_catalog(&project.id).await {
+            Ok(catalog) => catalog,
+            Err(ClientError::Api { status, .. }) if matches!(status.as_u16(), 404 | 405) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(provider_error(error)),
+        };
+        const NAME: &str = "rpi-providers";
+        Ok(Some(catalog.resources.iter().any(|entry| {
+            entry.scope == NativeScope::Global
+                && entry.kind == NativeKind::Extension
+                && entry.facts["installed"] == true
+                && (entry.name == NAME || entry.facts["uninstallPackage"] == NAME)
+        })))
     }
 
     pub async fn provider_extension_install(
@@ -100,6 +141,19 @@ impl WorkspaceClient {
                 .node_owner()
                 .provider_mutate(request)
                 .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn provider_extension_installed(&self) -> Result<Option<bool>, ClientError> {
+        match self {
+            Self::Remote(client) => client.provider_extension_installed().await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .provider_extension_installed()
+                .await
+                .map(Some)
                 .map_err(Into::into),
         }
     }

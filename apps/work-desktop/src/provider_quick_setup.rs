@@ -92,6 +92,9 @@ pub(super) struct Dialog {
 }
 
 enum LoginState {
+    Checking { _task: Task<()> },
+    Install,
+    CheckFailed,
     Starting { _task: Task<()> },
     Authorize(Box<Authorization>),
     Unavailable,
@@ -101,6 +104,11 @@ impl Dialog {
     pub(super) fn accepting_callback(&self) -> bool {
         matches!(self.state, LoginState::Authorize(_))
     }
+}
+
+fn install_subscription(panel: &super::Panel) -> Option<SubscriptionProvider> {
+    let dialog = panel.subscription.as_ref()?;
+    matches!(dialog.state, LoginState::Install).then_some(dialog.provider)
 }
 
 impl Shell {
@@ -182,10 +190,14 @@ impl Shell {
                             }))
                     })),
             )
-            .child(self.provider_extension_install_view(cx))
+            .child(self.provider_extension_install_view(None, cx))
     }
 
-    fn provider_extension_install_view(&self, cx: &mut Context<Self>) -> Div {
+    fn provider_extension_install_view(
+        &self,
+        subscription: Option<SubscriptionProvider>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let palette = self.palette;
         let body = div().flex().flex_col().items_start().gap_2();
         match &self.provider_settings.extension_install {
@@ -225,12 +237,25 @@ impl Shell {
                     } else {
                         self.tr("安装 rpi-providers", "Install rpi-providers")
                     },
-                ).on_click(cx.listener(|shell, _, _, cx| shell.install_provider_extension(cx)))),
+                ).on_click(cx.listener(move |shell, _, window, cx| {
+                    if subscription.is_some() {
+                        shell.focus_provider_modal(window, cx);
+                    }
+                    shell.install_provider_extension(subscription, cx);
+                }))),
         }
     }
 
-    fn install_provider_extension(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.provider_settings.extension_install;
+    fn install_provider_extension(
+        &mut self,
+        subscription: Option<SubscriptionProvider>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = &mut self.provider_settings;
+        if subscription.is_some() && install_subscription(panel) != subscription {
+            return;
+        }
+        let state = &mut panel.extension_install;
         if !matches!(state, ExtensionInstall::Idle | ExtensionInstall::Failed) {
             return;
         }
@@ -251,8 +276,16 @@ impl Shell {
             _task: cx.spawn(async move |this, cx| {
                 let status = task.await.ok().flatten();
                 let _ = this.update(cx, |shell, cx| {
+                    let installed = status.is_some();
                     shell.provider_settings.extension_install =
                         status.map_or(ExtensionInstall::Failed, ExtensionInstall::Complete);
+                    // Closing the dialog clears the sign-in intent while the installation finishes.
+                    if let Some(provider) = subscription.filter(|&provider| {
+                        installed
+                            && install_subscription(&shell.provider_settings) == Some(provider)
+                    }) {
+                        shell.start_subscription(provider, cx);
+                    }
                     cx.notify();
                 });
             }),
@@ -274,12 +307,70 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let panel = &mut self.provider_settings;
-        if panel.editing() || matches!(panel.extension_install, ExtensionInstall::Installing { .. })
+        let panel = &self.provider_settings;
+        if panel.editing()
+            || matches!(panel.extension_install, ExtensionInstall::Installing { .. })
+            || panel.writable_catalog().is_none()
+            || self.node.is_none()
         {
             return;
         }
+        self.provider_settings.notice = None;
+        self.check_subscription_extension(provider, cx);
+        self.search.clear();
+        self.focus_provider_modal(window, cx);
+    }
+
+    fn check_subscription_extension(
+        &mut self,
+        provider: SubscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = &self.node else { return };
+        let client = node.resource_client();
+        let check = node.provider_request_runtime().spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "检查 rpi-providers 安装状态",
+                client.provider_extension_installed(),
+            )
+            .await
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let status = check.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |shell, cx| {
+                let panel = &mut shell.provider_settings;
+                let Some(dialog) = panel.subscription.as_mut().filter(|dialog| {
+                    dialog.provider == provider
+                        && matches!(dialog.state, LoginState::Checking { .. })
+                }) else {
+                    return;
+                };
+                match status {
+                    Some(Some(true)) => shell.start_subscription(provider, cx),
+                    Some(_) => {
+                        if matches!(panel.extension_install, ExtensionInstall::Complete(_)) {
+                            panel.extension_install = ExtensionInstall::Idle;
+                        }
+                        dialog.state = LoginState::Install;
+                    }
+                    None => dialog.state = LoginState::CheckFailed,
+                }
+                cx.notify();
+            });
+        });
+        self.provider_settings.subscription = Some(Dialog {
+            provider,
+            state: LoginState::Checking { _task: task },
+        });
+        cx.notify();
+    }
+
+    fn start_subscription(&mut self, provider: SubscriptionProvider, cx: &mut Context<Self>) {
+        let panel = &mut self.provider_settings;
         let (Some(catalog), Some(node)) = (panel.writable_catalog(), self.node.as_ref()) else {
+            if let Some(dialog) = panel.subscription.as_mut() {
+                dialog.state = LoginState::Unavailable;
+            }
             return;
         };
         let request = SubscriptionStart {
@@ -313,20 +404,25 @@ impl Shell {
                     LoginState::Authorize(Box::new(auth))
                 });
             let _ = this.update(cx, |shell, cx| {
-                if let Some(dialog) = shell.provider_settings.subscription.as_mut() {
+                if let Some(dialog) =
+                    shell
+                        .provider_settings
+                        .subscription
+                        .as_mut()
+                        .filter(|dialog| {
+                            dialog.provider == provider
+                                && matches!(dialog.state, LoginState::Starting { .. })
+                        })
+                {
                     dialog.state = state;
                     cx.notify();
                 }
             });
         });
-        panel.notice = None;
         panel.subscription = Some(Dialog {
             provider,
             state: LoginState::Starting { _task: task },
         });
-        self.search.clear();
-        self.focus_provider_modal(window, cx);
-        cx.notify();
     }
 
     pub(super) fn submit_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,7 +503,19 @@ impl Shell {
             self.text(subscription_name(dialog.provider), 16.0, palette.text)
                 .font_weight(FontWeight::SEMIBOLD),
         );
+        let provider = dialog.provider;
         let form = match &dialog.state {
+            LoginState::Checking { .. } => form.child(self.text(
+                self.tr("正在检查 rpi-providers 安装状态…", "Checking whether rpi-providers is installed…"),
+                13.0,
+                palette.muted,
+            )),
+            LoginState::Install => form.child(self.provider_extension_install_view(Some(provider), cx)),
+            LoginState::CheckFailed => form.child(self.text(
+                self.tr("无法检查当前节点的 rpi-providers 安装状态。", "Could not check whether rpi-providers is installed on this node."),
+                13.0,
+                palette.danger,
+            )),
             LoginState::Starting { .. } => form.child(self.text(
                 self.tr("正在向节点请求授权…", "Requesting authorization from the node…"),
                 13.0,
@@ -416,8 +524,8 @@ impl Shell {
             LoginState::Unavailable => form
                 .child(self.text(
                     self.tr(
-                        "节点未能开始授权。安装成功后可关闭此窗口并重新登录。",
-                        "The node could not start authorization. After installation, close this dialog and try signing in again.",
+                        "节点未能开始授权。",
+                        "The node could not start authorization.",
                     ),
                     13.0,
                     palette.muted,
@@ -428,8 +536,7 @@ impl Shell {
                         13.0,
                         palette.muted,
                     ))
-                })
-                .child(self.provider_extension_install_view(cx)),
+                }),
             LoginState::Authorize(auth) => {
                 let url = auth.challenge.url.clone();
                 let replacing = self.provider_settings.writable_catalog().is_some_and(|catalog| {
@@ -474,6 +581,26 @@ impl Shell {
                         .on_click(cx.listener(|shell, _, window, cx| {
                             shell.cancel_provider_edit(window, cx)
                         })),
+                )
+                .when(
+                    matches!(
+                        dialog.state,
+                        LoginState::CheckFailed | LoginState::Unavailable
+                    ),
+                    |actions| {
+                        actions.child(
+                            self.provider_button(
+                                "retry-subscription",
+                                self.tr("重试登录", "Retry Sign-In"),
+                            )
+                            .on_click(cx.listener(
+                                move |shell, _, window, cx| {
+                                    shell.focus_provider_modal(window, cx);
+                                    shell.check_subscription_extension(provider, cx);
+                                },
+                            )),
+                        )
+                    },
                 )
                 .when(dialog.accepting_callback(), |actions| {
                     actions.child(

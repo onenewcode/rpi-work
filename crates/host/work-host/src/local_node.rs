@@ -68,6 +68,13 @@ impl LocalNode {
         Ok(Self { process })
     }
 
+    pub fn has_exited(&mut self) -> bool {
+        self.process
+            .child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+    }
+
     pub fn shutdown(mut self) {
         if let Err(error) = self.process.stop() {
             eprintln!("{error}");

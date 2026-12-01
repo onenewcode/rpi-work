@@ -968,10 +968,12 @@ impl Shell {
             .flex_col()
             .gap_5()
             .child(current)
+            .children(self.local_node_recovery_banner(cx))
             .child(self.outgoing_connections(cx))
-            .when(self.node.as_ref().is_some_and(Node::is_local), |body| {
-                body.child(self.local_sharing_settings(cx))
-            })
+            .when(
+                self.node.as_ref().is_some_and(Node::is_local) && !self.local_node_unavailable(),
+                |body| body.child(self.local_sharing_settings(cx)),
+            )
     }
 
     fn current_node_card(&self, windows: Vec<OpenNode>, cx: &Context<Self>) -> Div {

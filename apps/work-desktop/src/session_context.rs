@@ -10,7 +10,7 @@ use serde_json::Value;
 use work_client::RuntimeState;
 use work_viewmodel::observability::metrics::{Context as Usage, Metrics, grouped, percent};
 
-use super::{Shell, composer_config::thinking_label};
+use super::Shell;
 
 #[derive(Default)]
 pub(super) struct RunTiming {
@@ -288,7 +288,7 @@ impl Shell {
                 "推理强度",
                 runtime
                     .and_then(|state| state.thinking_level.as_deref())
-                    .map_or(missing, thinking_label)
+                    .map_or(missing, |level| self.thinking_label(level))
                     .to_owned(),
             ),
             (

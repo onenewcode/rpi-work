@@ -1144,7 +1144,7 @@ impl Element for InputElement {
             } else if shell.session_management.editing() {
                 shell.tr("输入会话名称", "Enter a conversation name").into()
             } else if shell.project_form.open {
-                shell.project_form.placeholder().into()
+                shell.project_form.placeholder(shell).into()
             } else if shell.question.is_some() {
                 shell.tr("输入回答", "Enter an answer").into()
             } else if let Some(comment) = &shell.comment {

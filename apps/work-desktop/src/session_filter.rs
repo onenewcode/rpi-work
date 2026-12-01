@@ -585,7 +585,7 @@ impl Shell {
                     || session.activity == Some(SessionActivity::AwaitingApproval))
         })?;
         let id = session.id.clone();
-        let caption = format!("{} · {}", session.display_title(), alert.label.text());
+        let caption = format!("{} · {}", self.session_title(session), alert.label.text());
         Some(
             div()
                 .absolute()

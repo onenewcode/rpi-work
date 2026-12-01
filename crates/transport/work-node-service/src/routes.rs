@@ -402,6 +402,9 @@ async fn perform(
             let request: work_node_api::api::ProviderMutation = typed_body(&body)?;
             json!(w.provider_mutate(request).await?)
         }
+        ("GET", ["providers", "install-extension"]) => {
+            json!({"installed":w.provider_extension_installed().await?})
+        }
         ("POST", ["providers", "install-extension"]) => {
             json!(w.provider_extension_install(typed_body(&body)?).await?)
         }
@@ -647,6 +650,7 @@ async fn perform(
             ["sessions"] | ["projects", _, "files"] | ["projects", _, "git", "diff" | "status"]
         ) | (_, ["sessions", _, "configuration" | "access" | "dialogs"])
             | ("POST", ["providers", "subscription", _])
+            | ("GET", ["providers", "install-extension"])
     ) {
         response
             .headers_mut()

@@ -775,7 +775,11 @@ impl Shell {
         let enabled = self.can_delete_session(index);
         self.button(("delete-session", index), "")
             .gap_1()
-            .child(self.text("永久删除", 13.0, self.palette.danger))
+            .child(self.text(
+                self.tr("永久删除", "Delete Permanently"),
+                13.0,
+                self.palette.danger,
+            ))
             .when(!enabled, |button| button.opacity(0.45).cursor_default())
             .when(enabled, |button| {
                 button
@@ -802,7 +806,7 @@ impl Shell {
             .gap_2()
             .mb_2()
             .child(icon("folder", 15.0, self.palette.muted))
-            .child(self.text("已归档", 12.0, self.palette.muted))
+            .child(self.text(self.tr("已归档", "Archived"), 12.0, self.palette.muted))
             .on_click(cx.listener(|shell, _, window, cx| {
                 shell.open_session_management(Dialog::Archives, window, cx);
             }))
@@ -818,11 +822,11 @@ impl Shell {
         let metadata = enabled && panel.supports("session_metadata");
         let rename = enabled && panel.supports("session_organization");
         let title = match dialog {
-            Dialog::Actions(_) => "会话操作",
-            Dialog::Rename(_) => "重命名会话",
-            Dialog::Status(_) => "会话状态",
-            Dialog::Archives => "已归档",
-            Dialog::Delete(_) => "永久删除会话？",
+            Dialog::Actions(_) => self.tr("会话操作", "Conversation Actions"),
+            Dialog::Rename(_) => self.tr("重命名会话", "Rename Conversation"),
+            Dialog::Status(_) => self.tr("会话状态", "Conversation Status"),
+            Dialog::Archives => self.tr("已归档", "Archived"),
+            Dialog::Delete(_) => self.tr("永久删除会话？", "Permanently delete this conversation?"),
         };
         let confirming_delete = matches!(dialog, Dialog::Delete(_));
         let mut content = div()
@@ -914,7 +918,7 @@ impl Shell {
                 let session = &self.snapshot.sessions[index];
                 content = content
                     .child(
-                        self.text(session.display_title().to_owned(), 14.0, palette.text)
+                        self.text(self.session_title(session).to_owned(), 14.0, palette.text)
                             .truncate(),
                     )
                     .child(
@@ -1044,7 +1048,7 @@ impl Shell {
                 let enabled = self.can_delete_session(index);
                 content = content
                     .child(
-                        self.text(session.display_title().to_owned(), 14.0, palette.text)
+                        self.text(self.session_title(session).to_owned(), 14.0, palette.text)
                             .truncate(),
                     )
                     .child(self.text(
@@ -1079,7 +1083,11 @@ impl Shell {
                             )
                             .child(
                                 self.button("confirm-session-deletion", "")
-                                    .child(self.text("永久删除", 13.0, palette.danger))
+                                    .child(self.text(
+                                        self.tr("永久删除", "Delete Permanently"),
+                                        13.0,
+                                        palette.danger,
+                                    ))
                                     .when(!enabled, |button| button.opacity(0.45).cursor_default())
                                     .when(enabled, |button| {
                                         button
@@ -1095,7 +1103,11 @@ impl Shell {
             Dialog::Archives => {
                 content = content
                     .children(self.archived_project_rows(cx))
-                    .child(self.text("已归档会话", 13.0, palette.muted))
+                    .child(self.text(
+                        self.tr("已归档会话", "Archived Conversations"),
+                        13.0,
+                        palette.muted,
+                    ))
                     .child(self.archived_sessions(None, cx));
             }
         }
@@ -1144,7 +1156,11 @@ impl Shell {
             .flex()
             .flex_col()
             .when(archived.peek().is_none(), |list| {
-                list.child(self.text("没有已归档的聊天。", 13.0, palette.muted))
+                list.child(self.text(
+                    self.tr("没有已归档的聊天。", "No archived conversations."),
+                    13.0,
+                    palette.muted,
+                ))
             })
             .children(archived.map(|(index, session)| {
                 let project = self
@@ -1165,8 +1181,12 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                self.text(session.display_title().to_owned(), 14.0, palette.text)
-                                    .truncate(),
+                                self.text(
+                                    self.session_title(session).to_owned(),
+                                    14.0,
+                                    palette.text,
+                                )
+                                .truncate(),
                             )
                             .when_some(project, |label, project| {
                                 label.child(
@@ -1176,7 +1196,7 @@ impl Shell {
                             }),
                     )
                     .child(
-                        self.button(("restore-session", index), "恢复")
+                        self.button(("restore-session", index), self.tr("恢复", "Restore"))
                             .when(focus.is_some(), |button| button.h(px(44.0)))
                             .when(!metadata, |button| button.opacity(0.45).cursor_default())
                             .when(metadata, |button| {

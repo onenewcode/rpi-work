@@ -102,6 +102,20 @@ impl Setup {
     }
 }
 
+pub(super) struct LocalRecovery {
+    owner: Arc<DesktopSetup>,
+    state: RecoveryState,
+    _monitor: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryState {
+    Online,
+    Disconnected,
+    Restarting,
+    Failed,
+}
+
 impl Shell {
     fn start_runtime(
         &mut self,
@@ -226,6 +240,7 @@ impl Shell {
         };
         setup.loading = true;
         setup.read_error = None;
+        let owner = Arc::clone(&setup.owner);
         let version = setup.status.version.clone();
         let installed = setup.status.installed.then(|| match &version {
             Some(version) => format!("rpi {version} 安装成功"),
@@ -244,9 +259,15 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
             let _ = cx.update(|window, cx| match result {
-                Ok((snapshot, node)) => {
-                    Self::finish_runtime(snapshot, node, installed, collaboration_open, window, cx)
-                }
+                Ok((snapshot, node)) => Self::finish_runtime(
+                    snapshot,
+                    node,
+                    owner,
+                    installed,
+                    collaboration_open,
+                    window,
+                    cx,
+                ),
                 Err(error) => {
                     let _ = this.update(cx, |shell, cx| {
                         if let Some(setup) = &mut shell.startup {
@@ -266,6 +287,7 @@ impl Shell {
     fn finish_runtime(
         snapshot: Snapshot,
         node: Node,
+        owner: Arc<DesktopSetup>,
         installed: Option<String>,
         collaboration_open: bool,
         window: &mut Window,
@@ -276,6 +298,7 @@ impl Shell {
         });
         crate::prepare_workbench(&view, window, cx, true);
         view.update(cx, |shell, cx| {
+            shell.monitor_local_runtime(owner, window, cx);
             if let Some(message) = installed {
                 shell.show_workbench_notice(message, Duration::from_secs(6), cx);
             }
@@ -283,6 +306,168 @@ impl Shell {
                 shell.open_collaboration_settings(window, cx);
             }
         });
+    }
+
+    fn monitor_local_runtime(
+        &mut self,
+        owner: Arc<DesktopSetup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updates = owner.subscribe();
+        let initial = updates.borrow_and_update().phase;
+        let monitor = cx.spawn_in(window, async move |this, cx| {
+            while updates.changed().await.is_ok() {
+                let phase = updates.borrow_and_update().phase;
+                let result = cx.update(|window, cx| {
+                    this.update(cx, |shell, cx| {
+                        let Some(recovery) = &mut shell.local_recovery else {
+                            return;
+                        };
+                        match phase {
+                            Phase::Failed | Phase::NeedsRuntime | Phase::Cancelled
+                                if recovery.state == RecoveryState::Restarting =>
+                            {
+                                recovery.state = RecoveryState::Failed;
+                            }
+                            Phase::Failed => recovery.state = RecoveryState::Disconnected,
+                            Phase::Ready if recovery.state == RecoveryState::Restarting => {
+                                shell.reconnect_local_client(window, cx);
+                            }
+                            _ => return,
+                        }
+                        cx.notify();
+                    })
+                });
+                if !matches!(result, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        });
+        self.local_recovery = Some(LocalRecovery {
+            owner,
+            state: if initial == Phase::Failed {
+                RecoveryState::Disconnected
+            } else {
+                RecoveryState::Online
+            },
+            _monitor: monitor,
+        });
+    }
+
+    fn restart_local_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recovery) = self.local_recovery.as_mut().filter(|recovery| {
+            matches!(
+                recovery.state,
+                RecoveryState::Disconnected | RecoveryState::Failed
+            )
+        }) else {
+            return;
+        };
+        let status = recovery.owner.snapshot();
+        recovery.state = RecoveryState::Restarting;
+        if status.phase == Phase::Ready {
+            self.reconnect_local_client(window, cx);
+        } else if let Some(path) = status.path {
+            recovery.owner.begin(Selection::Reconnect(path));
+        } else {
+            recovery.owner.begin(Selection::Automatic);
+        }
+        if self.settings.open {
+            self.focus_settings_title(window);
+        } else {
+            self.focus_composer(window);
+        }
+        cx.notify();
+    }
+
+    fn reconnect_local_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.background_executor().spawn(async { Node::local() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = read.await;
+            let _ = cx.update(|_, cx| {
+                this.update(cx, |shell, cx| {
+                    let Some(recovery) = shell.local_recovery.as_mut().filter(|recovery| {
+                        recovery.state == RecoveryState::Restarting
+                            && recovery.owner.snapshot().phase == Phase::Ready
+                    }) else {
+                        return;
+                    };
+                    match result {
+                        Ok((_snapshot, node)) => {
+                            recovery.state = RecoveryState::Online;
+                            shell.node = Some(node);
+                            shell.rebind_session(cx);
+                            if shell.collaboration_settings_open() {
+                                shell.refresh_local_sharing(None, cx);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Unable to reconnect to Work node: {error}");
+                            recovery.state = RecoveryState::Failed;
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn local_node_unavailable(&self) -> bool {
+        self.local_recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.state != RecoveryState::Online)
+    }
+
+    pub(super) fn local_node_recovery_banner(&self, cx: &Context<Self>) -> Option<Div> {
+        let state = self.local_recovery.as_ref()?.state;
+        let (title, busy) = match state {
+            RecoveryState::Online => return None,
+            RecoveryState::Disconnected => {
+                (self.tr("本机节点已断开", "Local node disconnected"), false)
+            }
+            RecoveryState::Restarting => (
+                self.tr("正在重启本机节点…", "Restarting the local node…"),
+                true,
+            ),
+            RecoveryState::Failed => (
+                self.tr(
+                    "无法恢复本机节点。请重试。",
+                    "Could not reconnect to the local node. Try again.",
+                ),
+                false,
+            ),
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(self.palette.line)
+                .bg(self.palette.subtle)
+                .child(self.text(title, 13.0, self.palette.text))
+                .when(!busy, |body| {
+                    body.child(
+                        self.runtime_button(
+                            "restart-local-node",
+                            self.tr("重启本机节点", "Restart Local Node"),
+                            true,
+                            true,
+                        )
+                        .on_click(
+                            cx.listener(|shell, _, window, cx| {
+                                shell.restart_local_node(window, cx)
+                            }),
+                        ),
+                    )
+                }),
+        )
     }
 
     fn close_runtime_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

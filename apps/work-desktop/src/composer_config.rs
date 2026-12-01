@@ -82,7 +82,7 @@ pub(crate) async fn choices(
             .into_iter()
             .filter(|level| !level.trim().is_empty())
             .filter_map(|level| {
-                let label = thinking_label(&level).to_owned();
+                let label = level.clone();
                 let choice = Choice::Thinking(level);
                 seen.insert(choice.clone()).then_some((choice, label))
             })
@@ -453,11 +453,11 @@ impl Shell {
         let model = observed
             .and_then(|item| item.runtime.model_id.as_deref())
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or("模型");
+            .unwrap_or(self.tr("模型", "Model"));
         let thinking = observed
             .and_then(|item| item.runtime.thinking_level.as_deref())
             .filter(|value| !value.trim().is_empty())
-            .map(thinking_label);
+            .map(|level| self.thinking_label(level));
         let show_thinking =
             thinking.is_some() || controls.thinking || self.can_start_welcome_session();
         div()
@@ -470,7 +470,7 @@ impl Shell {
             })
             .when(self.can_check_config(controls), |bar| {
                 bar.child(
-                    self.button("verify-config", "核对配置")
+                    self.button("verify-config", self.tr("核对配置", "Verify Settings"))
                         .on_click(cx.listener(|shell, _, _, cx| shell.check_config(cx))),
                 )
             })
@@ -543,8 +543,10 @@ impl Shell {
         let palette = self.palette;
         let is_model_menu = menu.field == ConfigField::Model;
         let empty = match &menu.choices {
-            None => Some("正在读取选项…"),
-            Some(Ok(items)) if items.is_empty() => Some("节点未返回可选项"),
+            None => Some(self.tr("正在读取选项…", "Loading options…")),
+            Some(Ok(items)) if items.is_empty() => {
+                Some(self.tr("节点未返回可选项", "The node returned no options"))
+            }
             Some(Err(error)) => Some(error.as_str()),
             _ => None,
         };
@@ -579,6 +581,11 @@ impl Shell {
                     .observed
                     .as_ref()
                     .is_some_and(|current| choice.matches(&current.runtime));
+                let label = if let Choice::Thinking(level) = choice {
+                    self.thinking_label(level)
+                } else {
+                    label.as_str()
+                };
                 let provider = match choice {
                     Choice::Model { provider, .. } => Some(provider.as_str()),
                     Choice::Thinking(_) => None,
@@ -597,7 +604,7 @@ impl Shell {
                     .when(selected, |row| row.bg(palette.subtle))
                     .hover(move |style| style.bg(palette.hover))
                     .child(
-                        self.text(label.clone(), 13.0, palette.text)
+                        self.text(label.to_owned(), 13.0, palette.text)
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -637,23 +644,22 @@ impl Shell {
                 })
             }))
     }
+    pub(super) fn thinking_label<'a>(&self, level: &'a str) -> &'a str {
+        match level {
+            "off" => self.tr("关闭", "Off"),
+            "minimal" => self.tr("极低", "Minimal"),
+            "low" => self.tr("低", "Low"),
+            "medium" => self.tr("中", "Medium"),
+            "high" => self.tr("高", "High"),
+            "xhigh" => self.tr("极高", "Extra High"),
+            _ => level,
+        }
+    }
 }
 
 fn enabled(field: ConfigField, controls: &SessionControls) -> bool {
     match field {
         ConfigField::Model => controls.model,
         ConfigField::Thinking => controls.thinking,
-    }
-}
-
-pub(super) fn thinking_label(level: &str) -> &str {
-    match level {
-        "off" => "关闭",
-        "minimal" => "极低",
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "极高",
-        _ => level,
     }
 }

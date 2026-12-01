@@ -513,7 +513,17 @@ impl LocalWorkspace {
     fn register_project(&self, name: &str, path: &Path) -> Result<Project, WorkspaceError> {
         local((|| {
             let name = alias_name(name)?;
-            let core = workspace::Project::new(path)?;
+            let core = workspace::Project::new(path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::NotADirectory
+                | std::io::ErrorKind::InvalidInput => {
+                    LocalError::InvalidInput("Choose an existing project directory.".into())
+                }
+                std::io::ErrorKind::PermissionDenied => LocalError::InvalidInput(
+                    "Choose a project directory the node can access.".into(),
+                ),
+                _ => LocalError::Io(error),
+            })?;
             let mut state = self.lock()?;
             if let Some(existing) = state
                 .aliases

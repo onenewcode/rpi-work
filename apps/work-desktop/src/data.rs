@@ -92,14 +92,6 @@ impl SessionItem {
     pub(super) fn visible(&self) -> bool {
         !self.archived && !self.deleted
     }
-
-    pub fn display_title(&self) -> &str {
-        if self.title.is_empty() {
-            "未命名会话"
-        } else {
-            &self.title
-        }
-    }
 }
 
 impl From<SessionSummary> for SessionItem {
