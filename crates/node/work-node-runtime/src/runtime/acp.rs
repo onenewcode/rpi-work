@@ -14,12 +14,12 @@ use std::{
 use tokio::time::{Duration, Instant, timeout_at};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
-    process::{Child, ChildStdin, Command},
+    process::{Child, ChildStdin},
     sync::{Mutex, broadcast, oneshot, watch},
 };
 use work_node_api::{AgentDescriptor, CapabilitySet, TransportIdentity};
 
-use super::native_lifecycle::{CleanupGuard, State, terminate_child};
+use super::native_lifecycle::{CleanupGuard, State, protocol_command, terminate_child};
 use super::transport::wire_event;
 use super::{RuntimeError, RuntimeEventStream};
 use work_node_api::api::WireEvent;
@@ -83,15 +83,8 @@ impl AcpClient {
         args: &[String],
         cwd: impl Into<PathBuf>,
     ) -> Result<Self, RuntimeError> {
-        let mut command = Command::new(executable.as_ref());
-        command
+        let mut child = protocol_command(executable.as_ref(), cwd.into())
             .args(args)
-            .current_dir(cwd.into())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command
             .spawn()
             .map_err(|error| RuntimeError::Process(error.to_string()))?;
         let stdin = child

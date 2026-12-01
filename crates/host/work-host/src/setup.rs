@@ -15,6 +15,9 @@ use tokio::{
 };
 use work_update::native::rpi_runtime::{self, RuntimeInstallProgress};
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
@@ -537,7 +540,9 @@ async fn find_with_system_command(
         let system = std::env::var_os("SystemRoot")
             .ok_or_else(|| Failure::runtime("无法找到 Windows 系统目录。".into()))?;
         let mut command = Command::new(PathBuf::from(system).join("System32/where.exe"));
-        command.arg("$PATH:rpi.exe");
+        command
+            .arg("$PATH:rpi.exe")
+            .creation_flags(CREATE_NO_WINDOW);
         (command, &[1][..])
     };
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -594,7 +599,7 @@ fn probe_command(path: &Path, directory: &Path) -> Command {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
+    command.creation_flags(CREATE_NO_WINDOW);
     command
 }
 

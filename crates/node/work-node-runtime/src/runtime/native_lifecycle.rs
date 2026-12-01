@@ -1,7 +1,25 @@
 //! Native-only cancellation and process ownership helpers.
 
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::process::Child;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::process::{Child, Command};
+
+pub(crate) fn protocol_command(executable: &Path, cwd: PathBuf) -> Command {
+    #[cfg(windows)]
+    let mut command = rpi_extcore::process::background_command(executable);
+    #[cfg(not(windows))]
+    let mut command = Command::new(executable);
+    command
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
 
 /// Only short, non-I/O bookkeeping sections use this lock. Drop cleanup must
 /// publish terminal state synchronously, before another request can be polled.

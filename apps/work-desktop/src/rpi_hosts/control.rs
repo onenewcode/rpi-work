@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::io::AsyncReadExt;
 
 #[derive(Clone)]
 pub(super) struct Preferences {
@@ -301,12 +301,11 @@ fn read_json(path: &Path, limit: u64, private: bool) -> io::Result<Value> {
 }
 
 async fn output(executable: &Path, args: &[&std::ffi::OsStr]) -> Option<Vec<u8>> {
-    let mut child = Command::new(executable)
+    let mut child = rpi_extcore::process::background_command(executable)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .ok()?;
     tokio::time::timeout(TIMEOUT, async {

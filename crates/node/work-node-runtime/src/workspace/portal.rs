@@ -155,7 +155,7 @@ fn installer(
     request: &PortalInstall,
 ) -> Result<tokio::process::Command, WorkspaceError> {
     validate_request(request)?;
-    let mut command = tokio::process::Command::new(executable);
+    let mut command = rpi_extcore::process::background_command(executable);
     command.env_clear();
     // OS loader and explicitly configured outbound-network settings only; never
     // inherit provider keys or RPI flags. Proxy credentials stay in environment,
@@ -185,8 +185,7 @@ fn installer(
         .env("HOME", stage)
         .env("USERPROFILE", stage)
         .env("RPI_CODING_AGENT_DIR", stage.join("agent"))
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+        .stdin(Stdio::null());
     let repo = repository(&request.repository).unwrap();
     if request.kind == Some(NativeKind::Package) {
         let manifest = package_manifest_url(repo, request);
