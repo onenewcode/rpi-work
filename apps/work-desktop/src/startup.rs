@@ -11,14 +11,16 @@ use work_host::setup::{DesktopSetup, Phase, RuntimeExecutable, Selection, Status
 use super::{InstallFeedback, Shell, editor::Buffer, icon};
 use crate::data::{Node, Snapshot};
 
+include!(concat!(env!("OUT_DIR"), "/work-node.rs"));
+
 pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
-    let setup = DesktopSetup::new();
+    let setup = DesktopSetup::with_node_extension(BUNDLED_NODE);
     crate::updates::Updates::set_local_owner(Arc::clone(&setup), cx);
     let owner = Arc::clone(&setup);
-    cx.on_app_quit(move |cx| {
-        let owner = Arc::clone(&owner);
-        cx.background_executor()
-            .spawn(async move { owner.shutdown() })
+    cx.on_app_quit(move |_| {
+        // Finish the child shutdown before GPUI applies its 100 ms quit deadline.
+        owner.shutdown();
+        std::future::ready(())
     })
     .detach();
     cx.open_window(crate::window_options(cx), |window, cx| {
@@ -114,6 +116,7 @@ impl Shell {
                 let status = updates.borrow_and_update().clone();
                 let result = cx.update(|window, cx| {
                     this.update(cx, |shell, cx| {
+                        let collaboration_open = shell.collaboration_settings_open();
                         let Some(setup) = &mut shell.startup else {
                             return false;
                         };
@@ -148,7 +151,7 @@ impl Shell {
                             }
                         }
                         if setup.status.phase == Phase::Ready
-                            && (!setup.open || setup.automatic_setup)
+                            && (!setup.open || setup.automatic_setup || collaboration_open)
                         {
                             shell.load_local_runtime(window, cx);
                         }
@@ -236,12 +239,13 @@ impl Shell {
             );
         }
         cx.notify();
+        let collaboration_open = self.collaboration_settings_open();
         let read = cx.background_executor().spawn(async { Node::local() });
         cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
             let _ = cx.update(|window, cx| match result {
                 Ok((snapshot, node)) => {
-                    Self::finish_runtime(snapshot, Some(node), installed, false, window, cx)
+                    Self::finish_runtime(snapshot, node, installed, collaboration_open, window, cx)
                 }
                 Err(error) => {
                     let _ = this.update(cx, |shell, cx| {
@@ -261,22 +265,22 @@ impl Shell {
 
     fn finish_runtime(
         snapshot: Snapshot,
-        node: Option<Node>,
+        node: Node,
         installed: Option<String>,
-        connect: bool,
+        collaboration_open: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
         let view = window.replace_root(cx, |window, cx| {
-            Shell::new(snapshot, node, window.appearance(), cx)
+            Shell::new(snapshot, Some(node), window.appearance(), cx)
         });
         crate::prepare_workbench(&view, window, cx, true);
         view.update(cx, |shell, cx| {
             if let Some(message) = installed {
                 shell.show_workbench_notice(message, Duration::from_secs(6), cx);
             }
-            if connect {
-                shell.open_connection_settings(window, cx);
+            if collaboration_open {
+                shell.open_collaboration_settings(window, cx);
             }
         });
     }
@@ -296,7 +300,12 @@ impl Shell {
         setup.automatic_setup = false;
         setup.open = false;
         setup.path.finish_composition();
-        setup.card_focus.focus(window);
+        let card_focus = setup.card_focus.clone();
+        if self.collaboration_settings_open() {
+            self.focus_settings_title(window);
+        } else {
+            card_focus.focus(window);
+        }
         cx.notify();
     }
 
@@ -347,6 +356,50 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    pub(super) fn local_node_setup_card(&self, cx: &Context<Self>) -> Option<Div> {
+        let setup = self.startup.as_ref()?;
+        let palette = self.palette;
+        let label = if setup.status.phase == Phase::Ready {
+            self.tr("打开本机节点", "Open Local Node")
+        } else {
+            self.tr("安装或配置 rpi", "Install or Configure rpi")
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette.line)
+                .bg(palette.subtle)
+                .child(
+                    self.text(self.tr("设置本机节点", "Set Up the Local Node"), 14.0, palette.text)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(self.text(
+                    self.tr(
+                        "安装 rpi 或选择已有安装。节点启动后，就可以管理本机共享和 Web 访问。",
+                        "Install rpi or choose an existing installation. Once the node starts, you can manage local sharing and web access.",
+                    ),
+                    13.0,
+                    palette.muted,
+                ))
+                .child(self.text(
+                    setup.read_error.as_ref().unwrap_or(&setup.status.message).clone(),
+                    12.0,
+                    palette.muted,
+                ))
+                .child(div().child(
+                    self.runtime_button("setup-local-node", label, !setup.busy(), true)
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.show_runtime_dialog(false, window, cx);
+                        })),
+                )),
+        )
     }
 
     pub(super) fn runtime_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -635,19 +688,11 @@ impl Shell {
                 row.child(
                     self.runtime_button("runtime-remote", "连接远程节点", true, false)
                         .on_click(cx.listener(|shell, _, window, cx| {
-                            if let Some(setup) = shell.startup.take() {
-                                setup.owner.cancel();
+                            shell.close_runtime_dialog(window, cx);
+                            if !shell.runtime_dialog_open() {
+                                crate::updates::Updates::start(shell.automatic_updates(), cx);
+                                shell.open_connection_settings(window, cx);
                             }
-                            window.defer(cx, |window, cx| {
-                                Self::finish_runtime(
-                                    Snapshot::disconnected(),
-                                    None,
-                                    None,
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            });
                         })),
                 )
             })

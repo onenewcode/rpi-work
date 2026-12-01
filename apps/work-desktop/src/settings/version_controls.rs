@@ -34,13 +34,10 @@ impl Shell {
             if ready {
                 format!(
                     "{} v{version}",
-                    self.tr("重启并安装 RPI Work", "Restart and install RPI Work")
+                    self.tr("重启并安装 RpiWork", "Restart and install RpiWork")
                 )
             } else {
-                format!(
-                    "{} v{version}",
-                    self.tr("下载 RPI Work", "Download RPI Work")
-                )
+                format!("{} v{version}", self.tr("下载 RpiWork", "Download RpiWork"))
             }
         });
         let host_label = host_update.map(|release| {
@@ -58,7 +55,7 @@ impl Shell {
             .ml_1()
             .child(self.titlebar_version_row(
                 "titlebar-app-version",
-                format!("RPI Work v{VERSION}"),
+                format!("RpiWork v{VERSION}"),
                 app_label,
                 cx,
             ))
@@ -134,7 +131,7 @@ impl Shell {
             } else {
                 PromptLevel::Info
             },
-            &format!("{action} · RPI Work v{version}"),
+            &format!("{action} · RpiWork v{version}"),
             Some(detail),
             &[
                 PromptButton::ok(action),
@@ -175,8 +172,8 @@ impl Shell {
             PromptLevel::Info,
             &format!("{action} · v{current} → v{version}"),
             Some(self.tr(
-                "将下载并验证官方 rpi 版本。下次打开 RPI Work 时启用，当前会话可继续运行。",
-                "Download and verify the official rpi release. It takes effect the next time you open RPI Work. Current conversations can keep running.",
+                "将下载并验证官方 rpi 版本。下次打开 RpiWork 时启用，当前会话可继续运行。",
+                "Download and verify the official rpi release. It takes effect the next time you open RpiWork. Current conversations can keep running.",
             )),
             &[PromptButton::ok(action), PromptButton::cancel(self.tr("稍后", "Later"))],
             cx,

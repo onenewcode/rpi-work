@@ -1,4 +1,4 @@
-# RPI Work · GPUI 工作台
+# RpiWork · GPUI 工作台
 
 当前唯一维护的 UI 入口。布局参照 [`design/reui-message-layout/`](../../design/reui-message-layout/)，由 GPUI 原生渲染。
 
@@ -15,15 +15,22 @@ task desktop -- --sample
 # 如需登录，在环境或 .env.local 中设置 RPI_WORK_PASSWORD
 task desktop -- --connect http://127.0.0.1:13031
 
-# 无 Task 时可用 Cargo 直接启动
-cargo run --manifest-path apps/work-desktop/Cargo.toml
+# 无 Task 时，先构建本机节点扩展并指定其绝对路径
+cargo rustc --locked --lib -p work-node-host --features plugin --crate-type cdylib
+# macOS 示例。Linux 使用 libwork_node_host.so，Windows 使用 work_node_host.dll。
+RPI_WORK_NODE_EXTENSION="$PWD/target/debug/libwork_node_host.dylib" \
+  cargo run --locked --manifest-path apps/work-desktop/Cargo.toml
 ```
 
 启动时先检查已配置路径和常用安装位置，macOS 包括 `~/.local/bin`。需要时再通过平台命令查找 rpi，包括 macOS 的 `whereis`、Windows 的 `where.exe` 和 Linux 的 `command -v`。找到后验证版本和 RPC 能力，确认本机缺少 rpi 时才自动下载。下载期间可以点「取消下载」或按 Escape。查找或验证失败时，可在配置窗口重试，或选择已有程序或安装目录。也可直接连接远程节点，或用 `--connect` 指定节点。
 
+桌面版通过所选 `rpi` 启动内置 Work 节点扩展。扩展使用现有工作区目录，通过回环私有连接向桌面提供项目、会话和本机设置。共享和 App 授权仍从「设置 → 工作协同」管理。退出 RpiWork 时会结束本机节点进程。
+
+手动下载桌面版时，选择对应系统和架构的 `RpiWork-*` 压缩包。macOS 解压后打开 `RpiWork.app`，Windows 运行 `RpiWork.exe`。Linux 解压后可直接运行 `RpiWork`，也可在解压目录中运行 `./install-launcher.sh`，为当前用户添加带图标的「RpiWork」应用菜单入口。
+
 正式桌面包在工作台就绪后及每 6 小时检查稳定版。从 GitHub 取得的清单通过 Ed25519 验签后，应用按当前平台和架构下载更新包，并验证 SHA-256。下载完成后可在「设置 → 关于 → 应用更新」点「重启并安装」。同一位置可以关闭自动检查和下载，或手动检查。macOS 需先解压应用包再启动。当前安装目录需要可写。
 
-工作台左上角显示 RPI Work 和本机 rpi 宿主版本。有更新时，点击版本旁的箭头打开确认框。「设置 → 关于」的 rpi 宿主区可查看当前路径、选择自定义 rpi 可执行文件或检查更新。自定义文件通过版本和 RPC 校验后，标题栏和「关于」会显示待启用版本。「关于」同时显示待启用路径。下次启动本机工作台时启用该版本，当前会话可继续使用运行中的版本。
+工作台左上角显示 RpiWork 和本机 rpi 宿主版本。有更新时，点击版本旁的箭头打开确认框。「设置 → 关于」的 rpi 宿主区可查看当前路径、选择自定义 rpi 可执行文件或检查更新。自定义文件通过版本和 RPC 校验后，标题栏和「关于」会显示待启用版本。「关于」同时显示待启用路径。下次启动本机工作台时启用该版本，当前会话可继续使用运行中的版本。
 
 桌面应用每个版本首次启动时会自动显示更新日志。内置发布说明可离线阅读，也可以随时从「设置 → 关于 → 更新日志」打开。布局样例可从「关于」手动打开日志。
 
@@ -118,9 +125,9 @@ macOS 右栏的「＋」打开内嵌浏览器标签。输入 HTTP(S) 地址后�
 
 - **当前节点。** 查看当前窗口使用的节点，或从「其他窗口」回到已打开的工作区，继续原有会话和草稿。
 - **连接其他节点。** 输入 HTTP(S) 节点地址，或从「最近连接」选择。点击「节点发现」会打开弹窗并查找局域网节点，可以手动刷新。有密码时在同一弹窗填写地址和密码，再点「连接」。密码栏可留空，可用「显示」临时查看内容。勾选「记住密码」后，连接成功时将密码保存到本机的系统凭据存储。下次使用同一地址时会回填密码，点「连接」才会发起连接。取消勾选会移除已保存的密码。新节点在独立窗口打开，已有节点复用原窗口。清除最近连接只删除地址历史。
-- **其他设备访问本机。** 「允许 RPI Work 连接」供其他 RPI Work 客户端使用。开启应用共享和「可以被发现」后，本机才会在局域网广播。浏览器访问使用独立网页地址，仅供本机访问的地址会在弹窗中标明。需要密码登录时，可在启动宿主前配置 `RPI_WORK_HTTP_PASSWORD`。远程节点的访问权限由其所属电脑管理。
+- **其他设备访问本机。** 「允许 RpiWork 连接」供其他 RpiWork 客户端使用。开启应用共享和「可以被发现」后，本机才会在局域网广播。浏览器访问使用独立网页地址，仅供本机访问的地址会在弹窗中标明。点击「设置密码」可保存本机共享密码，重启 RpiWork 后，桌面客户端、手机 App 和浏览器均使用新密码登录。远程节点的访问权限由其所属电脑管理。
 
-可通过「复制节点地址」把普通协作地址发给其他设备。本机开启远程协作后，macOS 可点击「App 扫码授权」，为可信设备签发最多两分钟、只能使用一次的授权二维码。二维码中的证书指纹让手机直接验证桌面节点。点击「从二维码图片连接」可导入普通地址码或兼容的桌面授权码。
+可通过「复制节点地址」把普通协作地址发给其他设备。本机开启远程协作且 App HTTPS 入口就绪后，macOS、Windows 和 Linux 均可点击「App 扫码授权」，为可信设备签发最多两分钟、只能使用一次的授权二维码。二维码中的证书指纹让手机直接验证桌面节点。macOS 上可通过「从二维码图片连接」导入普通地址码或兼容的桌面授权码。
 
 App TLS 入口默认使用 `13033`，沿用远程协作的监听网卡。可用 `RPI_WORK_APP_TLS_PORT` 覆盖监听端口，用 `RPI_WORK_APP_TLS_PUBLIC_URL` 指定手机可达的 HTTPS 地址。若配置转发，请使用 TCP 透传，使 TLS 在节点结束。关闭远程协作后，App 的票据和会话一并撤销。
 
@@ -184,12 +191,12 @@ cargo test --manifest-path apps/work-desktop/Cargo.toml
 cargo clippy --manifest-path apps/work-desktop/Cargo.toml --all-targets -- -D warnings
 ```
 
-macOS 上直接运行和从应用包启动都会在 Dock 与系统菜单栏显示 RPI 图标。关闭工作窗口后，点菜单栏的「显示工作窗口」可回到原会话。通过「退出 RPI Work」结束应用及其拥有的本机节点。
+macOS 上直接运行和从应用包启动都会在 Dock 与系统菜单栏显示 RPI 图标。关闭工作窗口后，点菜单栏的「显示工作窗口」可回到原会话。通过「退出 RpiWork」结束应用及其拥有的本机节点。
 
-打包脚本读取可执行文件的最低系统版本，默认生成带 Finder 图标和本地临时签名的 `dist/rpi-work.app`。第二个参数可以指定输出路径。
+打包脚本读取可执行文件的最低系统版本，默认生成带 Finder 图标和本地临时签名的 `dist/RpiWork.app`。第二个参数可以指定输出路径。
 
 ```bash
 cargo build --manifest-path apps/work-desktop/Cargo.toml --release --locked
 bash apps/work-desktop/bundle-macos.sh apps/work-desktop/target/release/work-desktop
-open dist/rpi-work.app
+open 'dist/RpiWork.app'
 ```

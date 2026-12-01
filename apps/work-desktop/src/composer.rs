@@ -241,7 +241,7 @@ impl Shell {
     }
 
     fn main_input_field(&self) -> InputField {
-        if self.search_input_open() {
+        if self.search_input_open() && !self.runtime_dialog_open() {
             InputField::Search
         } else {
             InputField::Composer
@@ -530,7 +530,8 @@ impl Shell {
             InputField::NodeCredential | InputField::ProviderDefinition(DefinitionField::Key)
         ) || field == InputField::Search
             && (self.provider_settings.masking_credential()
-                || self.chat_integrations.masking_credential())
+                || self.chat_integrations.masking_credential()
+                || self.editing_sharing_password())
     }
 
     fn address_revision(&self, field: InputField) -> Option<u64> {
@@ -899,9 +900,7 @@ impl EntityInputHandler for Shell {
             field,
             InputField::TranscriptFind | InputField::ResourceSearch | InputField::NodeCredential
         ) || matches!(field, InputField::ProviderDefinition(_)) && !self.input_is_masked(field)
-            || field == InputField::Search
-                && !self.provider_settings.masking_credential()
-                && !self.chat_integrations.masking_credential()
+            || field == InputField::Search && !self.input_is_masked(field)
         {
             self.buffer_mut(field)
                 .replace(utf16, &value.replace(['\r', '\n'], " "));
@@ -1109,12 +1108,19 @@ impl Element for InputElement {
                     })
                     .into()
             } else if self.field == InputField::Search {
-                if shell.provider_settings.masking_credential() {
+                if shell.provider_settings.entering_subscription_callback() {
+                    shell.tr(
+                        "粘贴回调地址或授权码",
+                        "Paste the callback URL or authorization code",
+                    )
+                } else if shell.provider_settings.masking_credential() {
                     shell.tr("输入 API 密钥", "Enter API key")
                 } else if let Some(label) = shell.chat_integrations.field_label() {
                     label
                 } else if shell.node_connection.open {
                     shell.tr("https://电脑地址:13030", "https://computer-address:13030")
+                } else if shell.editing_sharing_password() {
+                    shell.tr("输入新的共享密码", "Enter a new shared password")
                 } else if shell.editing_web_port() {
                     shell.tr("留空使用默认端口", "Leave empty for the default port")
                 } else if shell.rpi_host_modal_focus().is_some() {

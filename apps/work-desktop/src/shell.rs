@@ -316,10 +316,10 @@ impl Row {
         let (comfortable, compact_spacing) = match (previous, self) {
             (None, _) => (0.0, 0.0),
             (Some(Self::User { .. }), Self::User { .. }) => (14.0, 10.0),
-            (Some(_), Self::User { .. }) => (48.0, 28.0),
-            (Some(Self::User { .. }), _) => (30.0, 20.0),
+            (Some(_), Self::User { .. }) => (28.0, 18.0),
+            (Some(Self::User { .. }), _) => (18.0, 12.0),
             (Some(Self::Activity { .. }), Self::Activity { .. }) => (8.0, 6.0),
-            (Some(Self::Activity { .. }), Self::Assistant { .. }) => (16.0, 12.0),
+            (Some(Self::Activity { .. }), Self::Assistant { .. }) => (12.0, 8.0),
             _ => (24.0, 14.0),
         };
         if compact {

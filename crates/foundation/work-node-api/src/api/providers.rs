@@ -115,6 +115,77 @@ pub struct ProviderReceipt {
     pub requires_restart: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubscriptionProvider {
+    OpenaiCodex,
+    Antigravity,
+}
+
+impl SubscriptionProvider {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OpenaiCodex => "openai-codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn accepts_authorization_url(self, url: &str) -> bool {
+        let prefix = match self {
+            Self::OpenaiCodex => "https://auth.openai.com/oauth/authorize?",
+            Self::Antigravity => "https://accounts.google.com/o/oauth2/v2/auth?",
+        };
+        url.len() <= 8192
+            && url
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b'#')
+            && url
+                .strip_prefix(prefix)
+                .is_some_and(|query| !query.is_empty())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubscriptionStart {
+    pub provider: SubscriptionProvider,
+    pub expected_revision: String,
+}
+
+// The flow identifier and callback are write-only and should not appear in logs.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubscriptionChallenge {
+    pub flow_id: String,
+    pub url: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubscriptionExchange {
+    pub flow_id: String,
+    pub callback: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubscriptionCancel {
+    pub flow_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderExtensionInstall {
+    pub trusted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderExtensionStatus {
+    Installed { version: String },
+    AlreadyInstalled,
+}
+
 #[cfg(test)]
 mod tests {
     use super::ProviderAction;

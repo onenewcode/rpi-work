@@ -1603,6 +1603,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpi-plugin-sdk"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b35b3739064c10c9ae982542b842a789805c5ddb70444fa4701fa01d09146638"
+dependencies = [
+ "libc",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rpi-tts"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2677,11 +2688,15 @@ dependencies = [
 name = "work-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rpi-node",
+ "rpi-node-core",
  "semver",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "work-client",
  "work-component-api",
  "work-http-runtime",
@@ -2727,9 +2742,11 @@ dependencies = [
 name = "work-node-host"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "libc",
  "rpi-node",
  "rpi-node-core",
+ "rpi-plugin-sdk",
  "serde",
  "serde_json",
  "sha2",
@@ -2737,6 +2754,7 @@ dependencies = [
  "tokio",
  "windows-sys 0.61.2",
  "work-http-component",
+ "work-node-api",
  "work-node-runtime",
  "work-node-service",
 ]
@@ -2751,6 +2769,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "getrandom 0.3.4",
+ "libc",
  "reqwest",
  "rpi-extcore 0.2.16",
  "rpi-mcp-core 0.1.1 (git+https://github.com/pi-rust/rpi-extension?rev=b26b7d2ac216fece915229d19145ac7ef8675426)",

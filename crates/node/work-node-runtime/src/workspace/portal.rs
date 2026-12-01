@@ -9,9 +9,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, process::Stdio, time::Duration};
 use work_node_api::api::{
-    NativeKind, NativeManagement, PortalCatalog, PortalInstall, PortalInstallReceipt,
-    PortalPackage, PortalQuery,
+    NativeKind, NativeManagement, NativeScope, PortalCatalog, PortalInstall, PortalInstallReceipt,
+    PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
 };
+
+const PROVIDERS: &str = "rpi-providers";
+const PROVIDERS_REPO: &str = "https://github.com/pi-rust/rpi-extension";
 
 const MAX_JSON: usize = 1024 * 1024;
 const MAX_LIBRARY: u64 = 128 * 1024 * 1024;
@@ -207,6 +210,9 @@ fn installer(
             "--version",
             &request.version,
         ]);
+        if request.name == PROVIDERS && request.repository == PROVIDERS_REPO {
+            command.args(["--cdn", "https://assets.bigfisharc.cn"]);
+        }
     }
     Ok(command)
 }
@@ -422,7 +428,6 @@ impl LocalWorkspace {
         }
         Ok(catalog)
     }
-    #[allow(clippy::too_many_lines)]
     pub async fn portal_install(
         &self,
         project: &str,
@@ -431,7 +436,7 @@ impl LocalWorkspace {
         validate_request(&request)?;
         // Authorize the project before network, staging or process side effects.
         self.project_service(project)?;
-        let _serial = self.inner.packages.lock().await;
+        let _serial = self.inner.portal_install.lock().await;
         let package: PortalPackage =
             fetch(client()?.get(endpoint(&format!("/{}", request.name))?)).await?;
         if package.name != request.name
@@ -453,6 +458,98 @@ impl LocalWorkspace {
                 "portal resource type changed or no prebuilt release is available",
             ));
         }
+        let (stage, source, provenance) = self.acquire_portal_release(&request, kind).await?;
+        let native = self
+            .manage_resource_request(
+                project,
+                NativeManagement::Install {
+                    scope: request.scope,
+                    kind,
+                    name: request.name,
+                    source: source.to_string_lossy().into_owned(),
+                    version: Some(request.version),
+                    trusted: true,
+                },
+                kind == NativeKind::Extension,
+            )
+            .await?;
+        let receipt = PortalInstallReceipt { native, provenance };
+        std::fs::write(
+            stage.join("receipt.json"),
+            serde_json::to_vec(&receipt).map_err(LocalError::from)?,
+        )
+        .map_err(LocalError::from)?;
+        Ok(receipt)
+    }
+
+    pub async fn provider_extension_install(
+        &self,
+        request: ProviderExtensionInstall,
+    ) -> Result<ProviderExtensionStatus, WorkspaceError> {
+        if !request.trusted {
+            return Err(invalid(
+                "explicit trust authorization is required for rpi-providers",
+            ));
+        }
+        let _serial = self.inner.portal_install.lock().await;
+        let service = {
+            let _lease = self.inner.lifecycle.read().await;
+            let service = self.service_for_root(&self.inner.control_root)?;
+            if self.global_extension_exists(&service, PROVIDERS).await? {
+                return Ok(ProviderExtensionStatus::AlreadyInstalled);
+            }
+            service
+        };
+        let package: PortalPackage = fetch(client()?.get(endpoint("/rpi-providers")?)).await?;
+        if package.name != PROVIDERS
+            || package.repository != PROVIDERS_REPO
+            || package.kind != "extension"
+            || package.build_mode != "prebuilt"
+        {
+            return Err(unavailable(
+                "official rpi-providers prebuilt release unavailable",
+            ));
+        }
+        let request = PortalInstall {
+            name: PROVIDERS.into(),
+            version: package.version,
+            repository: PROVIDERS_REPO.into(),
+            scope: NativeScope::Global,
+            kind: Some(NativeKind::Extension),
+            trusted: true,
+        };
+        validate_request(&request)?;
+        let (stage, source, provenance) = self
+            .acquire_portal_release(&request, NativeKind::Extension)
+            .await?;
+        let Some(native) = self
+            .install_global_extension(service, request.name, source, request.version.clone())
+            .await?
+        else {
+            return Ok(ProviderExtensionStatus::AlreadyInstalled);
+        };
+        let success = native.success;
+        let receipt = PortalInstallReceipt { native, provenance };
+        std::fs::write(
+            stage.join("receipt.json"),
+            serde_json::to_vec(&receipt).map_err(LocalError::from)?,
+        )
+        .map_err(LocalError::from)?;
+        if !success {
+            return Err(unavailable(
+                "native installation of rpi-providers failed; see the node's portal receipt",
+            ));
+        }
+        Ok(ProviderExtensionStatus::Installed {
+            version: request.version,
+        })
+    }
+
+    async fn acquire_portal_release(
+        &self,
+        request: &PortalInstall,
+        kind: NativeKind,
+    ) -> Result<(PathBuf, PathBuf, Value), WorkspaceError> {
         let root = std::fs::canonicalize(&self.inner.data)
             .map_err(LocalError::from)?
             .join("artifacts/portal");
@@ -466,7 +563,7 @@ impl LocalWorkspace {
             .keep();
         std::fs::write(
             stage.join("request.json"),
-            serde_json::to_vec(&request).map_err(LocalError::from)?,
+            serde_json::to_vec(request).map_err(LocalError::from)?,
         )
         .map_err(LocalError::from)?;
         let executable = std::fs::canonicalize(&self.inner.executable).map_err(LocalError::from)?;
@@ -475,7 +572,7 @@ impl LocalWorkspace {
             .write(true)
             .open(stage.join("installer.log"))
             .map_err(LocalError::from)?;
-        let mut command = installer(&executable, &stage, &request)?;
+        let mut command = installer(&executable, &stage, request)?;
         let output = if kind == NativeKind::Package {
             std::fs::OpenOptions::new()
                 .create_new(true)
@@ -511,27 +608,7 @@ impl LocalWorkspace {
         })
         .await
         .map_err(|_| unavailable("prebuilt verification worker failed"))??;
-        let native = self
-            .manage_resource_request(
-                project,
-                NativeManagement::Install {
-                    scope: request.scope,
-                    kind,
-                    name: request.name,
-                    source: source.to_string_lossy().into_owned(),
-                    version: Some(request.version),
-                    trusted: true,
-                },
-                kind == NativeKind::Extension,
-            )
-            .await?;
-        let receipt = PortalInstallReceipt { native, provenance };
-        std::fs::write(
-            stage.join("receipt.json"),
-            serde_json::to_vec(&receipt).map_err(LocalError::from)?,
-        )
-        .map_err(LocalError::from)?;
-        Ok(receipt)
+        Ok((stage, source, provenance))
     }
 }
 

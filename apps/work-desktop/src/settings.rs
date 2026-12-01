@@ -31,6 +31,7 @@ use super::{
     feature_entries::{self, Entry, Visibility},
 };
 use crate::{
+    data::Node,
     icons::icon,
     theme::{self, CustomThemes, Palette},
     updates::{HostStatus, Status as UpdateStatus, Updates, VERSION},
@@ -39,8 +40,8 @@ use crate::{
 const ABOUT_LINKS: [(&str, &str, &str, &str); 5] = [
     (
         "work-repo",
-        "RPI Work 仓库",
-        "RPI Work Repository",
+        "RpiWork 仓库",
+        "RpiWork Repository",
         "https://github.com/pi-rust/rpi-work",
     ),
     (
@@ -372,7 +373,7 @@ impl Section {
             Self::Collaboration => "节点 地址 局域网 连接 分享 二维码 node connection",
             Self::Advanced => "高级设置 advanced",
             Self::About => {
-                "RPI Work 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
+                "RpiWork 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
             }
         }
     }
@@ -520,8 +521,8 @@ impl Field {
                 locale.text("调整消息的行距。", "Adjust the line spacing of messages.")
             }
             Self::ToolActivity => locale.text(
-                "按组显示摘要，或逐条展开思考过程、工具参数和结果。",
-                "Show grouped summaries or expand reasoning, tool arguments, and results.",
+                "「分组摘要」默认收起思考过程。可以点击聊天中的标题展开或收起。",
+                "Grouped mode collapses reasoning by default. Click its heading in the conversation to expand or collapse it.",
             ),
             Self::CodeNumbers => locale.text(
                 "在聊天的代码块中显示行号。",
@@ -1040,6 +1041,10 @@ impl Shell {
     fn read_collaboration_status(&mut self, cx: &mut Context<Self>) {
         self.refresh_local_sharing(None, cx);
         self.read_resource_catalog(cx);
+    }
+
+    pub(super) fn collaboration_settings_open(&self) -> bool {
+        self.settings.open && self.settings.section == Section::Collaboration
     }
 
     pub(super) fn open_collaboration_settings(
@@ -1964,7 +1969,7 @@ impl Shell {
                                     .flex_wrap()
                                     .items_baseline()
                                     .gap_x_2()
-                                    .child(self.text("RPI Work", 22.0, palette.text)
+                                    .child(self.text("RpiWork", 22.0, palette.text)
                                         .font_weight(FontWeight::SEMIBOLD))
                                     .child(self.text(format!("v{VERSION}"), 13.0, palette.muted)),
                             )
@@ -2715,7 +2720,7 @@ impl Shell {
             None,
             self.collaboration_settings(window, cx).into_any_element(),
         )];
-        if self.node_connection.open {
+        if self.node_connection.open || !self.node.as_ref().is_some_and(Node::is_local) {
             return rows;
         }
         rows.extend([

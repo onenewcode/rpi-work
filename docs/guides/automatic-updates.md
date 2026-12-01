@@ -4,7 +4,7 @@
 
 ## GPUI 桌面端
 
-桌面版从固定仓库读取 `gpui-update.json` 与 `gpui-update.json.sig`。客户端用内置公钥验证 Ed25519 签名，检查版本，并按系统和架构验证更新包的大小与 SHA-256。Linux 和 Windows 的已安装程序名分别为 `work-gpui` 和 `work-gpui.exe`。
+桌面版从固定仓库读取 `gpui-update.json` 与 `gpui-update.json.sig`。客户端用内置公钥验证 Ed25519 签名，检查版本，并按系统和架构验证更新包的大小与 SHA-256。`RpiWork.app`、`RpiWork.exe` 和 Linux 的 `RpiWork` 都支持原地更新。使用旧安装名称的客户端也可继续更新，更新后沿用安装时的名称。签名清单同时包含三个平台的 `RpiWork-*` 手动下载包。
 
 ## Flutter Android
 

@@ -25,6 +25,15 @@ use work_node_api::api::{
 mod legacy_extensions;
 mod skill_import;
 
+fn installed_global_extension(catalog: &NativeCatalog, name: &str) -> bool {
+    catalog.resources.iter().any(|entry| {
+        entry.scope == NativeScope::Global
+            && entry.kind == NativeKind::Extension
+            && entry.facts["installed"] == true
+            && (entry.name == name || entry.facts["uninstallPackage"] == name)
+    })
+}
+
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -416,6 +425,67 @@ impl LocalWorkspace {
         request: NativeManagement,
     ) -> Result<NativeReceipt, WorkspaceError> {
         self.manage_resource_request(project, request, false).await
+    }
+
+    pub(super) async fn global_extension_exists(
+        &self,
+        service: &Service,
+        name: &str,
+    ) -> Result<bool, WorkspaceError> {
+        let catalog = self
+            .catalog_for_scopes(service, &[NativeScope::Global])
+            .await?;
+        Ok(installed_global_extension(&catalog, name))
+    }
+
+    pub(super) async fn install_global_extension(
+        &self,
+        service: Arc<Service>,
+        name: String,
+        source: PathBuf,
+        version: String,
+    ) -> Result<Option<NativeReceipt>, WorkspaceError> {
+        let lease = self.inner.lifecycle.clone().write_owned().await;
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let _lease = lease;
+            drop(owner.lock()?);
+            let catalog = owner
+                .catalog_for_scopes(&service, &[NativeScope::Global])
+                .await?;
+            if installed_global_extension(&catalog, &name) {
+                return Ok(None);
+            }
+            let source = owner.authorized_source(&service, &source.to_string_lossy())?;
+            let project = workspace::Project::new(&service.config.project)
+                .map_err(LocalError::from)?
+                .id;
+            let request = LocalResourceRequest {
+                project_id: project.clone(),
+                scope: ResourceScope::Global,
+                operation: LocalResourceOperation::Install {
+                    kind: ResourceKind::Extension,
+                    name: name.clone(),
+                    source,
+                    version: Some(version),
+                },
+            };
+            let receipt = owner
+                .run_resource_mutation(&project, NativeScope::Global, true, || {
+                    owner.manage_local_resource(&service, request.clone(), Some(&catalog.profile))
+                })
+                .await?;
+            if receipt.success && !owner.global_extension_exists(&service, &name).await? {
+                return Err(conflict(
+                    "could not confirm rpi-providers in the node's global catalog",
+                ));
+            }
+            Ok(Some(receipt))
+        })
+        .await
+        .map_err(|_| {
+            LocalError::Initialization("global extension installation worker failed".into())
+        })?
     }
 
     pub(super) async fn manage_resource_request(

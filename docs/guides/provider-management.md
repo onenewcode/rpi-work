@@ -16,6 +16,20 @@
 
 ## 推荐流程
 
+### 桌面快速配置
+
+「快速配置」按供应商名称提供入口。OpenAI 和 Anthropic 直接打开 API Key 表单，凭据按原生供应商 ID 保存。DeepSeek、OpenRouter、Kimi、硅基流动和 Groq 会预填供应商名称、协议和 Base URL。输入密钥后可以「获取模型」，选择要保存的模型。已有可编辑的定义会直接打开。
+
+### 桌面订阅登录
+
+1. 首次使用时，在「订阅登录」下点击「安装 rpi-providers」。当前节点会从官网获取并验证预编译发布包，将扩展安装到节点全局目录。安装进度和结果显示在当前页面；没有项目也能安装。若节点已有此扩展，页面会显示已安装。
+   Antigravity 还需要配置 Google OAuth 客户端，由扩展构建时提供，或由节点进程环境提供 `RPI_ANTIGRAVITY_OAUTH_CLIENT_ID` 和 `RPI_ANTIGRAVITY_OAUTH_CLIENT_SECRET`。
+2. 在「设置 → 供应商 → 订阅登录」选择 **ChatGPT / Codex** 或 **Google Antigravity**，点击「打开授权页面」。
+3. 在浏览器完成授权后，将回调地址或授权码粘贴到工作台。如果回调跳转到的 localhost 页面无法加载，从浏览器地址栏复制完整地址。
+4. 点击「完成登录」。页面会重新读取节点的凭据状态。新启动的原生宿主可使用已保存的订阅凭据。
+
+本地节点和远程节点都由节点上的 rpi 执行 OAuth 交换。节点将凭据保存到 `auth.json` 的 `openai-codex` 或 `antigravity` 条目。ChatGPT / Codex 与 `openai` 的 API Key 使用不同的记录。更换同一订阅的账号时，完成登录会覆盖该订阅的已保存凭据。
+
 ### 自定义兼容接口
 
 1. 点击「添加供应商」，填写唯一 ID、协议和 HTTP(S) Base URL。
@@ -37,7 +51,7 @@
 - 「清除配置凭据」只移除定义中的 `apiKey` 字段，不清除自定义 headers、独立保存记录或环境变量。
 - 「清除已存 API Key/OAuth」只删除 `auth.json` 对应记录，不删除模型定义。
 - 删除配置不卸载内置供应商，也不能保证该供应商被禁用：环境变量、命令行、内置默认值等仍可能提供回退来源。
-- 清除 OAuth 本地记录**不撤销远端授权**。OAuth 登录和授权撤销不由此表单执行；必要时在原生节点或供应商授权管理处处理。
+- 清除 OAuth 本地记录后，远端授权仍然有效。可在供应商的授权管理页撤销。
 
 ## 保存、生效和验证是不同状态
 
@@ -76,6 +90,8 @@
 - `GET /api/v1/providers`：脱敏保存目录与 opaque revision。
 - `POST /api/v1/providers`：严格 typed mutation，要求 `expectedRevision`。
 - `POST /api/v1/providers/release-idle-hosts`：空对象请求，释放既有空闲资源。
+- `POST /api/v1/providers/install-extension`：收到明确授权后，在节点全局目录安装官网发布的 `rpi-providers`。
+- `POST /api/v1/providers/subscription/{start,exchange,cancel}`：启动节点原生 OAuth、提交回调和取消尚未完成的授权。
 - core：`crates/foundation/work-core/src/api/providers.rs`。
 - 唯一 owner：`crates/node/work-node-runtime/src/workspace/providers.rs`。
 - typed 门面：`crates/client/work-client/src/providers.rs`。

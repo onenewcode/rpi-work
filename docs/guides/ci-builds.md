@@ -4,16 +4,16 @@
 
 | 平台 | Rust target | Runner | 制品 |
 | --- | --- | --- | --- |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `macos-15` | `rpi-work-macos-arm64` |
-| macOS Intel | `x86_64-apple-darwin` | `macos-15-intel` | `rpi-work-macos-x64` |
-| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `rpi-work-linux-x64` |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `rpi-work-linux-arm64` |
-| Windows x64 | `x86_64-pc-windows-msvc` | `windows-2022` | `rpi-work-windows-x64` |
-| Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | `rpi-work-windows-arm64` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `macos-15` | `RpiWork-macos-arm64` |
+| macOS Intel | `x86_64-apple-darwin` | `macos-15-intel` | `RpiWork-macos-x64` |
+| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `RpiWork-linux-x64` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `RpiWork-linux-arm64` |
+| Windows x64 | `x86_64-pc-windows-msvc` | `windows-2022` | `RpiWork-windows-x64` |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | `RpiWork-windows-arm64` |
 
-源码构建生成 `work-desktop`（Windows 为 `work-desktop.exe`）。发布包沿用 `work-gpui`（Windows 为 `work-gpui.exe`），以兼容已安装版本的自动更新器。macOS ZIP 中的可执行文件位于临时签名的 `RPI Work.app` 内。
+手动下载选择对应平台的 `RpiWork-*` 压缩包。macOS ZIP 内是临时签名的 `RpiWork.app`。Windows ZIP 内是内嵌图标和版本信息的 `RpiWork.exe`。Linux tar.gz 内可运行 `RpiWork`，也可用 `install-launcher.sh` 添加带图标的应用菜单入口。三个平台同时生成供已安装客户端读取的 `rpi-work-*` 自动更新包。
 
-在运行页面的 **Artifacts** 下载对应制品。制品保留 14 天，包含平台压缩包和 SHA-256 文件。打包时解包核对可执行文件的架构。 [GitHub Actions](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [本机编译说明](../../apps/work-desktop/README.md#构建与平台)
+在运行页面的 **Artifacts** 下载对应制品。制品保留 14 天，包含平台压缩包和 SHA-256 文件。打包步骤解包核对可执行文件架构、应用名称和图标。 [GitHub Actions](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [本机编译说明](../../apps/work-desktop/README.md#构建与平台)
 
 ## Flutter Android APK
 

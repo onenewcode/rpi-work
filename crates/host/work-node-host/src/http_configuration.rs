@@ -7,7 +7,7 @@ use work_http_component::{Configuration, Configure};
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Saved {
-    pub configuration: Configuration,
+    pub configuration: Option<Configuration>,
     pub password_digest: Option<[u8; 32]>,
 }
 pub(super) fn normalize(mut configuration: Configuration) -> Result<Configuration, String> {
@@ -36,11 +36,15 @@ pub(super) fn load(path: &Path) -> Result<Option<Saved>, String> {
     let Some(mut saved) = read(path)? else {
         return Ok(None);
     };
-    saved.configuration = normalize(saved.configuration)?;
+    saved.configuration = saved.configuration.map(normalize).transpose()?;
     Ok(Some(saved))
 }
-pub(super) fn save(path: &Path, request: Configure) -> Result<Configuration, String> {
-    let configuration = normalize(request.configuration)?;
+pub(super) fn save(path: &Path, request: Configure) -> Result<Option<Configuration>, String> {
+    let configuration = match request.configuration {
+        Some(configuration) => Some(normalize(configuration)?),
+        None if request.new_password.is_some() => read(path)?.and_then(|saved| saved.configuration),
+        None => return Err("请填写要保存的节点设置".into()),
+    };
     let password_digest = if let Some(password) = request.new_password {
         if password.is_empty() || password.len() > 512 {
             return Err("节点密码须为 1 到 512 字节".into());
@@ -83,7 +87,7 @@ mod tests {
         save(
             &path,
             Configure {
-                configuration: config.clone(),
+                configuration: Some(config.clone()),
                 new_password: Some("fixture-private-only".into()),
             },
         )
@@ -97,7 +101,7 @@ mod tests {
             save(
                 &path,
                 Configure {
-                    configuration: invalid,
+                    configuration: Some(invalid),
                     new_password: None
                 }
             )
@@ -107,11 +111,48 @@ mod tests {
         save(
             &path,
             Configure {
-                configuration: config,
+                configuration: Some(config),
                 new_password: None,
             },
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn password_only_save_preserves_listener_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("http.json");
+        let config = Configuration {
+            bind: "127.0.0.1".into(),
+            port: 14000,
+            public_url: String::new(),
+        };
+        for configuration in [None, Some(config)] {
+            if let Some(config) = &configuration {
+                save(
+                    &path,
+                    Configure {
+                        configuration: Some(config.clone()),
+                        new_password: None,
+                    },
+                )
+                .unwrap();
+            }
+            save(
+                &path,
+                serde_json::from_value(serde_json::json!({
+                    "newPassword": "fixture-shared-only"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let saved = load(&path).unwrap().unwrap();
+            assert_eq!(saved.configuration, configuration);
+            assert_eq!(
+                saved.password_digest,
+                Some(Sha256::digest(b"fixture-shared-only").into())
+            );
+        }
     }
 }

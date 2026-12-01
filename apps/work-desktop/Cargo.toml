@@ -37,6 +37,7 @@ arboard = { version = "3.6", default-features = false, features = ["image-data"]
 [dependencies]
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+qrcodegen = "1.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rpi-extcore = { version = "=0.2.16", git = "https://github.com/pi-rust/rpi-extension", rev = "b26b7d2ac216fece915229d19145ac7ef8675426" }
 serde_json = "1"
@@ -52,6 +53,7 @@ work-viewmodel = { path = "../../crates/client/work-viewmodel" }
 
 [build-dependencies]
 cc = "1"
+embed-resource = "3"
 
 [patch.crates-io]
 # GPUI's zed-async-tar still requires xattr 0.2, which uses libc::ENOATTR on Linux.

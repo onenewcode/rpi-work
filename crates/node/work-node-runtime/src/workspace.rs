@@ -132,6 +132,7 @@ struct Inner {
     authoring: tokio::sync::Mutex<()>,
     resource_workers: Arc<tokio::sync::Semaphore>,
     packages: tokio::sync::Mutex<()>,
+    portal_install: tokio::sync::Mutex<()>,
     providers: providers::Store,
     remote_operations: operations::RemoteOperations,
     components: work_component_api::host::Host,
@@ -295,6 +296,7 @@ impl LocalWorkspace {
                     authoring: tokio::sync::Mutex::new(()),
                     resource_workers: Arc::new(tokio::sync::Semaphore::new(4)),
                     packages: tokio::sync::Mutex::new(()),
+                    portal_install: tokio::sync::Mutex::new(()),
                     providers: providers::Store::new()?,
                     remote_operations: operations::RemoteOperations::new().map_err(|_| {
                         LocalError::Initialization("remote operation entropy unavailable".into())
@@ -1342,6 +1344,7 @@ impl LocalWorkspace {
             };
             // No state or control mutex may be held while awaiting child exit.
             *inner.control.lock().await = None;
+            inner.providers.cancel_subscription().await;
             inner.agents.shutdown().await;
             futures_util::future::join_all(services.iter().map(|service| service.shutdown())).await;
         });

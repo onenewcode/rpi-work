@@ -48,6 +48,12 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             node_id: grant.node_id,
         })
     }
+    fn issue_app_authorization(
+        &self,
+        address: &str,
+    ) -> Result<work_http_component::MobileAuthorization, String> {
+        crate::http::issue_mobile_authorization(address)
+    }
 }
 pub(crate) fn register(client: &Arc<LocalWorkspace>) -> Result<(), String> {
     work_http_component::register(client.component_host(), Arc::new(RemoteAccess))

@@ -213,6 +213,10 @@ impl Shell {
             if select {
                 self.finish_chat_field(window, cx);
             }
+        } else if self.editing_sharing_password() {
+            if select {
+                self.save_sharing_password(cx);
+            }
         } else if self.editing_web_port() {
             if select {
                 self.save_web_port(cx);

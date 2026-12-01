@@ -1,0 +1,28 @@
+#include "work-version.h"
+
+// GPUI loads the application window icon from resource 1.
+1 ICON "rpi.ico"
+
+1 VERSIONINFO
+FILEVERSION WORK_VERSION_NUMERIC
+PRODUCTVERSION WORK_VERSION_NUMERIC
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "RpiWork"
+            VALUE "FileVersion", WORK_VERSION_STRING
+            VALUE "InternalName", "RpiWork"
+            VALUE "OriginalFilename", "RpiWork.exe"
+            VALUE "ProductName", "RpiWork"
+            VALUE "ProductVersion", WORK_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

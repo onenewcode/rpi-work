@@ -361,6 +361,38 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn open_provider_template(
+        &mut self,
+        template: ProviderDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = &self.provider_settings;
+        let Some(catalog) = panel.writable_catalog() else {
+            return;
+        };
+        if panel.editing() {
+            return;
+        }
+        if catalog
+            .providers
+            .iter()
+            .any(|entry| entry.id == template.id && entry.configured)
+        {
+            self.open_provider_definition(Some(&template.id), false, window, cx);
+            return;
+        }
+        self.open_provider_definition(None, false, window, cx);
+        if let Some(draft) = self.provider_settings.definition_draft() {
+            draft.value = template;
+            self.provider_settings.load_definition_inputs(cx);
+            if let Some(inputs) = &self.provider_settings.definition_inputs {
+                inputs[Field::Key as usize].focus.focus(window);
+            }
+        }
+        cx.notify();
+    }
+
     fn commit_provider_fields(&mut self) -> bool {
         let panel = &mut self.provider_settings;
         let (Some(Editor::Definition(draft)), Some(inputs)) =

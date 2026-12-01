@@ -505,6 +505,22 @@ impl Node {
         })
     }
 
+    pub(super) fn save_sharing_password(&self, password: String) -> JoinHandle<Result<(), String>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "保存共享密码",
+                client.component_capability(
+                    "node.sharing.configure",
+                    serde_json::json!({"newPassword": password}),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
     pub(super) fn configure_web_port(
         &self,
         port: Option<u16>,
@@ -535,12 +551,21 @@ impl Node {
         &self,
         address: String,
     ) -> JoinHandle<Result<work_host::http::MobileAuthorization, String>> {
-        let local = self.is_local();
+        let client = self.client.clone();
         self.runtime.spawn(async move {
-            if !local {
+            if !client.is_local() {
                 return Err("请在所属电脑签发授权。".into());
             }
-            work_host::http::issue_mobile_authorization(&address)
+            let result = work_viewmodel::config_requests::bounded(
+                "签发本机 App 授权",
+                client.component_capability(
+                    "node.sharing.authorize-app",
+                    serde_json::json!({ "address": address }),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            serde_json::from_value(result).map_err(|_| "本机节点返回了无效的 App 授权。".into())
         })
     }
 

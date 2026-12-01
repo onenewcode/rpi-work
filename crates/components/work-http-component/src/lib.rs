@@ -34,6 +34,13 @@ pub fn bundle() -> Result<Bundle, String> {
                     },
                 ),
                 (
+                    "issue-app-authorization".into(),
+                    Action {
+                        capability: "node.sharing.authorize-app".into(),
+                        local_only: true,
+                    },
+                ),
+                (
                     "configure".into(),
                     Action {
                         capability: "node.sharing.configure".into(),
@@ -137,7 +144,7 @@ impl Default for Configuration {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Configure {
-    pub configuration: Configuration,
+    pub configuration: Option<Configuration>,
     pub new_password: Option<String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -147,6 +154,17 @@ pub struct Authorization {
     pub expires_at: u64,
     pub node_id: String,
 }
+/// A one-time App ticket bound to the owner's TLS certificate.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MobileAuthorization {
+    pub ticket: String,
+    /// Unix epoch seconds.
+    pub expires_at: u64,
+    pub node_id: String,
+    pub cert_sha256: String,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub trait RemoteAccessOwner: Send + Sync {
     fn snapshot(&self) -> Snapshot;
@@ -166,6 +184,9 @@ pub trait RemoteAccessOwner: Send + Sync {
     fn issue_authorization(&self) -> Result<Authorization, String> {
         Err("Authorization is unavailable".into())
     }
+    fn issue_app_authorization(&self, _address: &str) -> Result<MobileAuthorization, String> {
+        Err("App authorization is unavailable".into())
+    }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(
@@ -174,6 +195,7 @@ pub fn register(
 ) -> Result<(), String> {
     let read = owner.clone();
     let authorize = owner.clone();
+    let authorize_app = owner.clone();
     let configure = owner.clone();
     let web = owner.clone();
     let discovery = owner.clone();
@@ -231,7 +253,7 @@ pub fn register(
         true,
         std::sync::Arc::new(move |args, local| {
             let request: Configure = serde_json::from_value(args)
-                .map_err(|_| "Expected listener configuration and optional newPassword")?;
+                .map_err(|_| "Expected listener configuration or newPassword")?;
             configure.configure(request)?;
             let mut snapshot = configure.snapshot();
             snapshot.can_configure = local;
@@ -248,6 +270,21 @@ pub fn register(
             }
             serde_json::to_value(authorize.issue_authorization()?)
                 .map_err(|_| "Cannot encode authorization".into())
+        }),
+    )?;
+    host.register_capability(
+        "node.sharing.authorize-app",
+        true,
+        std::sync::Arc::new(move |args, _| {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request {
+                address: String,
+            }
+            let request: Request =
+                serde_json::from_value(args).map_err(|_| "Expected App HTTPS address")?;
+            serde_json::to_value(authorize_app.issue_app_authorization(&request.address)?)
+                .map_err(|_| "Cannot encode App authorization".into())
         }),
     )?;
     host.register_capability(

@@ -9,6 +9,9 @@ repository = "https://github.com/pi-rust/rpi-work"
 
 description = "Native node ownership, startup and shutdown shared by rpi extensions"
 
+[features]
+plugin = ["dep:futures-util", "dep:rpi-plugin-sdk", "dep:work-node-api"]
+
 [lints.rust]
 unsafe_code = "warn"
 
@@ -22,6 +25,9 @@ work-node-runtime = { path = "../../node/work-node-runtime", version = "0.1.0" }
 work-node-service = { path = "../../transport/work-node-service", version = "0.1.0" }
 rpi-node = "0.1.0"
 rpi-node-core = "0.1.0"
+rpi-plugin-sdk = { version = "=0.31.0", features = ["stdio"], optional = true }
+futures-util = { version = "0.3", optional = true }
+work-node-api = { path = "../../foundation/work-node-api", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

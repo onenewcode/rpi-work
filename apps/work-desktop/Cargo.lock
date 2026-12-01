@@ -4557,6 +4557,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7815,10 +7821,12 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "cc",
+ "embed-resource",
  "gpui",
  "image",
  "keyring",
  "libc",
+ "qrcodegen",
  "raw-window-handle",
  "reqwest",
  "rpi-extcore 0.2.16",
@@ -7838,11 +7846,15 @@ dependencies = [
 name = "work-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rpi-node",
+ "rpi-node-core",
  "semver",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "work-client",
  "work-http-runtime",
  "work-node-host",
@@ -7911,6 +7923,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "getrandom 0.3.4",
+ "libc",
  "reqwest",
  "rpi-extcore 0.2.16",
  "rpi-mcp-core 0.1.1 (git+https://github.com/pi-rust/rpi-extension?rev=b26b7d2ac216fece915229d19145ac7ef8675426)",

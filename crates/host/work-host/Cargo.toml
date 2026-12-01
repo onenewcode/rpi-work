@@ -29,11 +29,19 @@ work-node-runtime = { path = "../../node/work-node-runtime" }
 work-update = { path = "../../update/work-update" }
 work-http-runtime = { path = "../../transport/work-http-runtime" }
 work-client = { path = "../../client/work-client" }
+rpi-node = "0.1.0"
+rpi-node-core = "0.1.0"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "signal", "time", "sync", "macros", "process", "io-util"] }
 tempfile = "3"
 semver = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 work-component-api = { path = "../../components/work-component-api" }

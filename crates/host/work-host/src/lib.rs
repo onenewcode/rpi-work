@@ -4,11 +4,15 @@ pub use work_node_host::{
     start, startup_error, startup_failure, try_start_with,
 };
 pub mod http;
+mod local_node;
 pub mod setup;
 
-/// Return the same local owner used by the optional public HTTP listener.
+/// Connect to the supervised node, or to an owner started by a library caller.
 #[must_use]
 pub fn client() -> Option<work_client::WorkspaceClient> {
+    if let Some(client) = local_node::client() {
+        return Some(client.into());
+    }
     work_node_host::client().map(|owner| {
         work_client::WorkspaceClient::Local(std::sync::Arc::new(
             work_client::LocalWorkspace::from_node_owner(owner),

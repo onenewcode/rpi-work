@@ -9,6 +9,7 @@ use gpui::{
     Bounds, Context, FocusHandle, FontWeight, Pixels, Task, Window, canvas, div, fill, point,
     prelude::*, px, size,
 };
+use qrcodegen::{QrCode, QrCodeEcc};
 use work_host::http::MobileAuthorization;
 #[cfg(any(target_os = "macos", test))]
 use work_viewmodel::connection::normalize_address;
@@ -42,45 +43,12 @@ impl Share {
 }
 
 #[derive(Clone)]
-struct Qr {
-    side: usize,
-    modules: Rc<[u8]>,
-}
+struct Qr(Rc<QrCode>);
 
-#[cfg(target_os = "macos")]
-fn encode_qr(payload: &str) -> Option<Qr> {
-    unsafe extern "C" {
-        fn work_qr_modules(
-            bytes: *const u8,
-            length: usize,
-            modules: *mut u8,
-            capacity: usize,
-        ) -> usize;
+impl Qr {
+    fn encode(payload: &str) -> Result<Self, qrcodegen::DataTooLong> {
+        QrCode::encode_binary(payload.as_bytes(), QrCodeEcc::Medium).map(|code| Self(Rc::new(code)))
     }
-    const MAX_SIDE: usize = 185;
-    let mut modules = vec![0; MAX_SIDE * MAX_SIDE];
-    // The native encoder fills at most `capacity` bytes and borrows both buffers for this call.
-    let side = unsafe {
-        work_qr_modules(
-            payload.as_ptr(),
-            payload.len(),
-            modules.as_mut_ptr(),
-            modules.len(),
-        )
-    };
-    if !(1..=MAX_SIDE).contains(&side) {
-        return None;
-    }
-    modules.truncate(side * side);
-    Some(Qr {
-        side,
-        modules: modules.into(),
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn encode_qr(_: &str) -> Option<Qr> {
-    None
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -177,20 +145,17 @@ impl Qr {
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window, _| {
                 let max_side = bounds.size.width.min(bounds.size.height);
-                let module = (max_side / (code.side + 8) as f32).floor();
-                let side = module * (code.side + 8) as f32;
+                let modules = code.0.size();
+                let module = (max_side / (modules + 8) as f32).floor();
+                let side = module * (modules + 8) as f32;
                 let origin = bounds.origin
                     + point(
                         (bounds.size.width - side) / 2.0,
                         (bounds.size.height - side) / 2.0,
                     );
                 window.paint_quad(fill(Bounds::new(origin, size(side, side)), gpui::white()));
-                for (row, modules) in code.modules.chunks_exact(code.side).enumerate() {
-                    for (column, _) in modules
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, value)| **value < 128)
-                    {
+                for row in 0..modules {
+                    for column in (0..modules).filter(|&column| code.0.get_module(column, row)) {
                         let position =
                             origin + point(module * (column + 4) as f32, module * (row + 4) as f32);
                         window.paint_quad(fill(
@@ -288,9 +253,9 @@ impl Shell {
                     let expiry = grant.expires_at;
                     let payload =
                         authorization_payload(&address, &expected, grant, unix_seconds())?;
-                    encode_qr(&payload)
+                    Qr::encode(&payload)
                         .map(|code| (code, expiry))
-                        .ok_or_else(|| "无法生成授权二维码。".into())
+                        .map_err(|_| "无法生成授权二维码。".into())
                 });
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |shell, cx| {
@@ -449,7 +414,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{MobileAuthorization, NodeCode, authorization_payload, parse_node_code};
+    use super::{MobileAuthorization, NodeCode, Qr, authorization_payload, parse_node_code};
 
     #[test]
     fn app_authorization_qr_includes_the_pin_and_requires_a_matching_node_and_short_expiry() {
@@ -461,6 +426,9 @@ mod tests {
         };
         let address = "https://work.example.invalid:13032";
         let payload = authorization_payload(address, "node-a", grant("node-a", 120), 60).unwrap();
+        let code = Qr::encode(&payload).unwrap();
+        assert!(code.0.get_module(0, 0));
+        assert!(!code.0.get_module(1, 1));
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(
             value,

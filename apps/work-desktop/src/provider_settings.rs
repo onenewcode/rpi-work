@@ -12,6 +12,8 @@ use super::Shell;
 mod definition;
 #[path = "provider_probe.rs"]
 mod probe;
+#[path = "provider_quick_setup.rs"]
+mod quick_setup;
 #[path = "provider_switch.rs"]
 mod switching;
 
@@ -23,6 +25,8 @@ pub(super) struct Panel {
     catalog: Option<Result<ProviderCatalog, ()>>,
     editor: Option<(String, CredentialChange)>,
     definition: Option<definition::Editor>,
+    subscription: Option<quick_setup::Dialog>,
+    extension_install: quick_setup::ExtensionInstall,
     definition_inputs: Option<[super::editor::SearchInput; DefinitionField::COUNT]>,
     pub(super) modal_focus: Option<FocusHandle>,
     switching: switching::Switch,
@@ -66,16 +70,24 @@ impl CredentialChange {
 enum Notice {
     Saved { requires_restart: bool },
     Unconfirmed,
+    SubscriptionUnconfirmed,
     InvalidKey,
 }
 
 impl Panel {
     pub(super) fn editing(&self) -> bool {
-        self.editor.is_some() || self.definition.is_some()
+        self.editor.is_some() || self.definition.is_some() || self.subscription.is_some()
+    }
+
+    pub(super) fn entering_subscription_callback(&self) -> bool {
+        self.subscription
+            .as_ref()
+            .is_some_and(quick_setup::Dialog::accepting_callback)
     }
 
     pub(super) fn masking_credential(&self) -> bool {
         matches!(self.editor, Some((_, CredentialChange::SetKey)))
+            || self.entering_subscription_callback()
     }
 
     pub(super) fn reloading(&self) -> bool {
@@ -85,6 +97,7 @@ impl Panel {
     pub(super) fn leave(&mut self) {
         self.editor = None;
         self.definition = None;
+        self.subscription = None;
         self.definition_inputs = None;
         self.modal_focus = None;
         self.switching = switching::Switch::default();
@@ -148,8 +161,18 @@ impl Shell {
         {
             return;
         }
-        panel.editor = Some((id.to_owned(), change));
-        panel.notice = None;
+        self.begin_credential_edit(id, change, window, cx);
+    }
+
+    fn begin_credential_edit(
+        &mut self,
+        id: &str,
+        change: CredentialChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider_settings.editor = Some((id.to_owned(), change));
+        self.provider_settings.notice = None;
         self.search.clear();
         self.focus_provider_modal(window, cx);
         if self.provider_settings.masking_credential() {
@@ -166,7 +189,11 @@ impl Shell {
     }
 
     pub(super) fn activate_provider_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_credential_change(window, cx);
+        if self.provider_settings.subscription.is_some() {
+            self.submit_subscription(window, cx);
+        } else {
+            self.submit_credential_change(window, cx);
+        }
     }
 
     fn submit_credential_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -274,6 +301,8 @@ impl Shell {
         let focus = panel.modal_focus.as_ref()?;
         let form = if let Some((id, change)) = &panel.editor {
             self.provider_credential_form(id, *change, cx)
+        } else if let Some(dialog) = &panel.subscription {
+            self.subscription_form(dialog, cx)
         } else {
             self.provider_definition_form(panel.definition.as_ref()?, cx)
         };
@@ -345,6 +374,9 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(self.provider_session_settings(cx))
+            .when_some(panel.writable_catalog(), |body, catalog| {
+                body.child(self.provider_quick_setup(catalog, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -408,6 +440,7 @@ impl Shell {
                     self.tr("上次操作结果待核对。请刷新目录，检查节点保存的配置。", "The previous operation is unconfirmed. Refresh to check the node’s saved configuration.")
                 }
                 Notice::Unconfirmed => self.tr("目录已刷新。上次操作仍缺少可核对的回执。", "Catalog refreshed. The previous operation is still unconfirmed."),
+                Notice::SubscriptionUnconfirmed => self.tr("订阅登录未能确认。请刷新节点配置，再重新授权。", "Subscription sign-in could not be confirmed. Refresh the node configuration before trying again."),
                 Notice::InvalidKey => return body,
             };
             body.child(self.text(message, 13.0, palette.muted))
@@ -480,7 +513,7 @@ impl Shell {
             .as_ref()
             .map(|definition| definition.name.trim())
             .filter(|name| !name.is_empty())
-            .unwrap_or(&provider.id);
+            .unwrap_or_else(|| quick_setup::provider_name(&provider.id));
         let current = self
             .composer_config
             .observed
@@ -638,7 +671,7 @@ impl Shell {
                 self.text(heading, 15.0, palette.text)
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .child(self.text(id.to_owned(), 13.0, palette.muted))
+            .child(self.text(quick_setup::provider_name(id).to_owned(), 13.0, palette.muted))
             .when(matches!(change, CredentialChange::SetKey), |form| {
                 form.child(
                     div()

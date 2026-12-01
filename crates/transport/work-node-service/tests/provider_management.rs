@@ -31,7 +31,8 @@ fn redacted(value: impl serde::Serialize) {
 
 #[test]
 fn provider_management_in_isolated_worker() {
-    let root = tempfile::tempdir().unwrap();
+    // Provider files reject symlink ancestors. The machine's TMPDIR can be an alias.
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "isolated_provider_worker", "--nocapture"])
         .env("RPI_PROVIDER_TEST_ROOT", root.path())
@@ -82,8 +83,9 @@ async fn isolated_provider_worker() {
         let raw = reqwest::Client::builder().cookie_store(true).build().unwrap();
         let catalog_url = format!("{base}/api/v1/providers");
         let release_url = format!("{catalog_url}/release-idle-hosts");
+        let install_url = format!("{catalog_url}/install-extension");
         assert_eq!(raw.get(&catalog_url).send().await.unwrap().status(), 401);
-        for url in [&catalog_url, &release_url] {
+        for url in [&catalog_url, &release_url, &install_url] {
             assert_eq!(raw.post(url).header("x-rpi-web", "1").json(&json!({})).send().await.unwrap().status(), 401);
         }
         assert_eq!(NodeApi::provider_catalog(&remote).await.unwrap_err().kind, NodeErrorKind::AccessDenied);
@@ -98,12 +100,15 @@ async fn isolated_provider_worker() {
         let definition = json!({"id":"transport-test","name":"Transport test","api":"openai-responses",
             "baseUrl":"https://invalid.example/v1","models":[{"id":"model","name":"Model","reasoning":true,"contextWindow":32000,"maxTokens":2048}]});
         let upsert = mutation(&initial.revision, json!({"type":"upsert","definition":definition}));
-        // Both write routes retain marker, Host and Origin gates.
-        for (url, body) in [(&catalog_url, data(&upsert)), (&release_url, json!({}))] {
+        // Provider writes retain marker, Host and Origin gates.
+        for (url, body) in [(&catalog_url, data(&upsert)), (&release_url, json!({})), (&install_url, json!({"trusted":true}))] {
             assert_eq!(raw.post(url).json(&body).send().await.unwrap().status(), 403);
             for (header, value) in [("origin", "https://foreign.invalid"), ("host", "foreign.invalid")] {
                 assert_eq!(raw.post(url).header("x-rpi-web", "1").header(header, value).json(&body).send().await.unwrap().status(), 403);
             }
+        }
+        for body in [json!({"trusted":false}), json!({"trusted":true,"name":"other-extension"})] {
+            assert_eq!(raw.post(&install_url).header("x-rpi-web", "1").json(&body).send().await.unwrap().status(), 400);
         }
         let mut invalid = data(&upsert);
         invalid["unknown"] = json!(KEY);
@@ -180,6 +185,147 @@ async fn isolated_provider_worker() {
         server.drain().await.unwrap();
         local.shutdown().await;
     }).await;
+    #[cfg(unix)]
+    tokio::task::LocalSet::new()
+        .run_until(subscription_flow(&root))
+        .await;
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn subscription_flow(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    use work_core::api::{
+        StoredCredential, SubscriptionCancel, SubscriptionExchange, SubscriptionProvider,
+        SubscriptionStart,
+    };
+
+    let executable = root.join("rpi-auth-fixture");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+[ "$*" = 'auth login --provider openai-codex' ]
+if ( : </dev/tty ) 2>/dev/null; then exit 1; fi
+printf '%s\n' 'Connect OpenAI' 'https://auth.openai.com/oauth/authorize?state=fixture'
+IFS= read -r callback
+[ "$callback" = 'http://localhost:1455/auth/callback?code=provider-secret&state=fixture' ]
+cat > "$RPI_CODING_AGENT_DIR/auth.json" <<'JSON'
+{"openai-codex":{"type":"oauth","access":"provider-secret-access","refresh":"provider-secret-refresh","expires":1900000000},"openai":{"type":"api_key","key":"fixture-api-key"}}
+JSON
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let local = Arc::new(
+        LocalWorkspace::with_session_dir(
+            executable,
+            root.join("oauth-node"),
+            Some(root.join("oauth-transcripts")),
+        )
+        .unwrap(),
+    );
+    let local_port = WorkspaceClient::Local(local.clone());
+    let mut server = HttpServer::start(local.node_owner(), config()).unwrap();
+    let http = WorkClient::new(&format!("http://{}/", server.address())).unwrap();
+    let request = |revision: &str| SubscriptionStart {
+        provider: SubscriptionProvider::OpenaiCodex,
+        expected_revision: revision.to_owned(),
+    };
+    let initial = local_port.provider_catalog().await.unwrap();
+    assert!(
+        http.provider_subscription_start(request(&initial.revision))
+            .await
+            .is_err()
+    );
+    http.login("isolated-provider-test").await.unwrap();
+    let remote = WorkspaceClient::Remote(http);
+    let challenge = remote
+        .provider_subscription_start(request(&initial.revision))
+        .await
+        .unwrap();
+    assert!(
+        challenge
+            .url
+            .starts_with("https://auth.openai.com/oauth/authorize?")
+    );
+    let exchange = |flow_id| SubscriptionExchange {
+        flow_id,
+        callback: "http://localhost:1455/auth/callback?code=provider-secret&state=fixture".into(),
+    };
+    assert!(
+        local_port
+            .provider_subscription_start(request(&initial.revision))
+            .await
+            .is_err()
+    );
+    remote
+        .provider_subscription_cancel(SubscriptionCancel {
+            flow_id: challenge.flow_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        remote
+            .provider_subscription_exchange(exchange(challenge.flow_id))
+            .await
+            .is_err()
+    );
+
+    let challenge = local_port
+        .provider_subscription_start(request(&initial.revision))
+        .await
+        .unwrap();
+    let keyed = local_port
+        .provider_mutate(ProviderMutation {
+            expected_revision: initial.revision,
+            action: ProviderAction::SetKey {
+                id: "openai".into(),
+                key: "fixture-api-key".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        local_port
+            .provider_subscription_exchange(exchange(challenge.flow_id))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        data(&keyed.catalog),
+        data(remote.provider_catalog().await.unwrap())
+    );
+
+    let challenge = remote
+        .provider_subscription_start(request(&keyed.catalog.revision))
+        .await
+        .unwrap();
+    let saved = remote
+        .provider_subscription_exchange(exchange(challenge.flow_id))
+        .await
+        .unwrap();
+    assert!(saved.requires_restart);
+    redacted(&saved);
+    assert_eq!(
+        data(&saved.catalog),
+        data(local_port.provider_catalog().await.unwrap())
+    );
+    assert!(
+        saved
+            .catalog
+            .providers
+            .iter()
+            .any(|entry| entry.id == "openai-codex"
+                && entry.stored_credential == StoredCredential::OAuth)
+    );
+    assert!(
+        saved.catalog.providers.iter().any(
+            |entry| entry.id == "openai" && entry.stored_credential == StoredCredential::ApiKey
+        )
+    );
+    server.drain().await.unwrap();
+    local.shutdown().await;
 }
 
 #[tokio::test]

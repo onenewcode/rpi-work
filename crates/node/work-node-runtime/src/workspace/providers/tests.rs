@@ -5,6 +5,7 @@ fn store(root: &Path) -> Store {
         root: Some(root.join("agent")),
         salt: [41; 32],
         gate: Arc::new(tokio::sync::Mutex::new(())),
+        login: tokio::sync::Mutex::new(None),
     }
 }
 fn def() -> ProviderDefinition {

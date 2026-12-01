@@ -402,6 +402,19 @@ async fn perform(
             let request: work_node_api::api::ProviderMutation = typed_body(&body)?;
             json!(w.provider_mutate(request).await?)
         }
+        ("POST", ["providers", "install-extension"]) => {
+            json!(w.provider_extension_install(typed_body(&body)?).await?)
+        }
+        ("POST", ["providers", "subscription", "start"]) => {
+            json!(w.provider_subscription_start(typed_body(&body)?).await?)
+        }
+        ("POST", ["providers", "subscription", "exchange"]) => {
+            json!(w.provider_subscription_exchange(typed_body(&body)?).await?)
+        }
+        ("POST", ["providers", "subscription", "cancel"]) => {
+            w.provider_subscription_cancel(typed_body(&body)?).await;
+            json!({"ok":true})
+        }
         ("POST", ["providers", "release-idle-hosts"]) => {
             // Explicit empty object only; no session/project/path selectors.
             if !body.as_object().is_some_and(serde_json::Map::is_empty) {
@@ -633,6 +646,7 @@ async fn perform(
             "GET",
             ["sessions"] | ["projects", _, "files"] | ["projects", _, "git", "diff" | "status"]
         ) | (_, ["sessions", _, "configuration" | "access" | "dialogs"])
+            | ("POST", ["providers", "subscription", _])
     ) {
         response
             .headers_mut()

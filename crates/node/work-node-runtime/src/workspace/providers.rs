@@ -16,12 +16,15 @@ use work_node_api::api::{
     ProviderDefinition, ProviderEntry, ProviderMutation, ProviderReceipt, StoredCredential,
 };
 
+mod subscriptions;
+
 const LIMIT: u64 = 2 * 1024 * 1024;
 const MAX_PROVIDERS: usize = 1024;
 pub(super) struct Store {
     root: Option<PathBuf>,
     salt: [u8; 32],
     pub gate: Arc<tokio::sync::Mutex<()>>,
+    login: tokio::sync::Mutex<Option<subscriptions::Login>>,
 }
 impl Store {
     pub fn new() -> Result<Self, LocalError> {
@@ -40,6 +43,7 @@ impl Store {
             root,
             salt,
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            login: tokio::sync::Mutex::new(None),
         })
     }
     fn root(&self) -> Result<&Path, WorkspaceError> {

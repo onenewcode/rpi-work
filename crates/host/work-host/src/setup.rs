@@ -68,17 +68,54 @@ pub enum Selection {
     File(PathBuf),
 }
 
+enum Owner {
+    Embedded(crate::LocalGuard),
+    Extension(crate::local_node::LocalNode),
+}
+
+impl Owner {
+    fn shutdown(self) {
+        match self {
+            Self::Embedded(guard) => guard.shutdown(),
+            Self::Extension(guard) => guard.shutdown(),
+        }
+    }
+}
+
+enum NodeSource {
+    Embedded,
+    Extension(Option<&'static [u8]>),
+}
+
+impl NodeSource {
+    async fn start(&self, runtime: PathBuf) -> Result<Owner, Failure> {
+        match self {
+            Self::Embedded => crate::try_start_with(crate::LaunchOverrides {
+                rpi_bin: Some(runtime),
+                ..Default::default()
+            })
+            .map(Owner::Embedded)
+            .map_err(Failure::from_startup),
+            Self::Extension(library) => crate::local_node::LocalNode::start(runtime, *library)
+                .await
+                .map(Owner::Extension)
+                .map_err(Failure::startup),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Control {
     worker: Option<JoinHandle<()>>,
     cancel: Option<watch::Sender<bool>>,
-    guard: Option<crate::LocalGuard>,
+    guard: Option<Owner>,
     closed: bool,
 }
 
 pub struct DesktopSetup {
     status: watch::Sender<Status>,
     control: Mutex<Control>,
+    node: NodeSource,
 }
 
 #[derive(Debug)]
@@ -141,6 +178,15 @@ struct Preference {
 impl DesktopSetup {
     #[must_use]
     pub fn new() -> Arc<Self> {
+        Self::with_source(NodeSource::Embedded)
+    }
+
+    #[must_use]
+    pub fn with_node_extension(library: Option<&'static [u8]>) -> Arc<Self> {
+        Self::with_source(NodeSource::Extension(library))
+    }
+
+    fn with_source(node: NodeSource) -> Arc<Self> {
         Arc::new(Self {
             status: watch::channel(Status {
                 message: "正在检查 rpi 运行环境…".into(),
@@ -148,6 +194,7 @@ impl DesktopSetup {
             })
             .0,
             control: Mutex::new(Control::default()),
+            node,
         })
     }
 
@@ -259,7 +306,7 @@ impl DesktopSetup {
         &self,
         selection: Selection,
         mut cancel: watch::Receiver<bool>,
-    ) -> Result<(crate::LocalGuard, bool), Failure> {
+    ) -> Result<(Owner, bool), Failure> {
         let mut prepared = None;
         let local = match resolve(&selection).map_err(Failure::runtime)? {
             None if matches!(
@@ -345,11 +392,7 @@ impl DesktopSetup {
         status.version = Some(version);
         self.status.send_replace(status);
         ensure_running(&cancel)?;
-        let guard = crate::try_start_with(crate::LaunchOverrides {
-            rpi_bin: Some(path.clone()),
-            ..Default::default()
-        })
-        .map_err(Failure::from_startup)?;
+        let guard = self.node.start(path.clone()).await?;
         if prepared_install || matches!(selection, Selection::File(_)) {
             // Failure to save a preference must never discard a live owner.
             if let Err(error) = save_preference(&path) {
@@ -464,6 +507,9 @@ fn save_preference(path: &Path) -> Result<(), String> {
 /// # Errors
 /// Returns an error when the executable is missing or its path cannot be resolved.
 pub fn runtime_executable() -> Result<PathBuf, String> {
+    if let Some(path) = crate::local_node::runtime_executable() {
+        return Ok(path);
+    }
     if let Some(owner) = work_node_host::client() {
         return std::fs::canonicalize(owner.runtime_executable())
             .map_err(|_| "无法定位工作台使用的 rpi 程序。".into());

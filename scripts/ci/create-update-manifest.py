@@ -1,4 +1,4 @@
-"""Collect exactly one package per platform and sign the bytes clients verify."""
+"""Collect and sign the updater packages and manual desktop downloads."""
 import argparse
 import base64
 import hashlib
@@ -18,6 +18,12 @@ GPUI_ARTIFACTS = {
     "aarch64-apple-darwin": "rpi-work-macos-arm64.zip",
     "x86_64-unknown-linux-gnu": "rpi-work-linux-x64.tar.gz",
     "aarch64-unknown-linux-gnu": "rpi-work-linux-arm64.tar.gz",
+    "x86_64-pc-windows-msvc-portable": "RpiWork-windows-x64.zip",
+    "aarch64-pc-windows-msvc-portable": "RpiWork-windows-arm64.zip",
+    "x86_64-apple-darwin-portable": "RpiWork-macos-x64.zip",
+    "aarch64-apple-darwin-portable": "RpiWork-macos-arm64.zip",
+    "x86_64-unknown-linux-gnu-portable": "RpiWork-linux-x64.tar.gz",
+    "aarch64-unknown-linux-gnu-portable": "RpiWork-linux-arm64.tar.gz",
 }
 
 

@@ -16,6 +16,8 @@ use work_node_runtime::local::LocalRuntime;
 mod components;
 mod headless;
 pub mod http;
+#[cfg(feature = "plugin")]
+mod plugin;
 mod ready_output;
 mod shutdown;
 mod startup;
@@ -24,12 +26,40 @@ pub use headless::{run_headless, run_headless_with};
 pub use ready_output::report_error;
 pub use startup::{StartupFailure, StartupFailureKind};
 
+pub const WORK_NODE_EXTENSION: &str = "rpi-work-node";
+pub const WORK_NODE_PROTOCOL: &str = "rpi-work";
+pub const WORK_NODE_OPERATIONS: &[&str] = &[
+    "project.list",
+    "session.list",
+    "node.sharing.read",
+    "node.sharing.authorize-app",
+];
+
 /// Explicit launch configuration; credentials are intentionally not Debug/Serialize.
 #[derive(Default)]
 pub struct LaunchOverrides {
     pub rpi_bin: Option<std::path::PathBuf>,
     pub data: Option<std::path::PathBuf>,
     pub http: http::LaunchOverrides,
+}
+
+#[cfg(feature = "plugin")]
+fn start_control(
+    client: &NodeConnection,
+    node_id: &str,
+    capability: String,
+) -> Result<work_node_service::HttpServer, StartupFailure> {
+    let config = work_node_service::ServerConfig {
+        bind: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+        password: capability.clone(),
+        allowed_hosts: Vec::new(),
+        node_id: node_id.into(),
+        assets: None,
+        web_proxy: false,
+        allow_sharing: false,
+    };
+    work_node_service::HttpServer::start_control(client.clone(), config, capability)
+        .map_err(StartupFailure::internal)
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -64,7 +94,7 @@ pub fn start() -> Option<LocalGuard> {
 pub fn start_with(options: LaunchOverrides) -> Option<LocalGuard> {
     let result = claim_start(&STARTED)
         .map_err(StartupFailure::internal)
-        .and_then(|()| start_claimed(options));
+        .and_then(|()| start_claimed(options, None));
     match result {
         Ok(guard) => Some(guard),
         Err(error) => {
@@ -79,14 +109,17 @@ pub fn start_with(options: LaunchOverrides) -> Option<LocalGuard> {
 /// A successfully published owner still consumes the process's single lifetime.
 pub fn try_start_with(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure> {
     claim_start(&STARTED).map_err(StartupFailure::internal)?;
-    let result = start_claimed(options);
+    let result = start_claimed(options, None);
     if result.is_err() {
         STARTED.store(false, Ordering::Release);
     }
     result
 }
 
-fn start_claimed(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure> {
+fn start_claimed(
+    options: LaunchOverrides,
+    control: Option<String>,
+) -> Result<LocalGuard, StartupFailure> {
     let runtime = LocalRuntime::prepare_with(options.rpi_bin, options.data)
         .map_err(StartupFailure::from_prepare)?;
     let data = runtime.data.clone();
@@ -97,6 +130,13 @@ fn start_claimed(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure>
         LocalWorkspace::new(runtime.rpi.clone(), runtime.data.clone())
             .map_err(|error| StartupFailure::internal(error.to_string()))?,
     );
+    components::register(&client).map_err(StartupFailure::internal)?;
+    #[cfg(feature = "plugin")]
+    let private = control
+        .map(|capability| start_control(&client, &node_id, capability))
+        .transpose()?;
+    #[cfg(not(feature = "plugin"))]
+    let _ = control;
     let mut guard = LocalGuard {
         lock: Some(runtime),
         http: Vec::new(),
@@ -104,8 +144,9 @@ fn start_claimed(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure>
         node_id,
     };
     guard.http = http::start(&guard.client, &data, &options.http);
-    if let Err(error) = components::register(&guard.client) {
-        eprintln!("Component registration failed: {error}");
+    #[cfg(feature = "plugin")]
+    if let Some(private) = private {
+        guard.http.push(private);
     }
     let _ = CONNECTION.set(guard.client.clone());
     Ok(guard)

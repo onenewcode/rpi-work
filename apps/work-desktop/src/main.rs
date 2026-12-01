@@ -1,4 +1,4 @@
-//! Native GPUI workbench for RPI Work.
+//! Native GPUI workbench for RpiWork.
 //!
 //! Everything renderer-independent comes from `work-viewmodel`; this binary only
 //! provides windowing, layout and input.
@@ -97,7 +97,7 @@ fn window_options(cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(520.0), px(480.0))),
         titlebar: Some(TitlebarOptions {
-            title: Some("RPI Work".into()),
+            title: Some("RpiWork".into()),
             appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(point(px(12.0), px(13.0))),
         }),
@@ -113,6 +113,8 @@ fn prepare_workbench(
 ) {
     #[cfg(target_os = "macos")]
     macos::install(window, cx);
+    #[cfg(target_os = "linux")]
+    window.set_app_id("com.pirust.rpiwork");
     let workbench = view.downgrade();
     window
         .observe_window_appearance(move |_, cx| {

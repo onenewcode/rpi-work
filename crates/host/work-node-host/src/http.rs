@@ -50,14 +50,7 @@ pub struct Sharing {
     pub web_port: Option<WebPort>,
 }
 type QrIssuer = Arc<dyn Fn() -> Result<work_node_service::QrAuthorization, String> + Send + Sync>;
-/// A one-time App ticket bound to this owner's TLS certificate. Keep the ticket private.
-pub struct MobileAuthorization {
-    pub ticket: String,
-    /// Unix epoch seconds.
-    pub expires_at: u64,
-    pub node_id: String,
-    pub cert_sha256: String,
-}
+pub use work_http_component::MobileAuthorization;
 
 struct MobileIssuer {
     issue: QrIssuer,
@@ -157,8 +150,11 @@ pub fn configure(request: Configure) -> Result<(), String> {
         .map_err(|_| "共享状态不可用")?;
     let password_changed = request.new_password.is_some();
     let saved = configuration::save(&state.configuration_file, request)?;
-    state.restart_required |= saved != state.configuration || password_changed;
-    state.configuration = saved;
+    state.restart_required |= password_changed;
+    if let Some(saved) = saved {
+        state.restart_required |= saved != state.configuration;
+        state.configuration = saved;
+    }
     Ok(())
 }
 /// The owner-only action. Remote/Web clients cannot change this policy.
@@ -389,7 +385,7 @@ pub(crate) fn start(
                 configuration: configuration::load(&data.join("http-component.json"))
                     .ok()
                     .flatten()
-                    .map(|s| s.configuration)
+                    .and_then(|s| s.configuration)
                     .unwrap_or_default(),
                 restart_required: false,
             }));
@@ -425,10 +421,13 @@ fn prepare(
 ) -> Result<PreparedSharing, String> {
     let workspace = client;
     let saved = configuration::load(&data.join("http-component.json"))?;
+    let saved_configuration = saved
+        .as_ref()
+        .and_then(|saved| saved.configuration.as_ref());
     let bind = options
         .bind
         .map(|v| v.to_string())
-        .or_else(|| saved.as_ref().map(|s| s.configuration.bind.clone()))
+        .or_else(|| saved_configuration.map(|config| config.bind.clone()))
         .or_else(|| std::env::var("RPI_WORK_HTTP_BIND").ok())
         .unwrap_or_else(|| address::DEFAULT_BIND.to_string())
         .parse::<IpAddr>()
@@ -436,7 +435,7 @@ fn prepare(
     let port = options
         .port
         .map(|v| v.to_string())
-        .or_else(|| saved.as_ref().map(|s| s.configuration.port.to_string()))
+        .or_else(|| saved_configuration.map(|config| config.port.to_string()))
         .or_else(|| std::env::var("RPI_WORK_HTTP_PORT").ok())
         .unwrap_or_else(|| "13031".into())
         .parse::<u16>()
@@ -459,10 +458,8 @@ fn prepare(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let public_override = match &saved {
-        Some(s) => {
-            (!s.configuration.public_url.is_empty()).then(|| s.configuration.public_url.clone())
-        }
+    let public_override = match saved_configuration {
+        Some(config) => (!config.public_url.is_empty()).then(|| config.public_url.clone()),
         None => std::env::var("RPI_WORK_HTTP_PUBLIC_URL").ok(),
     };
     let public_url = match public_override {
@@ -685,7 +682,10 @@ fn prepare_mobile(
 }
 
 fn bundled_web_assets() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::var_os("RPI_WORK_DESKTOP_EXECUTABLE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::current_exe().ok())?;
     let parent = exe.parent()?;
     [parent.join("web"), parent.join("../Resources/web")]
         .into_iter()

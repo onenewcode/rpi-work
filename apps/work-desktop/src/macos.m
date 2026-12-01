@@ -56,16 +56,16 @@ bool work_mac_install_icons(void *view, const unsigned char *bytes, size_t lengt
         return false;
     }
     button.image = menuImage;
-    button.toolTip = @"RPI Work";
-    [button setAccessibilityLabel:@"RPI Work"];
+    button.toolTip = @"RpiWork";
+    [button setAccessibilityLabel:@"RpiWork"];
 
     static WorkStatusMenuTarget *target;
     target = [WorkStatusMenuTarget new];
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"RPI Work"];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"RpiWork"];
     NSMenuItem *show = [menu addItemWithTitle:@"显示工作窗口" action:@selector(showWorkbench:) keyEquivalent:@""];
     show.target = target;
     [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *quit = [menu addItemWithTitle:@"退出 RPI Work" action:@selector(terminate:) keyEquivalent:@""];
+    NSMenuItem *quit = [menu addItemWithTitle:@"退出 RpiWork" action:@selector(terminate:) keyEquivalent:@""];
     quit.target = NSApp;
     item.menu = menu;
     workbenchStatusItem = item;

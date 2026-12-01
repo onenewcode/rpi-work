@@ -26,6 +26,7 @@ pub(super) struct Panel {
     local_error: Option<String>,
     modal: Option<(Modal, FocusHandle)>,
     port_notice: Option<String>,
+    password_result: Option<Result<(), String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,7 @@ enum ConnectionList {
 enum Modal {
     Discovery,
     Web,
+    SharingPassword,
 }
 
 struct OpenNode {
@@ -340,10 +342,10 @@ impl Shell {
                 body.child(
                     self.divided_group()
                         .child(self.local_access_row(
-                            self.tr("允许 RPI Work 连接", "Allow RPI Work Connections"),
+                            self.tr("允许 RpiWork 连接", "Allow RpiWork Connections"),
                             self.tr(
-                                "供其他 RPI Work 客户端连接这台电脑。",
-                                "Let other RPI Work clients connect to this computer.",
+                                "供其他 RpiWork 客户端连接这台电脑。",
+                                "Let other RpiWork clients connect to this computer.",
                             ),
                             if sharing.listening {
                                 ""
@@ -469,6 +471,21 @@ impl Shell {
                         column.child(self.text(status.to_owned(), 12.0, palette.danger))
                     }),
             )
+            .when(capability == "node.sharing.write", |row| {
+                row.child(
+                    self.collaboration_button(
+                        "set-sharing-password",
+                        self.tr("设置密码", "Set Password"),
+                    )
+                    .tab_stop(!busy)
+                    .when(busy, |button| button.opacity(0.6).cursor_default())
+                    .when(!busy, |button| {
+                        button.on_click(cx.listener(|shell, _, window, cx| {
+                            shell.open_collaboration_modal(Modal::SharingPassword, window, cx);
+                        }))
+                    }),
+                )
+            })
             .when_some(enabled, |row, enabled| {
                 row.child(
                     self.button(
@@ -520,6 +537,13 @@ impl Shell {
             .is_some_and(|(modal, _)| *modal == Modal::Web)
     }
 
+    pub(super) fn editing_sharing_password(&self) -> bool {
+        self.collaboration
+            .modal
+            .as_ref()
+            .is_some_and(|(modal, _)| *modal == Modal::SharingPassword)
+    }
+
     fn open_collaboration_modal(
         &mut self,
         modal: Modal,
@@ -532,6 +556,10 @@ impl Shell {
         self.collaboration.port_notice = None;
         self.collaboration.modal = Some((modal, scope));
         match modal {
+            Modal::SharingPassword => {
+                self.collaboration.password_result = None;
+                self.search.focus.focus(window);
+            }
             Modal::Discovery => self.refresh_nearby_nodes(cx),
             Modal::Web => {
                 if let Some(port) = self
@@ -550,6 +578,9 @@ impl Shell {
     }
 
     pub(super) fn reset_collaboration_modal(&mut self) {
+        if self.editing_sharing_password() {
+            self.search.clear();
+        }
         self.collaboration.modal = None;
         self.stop_nearby_discovery();
     }
@@ -677,9 +708,105 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn save_sharing_password(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+            return;
+        };
+        if !self.editing_sharing_password()
+            || self.collaboration.local_pending.is_some()
+            || !self.search.buffer.is_committed()
+        {
+            return;
+        }
+        let password = &self.search.buffer.text;
+        if password.trim().is_empty()
+            || password.len() > 512
+            || password.chars().any(char::is_control)
+        {
+            self.collaboration.password_result = Some(Err(self
+                .tr(
+                    "请输入不含控制字符的密码，最多 512 字节。",
+                    "Enter a password of up to 512 bytes without control characters.",
+                )
+                .into()));
+            cx.notify();
+            return;
+        }
+        let read = node.save_sharing_password(std::mem::take(&mut self.search.buffer.text));
+        self.search.clear();
+        self.collaboration.password_result = None;
+        self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
+            let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.local_pending = None;
+                shell.collaboration.password_result = Some(result);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn sharing_password_body(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let panel = &self.collaboration;
+        let busy = panel.local_pending.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.text(
+                self.tr(
+                    "共享密码用于 RpiWork、手机 App 和浏览器登录。新密码在下次启动 RpiWork 时生效。",
+                    "RpiWork, the mobile app, and browsers use this shared password. The new password takes effect the next time RpiWork starts.",
+                ),
+                13.0,
+                palette.muted,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.0))
+                            .px_2()
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(palette.line)
+                            .child(self.search_input_element(cx)),
+                    )
+                    .child(
+                        self.dialog_button(
+                            "save-sharing-password",
+                            if busy { self.tr("正在保存…", "Saving…") } else { self.tr("保存密码", "Save Password") },
+                            !busy,
+                            true,
+                        )
+                        .tab_index(0)
+                        .on_click(cx.listener(|shell, _, _, cx| shell.save_sharing_password(cx))),
+                    ),
+            )
+            .when_some(panel.password_result.as_ref(), |body, result| {
+                let (text, color) = match result {
+                    Ok(()) => (self.tr("密码已保存，重启 RpiWork 后生效。", "Password saved. Restart RpiWork to apply it."), palette.text),
+                    Err(error) => (error.as_str(), palette.danger),
+                };
+                body.child(self.text(text.to_owned(), 13.0, color))
+            })
+    }
+
     pub(super) fn collaboration_modal(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
         let (modal, scope) = self.collaboration.modal.as_ref()?;
         let (title, body) = match modal {
+            Modal::SharingPassword => (
+                self.tr("设置共享密码", "Set Shared Password"),
+                self.sharing_password_body(cx),
+            ),
             Modal::Discovery => (
                 self.tr("节点发现", "Node Discovery"),
                 self.nearby_connections(cx),
@@ -833,12 +960,14 @@ impl Shell {
         if self.node_connection.open {
             return self.node_connection_form(cx);
         }
-        let windows = other_nodes(window, cx);
+        let current = self
+            .local_node_setup_card(cx)
+            .unwrap_or_else(|| self.current_node_card(other_nodes(window, cx), cx));
         div()
             .flex()
             .flex_col()
             .gap_5()
-            .child(self.current_node_card(windows, cx))
+            .child(current)
             .child(self.outgoing_connections(cx))
             .when(self.node.as_ref().is_some_and(Node::is_local), |body| {
                 body.child(self.local_sharing_settings(cx))
@@ -1205,10 +1334,12 @@ impl Shell {
 
     fn node_sharing_entry(&self, cx: &Context<Self>) -> Div {
         let address = self.collaboration_address();
-        let can_authorize = cfg!(target_os = "macos") && self.app_authorization_target().is_some();
-        let app_unavailable = self.collaboration.local.as_ref().filter(|sharing| {
-            cfg!(target_os = "macos") && !can_authorize && !sharing.address_hint.is_empty()
-        });
+        let can_authorize = self.app_authorization_target().is_some();
+        let app_unavailable = self
+            .collaboration
+            .local
+            .as_ref()
+            .filter(|sharing| !can_authorize && !sharing.address_hint.is_empty());
         div()
             .flex()
             .flex_col()

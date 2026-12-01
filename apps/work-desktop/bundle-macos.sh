@@ -2,13 +2,13 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: bash %s /path/to/work-desktop [/path/to/rpi-work.app]\n' "$0" >&2
+    printf 'Usage: bash %s /path/to/work-desktop ["/path/to/RpiWork.app"]\n' "$0" >&2
     exit 2
 }
 
 [[ $# -ge 1 && $# -le 2 && $(uname -s) == Darwin ]] || usage
 binary=$1
-output=${2-dist/rpi-work.app}
+output=${2-'dist/RpiWork.app'}
 [[ -f "$binary" && -x "$binary" && "$output" == *.app ]] || usage
 if [[ -e "$output" || -L "$output" ]]; then
     printf 'Destination already exists: %s\n' "$output" >&2
@@ -46,8 +46,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>RPI Work</string>
-    <key>CFBundleDisplayName</key><string>RPI Work</string>
+    <key>CFBundleName</key><string>RpiWork</string>
+    <key>CFBundleDisplayName</key><string>RpiWork</string>
     <key>CFBundleExecutable</key><string>work-gpui</string>
     <key>CFBundleIdentifier</key><string>com.pirust.rpiwork</string>
     <key>CFBundleIconFile</key><string>rpi.icns</string>
