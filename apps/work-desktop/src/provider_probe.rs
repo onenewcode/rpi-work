@@ -4,7 +4,7 @@ use std::{collections::HashSet, time::Duration};
 
 use reqwest::{
     Client, Response, StatusCode, Url,
-    header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
     redirect, retry,
 };
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ const INVALID_KEY: &str = "请输入有效的 API 密钥。";
 const INVALID_MODEL: &str = "请输入有效的模型 ID。";
 const INVALID_RESPONSE: &str = "供应商返回了无效的协议响应。";
 const LARGE_RESPONSE: &str = "供应商响应超出大小限制。";
+const API_ROOT_HINT: &str = "请填写供应商的 API 根地址（例如以 /v1 结尾），并核对所选 API 协议。";
 
 pub(super) enum Request {
     Models,
@@ -88,7 +89,23 @@ pub(super) async fn run(
     }
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("供应商返回 HTTP {}。", status.as_u16()));
+        return Err(status_error(status, &request, credential.is_some()));
+    }
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|content_type| {
+            content_type
+                .to_str()
+                .ok()
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/html"))
+        })
+    {
+        return Err(format!(
+            "供应商返回了网页（HTTP {}）。{API_ROOT_HINT}",
+            status.as_u16()
+        ));
     }
     let value = read_response(response).await?;
     if !value["error"].is_null() {
@@ -146,6 +163,27 @@ fn credential_header(
     let mut value = value.map_err(|_| INVALID_KEY)?;
     value.set_sensitive(true);
     Ok((name, value))
+}
+
+fn status_error(status: StatusCode, request: &Request, sent_key: bool) -> String {
+    let hint = match status {
+        status if status.is_redirection() => {
+            return format!(
+                "供应商返回了重定向（HTTP {}）。{API_ROOT_HINT}",
+                status.as_u16()
+            );
+        }
+        StatusCode::UNAUTHORIZED if !sent_key => "请在当前表单中填写用于本次测试的 API 密钥。",
+        StatusCode::UNAUTHORIZED => "请核对 API 密钥和所选 API 协议。",
+        StatusCode::FORBIDDEN => "请核对密钥的接口和模型访问权限。",
+        StatusCode::NOT_FOUND if matches!(request, Request::Test(_)) => {
+            "请核对 API 根地址、所选协议和模型 ID。"
+        }
+        StatusCode::NOT_FOUND => API_ROOT_HINT,
+        StatusCode::TOO_MANY_REQUESTS => "请核对供应商的限流和额度。",
+        _ => "",
+    };
+    format!("供应商返回 HTTP {}。{hint}", status.as_u16())
 }
 
 fn transport_error(error: reqwest::Error) -> String {
@@ -496,11 +534,20 @@ mod tests {
     }
 
     #[test]
-    fn reports_only_generic_http_and_protocol_errors() {
+    fn reports_safe_http_and_protocol_errors() {
         with_runtime(async {
             let api = ProviderApi::OpenaiCompletions;
             for (status, body, expected) in [
-                ("401 Unauthorized", KEY.to_owned(), "供应商返回 HTTP 401。"),
+                (
+                    "401 Unauthorized",
+                    KEY.to_owned(),
+                    "供应商返回 HTTP 401。请核对 API 密钥和所选 API 协议。",
+                ),
+                (
+                    "404 Not Found",
+                    KEY.to_owned(),
+                    "供应商返回 HTTP 404。请核对 API 根地址、所选协议和模型 ID。",
+                ),
                 (
                     "200 OK",
                     json!({ "error": { "message": KEY } }).to_string(),
@@ -591,7 +638,31 @@ mod tests {
                 exchange
             );
             assert!(observation.is_err());
-            assert_eq!(result.err().as_deref(), Some("供应商返回 HTTP 307。"));
+            assert_eq!(
+                result.err().unwrap(),
+                format!("供应商返回了重定向（HTTP 307）。{API_ROOT_HINT}")
+            );
+        });
+    }
+
+    #[test]
+    fn identifies_an_html_page_instead_of_a_model_catalog() {
+        with_runtime(async {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\n\r\n{KEY}",
+                KEY.len()
+            );
+            let (result, _, _) = exchange(
+                ProviderApi::OpenaiResponses,
+                "/gateway",
+                Request::Models,
+                response,
+            )
+            .await;
+            assert_eq!(
+                result.err().unwrap(),
+                format!("供应商返回了网页（HTTP 200）。{API_ROOT_HINT}")
+            );
         });
     }
 

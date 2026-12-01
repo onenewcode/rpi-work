@@ -1,5 +1,7 @@
 //! Browse online resources and inspect the selected project's installed resources.
 
+use std::collections::HashMap;
+
 use gpui::{Context, Div, FontWeight, ScrollHandle, Task, Window, div, point, prelude::*, px};
 use work_core::api::{NativeCatalog, NativeKind, NativeResource, PortalPackage};
 use work_viewmodel::resources::catalog::{display_name, installation_origin, installed_resources};
@@ -54,10 +56,18 @@ pub(super) struct Panel {
     install: install::Activity,
     configuration: configuration::Activity,
     configuration_form: Option<configuration::Form>,
+    project_defaults: Option<configuration::ProjectDefaults>,
+    project_default_writes: HashMap<ProjectTarget, Task<()>>,
     portal: portal::Panel,
     portal_install: portal::Install,
     extension_descriptions: Option<Vec<PortalPackage>>,
     description_read: Option<Task<()>>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ProjectTarget {
+    node: String,
+    project: String,
 }
 
 struct Detail {
@@ -78,15 +88,28 @@ impl Shell {
         online: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.resource_tab.is_some() {
-            return;
-        }
-        self.resource_tab = Some(ResourceTab::Packages);
         if let Some(scroll) = scroll {
             self.resource_settings.scroll = scroll;
         }
-        self.read_resource_catalog(cx);
-        self.set_portal_mode(online, cx);
+        if self.resource_tab.is_none() {
+            self.resource_tab = Some(ResourceTab::Packages);
+            self.read_resource_catalog(cx);
+            self.set_portal_mode(online, cx);
+        } else if self.resource_settings.catalog.is_none() {
+            self.read_resource_catalog(cx);
+        }
+        if !online && self.resource_settings.project_defaults.is_none() {
+            self.read_project_resource_defaults(cx);
+        }
+    }
+
+    fn resource_project_target(&self) -> Option<ProjectTarget> {
+        self.node.as_ref()?;
+        let project = self.snapshot.projects.get(self.project?)?;
+        Some(ProjectTarget {
+            node: self.navigation_node_key(),
+            project: project.id.clone(),
+        })
     }
 
     pub(super) fn extension_status(&self, name: &str) -> &'static str {
@@ -135,7 +158,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.cancel_portal_install(window, cx) || self.cancel_resource_install(window, cx)
+        self.cancel_portal_install(window, cx)
+            || self.cancel_resource_install(window, cx)
+            || self.cancel_project_package_choice(window, cx)
     }
 
     pub(super) fn reveal_resource_focus(&self, window: &Window) {
@@ -156,17 +181,21 @@ impl Shell {
         if self.resource_settings.pending.is_some() {
             return;
         }
-        let (Some(node), Some(project)) = (&self.node, self.project) else {
+        let (Some(node), Some(target)) = (&self.node, self.resource_project_target()) else {
             return;
         };
-        let read = node.read_native_catalog(self.snapshot.projects[project].id.clone());
+        let read = node.read_native_catalog(target.project.clone());
+        let cancel = crate::data::AbortRead(read.abort_handle());
         self.resource_settings.catalog = None;
         self.resource_settings.detail = None;
         self.resource_settings.pending = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
             let result = read.await.ok().and_then(Result::ok).ok_or(());
             let _ = this.update(cx, |shell, cx| {
                 shell.resource_settings.pending = None;
-                shell.accept_resource_catalog(result);
+                if shell.resource_project_target().as_ref() == Some(&target) {
+                    shell.accept_resource_catalog(result);
+                }
                 cx.notify();
             });
         }));
@@ -179,6 +208,9 @@ impl Shell {
             install: std::mem::take(&mut self.resource_settings.install),
             portal_install: std::mem::take(&mut self.resource_settings.portal_install),
             configuration: std::mem::take(&mut self.resource_settings.configuration),
+            project_default_writes: std::mem::take(
+                &mut self.resource_settings.project_default_writes,
+            ),
             ..Panel::default()
         };
     }
@@ -325,28 +357,14 @@ impl Shell {
         let project = self
             .project
             .and_then(|index| self.snapshot.projects.get(index));
-        let connected = self.node.is_some();
         div()
-            .when(project.is_some() || connected, |body| {
+            .when_some(project, |body, project| {
                 body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .mb_2()
-                        .h(px(28.0))
-                        .when_some(project, |heading, project| {
-                            heading.child(
-                                self.text(project.name.clone(), 13.0, palette.muted)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate(),
-                            )
-                        })
-                        .when(connected, |heading| {
-                            heading.child(self.resource_refresh(cx))
-                        }),
+                    div().flex().items_center().mb_2().h(px(28.0)).child(
+                        self.text(project.name.clone(), 13.0, palette.muted)
+                            .min_w_0()
+                            .truncate(),
+                    ),
                 )
             })
             .child(self.resource_toolbar(tab, width < 520.0, window, cx))
@@ -476,51 +494,66 @@ impl Shell {
                 },
             ),
         );
+        let search = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .h(px(34.0))
+            .px_2()
+            .border_1()
+            .border_color(if self.resource_search.focus.is_focused(window) {
+                palette.strong_line
+            } else {
+                palette.line
+            })
+            .rounded(px(7.0))
+            .child(icon("search", 14.0, palette.muted))
+            .child(self.resource_search_input(cx))
+            .child(
+                self.button("search-resources", "搜索")
+                    .h(px(26.0))
+                    .tab_index(0)
+                    .focus(|button| button.bg(palette.hover))
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.resource_search.focus.focus(window);
+                        shell.search_portal(cx);
+                    })),
+            );
+        let filters =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(sources)
+                .when(self.node.is_some(), |row| {
+                    row.child(
+                        self.navigation_tooltip(
+                            self.resource_refresh("", cx)
+                                .size(px(34.0))
+                                .px_0()
+                                .child(icon("refresh-cw", 16.0, palette.muted)),
+                            self.tr("刷新资源目录", "Refresh Resource Catalog"),
+                        ),
+                    )
+                });
         div()
             .flex()
+            .items_start()
             .gap_2()
             .mb_2()
             .when(stacked, |toolbar| toolbar.flex_col())
-            .when(!stacked, |toolbar| toolbar.items_center().justify_between())
+            .when(!stacked, |toolbar| toolbar.justify_between())
+            .child(kinds)
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .min_w_0()
-                    .child(kinds)
-                    .child(sources),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .gap_1()
-                    .h(px(34.0))
-                    .px_2()
-                    .when(stacked, |field| field.w_full())
-                    .when(!stacked, |field| field.w(px(190.0)))
-                    .border_1()
-                    .border_color(if self.resource_search.focus.is_focused(window) {
-                        palette.strong_line
-                    } else {
-                        palette.line
-                    })
-                    .rounded(px(7.0))
-                    .child(icon("search", 14.0, palette.muted))
-                    .child(self.resource_search_input(cx))
-                    .child(
-                        self.button("search-resources", "搜索")
-                            .h(px(26.0))
-                            .tab_index(0)
-                            .focus(|button| button.bg(palette.hover))
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.resource_search.focus.focus(window);
-                                shell.search_portal(cx);
-                            })),
-                    ),
+                    .when(stacked, |controls| controls.w_full())
+                    .when(!stacked, |controls| controls.w(px(216.0)))
+                    .child(search)
+                    .child(filters),
             )
     }
 
@@ -767,9 +800,9 @@ impl Shell {
             .child(icon("blocks", size * 0.46, palette.muted))
     }
 
-    fn resource_refresh(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn resource_refresh(&self, label: &str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let palette = self.palette;
-        self.button("refresh-native-catalog", "刷新")
+        self.button("refresh-native-catalog", label)
             .border_1()
             .border_color(palette.line)
             .tab_index(0)
@@ -810,7 +843,7 @@ impl Shell {
                     self.text(project.name.clone(), 14.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(self.resource_refresh(cx)),
+                .child(self.resource_refresh("刷新", cx)),
         );
         match &self.resource_settings.catalog {
             None if pending => body.child(self.text("正在读取节点资源目录…", 13.0, palette.muted)),

@@ -299,6 +299,11 @@ pub(super) struct SessionResourceWrite {
     pub observed: Option<work_core::api::NativeSessionResources>,
 }
 
+pub(super) struct ProjectResourceWrite {
+    pub receipt: Result<work_core::api::NativeOperation, ClientError>,
+    pub observed: Option<work_core::api::NativeProjectResources>,
+}
+
 pub(crate) struct NodeAuthorization {
     pub(crate) ticket: String,
     pub(crate) node_id: String,
@@ -711,6 +716,43 @@ impl Node {
                 .await
                 .ok();
             Ok(ResourceManagement { receipt, observed })
+        })
+    }
+
+    pub(super) fn read_project_resources(
+        &self,
+        project: String,
+    ) -> JoinHandle<Result<work_core::api::NativeProjectResources, ClientError>> {
+        let client = self.resource_client();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "读取项目默认资源",
+                client.native_project_resources(&project),
+            )
+            .await
+        })
+    }
+
+    pub(super) fn write_project_resources(
+        &self,
+        project: String,
+        request: work_core::api::NativeApply,
+    ) -> JoinHandle<ProjectResourceWrite> {
+        use work_viewmodel::config_requests::bounded;
+        let client = self.resource_client();
+        self.runtime.spawn(async move {
+            let receipt = bounded(
+                "保存项目默认资源",
+                client.native_apply_project(&project, request),
+            )
+            .await;
+            let observed = bounded(
+                "回读项目默认资源",
+                client.native_project_resources(&project),
+            )
+            .await
+            .ok();
+            ProjectResourceWrite { receipt, observed }
         })
     }
 

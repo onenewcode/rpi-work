@@ -35,6 +35,16 @@ pub struct RuntimeRelease {
     checksum_url: String,
 }
 
+impl RuntimeRelease {
+    #[must_use]
+    pub fn is_newer_than(&self, current: &str) -> bool {
+        semver::Version::parse(&self.version)
+            .ok()
+            .zip(semver::Version::parse(current).ok())
+            .is_some_and(|(latest, current)| latest.cmp_precedence(&current).is_gt())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -208,11 +218,28 @@ impl PreparedRuntime {
 
     pub fn activate(self) -> Result<PathBuf, String> {
         let destination = self.directory.join(runtime_filename());
-        self.binary
-            .persist(&destination)
-            .map_err(|error| format!("无法启用 rpi，原有版本已保留：{error}"))?;
+        persist(self.binary, &destination)?;
         Ok(destination)
     }
+
+    /// Install alongside the executable in use and select it before releasing the installer lock.
+    pub fn activate_versioned(
+        self,
+        select: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<PathBuf, String> {
+        let directory = self.directory.join("versions").join(&self.release.version);
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let destination = directory.join(runtime_filename());
+        persist(self.binary, &destination)?;
+        select(&destination)?;
+        Ok(destination)
+    }
+}
+
+fn persist(binary: tempfile::TempPath, destination: &Path) -> Result<(), String> {
+    binary
+        .persist(destination)
+        .map_err(|error| format!("无法启用 rpi，原有版本已保留：{error}"))
 }
 
 /// Keep the existing settings entry on the same verified installation path.
@@ -230,12 +257,26 @@ pub async fn install_latest(mut progress: impl FnMut(u64, u64)) -> Result<PathBu
 pub async fn prepare_latest(
     mut progress: impl FnMut(RuntimeInstallProgress),
 ) -> Result<PreparedRuntime, RuntimeInstallError> {
-    let directory = install_dir()?;
-    fs::create_dir_all(&directory).map_err(|error| format!("无法创建 rpi 安装目录：{error}"))?;
-    let lock = lock_install(&directory)?;
+    let (directory, lock) = installation()?;
     progress(RuntimeInstallProgress::Resolving);
     let release = release_metadata().await?;
     prepare_archive(release, directory, lock, http_client()?, progress).await
+}
+
+/// Prepare the exact version shown to the user during confirmation.
+pub async fn prepare_release(
+    release: RuntimeRelease,
+    progress: impl FnMut(RuntimeInstallProgress),
+) -> Result<PreparedRuntime, RuntimeInstallError> {
+    let (directory, lock) = installation()?;
+    prepare_archive(release, directory, lock, http_client()?, progress).await
+}
+
+fn installation() -> Result<(PathBuf, fs::File), RuntimeInstallError> {
+    let directory = install_dir()?;
+    fs::create_dir_all(&directory).map_err(|error| format!("无法创建 rpi 安装目录：{error}"))?;
+    let lock = lock_install(&directory)?;
+    Ok((directory, lock))
 }
 
 fn lock_install(directory: &Path) -> Result<fs::File, RuntimeInstallError> {

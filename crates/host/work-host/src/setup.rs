@@ -389,6 +389,49 @@ fn ensure_running(cancel: &watch::Receiver<bool>) -> Result<(), Failure> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeExecutable {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+/// Verify a user-selected executable and save it for the next local desktop launch.
+///
+/// # Errors
+/// Returns an error if the file cannot be resolved, verified, or saved.
+pub async fn stage_runtime_path(path: PathBuf) -> Result<RuntimeExecutable, String> {
+    let path =
+        std::fs::canonicalize(path).map_err(|error| format!("无法定位 rpi 程序：{error}"))?;
+    let (_cancel, mut receiver) = watch::channel(false);
+    let version = probe(&path, &mut receiver)
+        .await
+        .map_err(|error| error.message)?;
+    save_preference(&path)?;
+    Ok(RuntimeExecutable { path, version })
+}
+
+/// Verify and select an official rpi release for the next desktop launch.
+/// The running owner continues to use its existing executable.
+///
+/// # Errors
+/// Returns an error if downloading, verification, or saving the runtime selection fails.
+pub async fn stage_runtime_update(
+    release: rpi_runtime::RuntimeRelease,
+) -> Result<RuntimeExecutable, String> {
+    let prepared = rpi_runtime::prepare_release(release, |_| {})
+        .await
+        .map_err(|error| error.to_string())?;
+    let (_cancel, mut receiver) = watch::channel(false);
+    let version = probe(prepared.executable(), &mut receiver)
+        .await
+        .map_err(|error| error.message)?;
+    if version != prepared.release.version {
+        return Err("下载程序的版本与发布信息不一致，原有版本已保留。".into());
+    }
+    let path = prepared.activate_versioned(save_preference)?;
+    Ok(RuntimeExecutable { path, version })
+}
+
 fn preference_path() -> Result<PathBuf, String> {
     Ok(rpi_runtime::install_dir()?.join("selection.json"))
 }
@@ -427,6 +470,20 @@ pub fn runtime_executable() -> Result<PathBuf, String> {
         .ok_or_else(|| "找不到本机 rpi 程序。".into())
 }
 
+/// Return the explicitly configured path, including a path that needs repair.
+#[must_use]
+pub fn configured_runtime_path() -> Option<PathBuf> {
+    let explicit = std::env::var_os("RPI_WORK_RPI_BIN").map(PathBuf::from);
+    let saved = preference_path()
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Preference>(&bytes).ok());
+    saved
+        .filter(|saved| explicit.is_none() || saved.replaced_override == explicit)
+        .map(|saved| saved.path)
+        .or(explicit)
+}
+
 fn resolve(selection: &Selection) -> Result<Option<PathBuf>, String> {
     let path = match selection {
         Selection::File(path) if path.is_dir() => {
@@ -435,17 +492,8 @@ fn resolve(selection: &Selection) -> Result<Option<PathBuf>, String> {
         Selection::File(path) => Some(path.clone()),
         Selection::Managed => return Ok(None),
         Selection::Automatic | Selection::AutomaticInstall => {
-            let explicit = std::env::var_os("RPI_WORK_RPI_BIN").map(PathBuf::from);
-            let saved = preference_path()
-                .ok()
-                .and_then(|path| std::fs::read(path).ok())
-                .and_then(|bytes| serde_json::from_slice::<Preference>(&bytes).ok());
-            if let Some(saved) =
-                saved.filter(|saved| explicit.is_none() || saved.replaced_override == explicit)
-            {
-                Some(saved.path)
-            } else if explicit.is_some() {
-                explicit
+            if let Some(path) = configured_runtime_path() {
+                Some(path)
             } else {
                 let application = std::env::current_exe().map_err(|error| error.to_string())?;
                 return Ok(work_node_runtime::desktop::find_runtime(

@@ -6,7 +6,7 @@ use gpui::{
     App, Context, Div, FocusHandle, FontWeight, IntoElement, PathPromptOptions, Task, Window, div,
     prelude::*, px,
 };
-use work_host::setup::{DesktopSetup, Phase, Selection, Status};
+use work_host::setup::{DesktopSetup, Phase, RuntimeExecutable, Selection, Status};
 
 use super::{InstallFeedback, Shell, editor::Buffer, icon};
 use crate::data::{Node, Snapshot};
@@ -223,10 +223,18 @@ impl Shell {
         };
         setup.loading = true;
         setup.read_error = None;
-        let installed = setup.status.installed.then(|| match &setup.status.version {
+        let version = setup.status.version.clone();
+        let installed = setup.status.installed.then(|| match &version {
             Some(version) => format!("rpi {version} 安装成功"),
             None => "rpi 安装成功".into(),
         });
+        if let (Some(path), Some(version)) = (setup.status.path.clone(), version) {
+            crate::updates::Updates::set_host_runtime(
+                RuntimeExecutable { path, version },
+                self.automatic_updates(),
+                cx,
+            );
+        }
         cx.notify();
         let read = cx.background_executor().spawn(async { Node::local() });
         cx.spawn_in(window, async move |this, cx| {

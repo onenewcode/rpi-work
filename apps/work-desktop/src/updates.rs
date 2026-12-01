@@ -1,8 +1,15 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{App, Global};
 use tokio::{runtime::Runtime, sync::mpsc, task::AbortHandle};
-use work_update::{Release, native::gpui as installer};
+use work_host::setup::{self, DesktopSetup, RuntimeExecutable};
+use work_update::{
+    Release,
+    native::{
+        gpui as installer,
+        rpi_runtime::{self, RuntimeRelease},
+    },
+};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -35,17 +42,59 @@ impl Status {
     }
 }
 
+pub(crate) enum HostStatus {
+    Idle,
+    Checking,
+    Current,
+    Available(RuntimeRelease),
+    Installing(String),
+    Staged(RuntimeExecutable),
+    Failed {
+        error: String,
+        retry: Option<RuntimeRelease>,
+    },
+}
+
+impl HostStatus {
+    pub fn can_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::Current | Self::Available(_) | Self::Failed { .. }
+        )
+    }
+
+    pub fn candidate(&self) -> Option<&RuntimeRelease> {
+        match self {
+            Self::Available(release) => Some(release),
+            Self::Failed { retry, .. } => retry.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum HostPathStatus {
+    Idle,
+    Choosing,
+    Verifying,
+    Failed(String),
+}
+
 pub(crate) struct Updates {
     pub enabled: bool,
     pub status: Status,
     pub install_problem: Option<String>,
+    pub host_runtime: Option<RuntimeExecutable>,
+    pub configured_host_path: Option<PathBuf>,
+    pub host_status: HostStatus,
+    pub host_path_status: HostPathStatus,
+    host_job: u64,
     runtime: Option<Runtime>,
     automatic: bool,
     started: bool,
     active: Option<Job>,
     serial: u64,
     arguments: Vec<String>,
-    local_owner: Option<Arc<work_host::setup::DesktopSetup>>,
+    local_owner: Option<Arc<DesktopSetup>>,
 }
 
 struct Job {
@@ -67,11 +116,7 @@ impl Updates {
             && !arguments.iter().any(|argument| argument == "--sample")
             && installer::supports_install();
         let (runtime, problem) = if enabled {
-            match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(1)
-                .build()
-            {
+            match Self::runtime() {
                 Ok(runtime) => (Some(runtime), None),
                 Err(error) => (None, Some(error.to_string())),
             }
@@ -90,6 +135,11 @@ impl Updates {
             enabled: runtime.is_some(),
             status,
             install_problem: None,
+            host_runtime: None,
+            configured_host_path: setup::configured_runtime_path(),
+            host_status: HostStatus::Idle,
+            host_path_status: HostPathStatus::Idle,
+            host_job: 0,
             runtime,
             automatic: true,
             started: false,
@@ -107,8 +157,204 @@ impl Updates {
             .detach();
     }
 
-    pub fn set_local_owner(owner: Arc<work_host::setup::DesktopSetup>, cx: &mut App) {
-        cx.global_mut::<Self>().local_owner = Some(owner);
+    fn runtime() -> std::io::Result<Runtime> {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+    }
+
+    pub fn set_local_owner(owner: Arc<DesktopSetup>, cx: &mut App) {
+        let state = cx.global_mut::<Self>();
+        state.local_owner = Some(owner);
+        if state.runtime.is_none() {
+            match Self::runtime() {
+                Ok(runtime) => state.runtime = Some(runtime),
+                Err(error) => {
+                    state.host_status = HostStatus::Failed {
+                        error: error.to_string(),
+                        retry: None,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_host_runtime(host: RuntimeExecutable, automatic: bool, cx: &mut App) {
+        let state = cx.global_mut::<Self>();
+        if state.host_runtime.as_ref() == Some(&host) {
+            return;
+        }
+        state.host_runtime = Some(host);
+        if automatic {
+            Self::check_host(cx);
+        }
+    }
+
+    fn choosing_host_path(&self) -> bool {
+        matches!(
+            self.host_path_status,
+            HostPathStatus::Choosing | HostPathStatus::Verifying
+        )
+    }
+
+    pub fn can_choose_host_path(&self) -> bool {
+        !self.choosing_host_path()
+            && !matches!(self.host_status, HostStatus::Installing(_))
+            && self
+                .local_owner
+                .as_ref()
+                .is_none_or(|owner| !owner.snapshot().busy())
+    }
+
+    pub fn begin_host_path_choice(cx: &mut App) -> bool {
+        let state = cx.global_mut::<Self>();
+        if !state.can_choose_host_path() {
+            return false;
+        }
+        state.host_path_status = HostPathStatus::Choosing;
+        true
+    }
+
+    pub fn finish_host_path_choice(selection: Result<Option<PathBuf>, String>, cx: &mut App) {
+        let state = cx.global_mut::<Self>();
+        let path = match selection {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                state.host_path_status = HostPathStatus::Idle;
+                return;
+            }
+            Err(error) => {
+                state.host_path_status = HostPathStatus::Failed(error);
+                return;
+            }
+        };
+        if state.runtime.is_none() {
+            match Self::runtime() {
+                Ok(runtime) => state.runtime = Some(runtime),
+                Err(error) => {
+                    state.host_path_status = HostPathStatus::Failed(error.to_string());
+                    return;
+                }
+            }
+        }
+        let Some(runtime) = &state.runtime else {
+            return;
+        };
+        state.host_path_status = HostPathStatus::Verifying;
+        let verify = runtime.spawn(setup::stage_runtime_path(path));
+        cx.spawn(async move |cx| {
+            let result = verify
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(std::convert::identity);
+            let _ = cx.update(|cx| {
+                let state = cx.global_mut::<Self>();
+                match result {
+                    Ok(host) => {
+                        state.configured_host_path = Some(host.path.clone());
+                        state.host_path_status = HostPathStatus::Idle;
+                        if state.host_runtime.as_ref() != Some(&host) {
+                            state.host_job += 1;
+                            state.host_status = HostStatus::Staged(host);
+                        } else if matches!(state.host_status, HostStatus::Staged(_)) {
+                            state.host_status = HostStatus::Idle;
+                        }
+                    }
+                    Err(error) => state.host_path_status = HostPathStatus::Failed(error),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn can_check_host(&self) -> bool {
+        self.runtime.is_some()
+            && self.host_runtime.is_some()
+            && !self.choosing_host_path()
+            && self.host_status.can_check()
+    }
+
+    pub fn staged_host(&self) -> Option<&RuntimeExecutable> {
+        match &self.host_status {
+            HostStatus::Staged(host) => Some(host),
+            _ => None,
+        }
+    }
+
+    pub fn host_update_candidate(&self) -> Option<&RuntimeRelease> {
+        if self.choosing_host_path() {
+            return None;
+        }
+        self.host_status.candidate()
+    }
+
+    pub fn check_host(cx: &mut App) {
+        let state = cx.global_mut::<Self>();
+        let (Some(runtime), Some(host)) = (&state.runtime, &state.host_runtime) else {
+            return;
+        };
+        if !state.can_check_host() {
+            return;
+        }
+        let version = host.version.clone();
+        state.host_status = HostStatus::Checking;
+        let check = runtime.spawn(async move {
+            let release = rpi_runtime::latest().await?;
+            Ok(if release.is_newer_than(&version) {
+                HostStatus::Available(release)
+            } else {
+                HostStatus::Current
+            })
+        });
+        Self::finish_host_job(check, None, cx);
+    }
+
+    pub fn install_host(expected: &str, cx: &mut App) {
+        let state = cx.global_mut::<Self>();
+        let (Some(runtime), Some(release)) = (&state.runtime, state.host_update_candidate()) else {
+            return;
+        };
+        if release.version != expected {
+            return;
+        }
+        let release = release.clone();
+        let retry = release.clone();
+        state.host_status = HostStatus::Installing(release.version.clone());
+        let install = runtime.spawn(async move {
+            setup::stage_runtime_update(release)
+                .await
+                .map(HostStatus::Staged)
+        });
+        Self::finish_host_job(install, Some(retry), cx);
+    }
+
+    fn finish_host_job(
+        job: tokio::task::JoinHandle<Result<HostStatus, String>>,
+        retry: Option<RuntimeRelease>,
+        cx: &mut App,
+    ) {
+        let state = cx.global_mut::<Self>();
+        state.host_job += 1;
+        let host_job = state.host_job;
+        cx.spawn(async move |cx| {
+            let status = job
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(std::convert::identity)
+                .unwrap_or_else(|error| HostStatus::Failed { error, retry });
+            let _ = cx.update(|cx| {
+                let state = cx.global_mut::<Self>();
+                if state.host_job != host_job {
+                    return;
+                }
+                if let HostStatus::Staged(host) = &status {
+                    state.configured_host_path = Some(host.path.clone());
+                }
+                state.host_status = status;
+            });
+        })
+        .detach();
     }
 
     pub fn start(automatic: bool, cx: &mut App) {

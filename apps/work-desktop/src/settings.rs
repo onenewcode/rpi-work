@@ -6,6 +6,8 @@ mod avatars;
 mod file;
 #[path = "settings/theme_files.rs"]
 mod theme_files;
+#[path = "settings/version_controls.rs"]
+mod version_controls;
 
 use std::{io, path::PathBuf, time::Duration};
 
@@ -31,7 +33,7 @@ use super::{
 use crate::{
     icons::icon,
     theme::{self, CustomThemes, Palette},
-    updates::{Status as UpdateStatus, Updates, VERSION},
+    updates::{HostStatus, Status as UpdateStatus, Updates, VERSION},
 };
 
 const ABOUT_LINKS: [(&str, &str, &str, &str); 5] = [
@@ -369,7 +371,9 @@ impl Section {
             Self::ChatIntegrations => "飞书 企业微信 机器人 feishu lark wecom im-message",
             Self::Collaboration => "节点 地址 局域网 连接 分享 二维码 node connection",
             Self::Advanced => "高级设置 advanced",
-            Self::About => "RPI Work 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor",
+            Self::About => {
+                "RPI Work 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
+            }
         }
     }
 
@@ -1799,6 +1803,7 @@ impl Shell {
                 )],
                 Section::About => vec![
                     self.update_setting(available_content < 580.0, cx),
+                    SettingsRow(None, self.host_update_settings(cx).into_any_element()),
                     SettingsRow(None, self.about_settings().into_any_element()),
                 ],
             }
@@ -2389,49 +2394,72 @@ impl Shell {
             UpdateStatus::Downloading { percent, .. } => Some(*percent),
             _ => None,
         };
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .when(update.enabled, |actions| {
-                actions.child(
-                    self.setting_choice("settings-check-update", self.tr("检查更新", "Check for Updates"), false)
+        let actions =
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(update.enabled, |actions| {
+                    actions.child(
+                        self.setting_choice(
+                            "settings-check-update",
+                            self.tr("检查更新", "Check for Updates"),
+                            false,
+                        )
                         .when(
                             !update.busy() && !matches!(update.status, UpdateStatus::Ready { .. }),
-                            |button| button.on_click(cx.listener(|_, _, _, cx| Updates::check(false, cx))),
+                            |button| {
+                                button
+                                    .on_click(cx.listener(|_, _, _, cx| Updates::check(false, cx)))
+                            },
                         )
-                        .when(update.busy() || matches!(update.status, UpdateStatus::Ready { .. }), |button| {
-                            button.opacity(0.5).tab_stop(false)
-                        }),
+                        .when(
+                            update.busy() || matches!(update.status, UpdateStatus::Ready { .. }),
+                            |button| button.opacity(0.5).tab_stop(false),
+                        ),
+                    )
+                })
+                .when(
+                    matches!(update.status, UpdateStatus::Available(_)),
+                    |actions| {
+                        actions.child(
+                            self.setting_choice(
+                                "settings-download-update",
+                                self.tr("下载更新", "Download Update"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| shell.confirm_app_update(window, cx),
+                            )),
+                        )
+                    },
                 )
-            })
-            .when(matches!(update.status, UpdateStatus::Available(_)), |actions| {
-                actions.child(self.setting_choice("settings-download-update", self.tr("下载更新", "Download Update"), true)
-                    .on_click(cx.listener(|_, _, _, cx| Updates::download(cx))))
-            })
-            .when(matches!(update.status, UpdateStatus::Ready { .. }), |actions| {
-                actions.child(self.setting_choice("settings-install-update", self.tr("重启并安装", "Restart and Install"), true)
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        let answer = window.prompt(
-                            gpui::PromptLevel::Warning,
-                            shell.tr("重启并安装更新？", "Restart and install the update?"),
-                            Some(shell.tr("重启会关闭所有工作台窗口。请先发送或保存草稿，并等待正在运行的任务结束。", "Restarting will close all workbench windows. Send or save drafts and wait for running tasks to finish.")),
-                            &[
-                                gpui::PromptButton::ok(shell.tr("重启并安装", "Restart and Install")),
-                                gpui::PromptButton::cancel(shell.tr("稍后", "Later")),
-                            ],
-                            cx,
-                        );
-                        cx.spawn(async move |_, cx| {
-                            if answer.await == Ok(0) {
-                                let _ = cx.update(Updates::install);
-                            }
-                        }).detach();
-                    })))
-            })
-            .child(self.setting_choice("settings-changelog", self.tr("更新日志", "Changelog"), false)
-                .on_click(cx.listener(|shell, _, window, cx| shell.open_changelog(false, window, cx))));
+                .when(
+                    matches!(update.status, UpdateStatus::Ready { .. }),
+                    |actions| {
+                        actions.child(
+                            self.setting_choice(
+                                "settings-install-update",
+                                self.tr("重启并安装", "Restart and Install"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| shell.confirm_app_update(window, cx),
+                            )),
+                        )
+                    },
+                )
+                .child(
+                    self.setting_choice(
+                        "settings-changelog",
+                        self.tr("更新日志", "Changelog"),
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(|shell, _, window, cx| shell.open_changelog(false, window, cx)),
+                    ),
+                );
         SettingsRow(
             Some(Field::AppUpdate),
             div()
@@ -2513,6 +2541,7 @@ impl Shell {
             return None;
         }
         let update = cx.global::<Updates>();
+        let mut field = Some(Field::AppUpdate);
         let (label, feedback) = match &update.status {
             UpdateStatus::Downloading { version, percent } => (
                 UpdateStatus::download_message(version, *percent),
@@ -2551,17 +2580,45 @@ impl Shell {
                     InstallFeedback::Failed,
                 )
             }
-            _ => return None,
+            _ => {
+                field = None;
+                match &update.host_status {
+                    HostStatus::Installing(version) => (
+                        format!(
+                            "{} v{version}",
+                            self.tr("正在更新宿主", "Updating rpi Host")
+                        ),
+                        InstallFeedback::Working,
+                    ),
+                    HostStatus::Staged(host) => (
+                        format!(
+                            "rpi v{} · {}",
+                            host.version,
+                            self.tr("下次启动生效", "Ready for the next launch")
+                        ),
+                        InstallFeedback::Success,
+                    ),
+                    HostStatus::Failed { retry: Some(_), .. } => (
+                        self.tr(
+                            "宿主更新失败 · 查看详情",
+                            "Host update failed · View details",
+                        )
+                        .into(),
+                        InstallFeedback::Failed,
+                    ),
+                    _ => return None,
+                }
+            }
         };
         Some(
             self.setting_choice("workbench-update", "", false)
                 .child(self.install_feedback("workbench-update-status", label, feedback))
-                .on_click(cx.listener(|shell, _, window, cx| {
+                .on_click(cx.listener(move |shell, _, window, cx| {
                     shell.open_settings(window, cx);
                     shell.select_settings_destination(
                         Destination {
-                            section: Field::AppUpdate.section(),
-                            field: Some(Field::AppUpdate),
+                            section: Section::About,
+                            field,
                         },
                         window,
                         cx,

@@ -1,8 +1,14 @@
 #![cfg(feature = "test-fixtures")]
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, process::Command, sync::Mutex, time::Duration};
 use work_host::setup::{DesktopSetup, Phase, Selection};
 
 fn child(mode: &str) {
+    // The App TLS worker releases reserved ports before the child binds them.
+    // Keep other setup workers from auto-binding one of those ports first.
+    static WORKERS: Mutex<()> = Mutex::new(());
+    let _worker = WORKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let directory = tempfile::tempdir().unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -115,6 +121,11 @@ fn incompatible_runtime_never_publishes_an_owner() {
 }
 
 #[test]
+fn custom_path_is_verified_before_staging_and_used_on_the_next_start() {
+    child("stage-path");
+}
+
+#[test]
 fn cancellation_terminates_the_probe_before_removing_its_directory() {
     child("cancel");
 }
@@ -144,6 +155,7 @@ fn selected_official_runtime_passes_isolated_preflight() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One entry point dispatches the isolated setup scenarios.
 fn setup_worker() {
     let Ok(mode) = std::env::var("RPI_SETUP_TEST_MODE") else {
         return;
@@ -171,6 +183,23 @@ fn setup_worker() {
         .unwrap();
     if matches!(mode.as_str(), "app-tls" | "app-tls-conflict") {
         runtime.block_on(check_app_tls(executable, mode == "app-tls-conflict"));
+        return;
+    }
+    if mode == "stage-path" {
+        runtime.block_on(check_staged_path(&root, executable));
+        return;
+    }
+    if mode == "reopen-staged-path" {
+        runtime.block_on(async {
+            let selected = root.join(executable.file_name().unwrap());
+            let reopened = DesktopSetup::new();
+            reopened.begin(Selection::Automatic);
+            wait(&reopened, Phase::Ready).await;
+            let active = reopened.snapshot();
+            assert_eq!(active.path, Some(selected.canonicalize().unwrap()));
+            assert_eq!(active.version.as_deref(), Some("0.24.0"));
+            reopened.shutdown();
+        });
         return;
     }
     runtime.block_on(async {
@@ -289,6 +318,43 @@ fn setup_worker() {
     });
 }
 
+async fn check_staged_path(root: &Path, executable: std::path::PathBuf) {
+    use work_host::setup::{configured_runtime_path, runtime_executable, stage_runtime_path};
+
+    let setup = DesktopSetup::new();
+    setup.begin(Selection::File(executable.clone()));
+    wait(&setup, Phase::Ready).await;
+    let active = setup.snapshot();
+
+    let selected = root.join(executable.file_name().unwrap());
+    std::fs::copy(executable, &selected).unwrap();
+    let staged = stage_runtime_path(selected.clone()).await.unwrap();
+    assert_eq!(staged.path, selected.canonicalize().unwrap());
+    assert_eq!(staged.version, "0.24.0");
+    assert_eq!(configured_runtime_path().as_ref(), Some(&staged.path));
+    assert_eq!(Some(runtime_executable().unwrap()), active.path);
+    assert_eq!(setup.snapshot().phase, Phase::Ready);
+
+    let invalid = root.join("not-rpi.txt");
+    std::fs::write(&invalid, "not an executable").unwrap();
+    assert!(stage_runtime_path(invalid).await.is_err());
+    assert_eq!(configured_runtime_path().as_ref(), Some(&staged.path));
+    work_host::client().unwrap().health().await.unwrap();
+    setup.shutdown();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "setup_worker", "--nocapture"])
+        .env("RPI_SETUP_TEST_MODE", "reopen-staged-path")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
     use work_host::http::{issue_mobile_authorization, issue_qr_authorization, sharing};
 
@@ -307,7 +373,7 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
     let legacy = issue_qr_authorization().await.unwrap();
     let remote = work_client::WorkClient::new(&info.address).unwrap();
     if port_conflict {
-        assert!(info.app_url.is_empty());
+        assert_eq!(info.app_url, "");
         let error = issue_mobile_authorization(APP_URL).err().unwrap();
         assert!(error.contains("App TLS"), "{error}");
     } else {
@@ -326,7 +392,7 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
     work_node_host::http::set_shared(false).unwrap();
     assert!(issue_mobile_authorization(APP_URL).is_err());
     guard.checked_shutdown().unwrap();
-    assert!(sharing().await.app_url.is_empty());
+    assert_eq!(sharing().await.app_url, "");
     assert!(issue_mobile_authorization(APP_URL).is_err());
 }
 

@@ -2252,6 +2252,16 @@ impl Shell {
         let palette = self.palette;
         let compact = width <= 700.0;
         let overlay = width <= 900.0;
+        let left_inset = if cfg!(target_os = "macos") {
+            75.0
+        } else {
+            12.0
+        };
+        let title_left = if self.immersive {
+            112.0
+        } else {
+            left_inset + if compact { 166.0 } else { 222.0 }
+        };
         div()
             .relative()
             .flex()
@@ -2261,11 +2271,7 @@ impl Shell {
             .h(px(38.0))
             .bg(palette.titlebar)
             .pr(px(if compact { 5.0 } else { 12.0 }))
-            .pl(px(if cfg!(target_os = "macos") {
-                75.0
-            } else {
-                12.0
-            }))
+            .pl(px(left_inset))
             .child(
                 div()
                     .flex()
@@ -2322,16 +2328,13 @@ impl Shell {
                                 self.tr("切换侧栏", "Toggle Sidebar"),
                             ),
                         )
+                        .child(self.titlebar_versions(cx))
                     }),
             )
             .child(
                 div()
                     .absolute()
-                    .left(px(if compact {
-                        112.0
-                    } else {
-                        (width * 0.22).max(166.0)
-                    }))
+                    .left(px((width * 0.22).max(title_left)))
                     .right(px((width * 0.22).max(112.0)))
                     .top_0()
                     .bottom_0()

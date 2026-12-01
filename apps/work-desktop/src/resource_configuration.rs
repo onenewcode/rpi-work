@@ -1,24 +1,24 @@
-//! Resource selection for an existing conversation.
+//! Project defaults and resource selection for existing conversations.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Context, Div, FocusHandle, PathPromptOptions, Stateful, Task, Window, div, point, prelude::*,
-    px,
+    Context, Div, FocusHandle, FontWeight, PathPromptOptions, Stateful, Task, Window, div, point,
+    prelude::*, px,
 };
 use rpi_extcore::reply::ReplyKind;
 use work_client::{ClientError, LocalError};
 use work_core::api::{
-    NativeApply, NativeCatalog, NativeKind, NativeOperationStatus, NativeReadiness,
-    NativeReference, NativeResource, NativeScope, NativeSelection, NativeSessionResources,
-    NativeTools,
+    NativeApply, NativeCatalog, NativeKind, NativeOperationStatus, NativeProjectResources,
+    NativeReadiness, NativeReference, NativeResource, NativeScope, NativeSelection,
+    NativeSessionResources, NativeTools,
 };
 use work_viewmodel::resources::catalog::display_name;
 
-use super::Shell;
-use crate::data::{ResourceManagement, SessionResourceWrite};
+use super::{ProjectTarget, Shell};
+use crate::data::{AbortRead, ProjectResourceWrite, ResourceManagement, SessionResourceWrite};
 use crate::icons::icon;
 
 #[derive(Default)]
@@ -26,6 +26,28 @@ pub(super) struct Activity {
     pending: Option<Task<()>>,
     importing: Option<Task<()>>,
     uncertain: HashMap<(String, String), NativeApply>,
+}
+
+pub(super) struct ProjectDefaults {
+    target: ProjectTarget,
+    pending: Option<Task<()>>,
+    saved: Option<NativeProjectResources>,
+    choosing: bool,
+    package: Option<String>,
+    notice: Option<(bool, String)>,
+}
+
+impl ProjectDefaults {
+    fn new(target: ProjectTarget) -> Self {
+        Self {
+            target,
+            pending: None,
+            saved: None,
+            choosing: false,
+            package: None,
+            notice: None,
+        }
+    }
 }
 
 pub(super) struct Form {
@@ -154,6 +176,57 @@ fn empty_selection() -> NativeSelection {
     }
 }
 
+fn selection_with_package(saved: Option<&NativeSelection>, package: &str) -> NativeSelection {
+    let mut selection = saved.cloned().unwrap_or_else(empty_selection);
+    if selection.main_package != package {
+        selection.main_package = package.to_owned();
+        selection.package_instructions.clear();
+    }
+    selection
+}
+
+fn resource_operation_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "gpui-{}-{now}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn confirmed_project_selection(state: &NativeProjectResources, request: &NativeApply) -> bool {
+    request.expected_revision.checked_add(1) == Some(state.revision)
+        && state.selection.as_ref() == Some(&request.target)
+}
+
+fn project_defaults_unsupported(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Unsupported { .. }
+            | ClientError::Local(
+                LocalError::Unsupported(_)
+                    | LocalError::Service {
+                        kind: ReplyKind::Unsupported,
+                        ..
+                    }
+            )
+    ) || matches!(error, ClientError::Api { status, .. } if matches!(status.as_u16(), 404 | 405 | 501))
+}
+
+fn project_defaults_conflict(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Local(LocalError::Service {
+            kind: ReplyKind::Conflict,
+            ..
+        })
+    ) || matches!(error, ClientError::Api { status, .. } if status.as_u16() == 409)
+}
+
 fn selectable(resource: &NativeResource) -> bool {
     let facts = &resource.facts;
     facts["installed"] == true
@@ -206,7 +279,7 @@ impl Shell {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        self.configuration_catalog()?;
+        self.resource_project_target()?;
         Some(
             self.resource_action_button(
                 "project-resource-configuration",
@@ -239,6 +312,413 @@ impl Shell {
         self.open_project_resource_settings(window, cx);
     }
 
+    pub(super) fn read_project_resource_defaults(&mut self, cx: &mut Context<Self>) {
+        let (Some(node), Some(target)) = (&self.node, self.resource_project_target()) else {
+            return;
+        };
+        let panel = &mut self.resource_settings;
+        if panel
+            .project_defaults
+            .as_ref()
+            .is_none_or(|form| form.target != target)
+        {
+            panel.project_defaults = Some(ProjectDefaults::new(target.clone()));
+        }
+        let Some(form) = &mut panel.project_defaults else {
+            return;
+        };
+        if form.pending.is_some() || panel.project_default_writes.contains_key(&target) {
+            return;
+        }
+        let read = node.read_project_resources(target.project.clone());
+        let cancel = AbortRead(read.abort_handle());
+        form.choosing = false;
+        form.package = None;
+        form.notice = None;
+        form.pending = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.resource_project_target().as_ref() != Some(&target) {
+                    return;
+                }
+                let (saved, notice) = match result {
+                    Ok(Ok(saved)) => (Some(saved), None),
+                    Ok(Err(error)) if project_defaults_unsupported(&error) => (
+                        None,
+                        Some(
+                            shell
+                                .tr(
+                                    "当前节点不支持项目默认 Package 设置。",
+                                    "This node does not support project default packages.",
+                                )
+                                .to_owned(),
+                        ),
+                    ),
+                    Ok(Err(error)) => (None, Some(error.to_string())),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                if let Some(form) = shell
+                    .resource_settings
+                    .project_defaults
+                    .as_mut()
+                    .filter(|form| form.target == target)
+                {
+                    form.pending = None;
+                    form.saved = saved;
+                    form.notice = notice.map(|notice| (false, notice));
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn project_package_choice<'a>(
+        &self,
+        form: &'a ProjectDefaults,
+    ) -> Option<(&'a NativeProjectResources, &'a str)> {
+        let saved = form.saved.as_ref()?;
+        let package = form.package.as_deref()?;
+        let catalog = self.configuration_catalog()?;
+        if !form.choosing
+            || form.pending.is_some()
+            || self.resource_project_target().as_ref() != Some(&form.target)
+            || self
+                .resource_settings
+                .project_default_writes
+                .contains_key(&form.target)
+            || self.resource_install_in_progress()
+            || saved
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.main_package == package)
+            || !available(catalog, NativeKind::Package, package)
+        {
+            return None;
+        }
+        Some((saved, package))
+    }
+
+    pub(super) fn cancel_project_package_choice(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(form) = self
+            .resource_settings
+            .project_defaults
+            .as_mut()
+            .filter(|form| form.choosing)
+        else {
+            return false;
+        };
+        form.choosing = false;
+        form.package = None;
+        self.focus_settings_title(window);
+        cx.notify();
+        true
+    }
+
+    fn save_project_package(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(form), Some(node)) = (&self.resource_settings.project_defaults, &self.node)
+        else {
+            return;
+        };
+        let Some((saved, package)) = self.project_package_choice(form) else {
+            return;
+        };
+        let request = NativeApply {
+            expected_revision: saved.revision,
+            operation_id: resource_operation_id(),
+            target: selection_with_package(saved.selection.as_ref(), package),
+            supersedes_operation_id: None,
+        };
+        let target = form.target.clone();
+        let write = node.write_project_resources(target.project.clone(), request.clone());
+        self.focus_settings_title(window);
+        self.resource_settings.project_default_writes.insert(
+            target.clone(),
+            cx.spawn(async move |this, cx| {
+                let result = write.await.ok();
+                let _ = this.update(cx, |shell, cx| {
+                    shell.finish_project_package_save(&target, &request, result, cx);
+                });
+            }),
+        );
+        cx.notify();
+    }
+
+    fn finish_project_package_save(
+        &mut self,
+        target: &ProjectTarget,
+        request: &NativeApply,
+        result: Option<ProjectResourceWrite>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resource_settings.project_default_writes.remove(target);
+        if self.resource_project_target().as_ref() != Some(target) {
+            return;
+        }
+        let observed = result.as_ref().and_then(|write| write.observed.as_ref());
+        let error = result
+            .as_ref()
+            .and_then(|write| write.receipt.as_ref().err());
+        let confirmed = observed.is_some_and(|state| confirmed_project_selection(state, request));
+        let conflict = error.is_some_and(project_defaults_conflict)
+            || observed.is_some_and(|state| state.revision != request.expected_revision);
+        let message = if confirmed {
+            self.tr(
+                "项目默认 Package 已保存。",
+                "Project default package saved.",
+            )
+            .to_owned()
+        } else if conflict && observed.is_some() {
+            self.tr(
+                "保存发生冲突。已读取节点上的最新配置，请重新选择。",
+                "The save conflicted with another change. The latest node settings are shown. Choose again.",
+            ).to_owned()
+        } else if let Some(error) = error.filter(|error| observed.is_some() && rejected(error)) {
+            error.to_string()
+        } else {
+            self.tr(
+                "无法确认保存结果。请刷新后查看节点上的配置。",
+                "The save could not be confirmed. Reload to check the node's settings.",
+            )
+            .to_owned()
+        };
+        if let Some(form) = self
+            .resource_settings
+            .project_defaults
+            .as_mut()
+            .filter(|form| &form.target == target)
+        {
+            form.saved = result.and_then(|write| write.observed);
+            form.choosing = false;
+            form.package = None;
+            form.notice = Some((confirmed, message));
+            cx.notify();
+        }
+    }
+
+    fn project_package_settings(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let panel = &self.resource_settings;
+        let target = self.resource_project_target();
+        let form = panel
+            .project_defaults
+            .as_ref()
+            .filter(|form| Some(&form.target) == target.as_ref());
+        let saving = target
+            .as_ref()
+            .is_some_and(|target| panel.project_default_writes.contains_key(target));
+        let reading = form.is_some_and(|form| form.pending.is_some());
+        let busy = saving || reading;
+        let saved = form.and_then(|form| form.saved.as_ref());
+        let catalog = self.configuration_catalog();
+        let packages = catalog
+            .into_iter()
+            .flat_map(|catalog| catalog.resources.iter())
+            .filter(|resource| resource.kind == NativeKind::Package && selectable(resource));
+        let has_choices = packages.clone().next().is_some();
+        let current = saved.and_then(|saved| saved.selection.as_ref());
+        let current_name = current.map(|selection| {
+            catalog
+                .and_then(|catalog| {
+                    catalog.resources.iter().find(|resource| {
+                        resource.kind == NativeKind::Package
+                            && resource.reference == selection.main_package
+                    })
+                })
+                .map_or_else(
+                    || selection.main_package.clone(),
+                    |resource| display_name(&resource.name),
+                )
+        });
+        let choosing = form.is_some_and(|form| form.choosing) && !busy;
+        let mut card = div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(palette.line)
+            .child(div().flex().flex_wrap().items_center().justify_between().gap_2()
+                .child(self.text(self.tr("项目默认 Package", "Project Default Package"), 15.0, palette.text)
+                    .font_weight(FontWeight::SEMIBOLD))
+                .when(!busy, |heading| heading.child(self.configuration_button(
+                    "reload-project-defaults", self.tr("刷新", "Reload"),
+                ).on_click(cx.listener(|shell, _, window, cx| {
+                    shell.focus_settings_title(window);
+                    shell.read_project_resource_defaults(cx);
+                    shell.read_resource_catalog(cx);
+                })))))
+            .child(self.text(self.tr(
+                "项目中新建的会话使用此 Package。已有会话继续使用各自保存的配置。",
+                "New conversations in this project use this package. Existing conversations keep their saved settings.",
+            ), 13.0, palette.muted));
+        if let Some(saved) = saved {
+            card = card.child(
+                self.text(
+                    current_name.unwrap_or_else(|| {
+                        self.tr("使用节点默认 Package", "Use the node default package")
+                            .to_owned()
+                    }),
+                    14.0,
+                    palette.text,
+                )
+                .font_weight(FontWeight::MEDIUM)
+                .truncate(),
+            );
+            if let Some(error) = &saved.diagnostic {
+                card = card.child(self.text(error.clone(), 13.0, palette.danger));
+            }
+        }
+        if busy {
+            return card.child(self.text(
+                if saving {
+                    self.tr(
+                        "正在保存并回读项目默认配置…",
+                        "Saving and checking project defaults…",
+                    )
+                } else {
+                    self.tr("正在读取项目默认配置…", "Loading project defaults…")
+                },
+                13.0,
+                palette.muted,
+            ));
+        }
+        let Some(form) = form else {
+            return card;
+        };
+        card = card.when_some(form.notice.as_ref(), |body, (success, message)| {
+            body.child(self.text(
+                message.clone(),
+                13.0,
+                if *success {
+                    palette.muted
+                } else {
+                    palette.danger
+                },
+            ))
+        });
+        if saved.is_none() {
+            return card;
+        }
+        let unavailable = if panel.pending.is_some() {
+            Some(self.tr(
+                "正在读取节点资源目录…",
+                "Loading the node resource catalog…",
+            ))
+        } else if catalog.is_none() {
+            Some(self.tr(
+                "无法读取节点资源目录。请刷新重试。",
+                "The node resource catalog could not be loaded. Reload to try again.",
+            ))
+        } else if !has_choices {
+            Some(self.tr(
+                "当前项目没有可选的已安装 Package。",
+                "This project has no selectable installed packages.",
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = unavailable {
+            return card.child(self.text(message, 13.0, palette.muted));
+        }
+        if !choosing {
+            return card.child(
+                div().flex().child(
+                    self.configuration_button(
+                        "choose-project-package",
+                        self.tr("选择 Package", "Choose Package"),
+                    )
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.focus_settings_title(window);
+                        if let Some(form) = &mut shell.resource_settings.project_defaults {
+                            form.choosing = true;
+                            form.package = form
+                                .saved
+                                .as_ref()
+                                .and_then(|saved| saved.selection.as_ref())
+                                .map(|selection| selection.main_package.clone());
+                            cx.notify();
+                        }
+                    })),
+                ),
+            );
+        }
+        let rows = packages.map(|resource| {
+            let reference = resource.reference.clone();
+            let selected = form.package.as_ref() == Some(&reference);
+            let current = current.is_some_and(|selection| selection.main_package == reference);
+            let name = display_name(&resource.name);
+            let caption = self.configuration_resource_caption(resource);
+            let status = if selected {
+                self.tr("已选", "Selected")
+            } else if current {
+                self.tr("当前默认", "Current Default")
+            } else {
+                self.tr("选择", "Select")
+            };
+            self.configuration_choice_row(reference.clone(), name, caption, status, selected)
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    if let Some(form) = &mut shell.resource_settings.project_defaults
+                        && form.choosing
+                    {
+                        form.package = Some(reference.clone());
+                        cx.notify();
+                    }
+                }))
+        });
+        let can_save = self.project_package_choice(form).is_some();
+        card.child(div().flex().flex_col().gap_1().children(rows))
+            .when(
+                can_save
+                    && current.is_some_and(|selection| !selection.package_instructions.is_empty()),
+                |card| {
+                    card.child(self.text(
+                        self.tr(
+                            "更换 Package 会清除原 Package 的专属指引。",
+                            "Changing the package clears the previous package’s instructions.",
+                        ),
+                        13.0,
+                        palette.muted,
+                    ))
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        self.configuration_button(
+                            "cancel-project-package",
+                            self.tr("取消", "Cancel"),
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.cancel_project_package_choice(window, cx);
+                        })),
+                    )
+                    .child(
+                        self.resource_confirm_button(
+                            "save-project-package",
+                            self.tr("保存默认 Package", "Save Default Package"),
+                            can_save,
+                        )
+                        .when(can_save, |button| {
+                            button.on_click(cx.listener(|shell, _, window, cx| {
+                                shell.save_project_package(window, cx);
+                            }))
+                        }),
+                    ),
+            )
+    }
+
     pub(super) fn resource_session_list(&self, cx: &mut Context<Self>) -> Div {
         let Some(project) = self
             .project
@@ -261,16 +741,20 @@ impl Shell {
             .filter(|session| session.project_id == project.id && session.visible())
             .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        div()
+        let palette = self.palette;
+        let sessions = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.text(project.name.clone(), 14.0, self.palette.muted))
+            .child(
+                self.text(self.tr("会话", "Conversations"), 15.0, palette.text)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
             .when(sessions.is_empty(), |list| {
                 list.child(self.text(
                     self.tr("暂无会话", "No conversations yet"),
                     13.0,
-                    self.palette.muted,
+                    palette.muted,
                 ))
             })
             .children(sessions.into_iter().map(|session| {
@@ -293,7 +777,18 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.open_session_resource_configuration(&id, window, cx);
                     }))
-            }))
+            }));
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                self.text(project.name.clone(), 14.0, palette.muted)
+                    .truncate(),
+            )
+            .child(self.project_package_settings(cx))
+            .child(sessions)
     }
 
     fn open_session_resource_configuration(
@@ -349,6 +844,7 @@ impl Shell {
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
         self.focus_settings_title(window);
+        self.read_project_resource_defaults(cx);
         cx.notify();
         true
     }
@@ -369,7 +865,9 @@ impl Shell {
         let key = (node_key, form.session.clone());
         let focus = form.back.clone();
         let read = node.read_session_resources(key.1.clone());
+        let cancel = AbortRead(read.abort_handle());
         form.pending = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
             let result = read
                 .await
                 .map_err(|error| error.to_string())
@@ -499,18 +997,9 @@ impl Shell {
         let Some(base) = &form.baseline else {
             return;
         };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         let request = NativeApply {
             expected_revision: revision(base),
-            operation_id: format!(
-                "gpui-{}-{now}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ),
+            operation_id: resource_operation_id(),
             target: form.draft.clone(),
             supersedes_operation_id: base
                 .operations
@@ -795,10 +1284,13 @@ impl Shell {
     pub(super) fn resource_configuration_form(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let activity = &self.resource_settings.configuration;
+        let busy =
+            form.pending.is_some() || activity.pending.is_some() || activity.importing.is_some();
         let setup = div()
             .track_focus(&form.back)
             .tab_index(0)
             .tab_stop(false)
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_3()
@@ -806,7 +1298,7 @@ impl Shell {
                 div()
                     .flex()
                     .flex_wrap()
-                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         self.configuration_button(
@@ -817,31 +1309,55 @@ impl Shell {
                             shell.return_to_resource_sessions(window, cx);
                         })),
                     )
-                    .child(
-                        self.text(form.name.clone(), 15.0, palette.text)
-                            .min_w_0()
-                            .truncate(),
-                    ),
-            );
-        let setup = setup.when(
-            form.pending.is_none() && activity.pending.is_none() && activity.importing.is_none(),
-            |body| {
-                body.child(
-                    div().flex().child(
-                        self.configuration_button(
-                            "refresh-project-resources",
-                            self.tr("读取节点配置", "Reload Node Configuration"),
+                    .when(!busy, |bar| {
+                        bar.child(
+                            self.configuration_button(
+                                "reload-session-resources",
+                                self.tr("刷新", "Reload"),
+                            )
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| {
+                                    shell.focus_settings_title(window);
+                                    shell.read_resource_configuration(cx);
+                                    shell.read_resource_catalog(cx);
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.focus_settings_title(window);
-                            shell.read_resource_configuration(cx);
-                            shell.read_resource_catalog(cx);
-                        })),
-                    ),
+                    }),
+            )
+            .child(
+                self.text(form.name.clone(), 18.0, palette.text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate(),
+            )
+            .when_some(form.baseline.as_ref(), |body, base| {
+                let package = base
+                    .configuration
+                    .as_ref()
+                    .and_then(|configuration| configuration.desired.main_package.as_ref());
+                let name = package.map_or_else(
+                    || self.tr("无已保存的 Package", "No saved package").to_owned(),
+                    |package| display_name(&package.identity),
+                );
+                body.child(
+                    div()
+                        .min_w_0()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .bg(palette.subtle)
+                        .child(self.text(
+                            self.tr("已保存的 Package", "Saved Package"),
+                            12.0,
+                            palette.muted,
+                        ))
+                        .child(
+                            self.text(name, 14.0, palette.text)
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        ),
                 )
-            },
-        );
-        if form.pending.is_some() || activity.pending.is_some() || activity.importing.is_some() {
+            });
+        if busy {
             let message = if activity.importing.is_some() {
                 self.tr(
                     "正在导入并核对项目技能…",
@@ -929,32 +1445,30 @@ impl Shell {
                 13.0, palette.danger,
             ));
         };
-        let state = if base.readiness == NativeReadiness::Applying {
-            self.tr(
-                "节点正在应用会话资源…",
-                "The node is applying conversation resources…",
-            )
-            .into()
-        } else if base.configuration.is_none() {
-            self.tr(
-                "此会话尚未保存资源配置。",
-                "This conversation has no saved resource configuration.",
-            )
-            .into()
-        } else {
-            match self.preferences.locale {
-                super::super::settings::Locale::EnUs => {
-                    format!("Saved revision {}", revision(base))
-                }
-                _ => format!("保存版本 {}", revision(base)),
-            }
-        };
         let setup = setup
-            .child(self.text(state, 13.0, palette.muted))
+            .when(base.readiness == NativeReadiness::Applying, |body| {
+                body.child(self.text(
+                    self.tr(
+                        "节点正在应用会话资源…",
+                        "The node is applying conversation resources…",
+                    ),
+                    13.0,
+                    palette.muted,
+                ))
+            })
             .when(
                 saved.main_package != form.draft.main_package
                     && !saved.package_instructions.is_empty(),
-                |body| body.child(self.text("保存后将清除原主包的专属指引。", 13.0, palette.muted)),
+                |body| {
+                    body.child(self.text(
+                        self.tr(
+                            "保存后将清除原主包的专属指引。",
+                            "Saving clears the previous package’s instructions.",
+                        ),
+                        13.0,
+                        palette.muted,
+                    ))
+                },
             )
             .child(
                 div().flex().flex_wrap().gap_2().children(
@@ -1039,37 +1553,44 @@ impl Shell {
             .flex_col()
             .gap_1()
             .when(entries.clone().next().is_none(), |list| {
-                list.child(self.text("此类别没有可选的已安装资源。", 13.0, palette.muted))
+                list.child(self.text(
+                    self.tr(
+                        "此类别没有可选的已安装资源。",
+                        "No selectable installed resources in this category.",
+                    ),
+                    13.0,
+                    palette.muted,
+                ))
             })
             .children(entries.map(|entry| {
-                let scope = match entry.scope {
-                    NativeScope::Project => "项目",
-                    NativeScope::Global => "全局",
-                };
-                let caption = entry.facts["version"].as_str().map_or_else(
-                    || scope.to_owned(),
-                    |version| format!("{scope} · {version}"),
-                );
                 self.configuration_row(
                     form.kind,
                     entry.reference.clone(),
                     display_name(&entry.name),
-                    caption,
+                    self.configuration_resource_caption(entry),
                     selected.contains(&entry.reference),
                     cx,
                 )
             }))
             .children(missing.map(|reference| {
                 if form.kind == NativeKind::Package {
-                    self.text("原主包不可用。请选择一个已安装主包。", 13.0, palette.danger)
-                        .into_any_element()
+                    self.text(
+                        self.tr(
+                            "原主包不可用。请选择一个已安装主包。",
+                            "The saved package is unavailable. Choose an installed package.",
+                        ),
+                        13.0,
+                        palette.danger,
+                    )
+                    .into_any_element()
                 } else {
                     let label = reference.strip_prefix("unresolved:").unwrap_or(reference);
                     let short: String = label.chars().take(160).collect();
                     self.configuration_row(
                         form.kind,
                         reference.clone(),
-                        "已保存的资源不可用".into(),
+                        self.tr("已保存的资源不可用", "Saved resource unavailable")
+                            .into(),
                         short,
                         true,
                         cx,
@@ -1097,7 +1618,21 @@ impl Shell {
                 )
             },
         );
-        setup.child(actions).child(group)
+        setup.child(group).child(actions)
+    }
+
+    fn configuration_resource_caption(&self, resource: &NativeResource) -> String {
+        let scope = match resource.scope {
+            NativeScope::Project => self.tr("项目", "Project"),
+            NativeScope::Global => self.tr("全局", "Global"),
+        };
+        resource.facts["version"]
+            .as_str()
+            .filter(|version| !version.is_empty())
+            .map_or_else(
+                || scope.to_owned(),
+                |version| format!("{scope} · {version}"),
+            )
     }
 
     fn configuration_row(
@@ -1109,8 +1644,32 @@ impl Shell {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let status = match (selected, kind) {
+            (true, NativeKind::Package) => self.tr("已选", "Selected"),
+            (true, _) => self.tr("移出配置", "Remove"),
+            (false, _) => self.tr("选择", "Select"),
+        };
+        self.configuration_choice_row(reference.clone(), name, caption, status, selected)
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                if let Some(form) = shell.resource_settings.configuration_form.as_mut() {
+                    form.choose(kind, &reference);
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn configuration_choice_row(
+        &self,
+        reference: String,
+        name: String,
+        caption: String,
+        status: &str,
+        selected: bool,
+    ) -> Stateful<Div> {
         let palette = self.palette;
-        self.configuration_button(gpui::SharedString::from(reference.clone()), "")
+        self.configuration_button(gpui::SharedString::from(reference), "")
+            .min_w_0()
+            .w_full()
             .justify_between()
             .gap_2()
             .h_auto()
@@ -1125,27 +1684,9 @@ impl Shell {
                     .child(self.text(caption, 12.0, palette.muted).truncate()),
             )
             .child(
-                self.text(
-                    if selected {
-                        if kind == NativeKind::Package {
-                            "已选主包"
-                        } else {
-                            "移出配置"
-                        }
-                    } else {
-                        "选择"
-                    },
-                    13.0,
-                    palette.muted,
-                )
-                .flex_none(),
+                self.text(status.to_owned(), 13.0, palette.muted)
+                    .flex_none(),
             )
-            .on_click(cx.listener(move |shell, _, _, cx| {
-                if let Some(form) = shell.resource_settings.configuration_form.as_mut() {
-                    form.choose(kind, &reference);
-                    cx.notify();
-                }
-            }))
     }
 
     fn configuration_button(&self, id: impl Into<gpui::ElementId>, label: &str) -> Stateful<Div> {
@@ -1163,6 +1704,45 @@ impl Shell {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn project_package_change_preserves_shared_defaults_and_requires_exact_readback() {
+        let saved = NativeSelection {
+            main_package: "old".into(),
+            package_instructions: vec!["old guide".into()],
+            skills: vec!["skill".into()],
+            extensions: vec!["extension".into()],
+            tools: NativeTools::Only {
+                names: vec!["read".into()],
+            },
+            supplementary_instructions: "keep".into(),
+        };
+        assert_eq!(selection_with_package(Some(&saved), "old"), saved);
+        let request = NativeApply {
+            expected_revision: 2,
+            operation_id: "change".into(),
+            target: selection_with_package(Some(&saved), "new"),
+            supersedes_operation_id: None,
+        };
+        assert_eq!(
+            request.target,
+            NativeSelection {
+                main_package: "new".into(),
+                package_instructions: Vec::new(),
+                ..saved.clone()
+            }
+        );
+        let mut readback = NativeProjectResources {
+            revision: 3,
+            selection: Some(saved),
+            diagnostic: None,
+        };
+        assert!(!confirmed_project_selection(&readback, &request));
+        readback.selection = Some(request.target.clone());
+        assert!(confirmed_project_selection(&readback, &request));
+        readback.revision += 1;
+        assert!(!confirmed_project_selection(&readback, &request));
+    }
 
     #[test]
     fn saved_session_selection_preserves_resources_and_unrelated_settings() {

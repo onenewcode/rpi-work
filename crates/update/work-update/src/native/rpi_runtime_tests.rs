@@ -167,6 +167,45 @@ async fn verified_preparation_keeps_old_binary_until_atomic_activation() {
 }
 
 #[tokio::test]
+async fn a_versioned_update_keeps_the_current_executable_and_selects_under_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let current = root.path().join(runtime_filename());
+    fs::write(&current, b"current executable").unwrap();
+    let archive = archive();
+    let server = Server::new(
+        archive.clone(),
+        format!("{:x}  fixture.zip", Sha256::digest(&archive)),
+        false,
+    );
+    let metadata = release(&server, &archive);
+    assert!(metadata.is_newer_than("1.2.3-rc.1"));
+    assert!(!metadata.is_newer_than("1.2.3"));
+    let prepared = prepare_archive(
+        metadata,
+        root.path().into(),
+        lock_install(root.path()).unwrap(),
+        reqwest::Client::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    prepared
+        .activate_versioned(|path| {
+            assert!(lock_install(root.path()).is_err());
+            assert_eq!(
+                path,
+                root.path().join("versions/1.2.3").join(runtime_filename())
+            );
+            assert_eq!(fs::read(path).unwrap(), b"verified fixture executable");
+            assert_eq!(fs::read(&current).unwrap(), b"current executable");
+            Ok(())
+        })
+        .unwrap();
+    assert!(no_staging(root.path()));
+    assert!(lock_install(root.path()).is_ok());
+}
+
+#[tokio::test]
 async fn invalid_digest_and_checksum_leave_existing_runtime_and_release_lock() {
     let root = tempfile::tempdir().unwrap();
     let final_binary = root.path().join(runtime_filename());

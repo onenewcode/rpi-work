@@ -457,14 +457,17 @@ impl Shell {
         let thinking = observed
             .and_then(|item| item.runtime.thinking_level.as_deref())
             .filter(|value| !value.trim().is_empty())
-            .map(|level| format!("思考等级 · {}", thinking_label(level)))
-            .unwrap_or_else(|| "思考等级".to_owned());
+            .map(thinking_label);
+        let show_thinking =
+            thinking.is_some() || controls.thinking || self.can_start_welcome_session();
         div()
             .flex()
             .items_center()
             .gap(px(2.0))
-            .child(self.config_control(ConfigField::Model, model, controls, cx))
-            .child(self.config_control(ConfigField::Thinking, &thinking, controls, cx))
+            .child(self.config_control(ConfigField::Model, Some(model), controls, cx))
+            .when(show_thinking, |bar| {
+                bar.child(self.config_control(ConfigField::Thinking, thinking, controls, cx))
+            })
             .when(self.can_check_config(controls), |bar| {
                 bar.child(
                     self.button("verify-config", "核对配置")
@@ -477,7 +480,7 @@ impl Shell {
     fn config_control(
         &self,
         field: ConfigField,
-        label: &str,
+        label: Option<&str>,
         controls: &SessionControls,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -492,28 +495,38 @@ impl Shell {
             .menu
             .as_ref()
             .filter(|menu| available && menu.field == field);
+        let button = self
+            .button(id, "")
+            .px(px(6.0))
+            .gap(px(5.0))
+            .when(menu.is_some(), |button| button.bg(palette.hover))
+            .when_some(label, |button, label| {
+                button.child(
+                    self.text(label.to_owned(), 13.0, palette.muted)
+                        .max_w(px(130.0))
+                        .truncate(),
+                )
+            })
+            .when(label.is_none(), |button| {
+                button.child(icon("gauge", 14.0, palette.muted))
+            })
+            .when(available, |button| {
+                button
+                    .child(icon("chevron-down", 10.0, palette.muted))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.toggle_config(field, cx);
+                    }))
+            })
+            .when(!available, |button| button.cursor_default());
+        let button = if field == ConfigField::Thinking {
+            self.navigation_tooltip(button, self.tr("思考等级", "Thinking Level"))
+        } else {
+            button
+        };
         div()
             .relative()
             .flex_none()
-            .child(
-                self.button(id, "")
-                    .px(px(6.0))
-                    .gap(px(5.0))
-                    .when(menu.is_some(), |button| button.bg(palette.hover))
-                    .child(
-                        self.text(label.to_owned(), 13.0, palette.muted)
-                            .max_w(px(130.0))
-                            .truncate(),
-                    )
-                    .when(available, |button| {
-                        button
-                            .child(icon("chevron-down", 10.0, palette.muted))
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.toggle_config(field, cx);
-                            }))
-                    })
-                    .when(!available, |button| button.cursor_default()),
-            )
+            .child(button)
             .when_some(menu, |control, menu| {
                 control.child(
                     div().absolute().left_0().bottom(px(34.0)).child(deferred(
