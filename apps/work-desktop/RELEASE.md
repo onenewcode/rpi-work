@@ -1,4 +1,4 @@
-## RpiWork v0.1.36
+## RpiWork v0.1.37
 
 ### 桌面会话
 
@@ -20,4 +20,4 @@
 - 桌面插件页可查看和管理插件。独立 `rpi-work` CLI 提供 `install`、`update`、`remove` 和 `list`。
 - 桌面、CLI 和 Android ARM64 下载都提供 SHA-256 校验文件。Linux 桌面包使用 `work-gpui`，Windows 桌面包使用 `work-gpui.exe`。
 
-[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.34...v0.1.36)
+[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.34...v0.1.37)
