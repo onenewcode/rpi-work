@@ -31,7 +31,8 @@ jobs:
     name: GPUI desktop / ${{ matrix.package }}
     if: ${{ !inputs.cdn_release_tag }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # Intel Mac runners need more time to build both the desktop app and CLI.
+    timeout-minutes: ${{ matrix.package == 'macos-x64' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
