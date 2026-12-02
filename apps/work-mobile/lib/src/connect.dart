@@ -50,6 +50,7 @@ class ConnectScreen extends StatefulWidget {
     this.discover,
     this.expectedNodeId,
     this.pairingLabel,
+    this.onConnected,
   });
 
   final Future<void> Function(PairingCode, bool Function()) connect;
@@ -62,6 +63,7 @@ class ConnectScreen extends StatefulWidget {
   final Future<List<NearbyNode>> Function()? discover;
   final String? expectedNodeId;
   final String? pairingLabel;
+  final VoidCallback? onConnected;
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
@@ -248,20 +250,21 @@ class _ConnectScreenState extends State<ConnectScreen>
   Future<void> _manualLogin(NodeLogin login) async {
     _reset();
     final attempt = _attempt;
+    var connected = false;
     await showWorkPanel<void>(
       context,
       title: '用户名和密码登录',
       englishTitle: 'Sign in with username and password',
       avoidKeyboard: true,
       builder: (_) => NodeLoginForm(
-        login: (address, username, secret, isCurrent) => login(
-          address,
-          username,
-          secret,
-          () => mounted && attempt == _attempt && isCurrent(),
-        ),
+        login: (address, username, secret, isCurrent) async {
+          bool current() => mounted && attempt == _attempt && isCurrent();
+          await login(address, username, secret, current);
+          connected = current();
+        },
       ),
     );
+    if (connected && mounted && attempt == _attempt) widget.onConnected?.call();
   }
 
   Future<void> _authorize() async {
@@ -273,9 +276,12 @@ class _ConnectScreenState extends State<ConnectScreen>
       _error = null;
     });
     final attempt = _attempt;
-    bool isCurrent() => mounted && attempt == _attempt;
+    final route = ModalRoute.of(context);
+    bool isCurrent() =>
+        mounted && attempt == _attempt && route?.isCurrent == true;
     try {
       await widget.connect(code, isCurrent);
+      if (isCurrent()) widget.onConnected?.call();
     } on NodeException catch (error) {
       if (isCurrent()) {
         setState(
@@ -299,20 +305,18 @@ class _ConnectScreenState extends State<ConnectScreen>
 
   Future<void> _openNearby(NearbyNode node) async {
     _reset();
-    final connect = widget.connect;
-    await Navigator.of(context).push<void>(
+    final connected = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => ConnectScreen(
+        builder: (nearbyContext) => ConnectScreen(
           expectedNodeId: node.nodeId,
           pairingLabel: node.origin.authority,
           pickImage: widget.pickImage,
-          connect: (code, isCurrent) async {
-            await connect(code, isCurrent);
-            if (mounted && isCurrent()) Navigator.of(context).pop();
-          },
+          connect: widget.connect,
+          onConnected: () => Navigator.of(nearbyContext).pop(true),
         ),
       ),
     );
+    if (mounted && connected == true) widget.onConnected?.call();
   }
 
   Widget _connectionLists(bool busy) {
@@ -539,7 +543,7 @@ class _ConnectScreenState extends State<ConnectScreen>
   @override
   Widget build(BuildContext context) {
     final code = _code;
-    final error = _error?.label(context) ?? widget.notice;
+    final error = _error?.label(context);
     final busy = _picking || _connecting;
     return Scaffold(
       appBar: AppBar(title: const WorkWordmark()),
@@ -563,6 +567,10 @@ class _ConnectScreenState extends State<ConnectScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (widget.notice case final notice? when code == null) ...[
+                    Text(notice, style: Theme.of(context).textTheme.bodyMedium),
+                    const SizedBox(height: 16),
+                  ],
                   if (code == null) _connectionLists(busy),
                   _connectionPanel(code: code, error: error, busy: busy),
                 ],

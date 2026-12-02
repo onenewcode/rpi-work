@@ -1,4 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 // Keep widget tests on the same Material theme as WorkMobileApp.
 // ignore: deprecated_member_use
@@ -13,7 +18,168 @@ import 'package:work_mobile/src/work_controls.dart';
 import 'package:work_mobile/src/work_theme.dart';
 import 'package:work_mobile/src/workspace.dart';
 
+import 'support/empty_recent_nodes.dart';
+
 void main() {
+  testWidgets('starts in the workspace and opens connections only on input', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(390, 820));
+    var scans = 0;
+    await tester.pumpWidget(
+      WorkMobileApp(
+        home: WorkHome(
+          recentNodes: EmptyRecentNodes(),
+          discover: () async {
+            scans++;
+            return [];
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(scans, 1);
+    expect(find.text('最近会话'), findsOneWidget);
+    expect(find.text('项目'), findsOneWidget);
+    expect(find.text('梳理项目结构'), findsOneWidget);
+    expect(find.text('附近节点'), findsNothing);
+    final composer = find.byKey(const ValueKey('welcome-composer'));
+    expect(tester.widget<TextField>(composer).readOnly, isTrue);
+    await tester.tap(composer);
+    await tester.pumpAndSettle();
+    expect(find.text('附近节点'), findsOneWidget);
+    expect(find.text('连接节点后即可开始对话。'), findsOneWidget);
+    expect(scans, 1);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('梳理项目结构'));
+    await tester.pumpAndSettle();
+    expect(find.text('附近节点'), findsOneWidget);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(composer).controller!.text,
+      '梳理项目结构，列出主要入口和模块边界。',
+    );
+  });
+
+  testWidgets('shows the last cached session on startup during an outage', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(390, 820));
+    FlutterSecureStorage.setMockInitialValues({});
+    final folder = Directory.systemTemp.createTempSync('rpi-workspace-ui.');
+    addTearDown(() => folder.delete(recursive: true));
+    const origin = 'https://workstation.example:13031';
+    const nodeId = 'workstation-fixture';
+    final key = sha256.convert(utf8.encode('$origin\n$nodeId'));
+    final sessionKey = sha256.convert(utf8.encode('a'));
+    final cache = '${folder.path}/node-history-v1';
+    Directory('$cache/$key').createSync(recursive: true);
+    File('$cache/connections.json').writeAsStringSync(
+      jsonEncode({
+        'nodes': [
+          {'origin': origin, 'nodeId': nodeId},
+        ],
+      }),
+    );
+    File('$cache/$key/catalog.json').writeAsStringSync(
+      jsonEncode({
+        'projects': [
+          {'id': 'alpha', 'name': 'Alpha', 'path': '/work/alpha'},
+        ],
+        'sessions': [
+          {
+            'sessionId': 'a',
+            'title': 'Cached work',
+            'projectId': 'alpha',
+            'status': 'idle',
+            'updatedAt': 0,
+            'lastSeq': 1,
+          },
+        ],
+      }),
+    );
+    File('$cache/$key/$sessionKey.snapshot.json').writeAsStringSync(
+      jsonEncode({
+        'sessionId': 'a',
+        'status': 'idle',
+        'lastSeq': 1,
+        'messages': [
+          {'role': 'assistant', 'content': 'Cached reply'},
+        ],
+        'events': [],
+      }),
+    );
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        WorkMobileApp(
+          home: WorkHome(
+            recentNodes: RecentNodes(directory: () async => folder),
+            discover: () async => [],
+          ),
+        ),
+      );
+      await _waitForWidget(tester, find.text('Cached work'));
+      expect(find.text('附近节点'), findsNothing);
+      await tester.tap(find.text('Cached work'));
+      await _waitForWidget(tester, find.text('Cached reply'));
+    });
+    expect(find.text('Cached reply'), findsOneWidget);
+    expect(find.byTooltip('离线'), findsOneWidget);
+  });
+
+  for (final interrupted in [false, true]) {
+    testWidgets(
+      interrupted
+          ? 'a failed first sync keeps the welcome draft without sending on reconnect'
+          : 'a welcome prompt creates one session and sends through its composer',
+      (tester) async {
+        _setViewport(tester, const Size(390, 820));
+        final node = _Node(
+          const WorkspaceCatalog(
+            projects: [
+              WorkProject(id: 'alpha', name: 'Alpha', path: '/work/alpha'),
+            ],
+            sessions: [],
+          ),
+        )..commands = {'prompt'};
+        if (interrupted) {
+          node.nextSnapshotError = const NodeException('The node is offline.');
+        }
+        final draft = TextEditingController();
+        addTearDown(draft.dispose);
+        await tester.pumpWidget(
+          WorkMobileApp(
+            home: WorkspaceScreen(
+              node: node,
+              welcomeDraft: draft,
+              disconnect: () => fail('Unexpected disconnect'),
+              authorizationLost: () => fail('Unexpected authorization loss'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final composer = find.byKey(const ValueKey('welcome-composer'));
+        await tester.enterText(composer, 'First message');
+        await tester.tap(find.byTooltip('发送消息'));
+        await tester.pumpAndSettle();
+        expect(node.sessionProjects, ['alpha']);
+        if (interrupted) {
+          await tester.pump(const Duration(seconds: 2));
+          await tester.pumpAndSettle();
+          expect(node.openedSessions, ['new']);
+          expect(node.prompts, isEmpty);
+          final field = tester.widget<TextField>(find.byType(TextField));
+          expect(field.controller!.text, 'First message');
+        } else {
+          expect(node.prompts, [('new', 'First message')]);
+          expect(find.text('First message'), findsOneWidget);
+        }
+      },
+    );
+  }
+
   testWidgets(
     'recent sessions and the directory tree share their expansion state',
     (tester) async {
@@ -1425,10 +1591,13 @@ class _Node extends Fake implements WorkNode {
   WorkspaceCatalog data;
   Future<WorkspaceCatalog> Function()? nextCatalog;
   Future<void>? projectGate;
+  NodeException? nextSnapshotError;
   int catalogCalls = 0;
   final createdProjects = <String>[];
   final sessionProjects = <String>[];
   final openedSessions = <String>[];
+  final prompts = <(String, String)>[];
+
   final renames = <(String, String)>[];
   final preferences = <({String id, bool? pinned, bool? archived})>[];
 
@@ -1525,16 +1694,24 @@ class _Node extends Fake implements WorkNode {
   );
 
   @override
-  Future<SessionSnapshot> snapshot(String id, {int? limit}) async =>
-      SessionSnapshot(
-        sessionId: id,
-        status: 'idle',
-        lastSeq: 0,
-        messages: messages,
-        events: const [],
-        pendingDialogs: const [],
-        hasMore: false,
-      );
+  Future<SessionSnapshot> snapshot(String id, {int? limit}) async {
+    if (nextSnapshotError case final error?) {
+      nextSnapshotError = null;
+      throw error;
+    }
+    return SessionSnapshot(
+      sessionId: id,
+      status: 'idle',
+      lastSeq: 0,
+      messages: messages,
+      events: const [],
+      pendingDialogs: const [],
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<void> prompt(String id, String text) async => prompts.add((id, text));
 
   List<Json> messages = const [];
   final _stream = StreamController<WireEvent>.broadcast();
@@ -1551,4 +1728,13 @@ class _Node extends Fake implements WorkNode {
     if (onSubscribed != null) scheduleMicrotask(onSubscribed);
     return _stream.stream;
   }
+}
+
+Future<void> _waitForWidget(WidgetTester tester, Finder finder) async {
+  for (var attempt = 0; attempt < 50; attempt++) {
+    await tester.pump(const Duration(milliseconds: 20));
+    if (finder.evaluate().isNotEmpty) return;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+  expect(finder, findsOneWidget);
 }

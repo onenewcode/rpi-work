@@ -3,11 +3,13 @@ import 'dart:ui';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart'
-    show FilledButton, InputBorder, OutlinedButton, TextField, Theme;
+    show FilledButton, InputBorder, OutlinedButton, TextField, Theme, ValueKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/conversation/conversation.dart';
 import 'package:work_mobile/src/node/work_node.dart';
+
+import 'support/empty_recent_nodes.dart';
 
 void main() {
   for (final brightness in Brightness.values) {
@@ -29,7 +31,18 @@ void main() {
           addTearDown(tester.view.resetDevicePixelRatio);
           addTearDown(platform.clearPlatformBrightnessTestValue);
           addTearDown(platform.clearTextScaleFactorTestValue);
-          await tester.pumpWidget(const WorkMobileApp());
+          await tester.pumpWidget(
+            WorkMobileApp(
+              home: WorkHome(
+                recentNodes: EmptyRecentNodes(),
+                discover: () async => [],
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final composer = find.byKey(const ValueKey('welcome-composer'));
+          expect(composer.hitTestable(), findsOneWidget);
+          await tester.tap(find.byTooltip('节点连接'));
           await tester.pumpAndSettle();
           final camera = find.text('打开相机');
           final gallery = find.text('从相册选取');

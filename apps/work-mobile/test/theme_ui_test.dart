@@ -7,6 +7,8 @@ import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/work_controls.dart';
 import 'package:work_mobile/src/work_theme.dart';
 
+import 'support/empty_recent_nodes.dart';
+
 void main() {
   test('091 light Codex palette matches GPUI chrome and contrast', () {
     final theme = workTheme(Brightness.light);
@@ -84,7 +86,9 @@ void main() {
     tester,
   ) async {
     await _dark(tester);
-    final context = tester.element(find.text('打开相机'));
+    final context = tester.element(
+      find.byKey(const ValueKey('welcome-composer')),
+    );
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final filled = theme.filledButtonTheme.style!.overlayColor!;
@@ -139,10 +143,16 @@ void main() {
     tester,
   ) async {
     await _dark(tester);
-    SystemUiOverlayStyle overlay() =>
-        Theme.of(tester.element(find.byType(AppBar)))
-            .appBarTheme
-            .systemOverlayStyle!;
+    SystemUiOverlayStyle overlay() => tester
+        .widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+          find
+              .ancestor(
+                of: find.byKey(const ValueKey('welcome-composer')),
+                matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
+              )
+              .first,
+        )
+        .value;
     expect(overlay().statusBarIconBrightness, Brightness.light);
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
     await tester.pumpAndSettle();
@@ -204,8 +214,7 @@ void main() {
     tester.view.viewPadding = const FakeViewPadding(bottom: 38);
     addTearDown(tester.view.resetPadding);
     addTearDown(tester.view.resetViewPadding);
-    await tester.pumpWidget(const WorkMobileApp());
-    await tester.pumpAndSettle();
+    await _openConnections(tester);
     for (final button in [
       find.byType(OutlinedButton),
       find.byType(FilledButton),
@@ -221,14 +230,24 @@ void main() {
     tester,
   ) async {
     _viewport(tester, const Size(1024, 768));
-    await tester.pumpWidget(const WorkMobileApp());
-    await tester.pumpAndSettle();
+    await _openConnections(tester);
     final viewport = tester.getRect(find.byType(SingleChildScrollView));
     expect(viewport.center.dx, closeTo(512, 1));
     expect(viewport.width, lessThanOrEqualTo(460));
     expect(find.text('打开相机').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+}
+
+Future<void> _openConnections(WidgetTester tester) async {
+  await tester.pumpWidget(
+    WorkMobileApp(
+      home: WorkHome(recentNodes: EmptyRecentNodes(), discover: () async => []),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.byTooltip('节点连接'));
+  await tester.pumpAndSettle();
 }
 
 Future<void> _dark(WidgetTester tester, {Widget? home}) async {

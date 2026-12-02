@@ -15,6 +15,7 @@ import 'work_controls.dart';
 import 'work_language.dart';
 import 'work_theme.dart';
 import 'work_settings.dart';
+import 'workspace_welcome.dart';
 
 const _presentationChannel = MethodChannel(
   'rpi_work/conversation_presentation',
@@ -29,14 +30,18 @@ class WorkspaceScreen extends StatefulWidget {
     this.showUpdates,
     this.authorizationRevision = 0,
     this.reauthorize,
+    this.welcomeDraft,
+    this.connectForInput,
   });
 
-  final WorkNode node;
+  final WorkNode? node;
   final VoidCallback disconnect;
   final VoidCallback authorizationLost;
   final VoidCallback? showUpdates;
   final int authorizationRevision;
   final VoidCallback? reauthorize;
+  final TextEditingController? welcomeDraft;
+  final VoidCallback? connectForInput;
 
   @override
   State<WorkspaceScreen> createState() => _WorkspaceScreenState();
@@ -47,6 +52,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final _submissions = <String, SessionSubmission>{};
   final _uncertainBranches = <String>{};
   final _search = TextEditingController();
+  final _welcomeFocus = FocusNode();
   final _drawerSearch = TextEditingController();
   final _aggregateTools = ValueNotifier(false);
   final _openProjects = <String>{};
@@ -70,6 +76,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   bool _includeArchived = false;
   bool _onlyActive = false;
   bool _busy = false;
+  bool _online = false;
+  bool _checkingInput = false;
   int _catalogRevision = 0;
 
   @override
@@ -78,7 +86,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
-    if (widget.node.keepsHistory) unawaited(_restoreCatalog());
+    if (widget.node?.keepsHistory == true) unawaited(_restoreCatalog());
     unawaited(_refresh());
     unawaited(_loadPresentation());
     if (_foreground) _startRefreshTimer();
@@ -93,7 +101,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _restoreCatalog() async {
-    final catalog = await widget.node.cachedCatalog();
+    final catalog = await widget.node?.cachedCatalog();
     if (mounted && _catalog == null && catalog != null) {
       setState(() => _catalog = catalog);
     }
@@ -101,6 +109,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   void _startRefreshTimer() {
     _refreshTimer?.cancel();
+    if (widget.node == null) return;
     _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(_refresh());
     });
@@ -122,6 +131,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   @override
   void dispose() {
     _search.dispose();
+    _welcomeFocus.dispose();
     _drawerSearch.dispose();
     _aggregateTools.dispose();
     _refreshTimer?.cancel();
@@ -130,7 +140,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _refresh({bool manual = false}) async {
-    if (_busy) return;
+    if (_busy || widget.node == null) return;
     final active = _loading;
     if (active != null) {
       if (!manual) return active;
@@ -143,7 +153,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       setState(() => _error = null);
     }
     final revision = _catalogRevision;
-    final pending = _loadCatalog(revision);
+    final pending = _loadCatalog(widget.node!, revision);
     _loading = pending;
     try {
       await pending;
@@ -152,20 +162,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
-  Future<void> _loadCatalog(int revision) async {
+  Future<void> _loadCatalog(WorkNode node, int revision) async {
     final foregroundRevision = _foregroundRevision;
     try {
-      final catalog = await widget.node.catalog();
+      final catalog = await node.catalog();
       if (!mounted || revision != _catalogRevision) return;
       setState(() {
         _catalog = catalog;
+        _online = true;
         _error = null;
         if (!catalog.projects.any((project) => project.id == _projectId)) {
           _projectId = null;
         }
       });
-      if (widget.node.keepsHistory) {
-        unawaited(widget.node.cacheRecentSessions(catalog));
+      if (node.keepsHistory) {
+        unawaited(node.cacheRecentSessions(catalog));
       }
       if (_foreground && foregroundRevision == _foregroundRevision) {
         _notifySettlements(catalog.sessions);
@@ -175,9 +186,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _notificationBaseline = null;
       if (error.authorizationLost) {
         widget.authorizationLost();
-        if (!widget.node.keepsHistory) return;
+        if (!node.keepsHistory) return;
       }
-      setState(() => _error = error);
+      _welcomeFocus.unfocus();
+      setState(() {
+        _online = false;
+        _error = error;
+      });
     }
   }
 
@@ -241,7 +256,93 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
   }
 
+  Future<bool> _ensureWelcomeConnection({bool refresh = false}) async {
+    if (_checkingInput || _busy) return false;
+    if (widget.node != null && (!_online || refresh)) {
+      setState(() => _checkingInput = true);
+      try {
+        final pending = _loading;
+        if (pending != null) {
+          await pending;
+        } else {
+          await _refresh(manual: true);
+        }
+      } finally {
+        if (mounted) setState(() => _checkingInput = false);
+      }
+      if (!mounted) return false;
+    }
+    if (_online) return true;
+    _welcomeFocus.unfocus();
+    if (_error?.authorizationLost == true && widget.reauthorize != null) {
+      widget.reauthorize!();
+    } else {
+      (widget.connectForInput ?? widget.disconnect)();
+    }
+    return false;
+  }
+
+  Future<void> _focusWelcome() async {
+    if (!await _ensureWelcomeConnection() || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _online && _selected == null) _welcomeFocus.requestFocus();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _sendWelcome() async {
+    final draft = widget.welcomeDraft!;
+    if (draft.text.trim().isEmpty) {
+      await _focusWelcome();
+      return;
+    }
+    if (!await _ensureWelcomeConnection(refresh: true) || !mounted) return;
+    final node = widget.node!;
+    _welcomeFocus.unfocus();
+    final projects = _catalog!.projects;
+    if (projects.isEmpty) {
+      await _createProject();
+      return;
+    }
+    final projectId =
+        _projectId ??
+        (projects.length == 1
+            ? projects.single.id
+            : await _chooseProject(projects));
+    if (!mounted || projectId == null || _busy || draft.text.trim().isEmpty) {
+      return;
+    }
+    final text = draft.text;
+    await _mutate(() async {
+      final id = await node.createSession(projectId);
+      if (!mounted) return;
+      final submission = _submissions.putIfAbsent(id, SessionSubmission.new);
+      if (draft.text == text) draft.clear();
+      if (_selected != null) {
+        submission.changeDraft(text);
+        return;
+      }
+      submission.prepareFirstPrompt(text);
+      _openConversation(
+        SessionSummary(
+          id: id,
+          title: context.tr('新会话', 'New session'),
+          projectId: projectId,
+          status: 'idle',
+          updatedAt: DateTime.now().millisecondsSinceEpoch,
+          lastSeq: 0,
+          pinned: false,
+          archived: false,
+        ),
+      );
+    });
+  }
+
   Future<void> _createProject() async {
+    if (widget.welcomeDraft != null && !await _ensureWelcomeConnection()) {
+      return;
+    }
+    if (!mounted) return;
     final name = await showDialog<String>(
       context: context,
       builder: (context) => _NameDialog(
@@ -251,7 +352,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     );
     if (!mounted || name == null) return;
     await _mutate(() async {
-      final project = await widget.node.createProject(name);
+      final project = await widget.node!.createProject(name);
       if (!mounted) return;
       setState(() {
         _catalog = WorkspaceCatalog(
@@ -269,13 +370,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _newSession({String? inProject}) async {
+    if (widget.welcomeDraft != null && !await _ensureWelcomeConnection()) {
+      return;
+    }
+    if (!mounted) return;
     final projects = _catalog?.projects ?? const <WorkProject>[];
     if (_busy || projects.isEmpty) return;
     final projectId = inProject ?? _projectId ?? await _chooseProject(projects);
     if (!mounted || projectId == null || _busy) return;
     await _mutate(() async {
-      final id = await widget.node.createSession(projectId);
-      final summary = await widget.node.getSession(id);
+      final id = await widget.node!.createSession(projectId);
+      final summary = await widget.node!.getSession(id);
       if (mounted) _openConversation(summary);
     });
   }
@@ -458,7 +563,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
 
   Future<void> _showSettings() => showWorkSettings(
     context,
-    nodeDetails: _nodeDetails,
+    nodeDetails: widget.node == null ? widget.disconnect : _nodeDetails,
     showUpdates: widget.showUpdates,
     aggregateTools: _aggregateTools,
     setAggregateTools: _setAggregateTools,
@@ -504,7 +609,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ),
     );
     if (!mounted || title == null || title == session.title) return;
-    await _mutate(() => widget.node.renameSession(session.id, title));
+    await _mutate(() => widget.node!.renameSession(session.id, title));
   }
 
   Future<void> _forkFromQuestion(SessionSummary session, String entryId) async {
@@ -545,8 +650,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     await _mutate(() async {
       try {
         final id = entryId == null
-            ? await widget.node.cloneSession(source.id, title: title)
-            : await widget.node.forkSession(
+            ? await widget.node!.cloneSession(source.id, title: title)
+            : await widget.node!.forkSession(
                 source.id,
                 entryId: entryId,
                 title: title,
@@ -556,7 +661,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           throw const NodeException('节点返回了已有会话的 ID。', outcomeUnknown: true);
         }
         destination = id;
-        final summary = await widget.node.getSession(id);
+        final summary = await widget.node!.getSession(id);
         if (!mounted) return;
         if (source.projectId != null && summary.projectId != source.projectId) {
           throw NodeException(
@@ -775,7 +880,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         Padding(
           padding: const EdgeInsets.all(10),
           child: SelectableText(
-            '${widget.node.origin}',
+            '${widget.node!.origin}',
             contextMenuBuilder: workEditableMenu,
           ),
         ),
@@ -791,7 +896,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         WorkPanelAction(
           icon: LucideIcons300.logOut,
-          label: widget.node.keepsHistory
+          label: widget.node!.keepsHistory
               ? context.tr('返回连接列表', 'Back to connections')
               : context.tr('断开连接', 'Disconnect'),
           onPressed: () {
@@ -806,7 +911,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   @override
   Widget build(BuildContext context) {
     final selected = _selected;
-    if (selected != null) {
+    final node = widget.node;
+    if (selected != null && node != null) {
       final current =
           _catalog?.sessions
               .where((session) => session.id == selected.id)
@@ -826,7 +932,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           key: ValueKey('reveal-${selected.id}'),
           child: ConversationScreen(
             key: ValueKey(selected.id),
-            node: widget.node,
+            node: node,
             session: current,
             submission: _submissions.putIfAbsent(
               selected.id,
@@ -854,7 +960,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ? null
                 : () => showProjectBrowser(
                     context,
-                    widget.node,
+                    node,
                     current.projectId!,
                     authorizationLost: widget.authorizationLost,
                   ),
@@ -865,7 +971,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               unawaited(
                 showProjectBrowser(
                   context,
-                  widget.node,
+                  node,
                   projectId,
                   authorizationLost: widget.authorizationLost,
                   initialPath: link.path,
@@ -889,7 +995,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         body: SafeArea(
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
+              constraints: BoxConstraints(
+                maxWidth: widget.welcomeDraft == null ? 720 : 1060,
+              ),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(10, 8, 10, 12),
                 child: Material(
@@ -925,15 +1033,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 style: theme.textTheme.titleMedium!.copyWith(
                                   fontWeight: FontWeight.w700,
                                 ),
-                                child: const WorkWordmark(logoSize: 34),
+                                child: widget.welcomeDraft == null
+                                    ? const WorkWordmark(logoSize: 34)
+                                    : Text(context.tr('工作区', 'Workspace')),
                               ),
                             ),
-                            if (widget.node.keepsHistory)
+                            if (widget.welcomeDraft != null ||
+                                node?.keepsHistory == true)
                               IconButton(
-                                tooltip: context.tr(
-                                  '返回连接列表',
-                                  'Back to connections',
-                                ),
+                                tooltip: context.tr('节点连接', 'Node connections'),
                                 onPressed: widget.disconnect,
                                 icon: const Icon(workNodeIcon, size: 20),
                               ),
@@ -941,7 +1049,46 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         ),
                       ),
                       const Divider(),
-                      Expanded(child: _navigationList()),
+                      if (widget.welcomeDraft case final draft?)
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final welcome = WorkspaceWelcome(
+                                draft: draft,
+                                focus: _welcomeFocus,
+                                online: _online,
+                                busy: _busy || _checkingInput,
+                                onInput: _focusWelcome,
+                                onSend: _sendWelcome,
+                                projectName: _projectNames[_projectId],
+                              );
+                              if (constraints.maxWidth >= 760) {
+                                return Row(
+                                  children: [
+                                    SizedBox(
+                                      width: 355,
+                                      child: _navigationList(),
+                                    ),
+                                    const VerticalDivider(),
+                                    Expanded(child: welcome),
+                                  ],
+                                );
+                              }
+                              return Column(
+                                children: [
+                                  Expanded(
+                                    child: _navigationList(
+                                      welcome: welcome.shortcuts(context),
+                                    ),
+                                  ),
+                                  welcome.composer(context),
+                                ],
+                              );
+                            },
+                          ),
+                        )
+                      else
+                        Expanded(child: _navigationList()),
                       if (MediaQuery.viewInsetsOf(context).bottom == 0)
                         WorkSettingsFooter(onPressed: _showSettings),
                     ],
@@ -963,7 +1110,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
-  Widget _navigationList({VoidCallback? closeDrawer}) {
+  Widget _navigationList({VoidCallback? closeDrawer, Widget? welcome}) {
     final compact = closeDrawer != null;
     final catalog = _catalog;
     final projects = catalog?.projects ?? const <WorkProject>[];
@@ -1033,6 +1180,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ? const EdgeInsets.fromLTRB(10, 6, 10, 12)
             : const EdgeInsets.fromLTRB(16, 12, 16, 16),
         children: [
+          ?welcome,
           Row(
             children: [
               Expanded(
@@ -1064,7 +1212,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 Flexible(
                   flex: 2,
                   child: FilledButton.icon(
-                    onPressed: _busy || projects.isEmpty ? null : _newSession,
+                    onPressed:
+                        _busy || (projects.isEmpty && widget.node != null)
+                        ? null
+                        : _newSession,
                     icon: const Icon(LucideIcons300.plus, size: 16),
                     label: Text(context.tr('新建会话', 'New session')),
                   ),
@@ -1099,14 +1250,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ],
           ),
           const SizedBox(height: 8),
-          if (_busy || (catalog == null && _error == null))
+          if (_busy ||
+              (widget.node != null && catalog == null && _error == null))
             LinearProgressIndicator(
               semanticsLabel: _busy
                   ? context.tr('正在保存更改', 'Saving changes')
                   : context.tr('正在读取项目和会话', 'Loading projects and sessions'),
             ),
           if (_error case final error?
-              when catalog == null || !widget.node.keepsHistory) ...[
+              when widget.welcomeDraft == null &&
+                  (catalog == null || !widget.node!.keepsHistory)) ...[
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
               child: Semantics(
@@ -1135,6 +1288,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   child: Text(context.tr('重试', 'Retry')),
                 ),
               ),
+          ],
+          if (catalog == null &&
+              widget.welcomeDraft != null &&
+              query.isEmpty) ...[
+            _sectionHeading(context.tr('最近会话', 'Recent sessions'), theme),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text(context.tr('暂无本地会话。', 'No local sessions yet.')),
+            ),
+            _sectionHeading(context.tr('项目', 'Projects'), theme),
           ],
           if (catalog != null) ...[
             if (query.isNotEmpty) ...[
@@ -1192,11 +1355,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               ),
             if (query.isEmpty) ...[
               const Divider(),
+              if (widget.welcomeDraft != null)
+                _sectionHeading(context.tr('项目', 'Projects'), theme),
               Row(
                 children: [
                   Expanded(
                     child: _NavigationBranch(
-                      title: widget.node.origin.authority,
+                      title: widget.node!.origin.authority,
                       icon: workNodeIcon,
                       expanded: _nodeOpen,
                       onPressed: () => setState(() => _nodeOpen = !_nodeOpen),
@@ -1577,14 +1742,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         await _branchSession(session);
       case 'pin':
         await _mutate(
-          () => widget.node.setSessionPreferences(
+          () => widget.node!.setSessionPreferences(
             session.id,
             pinned: !session.pinned,
           ),
         );
       case 'archive':
         await _mutate(
-          () => widget.node.setSessionPreferences(
+          () => widget.node!.setSessionPreferences(
             session.id,
             archived: !session.archived,
           ),

@@ -101,23 +101,47 @@ class WorkHome extends StatefulWidget {
 class _WorkHomeState extends State<WorkHome> {
   WorkNode? _node;
   late final _recent = widget.recentNodes ?? RecentNodes();
+  final _welcomeDraft = TextEditingController();
   List<RecentNode> _connections = const [];
+  Future<List<NearbyNode>>? _startupDiscovery;
+  late final DateTime _startupScanTime;
+  bool _showingConnections = false;
   int _authorizationRevision = 0;
   AndroidUpdates? _updates;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_loadRecent());
+    unawaited(_loadRecent(openLatest: true));
+    _startupScanTime = DateTime.now();
+    final scan = _startupDiscovery = Future.sync(widget.discover);
+    scan.ignore();
     if (Platform.isAndroid) {
       _updates = AndroidUpdates(onAutomaticallyPrepared: _notifyUpdate)
         ..start();
     }
   }
 
-  Future<void> _loadRecent() async {
+  Future<void> _loadRecent({bool openLatest = false}) async {
     final connections = await _recent.load();
-    if (mounted) setState(() => _connections = connections);
+    if (!mounted) return;
+    setState(() {
+      _connections = connections;
+      if (openLatest && _node == null && connections.isNotEmpty) {
+        _node = _recent.open(connections.first);
+      }
+    });
+  }
+
+  Future<List<NearbyNode>> _discover() {
+    final startup = _startupDiscovery;
+    _startupDiscovery = null;
+    if (startup != null &&
+        DateTime.now().difference(_startupScanTime) <
+            const Duration(seconds: 15)) {
+      return startup;
+    }
+    return widget.discover();
   }
 
   void _remember(WorkNode node) {
@@ -125,10 +149,13 @@ class _WorkHomeState extends State<WorkHome> {
   }
 
   void _openRecent(RecentNode entry) {
-    if (_node != null) return;
+    if (_node?.recentNode.key == entry.key) {
+      setState(() => _authorizationRevision++);
+      return;
+    }
     final node = _recent.open(entry);
     _remember(node);
-    setState(() => _node = node);
+    _switchNode(node);
   }
 
   void _notifyUpdate() {
@@ -157,15 +184,13 @@ class _WorkHomeState extends State<WorkHome> {
     String address,
     String username,
     String password,
-    bool Function() isCurrent, {
-    String? expectedNodeId,
-  }) async {
+    bool Function() isCurrent,
+  ) async {
     final node = await WorkNode.login(
       address,
       username,
       password,
       isCurrent: isCurrent,
-      expectedNodeId: expectedNodeId,
     );
     _acceptNode(node, isCurrent);
   }
@@ -175,14 +200,53 @@ class _WorkHomeState extends State<WorkHome> {
       unawaited(node.logout().catchError((Object _) {}));
       return;
     }
+    final previous = _node;
+    if (previous != null &&
+        previous.recentNode.key == node.recentNode.key &&
+        previous.usesPairing == node.usesPairing) {
+      _acceptRenewal(previous, node, isCurrent);
+      return;
+    }
     _remember(node);
+    _switchNode(node);
+  }
+
+  void _switchNode(WorkNode node) {
+    _node?.close();
     setState(() => _node = node);
   }
 
-  void _disconnect(WorkNode node) {
-    if (!mounted || !identical(_node, node)) return;
-    node.close();
-    setState(() => _node = null);
+  Future<void> _showConnections({bool forInput = false}) async {
+    if (_showingConnections) return;
+    _showingConnections = true;
+    try {
+      await _loadRecent();
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (connectionContext) => ConnectScreen(
+            connect: _connect,
+            login: _login,
+            recent: _connections,
+            openRecent: (entry) {
+              _openRecent(entry);
+              Navigator.of(connectionContext).pop();
+            },
+            discover: _discover,
+            showUpdates: _updates == null ? null : _showUpdates,
+            notice: forInput
+                ? connectionContext.tr(
+                    '连接节点后即可开始对话。',
+                    'Connect to a node to start a conversation.',
+                  )
+                : null,
+            onConnected: () => Navigator.of(connectionContext).pop(),
+          ),
+        ),
+      );
+    } finally {
+      _showingConnections = false;
+    }
   }
 
   void _acceptRenewal(
@@ -248,6 +312,7 @@ class _WorkHomeState extends State<WorkHome> {
 
   @override
   void dispose() {
+    _welcomeDraft.dispose();
     _updates?.dispose();
     _node?.close();
     super.dispose();
@@ -256,25 +321,16 @@ class _WorkHomeState extends State<WorkHome> {
   @override
   Widget build(BuildContext context) {
     final node = _node;
-    final showUpdates = _updates == null ? null : _showUpdates;
-    if (node == null) {
-      return ConnectScreen(
-        connect: _connect,
-        login: _login,
-        recent: _connections,
-        openRecent: _openRecent,
-        discover: widget.discover,
-        showUpdates: showUpdates,
-      );
-    }
     return WorkspaceScreen(
       key: ObjectKey(node),
       node: node,
-      showUpdates: showUpdates,
-      disconnect: () => _disconnect(node),
-      authorizationLost: node.markAuthorizationLost,
+      welcomeDraft: _welcomeDraft,
+      showUpdates: _updates == null ? null : _showUpdates,
+      disconnect: () => unawaited(_showConnections()),
+      connectForInput: () => unawaited(_showConnections(forInput: true)),
+      authorizationLost: () => node?.markAuthorizationLost(),
       authorizationRevision: _authorizationRevision,
-      reauthorize: () => unawaited(_reauthorize(node)),
+      reauthorize: node == null ? null : () => unawaited(_reauthorize(node)),
     );
   }
 }

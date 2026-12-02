@@ -30,6 +30,7 @@ typedef _StatusAction = ({String label, IconData icon, VoidCallback run});
 class SessionSubmission extends ChangeNotifier {
   String draft = '';
   int draftRevision = 0;
+  int? _firstPromptRevision;
   final _attachments = <DraftAttachment>[];
   final _reclaimedImages = <ReclaimedQueueImage>[];
   final _activityOverrides = <String, bool>{};
@@ -46,6 +47,11 @@ class SessionSubmission extends ChangeNotifier {
     draft = value;
     draftRevision++;
     refresh();
+  }
+
+  void prepareFirstPrompt(String value) {
+    changeDraft(value);
+    _firstPromptRevision = draftRevision;
   }
 
   void refresh() => notifyListeners();
@@ -204,6 +210,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool _cancelRequested = false;
   bool _canReadState = false;
   bool _composerFocused = false;
+  int? _firstPromptRevision;
   int _generation = 0;
   int _failures = 0;
   int _limit = 80;
@@ -216,6 +223,8 @@ class _ConversationScreenState extends State<ConversationScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _firstPromptRevision = _submission._firstPromptRevision;
+    _submission._firstPromptRevision = null;
     _draft.addListener(_draftUpdated);
     _submission.addListener(_submissionChanged);
     _scroll.addListener(_updateLatestShortcut);
@@ -287,6 +296,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         state == AppLifecycleState.paused) {
       if (!_active) return;
       _active = false;
+      _firstPromptRevision = null;
       _trace.interrupt();
       stopAutoRead(sessionId: _id);
       _generation++;
@@ -385,6 +395,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       }
       widget.previewChanged?.call(projection.latestPreview);
       if (openError != null) {
+        _firstPromptRevision = null;
         if (widget.node.keepsHistory) _liveFailed(generation, openError);
         return;
       }
@@ -555,6 +566,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       unawaited(_refreshRuntimeSummary());
       _checkReadback();
     } else if (!wasCaughtUp && _caughtUp) {
+      _sendFirstPrompt();
       _checkReadback();
     }
     if (nearEnd) _scrollToEnd();
@@ -578,6 +590,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _online = true;
         _connectionError = null;
       });
+      _sendFirstPrompt();
       _checkReadback();
     } on NodeException catch (error) {
       _liveFailed(generation, error);
@@ -586,6 +599,7 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   void _liveFailed(int generation, Object? error) {
     if (!_current(generation)) return;
+    _firstPromptRevision = null;
     if (error is NodeException && error.authorizationLost) {
       widget.authorizationLost();
       if (!widget.node.keepsHistory) return;
@@ -903,6 +917,13 @@ class _ConversationScreenState extends State<ConversationScreen>
                 ),
         ),
       );
+  }
+
+  void _sendFirstPrompt() {
+    final revision = _firstPromptRevision;
+    if (revision == null || !_caughtUp) return;
+    _firstPromptRevision = null;
+    if (revision == _submission.draftRevision && _canSend) unawaited(_send());
   }
 
   Future<void> _send({bool continueRun = false}) async {
