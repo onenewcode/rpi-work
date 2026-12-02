@@ -4,7 +4,7 @@
 
 [中文 README](README.md) · [Latest release](https://github.com/pi-rust/rpi-work/releases/latest) · [All releases](https://github.com/pi-rust/rpi-work/releases) · [CI](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [Documentation](#documentation)
 
-The current release is **RPI Work v0.1.27**, with GPUI desktop packages and a Flutter Android APK.
+The current release is **RpiWork v0.1.34**, with GPUI desktop packages and a Flutter Android APK.
 
 > This project is released under the [MIT License](LICENSE). Commercial plans, official services, and paid support are still being planned; the MIT grant itself permits commercial use. See the [legal and commercial status](docs/legal/licensing.md) for details.
 
