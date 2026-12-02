@@ -40,7 +40,9 @@ android {
             val overrideValue = providers.environmentVariable(key).filter {
                 key == "RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS" || it.isNotBlank()
             }
-            val value = overrideValue.orElse(downloadDefaults.getValue(key) as String)
+            val defaultValue = downloadDefaults[key] as? String
+                ?: error("Missing string download default for $key")
+            val value = overrideValue.orElse(defaultValue)
             buildConfigField("String", key, JsonOutput.toJson(value.get().trim()))
         }
     }

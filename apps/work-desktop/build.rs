@@ -56,9 +56,18 @@ fn embed_agent_extension(out: &std::path::Path, os: &str) {
         println!("cargo:rerun-if-changed={path}");
     }
     let target = std::env::var("TARGET").expect("Cargo target triple");
-    // Use a separate build directory so the nested Cargo invocation never
-    // waits on the desktop workspace's own build-directory lock.
-    let build = out.join("agent-extension-target");
+    // Keep the nested Cargo lock separate. On Windows use a short path so
+    // MSVC can open linker inputs even when the desktop OUT_DIR is deeply nested.
+    let temporary = (os == "windows").then(|| {
+        tempfile::Builder::new()
+            .prefix("rpi-")
+            .tempdir()
+            .expect("create Windows agent extension build directory")
+    });
+    let build = temporary.as_ref().map_or_else(
+        || out.join("agent-extension-target"),
+        |directory| directory.path().to_owned(),
+    );
     let status = std::process::Command::new(std::env::var_os("CARGO").expect("Cargo executable"))
         .args([
             "build",
@@ -83,9 +92,11 @@ fn embed_agent_extension(out: &std::path::Path, os: &str) {
         "macos" => "libwork_desktop_agent.dylib",
         _ => "libwork_desktop_agent.so",
     };
-    let library = build.join(target).join("release").join(library);
+    let embedded = out.join(library);
+    std::fs::copy(build.join(target).join("release").join(library), &embedded)
+        .expect("stage the desktop agent extension for embedding");
     println!(
         "cargo:rustc-env=RPI_WORK_DESKTOP_AGENT={}",
-        library.display()
+        embedded.display()
     );
 }
