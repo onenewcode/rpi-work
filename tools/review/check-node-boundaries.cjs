@@ -16,7 +16,15 @@ for (const [name, relativePath] of privatePackages) {
   const manifest = fs.readFileSync(path.join(root, relativePath, 'Cargo.toml'),'utf8');
   assert(/publish\s*=\s*false/.test(manifest), `${name} must remain private to Work`);
   assert(!manifest.includes('../../vendor/'), `${name} must use local Work packages`);
-  assert(!manifest.includes('rpi-plugin-sdk'), `${name} must not load a plugin as its owner`);
+  if (name !== 'work-node-host') {
+    assert(!manifest.includes('rpi-plugin-sdk'), `${name} must not load a plugin as its owner`);
+  } else {
+    const service = fs.readFileSync(path.join(root, relativePath, 'src/service.rs'), 'utf8');
+    assert(/^rpi-plugin-sdk\s*=\s*\{[^}\n]*features\s*=\s*\["stdio"\][^}\n]*\}/m.test(manifest),
+      'Work uses the plugin SDK for the service control pipe');
+    assert.deepEqual(service.match(/^.*rpi_plugin_sdk.*$/gm), ['use rpi_plugin_sdk::stdio::{InputLine, StdinLines};']);
+    assert(!fs.existsSync(path.join(root, relativePath, 'src/plugin.rs')), 'Work has no bundled node plugin');
+  }
 }
 const host = fs.readFileSync(path.join(root,'crates/host/work-host/src/lib.rs'),'utf8');
 assert(host.includes('from_node_owner'), 'Work must compose the existing local owner');

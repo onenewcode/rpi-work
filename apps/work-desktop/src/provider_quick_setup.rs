@@ -1,28 +1,16 @@
-//! Presets for the node's provider editor and native subscription authorization.
+//! Runtime provider chooser and native subscription authorization.
 use std::time::Duration;
 
 use gpui::{Context, Div, FontWeight, Task, Window, div, prelude::*, px};
 use work_client::WorkspaceClient;
 use work_core::api::{
-    ProviderApi, ProviderCatalog, ProviderDefinition, ProviderExtensionInstall,
-    ProviderExtensionStatus, StoredCredential, SubscriptionCancel, SubscriptionChallenge,
-    SubscriptionExchange, SubscriptionProvider, SubscriptionStart,
+    ProviderCatalog, ProviderExtensionInstall, ProviderExtensionStatus, StoredCredential,
+    SubscriptionCancel, SubscriptionChallenge, SubscriptionExchange, SubscriptionProvider,
+    SubscriptionStart,
 };
 
 use super::{CredentialChange, Notice, Shell};
 
-const BUILTIN_KEYS: [(&str, &str); 2] = [("openai", "OpenAI"), ("anthropic", "Anthropic")];
-const API_TEMPLATES: [(&str, &str, &str); 5] = [
-    ("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
-    ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
-    ("moonshot", "Kimi", "https://api.moonshot.cn/v1"),
-    (
-        "siliconflow",
-        "硅基流动 / SiliconFlow",
-        "https://api.siliconflow.cn/v1",
-    ),
-    ("groq", "Groq", "https://api.groq.com/openai/v1"),
-];
 const SUBSCRIPTIONS: [SubscriptionProvider; 2] = [
     SubscriptionProvider::OpenaiCodex,
     SubscriptionProvider::Antigravity,
@@ -35,22 +23,35 @@ fn subscription_name(provider: SubscriptionProvider) -> &'static str {
     }
 }
 
+fn subscription_for(id: &str) -> Option<SubscriptionProvider> {
+    SUBSCRIPTIONS
+        .into_iter()
+        .find(|provider| provider.id() == id)
+}
+
 pub(super) fn provider_name(id: &str) -> &str {
-    BUILTIN_KEYS
-        .iter()
-        .find_map(|(key, name)| (*key == id).then_some(*name))
-        .or_else(|| {
-            API_TEMPLATES
-                .iter()
-                .find_map(|(key, name, _)| (*key == id).then_some(*name))
-        })
-        .or_else(|| {
-            SUBSCRIPTIONS
-                .into_iter()
-                .find(|provider| provider.id() == id)
-                .map(subscription_name)
-        })
-        .unwrap_or(id)
+    match id {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "deepseek" => "DeepSeek",
+        "openrouter" => "OpenRouter",
+        "llama-cpp" => "llama.cpp",
+        "proxy" => "Proxy",
+        "moonshot" => "Kimi",
+        "siliconflow" => "SiliconFlow",
+        "groq" => "Groq",
+        "opencode-go" => "OpenCode Go",
+        _ => match subscription_for(id) {
+            Some(provider) => subscription_name(provider),
+            None => id,
+        },
+    }
+}
+
+pub(super) enum QuickSetup {
+    Loading { _task: Task<()> },
+    Ready(Vec<String>),
+    Failed(Option<String>),
 }
 
 struct Authorization {
@@ -112,8 +113,171 @@ fn install_subscription(panel: &super::Panel) -> Option<SubscriptionProvider> {
 }
 
 impl Shell {
-    pub(super) fn provider_quick_setup(
+    pub(super) fn open_provider_quick_setup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider_settings.editing() || self.provider_settings.writable_catalog().is_none() {
+            return;
+        }
+        self.search.clear();
+        self.focus_provider_modal(window, cx);
+        self.load_quick_providers(cx);
+    }
+
+    fn load_quick_providers(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = &self.node else { return };
+        let client = node.resource_client();
+        let read = node.provider_request_runtime().spawn(async move {
+            work_viewmodel::config_requests::bounded("读取可用供应商", client.provider_available())
+                .await
+        });
+        self.provider_settings.quick_setup = Some(QuickSetup::Loading {
+            _task: cx.spawn(async move |this, cx| {
+                let setup = match read.await {
+                    Ok(Ok(ids)) => QuickSetup::Ready(ids),
+                    Ok(Err(error)) => QuickSetup::Failed(Some(error.to_string())),
+                    Err(_) => QuickSetup::Failed(None),
+                };
+                let _ = this.update(cx, |shell, cx| {
+                    shell.provider_settings.quick_setup = Some(setup);
+                    cx.notify();
+                });
+            }),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn provider_logo(&self, id: &str) -> Div {
+        let palette = self.palette;
+        let (path, color) = match id {
+            "anthropic" => ("providers/claude", gpui::rgb(0xd97757).into()),
+            "openai" | "openai-codex" => ("providers/openai", palette.text),
+            "antigravity" | "google" | "google-gemini" => {
+                ("providers/gemini", gpui::rgb(0x5685f8).into())
+            }
+            "deepseek" => ("providers/deepseek", gpui::rgb(0x4d6bfe).into()),
+            "openrouter" => ("providers/openrouter", palette.text),
+            _ => {
+                let initial = provider_name(id)
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase();
+                return div()
+                    .size(px(22.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(palette.hover)
+                    .child(self.text(initial.to_string(), 12.0, palette.text));
+            }
+        };
+        div()
+            .flex_none()
+            .child(crate::icons::icon(path, 22.0, color))
+    }
+
+    pub(super) fn provider_quick_setup(&self, setup: &QuickSetup, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let body = div().flex().flex_col().gap_4().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    self.text(self.tr("快速配置", "Quick Setup"), 17.0, palette.text)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    self.provider_button("close-quick-setup", self.tr("关闭", "Close"))
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.cancel_provider_edit(window, cx);
+                        })),
+                ),
+        );
+        match setup {
+            QuickSetup::Loading { .. } => body.child(self.text(
+                self.tr(
+                    "正在读取节点支持的供应商…",
+                    "Loading the node’s available providers…",
+                ),
+                13.0,
+                palette.muted,
+            )),
+            QuickSetup::Failed(detail) => body
+                .child(self.text(
+                    self.tr(
+                        "无法读取节点支持的供应商。",
+                        "Could not load the node’s available providers.",
+                    ),
+                    13.0,
+                    palette.danger,
+                ))
+                .when_some(detail.as_ref(), |body, detail| {
+                    body.child(self.text(detail.clone(), 13.0, palette.danger))
+                })
+                .child(
+                    div().child(
+                        self.provider_button("retry-quick-setup", self.tr("重试", "Retry"))
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.focus_provider_modal(window, cx);
+                                shell.load_quick_providers(cx);
+                            })),
+                    ),
+                ),
+            QuickSetup::Ready(ids) => {
+                let Some(catalog) = self.provider_settings.writable_catalog() else {
+                    return body;
+                };
+                let (subscriptions, providers): (Vec<_>, Vec<_>) = ids
+                    .iter()
+                    .map(String::as_str)
+                    .partition(|id| subscription_for(id).is_some());
+                body.when(ids.is_empty(), |body| {
+                    body.child(self.text(
+                        self.tr(
+                            "节点未返回可用的供应商。",
+                            "The node returned no available providers.",
+                        ),
+                        13.0,
+                        palette.muted,
+                    ))
+                })
+                .when(!subscriptions.is_empty(), |body| {
+                    body.child(self.quick_provider_group(
+                        self.tr("订阅", "Subscriptions"),
+                        self.tr("登录授权", "Sign in"),
+                        &subscriptions,
+                        catalog,
+                        cx,
+                    ))
+                })
+                .when(!providers.is_empty(), |body| {
+                    body.child(self.quick_provider_group(
+                        self.tr("供应商", "Providers"),
+                        self.tr("配置 API 密钥", "Configure API keys"),
+                        &providers,
+                        catalog,
+                        cx,
+                    ))
+                })
+                .when(subscriptions.len() < SUBSCRIPTIONS.len(), |body| {
+                    body.child(self.provider_extension_install_view(None, cx))
+                })
+            }
+        }
+    }
+
+    fn quick_provider_group(
         &self,
+        title: &str,
+        subtitle: &str,
+        ids: &[&str],
         catalog: &ProviderCatalog,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -123,74 +287,79 @@ impl Shell {
             .flex_col()
             .gap_2()
             .child(
-                self.text(self.tr("快速配置", "Quick Setup"), 15.0, palette.text)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(self.text("API Key", 13.0, palette.muted))
-            .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .gap_2()
-                    .children(BUILTIN_KEYS.map(|(id, name)| {
-                        self.provider_button(id, name).on_click(cx.listener(
-                            move |shell, _, window, cx| shell.open_quick_key(id, window, cx),
-                        ))
-                    }))
-                    .children(
-                        API_TEMPLATES
-                            .into_iter()
-                            .filter(|(id, _, _)| {
-                                !catalog.providers.iter().any(|entry| {
-                                    entry.id == *id
-                                        && entry.configured
-                                        && entry.definition.is_none()
-                                })
-                            })
-                            .map(|(id, name, base)| {
-                                self.provider_button(id, name).on_click(cx.listener(
-                                    move |shell, _, window, cx| {
-                                        shell.open_provider_template(
-                                            ProviderDefinition {
-                                                id: id.into(),
-                                                name: name.into(),
-                                                api: ProviderApi::OpenaiCompletions,
-                                                base_url: base.into(),
-                                                models: Vec::new(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                            }),
-                    ),
+                    .child(
+                        self.text(title.to_owned(), 14.0, palette.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(self.text(subtitle.to_owned(), 12.0, palette.muted)),
             )
-            .child(self.text(
-                self.tr("订阅登录", "Subscription Sign-In"),
-                13.0,
-                palette.muted,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(SUBSCRIPTIONS.map(|provider| {
-                        let connected = catalog.providers.iter().any(|entry| {
-                            entry.id == provider.id()
-                                && entry.stored_credential == StoredCredential::OAuth
-                        });
-                        self.provider_button(provider.id(), subscription_name(provider))
-                            .when(connected, |button| {
-                                button.child(crate::icons::icon("check", 14.0, palette.success))
-                            })
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                shell.begin_subscription(provider, window, cx)
-                            }))
-                    })),
-            )
-            .child(self.provider_extension_install_view(None, cx))
+            .children(ids.chunks(2).map(|row| {
+                div().flex().gap_2().children(row.iter().map(|&id| {
+                    let entry = catalog.providers.iter().find(|entry| entry.id == id);
+                    let name = entry
+                        .and_then(|entry| entry.definition.as_ref())
+                        .map(|definition| definition.name.trim())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| provider_name(id));
+                    let saved = entry.is_some_and(|entry| match subscription_for(id) {
+                        Some(_) => entry.stored_credential == StoredCredential::OAuth,
+                        None => {
+                            entry.stored_credential != StoredCredential::None
+                                || entry.config_key_present
+                        }
+                    });
+                    let id = id.to_owned();
+                    div()
+                        .id(gpui::SharedString::from(format!("quick-provider-{id}")))
+                        .tab_index(0)
+                        .w(gpui::relative(0.5))
+                        .min_w_0()
+                        .h(px(44.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .hover(move |button| button.bg(palette.hover))
+                        .focus(move |button| button.border_color(palette.strong_line))
+                        .cursor_pointer()
+                        .child(self.provider_logo(&id))
+                        .child(self.text(name.to_owned(), 14.0, palette.text).truncate())
+                        .when(saved, |button| {
+                            button.child(crate::icons::icon("check", 14.0, palette.success))
+                        })
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.select_quick_provider(&id, window, cx);
+                        }))
+                }))
+            }))
+    }
+
+    fn select_quick_provider(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = &mut self.provider_settings;
+        if !matches!(&panel.quick_setup, Some(QuickSetup::Ready(ids)) if ids.iter().any(|item| item == id))
+            || panel.writable_catalog().is_none()
+        {
+            return;
+        }
+        let subscription = subscription_for(id);
+        if subscription.is_some()
+            && matches!(panel.extension_install, ExtensionInstall::Installing { .. })
+        {
+            return;
+        }
+        panel.quick_setup = None;
+        if let Some(provider) = subscription {
+            self.begin_subscription(provider, window, cx);
+        } else {
+            self.begin_credential_edit(id, CredentialChange::SetKey, window, cx);
+        }
     }
 
     fn provider_extension_install_view(
@@ -202,16 +371,16 @@ impl Shell {
         let body = div().flex().flex_col().items_start().gap_2();
         match &self.provider_settings.extension_install {
             ExtensionInstall::Installing { .. } => body.child(self.text(
-                self.tr("正在为当前节点安装 rpi-providers…", "Installing rpi-providers on the current node…"),
+                self.tr("正在为当前节点安装 rpi-provider…", "Installing rpi-provider on the current node…"),
                 13.0, palette.muted,
             )),
             ExtensionInstall::Complete(status) => {
                 let label = match status {
                     ProviderExtensionStatus::Installed { version } => format!(
-                        "{} v{version}", self.tr("当前节点已安装 rpi-providers", "Installed on this node: rpi-providers"),
+                        "{} v{version}", self.tr("当前节点已安装 rpi-provider", "Installed on this node: rpi-provider"),
                     ),
                     ProviderExtensionStatus::AlreadyInstalled => self.tr(
-                        "当前节点已安装 rpi-providers。", "rpi-providers is already installed on this node.",
+                        "当前节点已安装供应商扩展。", "The provider extension is already installed on this node.",
                     ).into(),
                 };
                 body.child(self.text(label, 13.0, palette.success))
@@ -219,8 +388,8 @@ impl Shell {
             state => body
                 .child(self.text(
                     self.tr(
-                        "订阅登录需要 rpi-providers。安装将使用官网发布包，作用于当前节点全局。",
-                        "Subscription sign-in requires rpi-providers. Install the official release globally on the current node.",
+                        "订阅登录需要 rpi-provider。安装将使用官网发布包，作用于当前节点全局。",
+                        "Subscription sign-in requires rpi-provider. Install the official release globally on the current node.",
                     ),
                     13.0, palette.muted,
                 ))
@@ -233,9 +402,9 @@ impl Shell {
                 .child(self.provider_button(
                     "install-provider-extension",
                     if matches!(state, ExtensionInstall::Failed) {
-                        self.tr("重试安装 rpi-providers", "Retry rpi-providers Installation")
+                        self.tr("重试安装 rpi-provider", "Retry rpi-provider Installation")
                     } else {
-                        self.tr("安装 rpi-providers", "Install rpi-providers")
+                        self.tr("安装 rpi-provider", "Install rpi-provider")
                     },
                 ).on_click(cx.listener(move |shell, _, window, cx| {
                     if subscription.is_some() {
@@ -286,19 +455,14 @@ impl Shell {
                     }) {
                         shell.start_subscription(provider, cx);
                     }
+                    if installed && shell.provider_settings.quick_setup.is_some() {
+                        shell.load_quick_providers(cx);
+                    }
                     cx.notify();
                 });
             }),
         };
         cx.notify();
-    }
-
-    fn open_quick_key(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = &self.provider_settings;
-        if panel.editing() || panel.writable_catalog().is_none() {
-            return;
-        }
-        self.begin_credential_edit(id, CredentialChange::SetKey, window, cx);
     }
 
     fn begin_subscription(
@@ -330,7 +494,7 @@ impl Shell {
         let client = node.resource_client();
         let check = node.provider_request_runtime().spawn(async move {
             work_viewmodel::config_requests::bounded(
-                "检查 rpi-providers 安装状态",
+                "检查供应商扩展安装状态",
                 client.provider_extension_installed(),
             )
             .await
@@ -506,13 +670,13 @@ impl Shell {
         let provider = dialog.provider;
         let form = match &dialog.state {
             LoginState::Checking { .. } => form.child(self.text(
-                self.tr("正在检查 rpi-providers 安装状态…", "Checking whether rpi-providers is installed…"),
+                self.tr("正在检查 rpi-provider 安装状态…", "Checking whether rpi-provider is installed…"),
                 13.0,
                 palette.muted,
             )),
             LoginState::Install => form.child(self.provider_extension_install_view(Some(provider), cx)),
             LoginState::CheckFailed => form.child(self.text(
-                self.tr("无法检查当前节点的 rpi-providers 安装状态。", "Could not check whether rpi-providers is installed on this node."),
+                self.tr("无法检查当前节点的 rpi-provider 安装状态。", "Could not check whether rpi-provider is installed on this node."),
                 13.0,
                 palette.danger,
             )),

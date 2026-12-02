@@ -23,6 +23,11 @@ pub fn history_id(message: &Value, index: usize) -> String {
 
 pub fn history_has_block(messages: &[Value], block: &MessageBlock) -> bool {
     messages.iter().any(|message| {
+        if let MessageBlock::Failure { id, .. } = block {
+            return message_id(message)
+                .is_some_and(|owner| id.strip_suffix("-failure") == Some(owner))
+                && work_core::api::events::assistant_failure(message).is_some();
+        }
         let owned_message_block = message_id(message).is_some_and(|id| {
             block.id() == id
                 || block.id().starts_with(&format!("{id}-text-"))

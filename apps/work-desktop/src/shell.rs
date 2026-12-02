@@ -73,6 +73,8 @@ mod session_storage;
 mod settings;
 #[path = "startup.rs"]
 pub(crate) mod startup;
+#[path = "text_selection.rs"]
+mod text_selection;
 #[path = "tool_timing.rs"]
 mod tool_timing;
 #[path = "transcript.rs"]
@@ -283,6 +285,10 @@ enum Row {
         attachments: Vec<ContentRef>,
         reply: Option<ReplyActions>,
     },
+    Failure {
+        key: String,
+        detail: String,
+    },
     Activity {
         key: String,
         items: Vec<ActivityItem>,
@@ -297,18 +303,20 @@ struct ReplyActions {
 impl Row {
     fn key(&self) -> &str {
         match self {
-            Self::User { key, .. } | Self::Assistant { key, .. } | Self::Activity { key, .. } => {
-                key
-            }
+            Self::User { key, .. }
+            | Self::Assistant { key, .. }
+            | Self::Failure { key, .. }
+            | Self::Activity { key, .. } => key,
         }
     }
 
     fn has_durable_key(&self) -> bool {
         match self {
             Self::User { durable_key, .. } | Self::Assistant { durable_key, .. } => *durable_key,
-            Self::Activity { items, .. } => {
-                matches!(items.first(), Some(ActivityItem::Tool { block, .. }) if !block.id.is_empty())
-            }
+            Self::Failure { .. } => false,
+            Self::Activity { items, .. } => items.iter().any(
+                |item| matches!(item, ActivityItem::Tool { block, .. } if !block.id.is_empty()),
+            ),
         }
     }
 
@@ -2274,7 +2282,7 @@ impl Shell {
         let title_left = if self.immersive {
             112.0
         } else {
-            left_inset + if compact { 166.0 } else { 222.0 }
+            left_inset + if compact { 44.0 } else { 94.0 }
         };
         div()
             .relative()
@@ -2342,7 +2350,6 @@ impl Shell {
                                 self.tr("切换侧栏", "Toggle Sidebar"),
                             ),
                         )
-                        .child(self.titlebar_versions(cx))
                     }),
             )
             .child(
@@ -2598,6 +2605,12 @@ impl Shell {
                             ),
                     ),
             )
+            .when(!overlay && self.inspector_full, |panel| {
+                panel.children(
+                    self.local_node_recovery_status(self.navigation_keyboard_enabled(), cx)
+                        .map(|row| row.px_3()),
+                )
+            })
             .child(if let Some(id) = self.files.tab.browser_id() {
                 self.browser_contents(id)
             } else if self.files.is_overview() {
@@ -2730,6 +2743,10 @@ impl Shell {
                     )
                 }),
             )
+            .children(self.local_node_recovery_status(
+                self.navigation_keyboard_enabled() && self.overlay.is_none(),
+                cx,
+            ))
     }
 
     fn transcript(
@@ -2806,14 +2823,20 @@ impl Shell {
         let reading_layout = self.transcript_search_layout(reading_layout, cx);
         let active_find_row = self.transcript_search.active_row();
         let has_messages = !rows.is_empty();
-        let waiting = !browsing && self.waiting_for_reply() && !self.tool_timings.any_running();
+        let waiting = !browsing && self.waiting_for_reply();
+        // While tools are grouped, keep the progress in the same summary across
+        // tool completion and the next model step, without shifting the transcript.
+        let waiting_in_group = waiting
+            && !self.preferences.expand_tool_activity
+            && matches!(rows.last(), Some(Row::Activity { .. }));
+        let waiting = waiting && !waiting_in_group && !self.tool_timings.any_running();
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let rendered_rows = rows.iter().enumerate().map(|(index, row)| {
             let previous = index.checked_sub(1).and_then(|index| rows.get(index));
             let avatar = match row {
                 Row::User { .. } => self.conversation_avatar(settings::AvatarRole::User),
                 Row::Assistant { .. } => self.conversation_avatar(settings::AvatarRole::Assistant),
-                Row::Activity { .. } => None,
+                Row::Failure { .. } | Row::Activity { .. } => None,
             };
             let message_width = if avatar.is_some() {
                 (reading_width - 34.0).max(0.0)
@@ -2831,7 +2854,10 @@ impl Shell {
                     .when(!classic, |row| row.items_end())
                     .when(!text.trim().is_empty(), |row| {
                         row.child(
-                            self.text(text.clone(), font_size, palette.text)
+                            div()
+                                .text_size(px(font_size))
+                                .text_color(palette.text)
+                                .child(self.selectable_message(text))
                                 .line_height(px(self.preferences.line_height()))
                                 .when(!classic, |text| {
                                     text.max_w(px(prompt_width))
@@ -2909,7 +2935,37 @@ impl Shell {
                         })
                         .into_any_element()
                 }
-                Row::Activity { key, items } => self.activity_group(key, items, cx),
+                Row::Failure { detail, .. } => div()
+                    .max_w_full()
+                    .min_w_0()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette.danger.opacity(0.35))
+                    .bg(palette.danger.opacity(0.08))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        self.text(
+                            self.tr("回复生成失败", "Reply failed"),
+                            13.0,
+                            palette.danger,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .when(!detail.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .text_size(px(font_size))
+                                .text_color(palette.text)
+                                .mt_1()
+                                .line_height(px(self.preferences.line_height()))
+                                .child(self.selectable_message(detail)),
+                        )
+                    })
+                    .into_any_element(),
+                Row::Activity { key, items } => {
+                    self.activity_group(key, items, waiting_in_group && index + 1 == rows.len(), cx)
+                }
             };
             let content = match avatar {
                 Some(avatar) => div()
@@ -3198,7 +3254,13 @@ impl Shell {
             }))
     }
 
-    fn activity_group(&self, key: &str, items: &[ActivityItem], cx: &Context<Self>) -> AnyElement {
+    fn activity_group(
+        &self,
+        key: &str,
+        items: &[ActivityItem],
+        waiting: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let timing = (!self.user_history.browsing()).then_some(&self.tool_timings);
         if self.preferences.expand_tool_activity {
             return div()
@@ -3241,15 +3303,6 @@ impl Shell {
                     }
                 }))
                 .into_any_element();
-        }
-        if let [
-            ActivityItem::Tool {
-                key: tool_key,
-                block,
-            },
-        ] = items
-        {
-            return self.tool_card(Some(key), tool_key, block, cx);
         }
         let palette = self.palette;
         let open = self.reading.is_open(self.session, key, false);
@@ -3328,10 +3381,18 @@ impl Shell {
                         )
                         .flex_none(),
                     )
-                    .when(running > 0 && !open, |button| {
+                    .when(waiting || running > 0, |button| {
                         button
                             .child(self.tool_activity_marker())
-                            .child(self.text(format!("{running} 项运行中"), 11.0, palette.muted))
+                            .child(self.text(
+                                if running > 0 {
+                                    format!("{running} {}", self.tr("项运行中", "running"))
+                                } else {
+                                    self.tr("等待回复", "Waiting for reply").to_owned()
+                                },
+                                11.0,
+                                palette.muted,
+                            ))
                             .when_some(elapsed, |button, elapsed| {
                                 button.child(self.text(elapsed, 11.0, palette.muted))
                             })
@@ -4150,6 +4211,13 @@ impl Shell {
                                             })
                                             .child(self.run_button(can_send, &controls, cx)),
                                     ),
+                            )
+                            .children(
+                                self.local_node_recovery_status(
+                                    self.navigation_keyboard_enabled() && self.overlay.is_none(),
+                                    cx,
+                                )
+                                .map(|row| row.px(px(4.0))),
                             ),
                     )
                     .child(self.composer_footer(cx)),
@@ -4186,6 +4254,7 @@ impl Render for Shell {
                                 format!("assistant {:?}", short(source)),
                             Row::Activity { items, .. } =>
                                 format!("activity {} items", items.len()),
+                            Row::Failure { .. } => "reply failed".to_owned(),
                         }
                     );
                 }
@@ -4348,9 +4417,6 @@ impl Render for Shell {
             .size(relative(1.0))
             .bg(palette.bg)
             .child(self.header(width, inspector_visible, cx))
-            .when_some(self.local_node_recovery_banner(cx), |body, banner| {
-                body.child(div().px_3().py_1().child(banner))
-            })
             .when_some(self.update_notice(cx), |body, notice| {
                 body.child(div().flex().justify_end().px_3().py_1().child(notice))
             })
@@ -4670,8 +4736,24 @@ fn present_rows(
                     reply,
                 });
             }
+            Part::Failure { key, detail } => rows.push(Row::Failure { key, detail }),
             Part::Activity { key, items, .. } => rows.push(Row::Activity { key, items }),
         }
+    }
+    if let Some(run) =
+        projection.filter(|run| run.phase == RunPhase::Settled(SettlementOutcome::Failed))
+        && !pending.submitting
+        && !pending.awaiting_reply
+        && !rows
+            .iter()
+            .rev()
+            .take_while(|row| !matches!(row, Row::User { .. }))
+            .any(|row| matches!(row, Row::Failure { .. }))
+    {
+        rows.push(Row::Failure {
+            key: "failure/settlement".into(),
+            detail: run.settlement_error.clone().unwrap_or_default(),
+        });
     }
     rows
 }

@@ -19,8 +19,12 @@ fn provider_error(error: ClientError) -> ClientError {
 }
 
 impl WorkClient {
+    pub async fn provider_available(&self) -> Result<Vec<String>, ClientError> {
+        self.get("api/v1/providers/available").await
+    }
+
     pub async fn provider_catalog(&self) -> Result<ProviderCatalog, ClientError> {
-        self.get("api/v1/providers").await.map_err(provider_error)
+        self.get("api/v1/providers").await
     }
 
     pub async fn provider_mutate(
@@ -119,6 +123,18 @@ impl WorkClient {
 }
 
 impl WorkspaceClient {
+    pub async fn provider_available(&self) -> Result<Vec<String>, ClientError> {
+        match self {
+            Self::Remote(client) => client.provider_available().await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .provider_available()
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     pub async fn provider_catalog(&self) -> Result<ProviderCatalog, ClientError> {
         match self {
             Self::Remote(client) => client.provider_catalog().await,

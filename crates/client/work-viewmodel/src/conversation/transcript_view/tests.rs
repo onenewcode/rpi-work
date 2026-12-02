@@ -407,3 +407,87 @@ fn canonical_text_identity_survives_scalar_and_content_array_history_transfer() 
         assert_eq!(after["parts"].as_array().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn failed_model_reply_keeps_partial_text_and_reports_the_error_once() {
+    let message = json!({
+        "role": "assistant", "entryId": "answer",
+        "stopReason": "error", "errorMessage": "HTTP 429: insufficient_quota",
+        "content": [{"type": "text", "text": "Partial reply"}],
+    });
+    let mut run = work_core::RunProjection::new("scope");
+    run.apply(work_core::Event {
+        id: "end".into(),
+        seq: Some(1),
+        kind: work_core::api::events::normalize_event("message_end", &json!({"message": message}))
+            .unwrap(),
+    });
+    for (history, blocks) in [
+        (&[][..], run.blocks.as_slice()),
+        (std::slice::from_ref(&message), run.blocks.as_slice()),
+        (std::slice::from_ref(&message), &[][..]),
+    ] {
+        let value = view(
+            history,
+            blocks,
+            RunPhase::Settled(SettlementOutcome::Failed),
+            PendingRequests::default(),
+        );
+        let parts = value["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "Partial reply");
+        assert_eq!(
+            parts[1],
+            json!({"kind":"failure", "key":"failure/answer", "detail":"HTTP 429: insufficient_quota"})
+        );
+    }
+    let message =
+        json!({"role":"assistant", "entryId":"answer", "stopReason":"error", "content":[]});
+    let value = view(&[message], &[], RunPhase::Ready, PendingRequests::default());
+    assert_eq!(value["parts"][0]["kind"], "failure");
+    assert_eq!(value["parts"][0]["detail"], "");
+}
+
+#[test]
+fn tool_summary_keeps_its_identity_and_progress_when_history_takes_ownership() {
+    let mut blocks = vec![
+        MessageBlock::Thinking {
+            id: "message-thinking-0".into(),
+            text: "plan".into(),
+        },
+        tool(ToolStatus::Running),
+    ];
+    let call = json!({"role":"assistant", "entryId":"message", "content":[
+        {"type":"toolCall", "id":"call", "name":"bash", "arguments":{}}
+    ]});
+    let before = view(&[], &blocks, RunPhase::Tool, PendingRequests::default());
+    let key = &before["parts"][0]["key"];
+    let MessageBlock::ToolCall { output, .. } = &mut blocks[1] else {
+        unreachable!()
+    };
+    *output = "partial result".into();
+    let live = view(
+        std::slice::from_ref(&call),
+        &blocks,
+        RunPhase::Tool,
+        PendingRequests::default(),
+    );
+    let live = &live["parts"][0];
+    assert_eq!(&live["key"], key);
+    assert_eq!(live["items"][0]["block"]["status"], "running");
+    assert_eq!(live["items"][0]["block"]["output"], "partial result");
+
+    let settled = view(
+        &[
+            call,
+            json!({"role":"toolResult", "toolCallId":"call", "isError":false,"content":"final result"}),
+        ],
+        &blocks,
+        RunPhase::Settled(SettlementOutcome::Completed),
+        PendingRequests::default(),
+    );
+    let settled = &settled["parts"][0];
+    assert_eq!(&settled["key"], key);
+    assert_eq!(settled["items"][0]["block"]["status"], "completed");
+    assert_eq!(settled["items"][0]["block"]["output"], "final result");
+}

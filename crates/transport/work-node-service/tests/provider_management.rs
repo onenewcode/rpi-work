@@ -92,6 +92,20 @@ async fn isolated_provider_worker() {
         http.login("isolated-provider-test").await.unwrap();
         assert_eq!(raw.post(format!("{base}/api/v1/auth")).header("x-rpi-web", "1")
             .json(&json!({"password":"isolated-provider-test"})).send().await.unwrap().status(), 200);
+        assert!(matches!(
+            http.provider_available().await.unwrap_err(),
+            work_client::ClientError::Api { status, message }
+                if status.as_u16() == 503 && message == "could not list supported providers with rpi"
+        ));
+        let invalid_models = root.join("agent/models.json");
+        std::fs::write(&invalid_models, format!("{{\"apiKey\":\"{KEY}\"")).unwrap();
+        assert!(matches!(
+            http.provider_catalog().await.unwrap_err(),
+            work_client::ClientError::Api { status, message }
+                if status.as_u16() == 503
+                    && message == "could not read the node’s models.json or auth.json provider configuration"
+        ));
+        std::fs::remove_file(invalid_models).unwrap();
         let initial = NodeApi::provider_catalog(&local_port).await.unwrap();
         assert_eq!(data(&initial), data(http.provider_catalog().await.unwrap()));
         assert_eq!(data(&initial), data(local_port.provider_catalog().await.unwrap()));
@@ -195,6 +209,7 @@ async fn isolated_provider_worker() {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)] // Verify installation and readback through the same fixture.
 async fn extension_status(root: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     use work_core::api::{ProviderExtensionInstall, ProviderExtensionStatus};
@@ -205,6 +220,22 @@ async fn extension_status(root: &std::path::Path) {
         r#"#!/bin/sh
 set -eu
 case "$*" in
+    '--offline --no-approve --list-models')
+        printf '%s\n' 'provider  model  context  max-out  thinking  images' \
+            'custom    one    8K       1K       no        no' \
+            'openai    alpha  32K      2K       yes       yes' \
+            'custom    two    8K       1K       no        no'
+        ;;
+    '--offline --no-approve --no-session --no-skills --no-prompt-templates --no-context-files --mode rpc --provider openai --api-key local-provider-discovery')
+        IFS= read -r request
+        [ "$request" = '{"id":"work-providers","type":"execute_command","command":"/providers"}' ]
+        if [ -f "$0.installed" ] && [ "$(cat "$0.installed")" = rpi-provider ]; then
+            printf '%s\n' '{"type":"ready","protocol":"rpi"}' \
+                '{"type":"response","id":"work-providers","success":true,"data":{"kind":"message","markdown":true,"text":"| `openai` | OpenAI | `openai-responses` |\n| `opencode-go` | Anomaly | `openai-completions` |"}}'
+        else
+            printf '%s\n' '{"type":"response","id":"work-providers","success":false,"error":"unknown command: /providers"}'
+        fi
+        ;;
     --help) printf '%s\n' '--resource-capabilities' ;;
     --resource-capabilities)
         printf '%s\n' '{"version":1,"type":"resource_capabilities","loadedFacts":false,"management":{"version":1,"operations":["list"],"commands":{"package":"package","skill":"skill","extension":"extension"},"scopes":["project","global"],"kinds":["package","skill","extension"],"explicitScopeRequired":true,"localSnapshotsOnly":true,"build":false,"network":false}}'
@@ -212,7 +243,7 @@ case "$*" in
     'extension list --scope global'|'package list --scope global'|'skill list --scope global')
         resources='[]'
         if [ "$1" = extension ] && [ -f "$0.installed" ]; then
-            resources='[{"name":"rpi-providers","scope":"global","kind":"extension","installed":true}]'
+            resources=$(printf '[{"name":"%s","scope":"global","kind":"extension","installed":true}]' "$(cat "$0.installed")")
         fi
         printf '{"version":1,"success":true,"operation":"list","scope":"global","kind":"%s","name":null,"data":{"resources":%s}}\n' "$1" "$resources"
         ;;
@@ -237,8 +268,20 @@ esac
         http.provider_extension_installed().await,
         Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 401
     ));
+    assert!(matches!(
+        http.provider_available().await,
+        Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 401
+    ));
     http.login("isolated-provider-test").await.unwrap();
     let remote = WorkspaceClient::Remote(http);
+    assert_eq!(
+        local_port.provider_available().await.unwrap(),
+        ["custom", "openai"]
+    );
+    assert_eq!(
+        remote.provider_available().await.unwrap(),
+        ["custom", "openai"]
+    );
     assert_eq!(
         local_port.provider_extension_installed().await.unwrap(),
         Some(false)
@@ -248,10 +291,24 @@ esac
         Some(false)
     );
 
-    std::fs::write(root.join("rpi-provider-status-fixture.installed"), b"").unwrap();
+    let installed = root.join("rpi-provider-status-fixture.installed");
+    std::fs::write(&installed, "rpi-providers").unwrap();
     assert_eq!(
         local_port.provider_extension_installed().await.unwrap(),
         Some(true)
+    );
+    assert_eq!(
+        local_port.provider_available().await.unwrap(),
+        ["custom", "openai"]
+    );
+    std::fs::write(&installed, "rpi-provider").unwrap();
+    assert_eq!(
+        local_port.provider_extension_installed().await.unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        remote.provider_available().await.unwrap(),
+        ["custom", "openai", "opencode-go"]
     );
     assert_eq!(
         remote.provider_extension_installed().await.unwrap(),
@@ -417,7 +474,18 @@ async fn old_server_has_no_fallback_and_echoed_errors_are_redacted() {
                     .lock()
                     .unwrap()
                     .push(format!("{method} {}", uri.path()));
-                (axum::http::StatusCode::NOT_FOUND, KEY)
+                let (status, message) = match (method.as_str(), uri.path()) {
+                    ("GET", "/api/v1/providers/available") => (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "could not list supported providers with rpi",
+                    ),
+                    ("GET", "/api/v1/providers") => (
+                        axum::http::StatusCode::NOT_FOUND,
+                        "provider catalog is unavailable on this node",
+                    ),
+                    _ => (axum::http::StatusCode::NOT_FOUND, KEY),
+                };
+                (status, axum::Json(json!({"error": message})))
             }
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -442,6 +510,16 @@ async fn old_server_has_no_fallback_and_echoed_errors_are_redacted() {
     };
     let error = http.provider_mutate(request()).await.unwrap_err();
     assert!(!format!("{error:?} {error}").contains("provider-secret"));
+    assert!(matches!(
+        remote.provider_available().await.unwrap_err(),
+        work_client::ClientError::Api { status, message }
+            if status.as_u16() == 503 && message == "could not list supported providers with rpi"
+    ));
+    assert!(matches!(
+        remote.provider_catalog().await.unwrap_err(),
+        work_client::ClientError::Api { status, message }
+            if status.as_u16() == 404 && message == "provider catalog is unavailable on this node"
+    ));
     assert_eq!(
         NodeApi::provider_catalog(&remote).await.unwrap_err().kind,
         NodeErrorKind::NotFound
@@ -464,6 +542,8 @@ async fn old_server_has_no_fallback_and_echoed_errors_are_redacted() {
         *requests.lock().unwrap(),
         [
             "POST /api/v1/providers",
+            "GET /api/v1/providers/available",
+            "GET /api/v1/providers",
             "GET /api/v1/providers",
             "POST /api/v1/providers",
             "POST /api/v1/providers/release-idle-hosts"

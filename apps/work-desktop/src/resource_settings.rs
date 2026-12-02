@@ -25,20 +25,17 @@ mod portal;
 pub(super) enum ResourceTab {
     Packages,
     Extensions,
+    Skills,
+    Plugins,
 }
 
 impl ResourceTab {
-    fn label(self) -> &'static str {
+    fn kind(self) -> Option<NativeKind> {
         match self {
-            Self::Packages => "Package",
-            Self::Extensions => "扩展",
-        }
-    }
-
-    fn kind(self) -> NativeKind {
-        match self {
-            Self::Packages => NativeKind::Package,
-            Self::Extensions => NativeKind::Extension,
+            Self::Packages => Some(NativeKind::Package),
+            Self::Extensions => Some(NativeKind::Extension),
+            Self::Skills => Some(NativeKind::Skill),
+            Self::Plugins => None,
         }
     }
 }
@@ -98,17 +95,26 @@ impl Shell {
         } else if self.resource_settings.catalog.is_none() {
             self.read_resource_catalog(cx);
         }
-        if !online && self.resource_settings.project_defaults.is_none() {
-            self.read_project_resource_defaults(cx);
-        }
+    }
+
+    pub(super) fn prepare_resource_configuration(&mut self, scroll: ScrollHandle) {
+        self.resource_settings.scroll = scroll;
+        self.resource_tab.get_or_insert(ResourceTab::Packages);
     }
 
     fn resource_project_target(&self) -> Option<ProjectTarget> {
         self.node.as_ref()?;
-        let project = self.snapshot.projects.get(self.project?)?;
+        let panel = &self.resource_settings;
+        let project = if let Some(form) = &panel.configuration_form {
+            &form.project
+        } else if let Some(form) = &panel.project_defaults {
+            &form.target.project
+        } else {
+            &self.snapshot.projects.get(self.project?)?.id
+        };
         Some(ProjectTarget {
             node: self.navigation_node_key(),
-            project: project.id.clone(),
+            project: project.clone(),
         })
     }
 
@@ -158,9 +164,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.cancel_portal_install(window, cx)
-            || self.cancel_resource_install(window, cx)
-            || self.cancel_project_package_choice(window, cx)
+        self.cancel_portal_install(window, cx) || self.cancel_resource_install(window, cx)
     }
 
     pub(super) fn reveal_resource_focus(&self, window: &Window) {
@@ -287,7 +291,9 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if self.resource_settings.configuration_form.is_some() {
+        if let Some(form) = &self.resource_settings.project_defaults {
+            self.project_resource_form(form, cx)
+        } else if self.resource_settings.configuration_form.is_some() {
             self.resource_catalog_settings(width, window, cx)
         } else {
             self.resource_session_list(cx)
@@ -353,11 +359,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let stacked = width < 640.0;
         let project = self
             .project
             .and_then(|index| self.snapshot.projects.get(index));
-        div()
+        let body = div()
             .when_some(project, |body, project| {
                 body.child(
                     div().flex().items_center().mb_2().h(px(28.0)).child(
@@ -367,16 +372,26 @@ impl Shell {
                     ),
                 )
             })
-            .child(self.resource_toolbar(tab, width < 520.0, window, cx))
-            .children(self.resource_install_notice(Some(tab.kind())))
+            .child(self.resource_toolbar(tab, width < 580.0, window, cx));
+        let Some(kind) = tab.kind() else {
+            return body.child(self.text(
+                self.tr(
+                    "插件目录待开放。",
+                    "The plugin catalog is not available yet.",
+                ),
+                14.0,
+                palette.muted,
+            ));
+        };
+        body.children(self.resource_install_notice(Some(kind)))
             .children(self.portal_install_notice())
             .child(if self.portal_open() {
                 self.portal_catalog(width, cx)
             } else {
-                self.resource_page_content(tab.kind(), stacked, cx)
+                self.resource_page_content(kind, width < 640.0, cx)
             })
             .when(self.node.is_some() && !self.portal_open(), |body| {
-                body.child(self.resource_more_actions(tab.kind(), cx))
+                body.child(self.resource_more_actions(kind, cx))
             })
     }
 
@@ -467,21 +482,26 @@ impl Shell {
     ) -> Div {
         let palette = self.palette;
         let online = self.portal_open();
-        let kinds = self.resource_segments([ResourceTab::Packages, ResourceTab::Extensions].map(
-            |entry| {
-                self.resource_segment(
-                    ("resource-tab", entry as usize),
-                    entry.label(),
-                    tab == entry,
-                )
-                .on_click(cx.listener(move |shell, _, window, cx| {
-                    if shell.resource_tab != Some(entry) {
-                        shell.resource_tab = Some(entry);
-                        shell.switch_portal_tab(shell.portal_open(), window, cx);
-                    }
-                }))
-            },
-        ));
+        let kinds = self.resource_segments(
+            [
+                (ResourceTab::Packages, "Package"),
+                (ResourceTab::Extensions, "扩展"),
+                (ResourceTab::Skills, "Skills"),
+                (ResourceTab::Plugins, self.tr("插件", "Plugins")),
+            ]
+            .map(|(entry, label)| {
+                self.resource_segment(("resource-tab", entry as usize), label, tab == entry)
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if shell.resource_tab != Some(entry) {
+                            shell.resource_tab = Some(entry);
+                            shell.switch_portal_tab(shell.portal_open(), window, cx);
+                        }
+                    }))
+            }),
+        );
+        if tab == ResourceTab::Plugins {
+            return div().flex().mb_2().child(kinds);
+        }
         let sources = self.resource_segments(
             [("online", "官网目录", true), ("installed", "已安装", false)].map(
                 |(id, label, show_online)| {

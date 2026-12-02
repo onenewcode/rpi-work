@@ -16,14 +16,14 @@ use work_node_runtime::local::LocalRuntime;
 mod components;
 mod headless;
 pub mod http;
-#[cfg(feature = "plugin")]
-mod plugin;
 mod ready_output;
+mod service;
 mod shutdown;
 mod startup;
 mod web_assets;
 pub use headless::{run_headless, run_headless_with};
 pub use ready_output::report_error;
+pub use service::{LOCAL_SERVICE_FLAG, SERVICE_FLAG, run as run_node_service};
 pub use startup::{StartupFailure, StartupFailureKind};
 
 pub const WORK_NODE_EXTENSION: &str = "rpi-work-node";
@@ -43,7 +43,6 @@ pub struct LaunchOverrides {
     pub http: http::LaunchOverrides,
 }
 
-#[cfg(feature = "plugin")]
 fn start_control(
     client: &NodeConnection,
     node_id: &str,
@@ -94,7 +93,7 @@ pub fn start() -> Option<LocalGuard> {
 pub fn start_with(options: LaunchOverrides) -> Option<LocalGuard> {
     let result = claim_start(&STARTED)
         .map_err(StartupFailure::internal)
-        .and_then(|()| start_claimed(options, None));
+        .and_then(|()| start_claimed(options, None, true));
     match result {
         Ok(guard) => Some(guard),
         Err(error) => {
@@ -109,7 +108,7 @@ pub fn start_with(options: LaunchOverrides) -> Option<LocalGuard> {
 /// A successfully published owner still consumes the process's single lifetime.
 pub fn try_start_with(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure> {
     claim_start(&STARTED).map_err(StartupFailure::internal)?;
-    let result = start_claimed(options, None);
+    let result = start_claimed(options, None, true);
     if result.is_err() {
         STARTED.store(false, Ordering::Release);
     }
@@ -119,6 +118,7 @@ pub fn try_start_with(options: LaunchOverrides) -> Result<LocalGuard, StartupFai
 fn start_claimed(
     options: LaunchOverrides,
     control: Option<String>,
+    collaboration: bool,
 ) -> Result<LocalGuard, StartupFailure> {
     let runtime = LocalRuntime::prepare_with(options.rpi_bin, options.data)
         .map_err(StartupFailure::from_prepare)?;
@@ -131,20 +131,18 @@ fn start_claimed(
             .map_err(|error| StartupFailure::internal(error.to_string()))?,
     );
     components::register(&client).map_err(StartupFailure::internal)?;
-    #[cfg(feature = "plugin")]
     let private = control
         .map(|capability| start_control(&client, &node_id, capability))
         .transpose()?;
-    #[cfg(not(feature = "plugin"))]
-    drop(control);
     let mut guard = LocalGuard {
         lock: Some(runtime),
         http: Vec::new(),
         client,
         node_id,
     };
-    guard.http = http::start(&guard.client, &data, &options.http);
-    #[cfg(feature = "plugin")]
+    if collaboration {
+        guard.http = http::start(&guard.client, &data, &options.http);
+    }
     if let Some(private) = private {
         guard.http.push(private);
     }

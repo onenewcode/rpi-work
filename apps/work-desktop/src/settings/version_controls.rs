@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use super::{HostStatus, Shell, UpdateStatus, Updates, VERSION, icon};
+use super::{HostStatus, Shell, UpdateStatus, Updates};
 use crate::updates::HostPathStatus;
 
 fn app_candidate(status: &UpdateStatus) -> Option<(&str, bool)> {
@@ -17,95 +17,6 @@ fn app_candidate(status: &UpdateStatus) -> Option<(&str, bool)> {
 }
 
 impl Shell {
-    pub(in crate::shell) fn titlebar_versions(&self, cx: &mut Context<Self>) -> Div {
-        let update = cx.global::<Updates>();
-        let app_update = app_candidate(&update.status);
-        let host_update = update.host_update_candidate();
-        let host_version = match &update.host_status {
-            HostStatus::Staged(host) => {
-                format!("{} v{}", self.tr("待启用", "Pending"), host.version)
-            }
-            _ => update.host_runtime.as_ref().map_or_else(
-                || self.tr("宿主 —", "Host —").to_owned(),
-                |host| format!("{} v{}", self.tr("宿主", "Host"), host.version),
-            ),
-        };
-        let app_label = app_update.map(|(version, ready)| {
-            if ready {
-                format!(
-                    "{} v{version}",
-                    self.tr("重启并安装 RpiWork", "Restart and install RpiWork")
-                )
-            } else {
-                format!("{} v{version}", self.tr("下载 RpiWork", "Download RpiWork"))
-            }
-        });
-        let host_label = host_update.map(|release| {
-            format!(
-                "{} v{}",
-                self.tr("更新 rpi 宿主至", "Update rpi Host to"),
-                release.version
-            )
-        });
-        div()
-            .flex()
-            .flex_col()
-            .w(px(123.0))
-            .flex_none()
-            .ml_1()
-            .child(self.titlebar_version_row(
-                "titlebar-app-version",
-                format!("RpiWork v{VERSION}"),
-                app_label,
-                cx,
-            ))
-            .child(self.titlebar_version_row("titlebar-host-version", host_version, host_label, cx))
-    }
-
-    fn titlebar_version_row(
-        &self,
-        id: &'static str,
-        version: String,
-        update_label: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let palette = self.palette;
-        div()
-            .flex()
-            .items_center()
-            .h(px(17.0))
-            .min_w_0()
-            .gap_0p5()
-            .child(self.text(version, 11.0, palette.muted).min_w_0().truncate())
-            .when_some(update_label, |row, label| {
-                row.child(
-                    self.navigation_tooltip(
-                        self.navigation_control(
-                            self.button_frame(id),
-                            self.navigation_keyboard_enabled(),
-                        )
-                        .size(px(17.0))
-                        .flex_none()
-                        .rounded(px(4.0))
-                        .bg(palette.hover)
-                        .child(icon("arrow-up", 11.0, palette.info))
-                        .on_click(cx.listener(
-                            move |shell, _, window, cx| {
-                                if shell.navigation_keyboard_enabled() {
-                                    if id == "titlebar-app-version" {
-                                        shell.confirm_app_update(window, cx);
-                                    } else {
-                                        shell.confirm_host_update(window, cx);
-                                    }
-                                }
-                            },
-                        )),
-                        label,
-                    ),
-                )
-            })
-    }
-
     pub(super) fn confirm_app_update(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((version, ready)) = app_candidate(&cx.global::<Updates>().status) else {
             return;

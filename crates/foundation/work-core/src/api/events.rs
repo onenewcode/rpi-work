@@ -82,6 +82,8 @@ pub fn normalize_event(event_type: &str, data: &Value) -> Result<EventKind, Even
         "agent_settled" => Ok(EventKind::AgentSettled {
             outcome: settlement(string("outcome"), data),
             usage: usage(object.and_then(|map| map.get("usage"))),
+            error: diagnostic(string("error").or_else(|| string("errorMessage")))
+                .map(str::to_owned),
         }),
         "resync_required" => Ok(EventKind::ResyncRequired {
             reason: string("reason")
@@ -169,12 +171,16 @@ pub fn normalize_event(event_type: &str, data: &Value) -> Result<EventKind, Even
                 message_id(),
                 message().and_then(|map| map.get("content")),
                 false,
+                None,
             ))
         }
         "message_start" | "message_end" => Ok(message_text_snapshot(
             message_id(),
             message().and_then(|map| map.get("content")),
             event_type == "message_end",
+            (event_type == "message_end")
+                .then(|| assistant_failure(&data["message"]))
+                .flatten(),
         )),
         "connection_reconnecting" => {
             Ok(EventKind::ConnectionChanged(ConnectionState::Reconnecting))
@@ -185,33 +191,66 @@ pub fn normalize_event(event_type: &str, data: &Value) -> Result<EventKind, Even
     }
 }
 
-fn message_text_snapshot(message_id: &str, content: Option<&Value>, complete: bool) -> EventKind {
-    if let Some(Value::Array(items)) = content {
-        EventKind::TextSnapshots {
-            message_id: message_id.into(),
-            snapshots: items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| is_public_text_content(item))
-                .map(|(index, item)| (format!("{message_id}-text-{index}"), content_text(item)))
-                .collect(),
-            thinking: items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| {
-                    let text = thinking_text(item);
-                    (!text.is_empty()).then(|| (format!("{message_id}-thinking-{index}"), text))
-                })
-                .collect(),
-            // An empty start/update is commonly a stream placeholder, not deletion.
-            authoritative: !items.is_empty() || complete,
-        }
-    } else {
-        // Preserve scalar/legacy slot-zero semantics, including absent content.
-        EventKind::TextSnapshot {
-            block_id: format!("{message_id}-text-0"),
-            text: content.map(content_text).unwrap_or_default(),
-        }
+/// A terminal model failure may have no public text content at all.
+#[must_use]
+pub fn assistant_failure(message: &Value) -> Option<&str> {
+    (message["stopReason"] == "error" || message["stop_reason"] == "error").then(|| {
+        diagnostic(
+            message["errorMessage"]
+                .as_str()
+                .or_else(|| message["error_message"].as_str()),
+        )
+        .unwrap_or_default()
+    })
+}
+
+fn diagnostic(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn message_text_snapshot(
+    message_id: &str,
+    content: Option<&Value>,
+    complete: bool,
+    failure: Option<&str>,
+) -> EventKind {
+    let scalar = || content.map(content_text).unwrap_or_default();
+    let Some(items) = content.and_then(Value::as_array) else {
+        let block_id = format!("{message_id}-text-0");
+        return if let Some(failure) = failure {
+            EventKind::TextSnapshots {
+                message_id: message_id.into(),
+                snapshots: vec![(block_id, scalar())],
+                thinking: Vec::new(),
+                authoritative: true,
+                failure: Some(failure.into()),
+            }
+        } else {
+            EventKind::TextSnapshot {
+                block_id,
+                text: scalar(),
+            }
+        };
+    };
+    EventKind::TextSnapshots {
+        message_id: message_id.into(),
+        snapshots: items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| is_public_text_content(item))
+            .map(|(index, item)| (format!("{message_id}-text-{index}"), content_text(item)))
+            .collect(),
+        thinking: items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let text = thinking_text(item);
+                (!text.is_empty()).then(|| (format!("{message_id}-thinking-{index}"), text))
+            })
+            .collect(),
+        // An empty start/update is commonly a stream placeholder, not deletion.
+        authoritative: !items.is_empty() || complete,
+        failure: failure.map(str::to_owned),
     }
 }
 

@@ -79,6 +79,10 @@ pub enum MessageBlock {
         id: String,
         text: String,
     },
+    Failure {
+        id: String,
+        detail: String,
+    },
     /// Model reasoning content. Rendered collapsed and never treated as public prose.
     Thinking {
         id: String,
@@ -99,6 +103,7 @@ impl MessageBlock {
         match self {
             Self::PublicSummary { id, .. }
             | Self::Text { id, .. }
+            | Self::Failure { id, .. }
             | Self::Thinking { id, .. }
             | Self::ToolCall { id, .. } => id,
         }
@@ -133,6 +138,7 @@ pub enum EventKind {
         /// Clear absent same-message text slots in place, never shifting block indices.
         /// Empty start/update arrays are non-authoritative; explicit end arrays are not.
         authoritative: bool,
+        failure: Option<String>,
     },
     ToolStarted {
         tool_id: String,
@@ -154,6 +160,7 @@ pub enum EventKind {
     AgentSettled {
         outcome: SettlementOutcome,
         usage: Option<Usage>,
+        error: Option<String>,
     },
     CancelRequested,
     ConnectionChanged(ConnectionState),
@@ -191,6 +198,7 @@ pub struct RunProjection {
     pub cursor: Option<u64>,
     pub blocks: Vec<MessageBlock>,
     pub usage: Option<Usage>,
+    pub settlement_error: Option<String>,
     seen_event_ids: HashSet<String>,
 }
 
@@ -204,6 +212,7 @@ impl RunProjection {
             cursor: None,
             blocks: Vec::new(),
             usage: None,
+            settlement_error: None,
             seen_event_ids: HashSet::new(),
         }
     }
@@ -222,6 +231,7 @@ impl RunProjection {
             self.cursor = None;
             self.blocks.clear();
             self.usage = None;
+            self.settlement_error = None;
             self.seen_event_ids.clear();
             return ApplyResult::RebuiltForResync;
         }
@@ -282,6 +292,7 @@ impl RunProjection {
                 snapshots,
                 thinking,
                 authoritative,
+                failure,
             } => {
                 self.phase = RunPhase::Text;
                 if authoritative {
@@ -325,6 +336,17 @@ impl RunProjection {
                         self.upsert_thinking(block_id, text);
                     } else {
                         self.upsert_text(block_id, text);
+                    }
+                }
+                if let Some(detail) = failure {
+                    let id = format!("{message_id}-failure");
+                    if let Some(MessageBlock::Failure {
+                        detail: previous, ..
+                    }) = self.find_block_mut(&id)
+                    {
+                        *previous = detail;
+                    } else {
+                        self.blocks.push(MessageBlock::Failure { id, detail });
                     }
                 }
             }
@@ -386,7 +408,12 @@ impl RunProjection {
             }
             EventKind::AwaitingInput => self.phase = RunPhase::AwaitingInput,
             EventKind::AgentEnd => self.phase = RunPhase::AwaitingSettlement,
-            EventKind::AgentSettled { outcome, usage } => {
+            EventKind::AgentSettled {
+                outcome,
+                usage,
+                error,
+            } => {
+                self.settlement_error = error;
                 self.phase = RunPhase::Settled(outcome);
                 self.usage = usage;
             }
@@ -558,6 +585,7 @@ mod tests {
             EventKind::AgentSettled {
                 outcome: SettlementOutcome::Completed,
                 usage: None,
+                error: None,
             },
         ));
         assert_eq!(run.phase, RunPhase::Settled(SettlementOutcome::Completed));

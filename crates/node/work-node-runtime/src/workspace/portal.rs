@@ -13,7 +13,9 @@ use work_node_api::api::{
     PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
 };
 
-const PROVIDERS: &str = "rpi-providers";
+const PROVIDER: &str = "rpi-provider";
+const LEGACY_PROVIDERS: &str = "rpi-providers";
+const PROVIDER_PACKAGES: &[&str] = &[PROVIDER, LEGACY_PROVIDERS];
 const PROVIDERS_REPO: &str = "https://github.com/pi-rust/rpi-extension";
 
 const MAX_JSON: usize = 1024 * 1024;
@@ -210,7 +212,9 @@ fn installer(
             "--version",
             &request.version,
         ]);
-        if request.name == PROVIDERS && request.repository == PROVIDERS_REPO {
+        if PROVIDER_PACKAGES.contains(&request.name.as_str())
+            && request.repository == PROVIDERS_REPO
+        {
             command.args(["--cdn", "https://assets.bigfisharc.cn"]);
         }
     }
@@ -485,7 +489,8 @@ impl LocalWorkspace {
     pub async fn provider_extension_installed(&self) -> Result<bool, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         let service = self.service_for_root(&self.inner.control_root)?;
-        self.global_extension_exists(&service, PROVIDERS).await
+        self.global_extension_exists(&service, PROVIDER_PACKAGES)
+            .await
     }
 
     pub async fn provider_extension_install(
@@ -494,30 +499,33 @@ impl LocalWorkspace {
     ) -> Result<ProviderExtensionStatus, WorkspaceError> {
         if !request.trusted {
             return Err(invalid(
-                "explicit trust authorization is required for rpi-providers",
+                "explicit trust authorization is required for the provider extension",
             ));
         }
         let _serial = self.inner.portal_install.lock().await;
         let service = {
             let _lease = self.inner.lifecycle.read().await;
             let service = self.service_for_root(&self.inner.control_root)?;
-            if self.global_extension_exists(&service, PROVIDERS).await? {
+            if self
+                .global_extension_exists(&service, PROVIDER_PACKAGES)
+                .await?
+            {
                 return Ok(ProviderExtensionStatus::AlreadyInstalled);
             }
             service
         };
-        let package: PortalPackage = fetch(client()?.get(endpoint("/rpi-providers")?)).await?;
-        if package.name != PROVIDERS
+        let package: PortalPackage = fetch(client()?.get(endpoint("/rpi-provider")?)).await?;
+        if package.name != PROVIDER
             || package.repository != PROVIDERS_REPO
             || package.kind != "extension"
             || package.build_mode != "prebuilt"
         {
             return Err(unavailable(
-                "official rpi-providers prebuilt release unavailable",
+                "official rpi-provider prebuilt release unavailable",
             ));
         }
         let request = PortalInstall {
-            name: PROVIDERS.into(),
+            name: PROVIDER.into(),
             version: package.version,
             repository: PROVIDERS_REPO.into(),
             scope: NativeScope::Global,
@@ -543,7 +551,7 @@ impl LocalWorkspace {
         .map_err(LocalError::from)?;
         if !success {
             return Err(unavailable(
-                "native installation of rpi-providers failed; see the node's portal receipt",
+                "native installation of rpi-provider failed; see the node's portal receipt",
             ));
         }
         Ok(ProviderExtensionStatus::Installed {

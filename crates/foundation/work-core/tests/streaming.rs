@@ -130,6 +130,7 @@ fn failure_and_interruption_retain_partial_work() {
         "settled",
         EventKind::AgentSettled {
             outcome: SettlementOutcome::Interrupted,
+            error: None,
             usage: Some(Usage {
                 input_tokens: Some(10),
                 output_tokens: None,
@@ -195,6 +196,7 @@ fn settled_outcomes_are_preserved_without_inventing_usage() {
         "settled",
         EventKind::AgentSettled {
             outcome: SettlementOutcome::Failed,
+            error: None,
             usage: None,
         },
     ));

@@ -1,20 +1,5 @@
 fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    println!("cargo:rerun-if-env-changed=RPI_WORK_BUNDLED_NODE");
-    let source = std::env::var_os("RPI_WORK_BUNDLED_NODE").map(std::path::PathBuf::from);
-    let binding = if let Some(source) = source {
-        println!("cargo:rerun-if-changed={}", source.display());
-        std::fs::copy(source, out.join("work-node-extension"))
-            .expect("stage the bundled Work node extension");
-        "Some(include_bytes!(\"work-node-extension\"))"
-    } else {
-        "None"
-    };
-    std::fs::write(
-        out.join("work-node.rs"),
-        format!("const BUNDLED_NODE: Option<&[u8]> = {binding};\n"),
-    )
-    .expect("stage Work node extension binding");
     println!("cargo:rerun-if-changed=src/browser_mac.m");
     println!("cargo:rerun-if-changed=src/macos.m");
     println!("cargo:rerun-if-changed=src/qr_mac.m");

@@ -99,17 +99,6 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
-      - name: Build the bundled Work node extension
-        working-directory: ${{ github.workspace }}
-        shell: bash
-        run: |
-          cargo rustc --locked --release --lib -p work-node-host --features plugin --target "$GPUI_TARGET" --crate-type cdylib
-          case "$RUNNER_OS" in
-            Windows) library=work_node_host.dll ;;
-            macOS) library=libwork_node_host.dylib ;;
-            Linux) library=libwork_node_host.so ;;
-          esac
-          echo "RPI_WORK_BUNDLED_NODE=$GITHUB_WORKSPACE/target/$GPUI_TARGET/release/$library" >> "$GITHUB_ENV"
       - name: Build GPUI release from source
         env:
           RPI_WORK_GPUI_DISTRIBUTION: '1'
@@ -403,7 +392,7 @@ jobs:
             }
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "RPI Work $tag" --notes-file ../../apps/work-desktop/RELEASE.md
+              --title "RpiWork $tag" --notes-file ../../apps/work-desktop/RELEASE.md
           fi
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
           uploaded_assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \

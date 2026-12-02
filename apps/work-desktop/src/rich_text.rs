@@ -3,15 +3,16 @@
 use std::{ops::Range, time::Duration};
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, CursorStyle, DispatchPhase, Div, FocusHandle,
-    FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, MouseButton, MouseMoveEvent,
-    MouseUpEvent, RenderOnce, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task,
-    TextAlign, TextRun, TextStyle, UnderlineStyle, Window, canvas, combine_highlights, div,
-    prelude::*, px,
+    AnyElement, App, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, IntoElement,
+    RenderOnce, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task, TextAlign,
+    TextRun, TextStyle, UnderlineStyle, Window, combine_highlights, div, prelude::*, px,
 };
 use work_viewmodel::conversation::markdown::{CodeToken, Element as Tag, MarkdownView, Node};
 
-use super::Shell;
+use super::{
+    Shell,
+    text_selection::{SelectableRegion, SelectionFragments, highlight_selection},
+};
 use crate::{icons::icon, theme::Palette};
 
 #[cfg(target_os = "macos")]
@@ -43,29 +44,47 @@ impl Shell {
         progress: bool,
         keyboard: bool,
     ) -> impl IntoElement {
-        let render = Markdown {
-            palette: self.palette,
-            font_size: self.preferences.font_size(),
-            code_size: self.preferences.code_size(),
-            code_numbers: self.preferences.code_numbers,
-            keyboard,
-            keyboard_focus: self.reading_keyboard_focus,
-            spacing: if self.preferences.compact { 10.0 } else { 15.0 },
-        };
+        let font_size = self.preferences.font_size();
+        let selection = SelectableRegion::new(self.palette.info.opacity(0.24), |fragments| {
+            let render = Markdown {
+                palette: self.palette,
+                font_size,
+                code_size: self.preferences.code_size(),
+                code_numbers: self.preferences.code_numbers,
+                keyboard,
+                keyboard_focus: self.reading_keyboard_focus,
+                spacing: if self.preferences.compact { 10.0 } else { 15.0 },
+                fragments,
+            };
+            render
+                .blocks(&view.nodes, render.spacing)
+                .into_any_element()
+        });
         div()
             .id(SharedString::from(key.to_owned()))
-            .min_w(px(0.0))
+            .min_w_0()
             .text_color(if progress {
                 self.palette.muted
             } else {
                 self.palette.text
             })
-            .text_size(px(render.font_size))
+            .text_size(px(font_size))
             .line_height(px(self.preferences.line_height()))
-            .child(render.blocks(&view.nodes, render.spacing))
+            .child(selection)
             .when(view.plain, |answer| {
                 answer.child(self.text("内容较复杂，已按原文显示。", 12.0, self.palette.muted))
             })
+    }
+
+    pub(super) fn selectable_message(&self, text: &str) -> impl IntoElement {
+        SelectableRegion::new(self.palette.info.opacity(0.24), |fragments| {
+            SelectableCode {
+                text: text.to_owned().into(),
+                highlights: Vec::new(),
+                fragments,
+            }
+            .into_any_element()
+        })
     }
 
     pub(super) fn tool_output(
@@ -127,11 +146,17 @@ impl Shell {
                     div()
                         .when(wrap, |text| text.flex_1().min_w_0())
                         .when(!wrap, |text| text.flex_none())
-                        .child(SelectableCode {
-                            text: display.into(),
-                            highlights,
-                            selection_color: palette.info.opacity(0.24),
-                        }),
+                        .child(SelectableRegion::new(
+                            palette.info.opacity(0.24),
+                            |fragments| {
+                                SelectableCode {
+                                    text: display.into(),
+                                    highlights,
+                                    fragments,
+                                }
+                                .into_any_element()
+                            },
+                        )),
                 ),
         }
     }
@@ -145,6 +170,7 @@ struct Markdown {
     keyboard: bool,
     keyboard_focus: bool,
     spacing: f32,
+    fragments: SelectionFragments,
 }
 
 impl Markdown {
@@ -162,7 +188,7 @@ impl Markdown {
                     column = column.child(
                         div()
                             .mt(px(block_gap(nodes, inline_start, gap)))
-                            .child(self.inline(inline_start, &nodes[inline_start..index])),
+                            .child(self.inline(&nodes[inline_start..index])),
                     );
                 }
                 column = column.child(
@@ -179,7 +205,7 @@ impl Markdown {
             column = column.child(
                 div()
                     .mt(px(block_gap(nodes, inline_start, gap)))
-                    .child(self.inline(inline_start, &nodes[inline_start..])),
+                    .child(self.inline(&nodes[inline_start..])),
             );
         }
         column
@@ -205,7 +231,7 @@ impl Markdown {
             Tag::Div => self.blocks(children, self.spacing),
             Tag::P => {
                 super::message_attachments::markdown_link(children, self.palette, self.keyboard)
-                    .unwrap_or_else(|| div().child(self.inline(0, children)))
+                    .unwrap_or_else(|| div().child(self.inline(children)))
             }
             Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 => {
                 let size = match tag {
@@ -218,7 +244,7 @@ impl Markdown {
                     .text_size(px(size))
                     .line_height(px(size * 1.36))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.inline(0, children))
+                    .child(self.inline(children))
             }
             Tag::Blockquote => div()
                 .flex()
@@ -343,7 +369,7 @@ impl Markdown {
                             .when(row == 0, |row| {
                                 row.rounded_t(px(8.0)).bg(self.palette.subtle)
                             })
-                            .children(cells.iter().enumerate().filter_map(|(index, cell)| {
+                            .children(cells.iter().filter_map(|cell| {
                                 let Node::Element { tag, children, .. } = cell else {
                                     return None;
                                 };
@@ -358,7 +384,7 @@ impl Markdown {
                                         .when(*tag == Tag::Th, |cell| {
                                             cell.font_weight(FontWeight::SEMIBOLD)
                                         })
-                                        .child(self.inline(index, children)),
+                                        .child(self.inline(children)),
                                 )
                             }))
                     })),
@@ -484,20 +510,20 @@ impl Markdown {
                     .child(div().flex_none().child(SelectableCode {
                         text: display,
                         highlights,
-                        selection_color: self.palette.info.opacity(0.24),
+                        fragments: self.fragments.clone(),
                     })),
             })
     }
 
-    fn inline(&self, id: usize, nodes: &[Node]) -> Inline {
-        let mut inline = Inline {
-            id,
-            ..Inline::default()
-        };
+    fn inline(&self, nodes: &[Node]) -> impl IntoElement {
+        let mut inline = Inline::default();
         for node in nodes {
             inline.push(node, InlineStyle::default(), self.palette);
         }
-        inline
+        SelectableInline {
+            inline,
+            fragments: self.fragments.clone(),
+        }
     }
 }
 
@@ -522,55 +548,30 @@ fn block_gap(nodes: &[Node], index: usize, gap: f32) -> f32 {
     }
 }
 
-impl RenderOnce for Inline {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let runs = self.text_runs(&window.text_style());
-        let text = StyledText::new(self.text).with_runs(runs);
-        if self.links.is_empty() {
-            return text.into_any_element();
-        }
-        let layout = text.layout().clone();
-        div()
-            .id(("inline", self.id))
-            .min_w(px(0.0))
-            .child(text)
-            .on_click(move |event, _, cx| {
-                let ClickEvent::Mouse(click) = event else {
-                    return;
-                };
-                if click.down.button != MouseButton::Left || click.up.button != MouseButton::Left {
-                    return;
-                }
-                let (Ok(down), Ok(up)) = (
-                    layout.index_for_position(click.down.position),
-                    layout.index_for_position(click.up.position),
-                ) else {
-                    return;
-                };
-                if let Some((_, url)) = self
-                    .links
-                    .iter()
-                    .find(|(range, _)| range.contains(&down) && range.contains(&up))
-                {
-                    cx.open_url(url);
-                }
-            })
-            .into_any_element()
-    }
+#[derive(IntoElement)]
+struct SelectableInline {
+    inline: Inline,
+    fragments: SelectionFragments,
 }
 
-struct CodeSelection {
-    focus: FocusHandle,
-    source: SharedString,
-    anchor: usize,
-    head: usize,
-    dragging: bool,
-}
-
-impl CodeSelection {
-    fn range(&self, text: &str) -> Option<Range<usize>> {
-        let range = self.anchor.min(self.head)..self.anchor.max(self.head);
-        (!range.is_empty() && text.starts_with(self.source.as_ref())).then_some(range)
+impl RenderOnce for SelectableInline {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let runs = self.inline.text_runs(&window.text_style());
+        let source = SharedString::from(self.inline.text);
+        self.fragments.render_text(
+            window,
+            cx,
+            source.clone(),
+            self.inline.links,
+            |range, color| {
+                let runs = if let Some(range) = range {
+                    highlight_selection(runs, range, color)
+                } else {
+                    runs
+                };
+                StyledText::new(source).with_runs(runs)
+            },
+        )
     }
 }
 
@@ -578,126 +579,24 @@ impl CodeSelection {
 struct SelectableCode {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    selection_color: Hsla,
+    fragments: SelectionFragments,
 }
 
 impl RenderOnce for SelectableCode {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state("code-selection", cx, |_, cx| CodeSelection {
-            focus: cx.focus_handle(),
-            source: SharedString::default(),
-            anchor: 0,
-            head: 0,
-            dragging: false,
-        });
-        let selection = state.read(cx);
-        let focus = selection.focus.clone();
-        let selected = focus
-            .is_focused(window)
-            .then(|| selection.range(&self.text))
-            .flatten();
-        let text = StyledText::new(self.text.clone());
-        let text = if let Some(range) = selected {
-            let highlight = HighlightStyle {
-                background_color: Some(self.selection_color),
-                ..Default::default()
-            };
-            text.with_highlights(combine_highlights(self.highlights, [(range, highlight)]))
-        } else {
-            text.with_highlights(self.highlights)
-        };
-        let layout = text.layout().clone();
-        let drag_layout = layout.clone();
-        let click_state = state.clone();
-        let click_text = self.text.clone();
-        let key_state = state.clone();
-        let drag_text = self.text.clone();
-        div()
-            .track_focus(&focus)
-            .cursor(CursorStyle::IBeam)
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let offset = layout
-                    .index_for_position(event.position)
-                    .unwrap_or_else(|edge| edge);
-                focus.focus(window);
-                click_state.update(cx, |selection, cx| {
-                    if !event.modifiers.shift || !click_text.starts_with(selection.source.as_ref())
-                    {
-                        selection.anchor = offset;
-                    }
-                    selection.head = offset;
-                    selection.source = click_text.clone();
-                    selection.dragging = true;
-                    cx.notify();
-                });
-                cx.stop_propagation();
-            })
-            .on_key_down(move |event, window, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if !super::primary_modifier(modifiers) || modifiers.shift || modifiers.alt {
-                    return;
+        self.fragments
+            .render_text(window, cx, self.text.clone(), Vec::new(), |range, color| {
+                let text = StyledText::new(self.text);
+                if let Some(range) = range {
+                    let highlight = HighlightStyle {
+                        background_color: Some(color),
+                        ..Default::default()
+                    };
+                    text.with_highlights(combine_highlights(self.highlights, [(range, highlight)]))
+                } else {
+                    text.with_highlights(self.highlights)
                 }
-                match event.keystroke.key.as_str() {
-                    "c" => {
-                        let Some(range) = key_state.read(cx).range(&self.text) else {
-                            return;
-                        };
-                        cx.write_to_clipboard(ClipboardItem::new_string(self.text[range].into()));
-                    }
-                    "a" => {
-                        key_state.update(cx, |selection, cx| {
-                            selection.anchor = 0;
-                            selection.head = self.text.len();
-                            selection.source = self.text.clone();
-                            selection.dragging = false;
-                            cx.notify();
-                        });
-                    }
-                    _ => return,
-                }
-                window.prevent_default();
-                cx.stop_propagation();
             })
-            .child(text)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _| {
-                        // Continue the drag outside the text and its scroll viewport.
-                        let drag_state = state.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Capture || !event.dragging() {
-                                return;
-                            }
-                            let current = drag_state.read(cx);
-                            if !current.dragging || !current.focus.is_focused(window) {
-                                return;
-                            }
-                            let head = drag_layout
-                                .index_for_position(event.position)
-                                .unwrap_or_else(|edge| edge);
-                            drag_state.update(cx, |selection, cx| {
-                                if !drag_text.starts_with(selection.source.as_ref()) {
-                                    selection.dragging = false;
-                                } else if selection.head != head {
-                                    selection.head = head;
-                                    selection.source = drag_text.clone();
-                                    cx.notify();
-                                }
-                            });
-                        });
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture
-                                && event.button == MouseButton::Left
-                                && state.read(cx).dragging
-                            {
-                                state.update(cx, |selection, _| selection.dragging = false);
-                            }
-                        });
-                    },
-                )
-                .absolute(),
-            )
     }
 }
 
@@ -813,9 +712,8 @@ struct InlineStyle {
     code: bool,
 }
 
-#[derive(Default, IntoElement)]
+#[derive(Default)]
 struct Inline {
-    id: usize,
     text: String,
     highlights: Vec<(Range<usize>, InlineStyle)>,
     links: Vec<(Range<usize>, String)>,

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::Value;
-use work_core::api::events::{content_text, has_image_content};
+use work_core::api::events::{assistant_failure, content_text, has_image_content};
 use work_core::{ConnectionState, MessageBlock, RunPhase, SettlementOutcome, ToolStatus};
 
 use crate::session_controls::PendingRequests;
@@ -31,6 +31,10 @@ pub enum Part {
         text: String,
         #[serde(skip)]
         attachments: Vec<ContentRef>,
+    },
+    Failure {
+        key: String,
+        detail: String,
     },
     Activity {
         key: String,
@@ -134,6 +138,15 @@ pub fn present_with_attachments(
         })
         .collect();
     let mut builder = Builder {
+        live_tools: blocks
+            .iter()
+            .filter_map(|block| match block {
+                MessageBlock::ToolCall {
+                    id, output, status, ..
+                } => Some((id.as_str(), (output.as_str(), status))),
+                _ => None,
+            })
+            .collect(),
         parts: Vec::new(),
         activity: Vec::new(),
         seen_tools: HashSet::new(),
@@ -205,14 +218,15 @@ fn observation(
     )
 }
 
-struct Builder {
+struct Builder<'a> {
+    live_tools: HashMap<&'a str, (&'a str, &'a ToolStatus)>,
     parts: Vec<Part>,
     activity: Vec<ActivityItem>,
     seen_tools: HashSet<String>,
     collapsed: bool,
     attachment: Option<AttachmentFilter>,
 }
-impl Builder {
+impl Builder<'_> {
     fn attachment_refs(&self, content: &Value, message: usize, role: &str) -> Vec<ContentRef> {
         let Some(claim) = self.attachment else {
             return Vec::new();
@@ -251,9 +265,14 @@ impl Builder {
 
     fn flush(&mut self) {
         if let Some(first) = self.activity.first() {
+            let anchor = self
+                .activity
+                .iter()
+                .find(|item| matches!(item, ActivityItem::Tool { .. }))
+                .unwrap_or(first);
             let attention = self.activity.iter().any(|item| matches!(item, ActivityItem::Tool { block, .. } if block.status != "completed"));
             self.parts.push(Part::Activity {
-                key: format!("activity/{}", first.key()),
+                key: format!("activity/{}", anchor.key()),
                 label: "工具与思考过程",
                 collapsed: self.collapsed && !attention,
                 attention,
@@ -330,6 +349,11 @@ impl Builder {
             let attachments = self.attachment_refs(content, index, role);
             self.text(identity, reading_key, fork_entry, role, text, attachments);
             self.mark_rating(first_part, fork_entry);
+            if role == "assistant"
+                && let Some(detail) = assistant_failure(message)
+            {
+                self.failure(&id, detail);
+            }
             return;
         }
         for (part, value) in content.as_array().into_iter().flatten().enumerate() {
@@ -343,14 +367,14 @@ impl Builder {
                         continue;
                     };
                     let result = results.get(call).copied();
-                    let status = match result
+                    let live = self.live_tools.get(call).copied();
+                    let status = result
                         .and_then(|(_, result)| result.get("isError"))
                         .and_then(Value::as_bool)
-                    {
-                        Some(true) => "failed",
-                        Some(false) => "completed",
-                        None => "unknown",
-                    };
+                        .map_or_else(
+                            || live.map_or("unknown", |(_, status)| tool_status(status)),
+                            |is_error| if is_error { "failed" } else { "completed" },
+                        );
                     self.tool(ToolView {
                         id: call.into(),
                         name: value
@@ -365,9 +389,10 @@ impl Builder {
                                 args.as_str()
                                     .map_or_else(|| args.to_string(), str::to_owned)
                             }),
-                        output: result.map_or_else(String::new, |(_, result)| {
-                            self.public_text(&result["content"], "tool")
-                        }),
+                        output: result.map_or_else(
+                            || live.map_or(String::new(), |(output, _)| output.to_owned()),
+                            |(_, result)| self.public_text(&result["content"], "tool"),
+                        ),
                         status,
                         status_label: tool_label(status),
                         attachments: result.map_or_else(Vec::new, |(index, result)| {
@@ -411,6 +436,17 @@ impl Builder {
             }
         }
         self.mark_rating(first_part, fork_entry);
+        if let Some(detail) = assistant_failure(message) {
+            self.failure(&id, detail);
+        }
+    }
+
+    fn failure(&mut self, message_id: &str, detail: &str) {
+        self.flush();
+        self.parts.push(Part::Failure {
+            key: format!("failure/{message_id}"),
+            detail: detail.into(),
+        });
     }
     // A canonical entry may yield several message parts around tool calls.
     // Give the complete reply one rating target at its last visible part.
@@ -435,6 +471,9 @@ impl Builder {
                     Vec::new(),
                 );
             }
+            MessageBlock::Failure { id, detail } => {
+                self.failure(id.strip_suffix("-failure").unwrap_or(id), detail);
+            }
             MessageBlock::Thinking { id, text } => self.activity.push(ActivityItem::Note {
                 key: id.clone(),
                 label: "思考过程",
@@ -447,12 +486,7 @@ impl Builder {
                 output,
                 status,
             } => {
-                let status = match status {
-                    ToolStatus::Running => "running",
-                    ToolStatus::Completed => "completed",
-                    ToolStatus::Failed => "failed",
-                    ToolStatus::Cancelled => "cancelled",
-                };
+                let status = tool_status(status);
                 self.tool(ToolView {
                     id: id.clone(),
                     name: name.clone(),
@@ -466,6 +500,15 @@ impl Builder {
         }
     }
 }
+fn tool_status(status: &ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Running => "running",
+        ToolStatus::Completed => "completed",
+        ToolStatus::Failed => "failed",
+        ToolStatus::Cancelled => "cancelled",
+    }
+}
+
 fn tool_label(status: &str) -> &'static str {
     match status {
         "running" => "运行中",

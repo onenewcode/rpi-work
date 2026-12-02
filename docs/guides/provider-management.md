@@ -18,11 +18,11 @@
 
 ### 桌面快速配置
 
-「快速配置」按供应商名称提供入口。OpenAI 和 Anthropic 直接打开 API Key 表单，凭据按原生供应商 ID 保存。DeepSeek、OpenRouter、Kimi、硅基流动和 Groq 会预填供应商名称、协议和 Base URL。输入密钥后可以「获取模型」，选择要保存的模型。已有可编辑的定义会直接打开。
+「快速配置」合并当前节点的 `rpi-provider` `/providers` 清单和模型目录。`/providers` 从扩展 0.1.15 开始提供，覆盖扩展支持的供应商，包括尚未登录的选项。模型目录补充内置和自定义供应商。
 
 ### 桌面订阅登录
 
-1. 首次使用时，在「订阅登录」下点击「安装 rpi-providers」。当前节点会从官网获取并验证预编译发布包，将扩展安装到节点全局目录。安装进度和结果显示在当前页面；没有项目也能安装。若节点已有此扩展，页面会显示已安装。
+1. 首次使用时，在「订阅登录」下点击「安装 rpi-provider」。当前节点从官网获取并验证预编译发布包，再安装到节点全局目录。安装无需选择项目。节点已安装 `rpi-provider` 或旧名 `rpi-providers` 时，页面会显示已安装。
    Antigravity 还需要配置 Google OAuth 客户端，由扩展构建时提供，或由节点进程环境提供 `RPI_ANTIGRAVITY_OAUTH_CLIENT_ID` 和 `RPI_ANTIGRAVITY_OAUTH_CLIENT_SECRET`。
 2. 在「设置 → 供应商 → 订阅登录」选择 **ChatGPT / Codex** 或 **Google Antigravity**，点击「打开授权页面」。
 3. 在浏览器完成授权后，将回调地址或授权码粘贴到工作台。如果回调跳转到的 localhost 页面无法加载，从浏览器地址栏复制完整地址。
@@ -88,9 +88,10 @@
 ## 接口及实现
 
 - `GET /api/v1/providers`：脱敏保存目录与 opaque revision。
+- `GET /api/v1/providers/available`：当前节点支持的供应商 ID。
 - `POST /api/v1/providers`：严格 typed mutation，要求 `expectedRevision`。
 - `POST /api/v1/providers/release-idle-hosts`：空对象请求，释放既有空闲资源。
-- `POST /api/v1/providers/install-extension`：收到明确授权后，在节点全局目录安装官网发布的 `rpi-providers`。
+- `POST /api/v1/providers/install-extension`：收到明确授权后，在节点全局目录安装官网发布的 `rpi-provider`。
 - `POST /api/v1/providers/subscription/{start,exchange,cancel}`：启动节点原生 OAuth、提交回调和取消尚未完成的授权。
 - core：`crates/foundation/work-core/src/api/providers.rs`。
 - 唯一 owner：`crates/node/work-node-runtime/src/workspace/providers.rs`。

@@ -69,6 +69,9 @@ pub enum LocalError {
     /// Controlled public diagnostic, never upstream stderr or credentials.
     #[error("portal operation unavailable: {0}")]
     PortalUnavailable(&'static str),
+    /// Controlled diagnostic for a provider read failure.
+    #[error("{0}")]
+    ProviderUnavailable(&'static str),
     #[error("local workspace has been shut down")]
     Shutdown,
     #[error("local workspace state lock was poisoned")]

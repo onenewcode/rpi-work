@@ -21,9 +21,21 @@ use gpui::{
 use shell::Shell;
 
 fn main() {
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(work_update::native::gpui::APPLY_FLAG))
-    {
+    let first = std::env::args_os().nth(1);
+    let service = first.as_deref() == Some(std::ffi::OsStr::new(work_host::SERVICE_FLAG));
+    if service || first.as_deref() == Some(std::ffi::OsStr::new(work_host::LOCAL_SERVICE_FLAG)) {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| runtime.block_on(work_host::run_node_service(service)));
+        if let Err(error) = result {
+            work_host::report_error(&format!("[rpi-work-node] {error}"));
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new(work_update::native::gpui::APPLY_FLAG)) {
         let result = std::env::args_os()
             .nth(2)
             .ok_or_else(|| "缺少更新安装计划".to_owned())

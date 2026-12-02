@@ -38,7 +38,7 @@ impl Drop for Login {
 
 fn unavailable() -> WorkspaceError {
     LocalError::Unsupported(
-        "subscription login unavailable; check the node's rpi-providers extension".into(),
+        "subscription login unavailable; check the node's provider extension".into(),
     )
     .into()
 }

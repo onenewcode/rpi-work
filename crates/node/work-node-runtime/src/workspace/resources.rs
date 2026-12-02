@@ -430,12 +430,14 @@ impl LocalWorkspace {
     pub(super) async fn global_extension_exists(
         &self,
         service: &Service,
-        name: &str,
+        names: &[&str],
     ) -> Result<bool, WorkspaceError> {
         let catalog = self
             .catalog_for_scopes(service, &[NativeScope::Global])
             .await?;
-        Ok(installed_global_extension(&catalog, name))
+        Ok(names
+            .iter()
+            .any(|name| installed_global_extension(&catalog, name)))
     }
 
     pub(super) async fn install_global_extension(
@@ -475,9 +477,9 @@ impl LocalWorkspace {
                     owner.manage_local_resource(&service, request.clone(), Some(&catalog.profile))
                 })
                 .await?;
-            if receipt.success && !owner.global_extension_exists(&service, &name).await? {
+            if receipt.success && !owner.global_extension_exists(&service, &[&name]).await? {
                 return Err(conflict(
-                    "could not confirm rpi-providers in the node's global catalog",
+                    "could not confirm the extension in the node's global catalog",
                 ));
             }
             Ok(Some(receipt))

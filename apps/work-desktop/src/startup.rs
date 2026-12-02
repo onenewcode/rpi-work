@@ -11,10 +11,8 @@ use work_host::setup::{DesktopSetup, Phase, RuntimeExecutable, Selection, Status
 use super::{InstallFeedback, Shell, editor::Buffer, icon};
 use crate::data::{Node, Snapshot};
 
-include!(concat!(env!("OUT_DIR"), "/work-node.rs"));
-
 pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
-    let setup = DesktopSetup::with_node_extension(BUNDLED_NODE);
+    let setup = DesktopSetup::for_desktop();
     crate::updates::Updates::set_local_owner(Arc::clone(&setup), cx);
     let owner = Arc::clone(&setup);
     cx.on_app_quit(move |_| {
@@ -414,57 +412,79 @@ impl Shell {
         .detach();
     }
 
+    pub(super) fn local_collaboration_enabled(&self) -> bool {
+        self.local_recovery.as_ref().is_some_and(|recovery| {
+            recovery.state == RecoveryState::Online && recovery.owner.snapshot().collaboration
+        })
+    }
+
+    pub(super) fn local_collaboration_error(&self) -> Option<String> {
+        self.local_recovery
+            .as_ref()?
+            .owner
+            .snapshot()
+            .collaboration_error
+    }
+
     pub(super) fn local_node_unavailable(&self) -> bool {
         self.local_recovery
             .as_ref()
             .is_some_and(|recovery| recovery.state != RecoveryState::Online)
     }
 
-    pub(super) fn local_node_recovery_banner(&self, cx: &Context<Self>) -> Option<Div> {
-        let state = self.local_recovery.as_ref()?.state;
-        let (title, busy) = match state {
+    pub(super) fn local_node_recovery_status(
+        &self,
+        keyboard_enabled: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let palette = self.palette;
+        let (message, action, color) = match self.local_recovery.as_ref()?.state {
             RecoveryState::Online => return None,
-            RecoveryState::Disconnected => {
-                (self.tr("本机节点已断开", "Local node disconnected"), false)
-            }
+            RecoveryState::Disconnected => (
+                self.tr("本机节点已断开", "Local node disconnected"),
+                Some(self.tr("重启节点", "Restart Node")),
+                palette.warning,
+            ),
             RecoveryState::Restarting => (
                 self.tr("正在重启本机节点…", "Restarting the local node…"),
-                true,
+                None,
+                palette.muted,
             ),
             RecoveryState::Failed => (
-                self.tr(
-                    "无法恢复本机节点。请重试。",
-                    "Could not reconnect to the local node. Try again.",
-                ),
-                false,
+                self.tr("无法恢复本机节点", "Could not reconnect to the local node"),
+                Some(self.tr("重试", "Retry")),
+                palette.warning,
             ),
         };
         Some(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(self.palette.line)
-                .bg(self.palette.subtle)
-                .child(self.text(title, 13.0, self.palette.text))
-                .when(!busy, |body| {
-                    body.child(
-                        self.runtime_button(
-                            "restart-local-node",
-                            self.tr("重启本机节点", "Restart Local Node"),
-                            true,
-                            true,
-                        )
-                        .on_click(
-                            cx.listener(|shell, _, window, cx| {
-                                shell.restart_local_node(window, cx)
-                            }),
-                        ),
+                .min_h(px(28.0))
+                .gap_x_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_none().size(px(6.0)).rounded_full().bg(color))
+                        .child(self.text(message, 12.0, palette.muted)),
+                )
+                .when_some(action, |row, label| {
+                    row.child(
+                        self.button("restart-local-node", "")
+                            .px(px(6.0))
+                            .tab_index(0)
+                            .tab_stop(keyboard_enabled)
+                            .focus(move |style| style.bg(palette.hover))
+                            .child(
+                                self.text(label, 12.0, palette.text)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.restart_local_node(window, cx);
+                            })),
                     )
                 }),
         )
@@ -567,8 +587,8 @@ impl Shell {
                 )
                 .child(self.text(
                     self.tr(
-                        "安装 rpi 或选择已有安装。节点启动后，就可以管理本机共享和 Web 访问。",
-                        "Install rpi or choose an existing installation. Once the node starts, you can manage local sharing and web access.",
+                        "安装 rpi 或选择已有安装。验证成功后将打开本机工作区。",
+                        "Install rpi or choose an existing installation. The local workspace opens after verification.",
                     ),
                     13.0,
                     palette.muted,

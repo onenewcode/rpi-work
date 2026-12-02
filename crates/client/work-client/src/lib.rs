@@ -30,7 +30,7 @@ use std::time::Duration;
 use thiserror::Error;
 use work_core::api::events::WireEventProjection as _;
 use work_core::api::events::{
-    content_text, has_image_content, has_tool_call_content, settlement, usage,
+    assistant_failure, content_text, has_image_content, has_tool_call_content,
 };
 use work_core::{ApplyResult, Event, EventKind, RunProjection};
 #[cfg(test)]
@@ -1685,6 +1685,7 @@ fn reconcile_messages(
                 for block in &mut projection.blocks {
                     let id = match block {
                         work_core::MessageBlock::Text { id, .. }
+                        | work_core::MessageBlock::Failure { id, .. }
                         | work_core::MessageBlock::Thinking { id, .. }
                         | work_core::MessageBlock::ToolCall { id, .. }
                         | work_core::MessageBlock::PublicSummary { id, .. } => id,
@@ -1693,6 +1694,8 @@ fn reconcile_messages(
                         new.clone_into(id);
                     } else if let Some(suffix) = id.strip_prefix(&format!("{old}-text-")) {
                         *id = format!("{new}-text-{suffix}");
+                    } else if *id == format!("{old}-failure") {
+                        *id = format!("{new}-failure");
                     } else if let Some(suffix) = id.strip_prefix(&format!("{old}-thinking-")) {
                         *id = format!("{new}-thinking-{suffix}");
                     }
@@ -1914,6 +1917,11 @@ fn apply_live_message_event(
                             *id = format!("{owner}-text-{suffix}");
                         }
                     }
+                    work_core::MessageBlock::Failure { id, .. }
+                        if *id == format!("{old}-failure") =>
+                    {
+                        *id = format!("{owner}-failure");
+                    }
                     work_core::MessageBlock::Thinking { id, .. } => {
                         if let Some(suffix) = id.strip_prefix(&format!("{old}-thinking-")) {
                             *id = format!("{owner}-thinking-{suffix}");
@@ -1962,6 +1970,7 @@ fn apply_live_message_event(
             snapshots,
             thinking: Vec::new(),
             authoritative: true,
+            failure: None,
         };
     }
     let retained_block = match &event.kind {
@@ -2009,6 +2018,8 @@ fn merge_live_message(
     // and its arguments; dropping them makes results appear as unrelated cards
     // and bounded settlement snapshots cannot recover older call rows.
     if role == "assistant"
+        && !(data["type"] == "message_end"
+            && data.get("message").and_then(assistant_failure).is_some())
         && message.get("content").is_none_or(|content| {
             content_text(content).is_empty()
                 && !has_image_content(content)
@@ -2217,17 +2228,10 @@ fn snapshot_state(snapshot: &Snapshot) -> Result<(Vec<Value>, RunProjection), Cl
         && matches!(projection.phase, work_core::RunPhase::Ready)
         && let Some(settlement_data) = snapshot.latest_settlement.as_ref()
     {
-        let outcome = settlement(
-            settlement_data.get("outcome").and_then(Value::as_str),
-            settlement_data,
-        );
         projection.apply(Event {
             id: "snapshot-latest-settlement".into(),
             seq: None,
-            kind: EventKind::AgentSettled {
-                outcome,
-                usage: usage(settlement_data.get("usage")),
-            },
+            kind: normalize_event("agent_settled", settlement_data)?,
         });
     }
     if snapshot.pending_dialog.is_some() || !snapshot.pending_dialogs.is_empty() {
@@ -3336,6 +3340,7 @@ mod tests {
                             .collect(),
                         thinking: Vec::new(),
                         authoritative: true,
+                        failure: None,
                     }
                 );
             }
@@ -3685,7 +3690,8 @@ mod tests {
             settled,
             EventKind::AgentSettled {
                 outcome: SettlementOutcome::Interrupted,
-                usage: None
+                usage: None,
+                error: None,
             }
         );
     }

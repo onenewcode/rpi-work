@@ -1,5 +1,24 @@
 use super::*;
 use work_node_api::api::{ProviderApi, ProviderModel};
+
+#[test]
+fn model_provider_table_reports_each_runtime_provider_once() {
+    let output = "provider    model       context  max-out  thinking  images\r\n\
+                  custom-api  model one   200K     16K      yes       no\r\n\
+                  anthropic   claude      200K     16K      yes       yes\r\n\
+                  custom-api  model two   32K      8K       no        no\r\n";
+    assert_eq!(
+        model_provider_ids(output),
+        Some(vec!["anthropic".into(), "custom-api".into()]),
+    );
+    assert_eq!(model_provider_ids("No models available."), Some(vec![]));
+    assert_eq!(model_provider_ids("unexpected output"), None);
+    assert_eq!(
+        model_provider_ids(&output.replace("custom-api", "bad/id")),
+        None
+    );
+}
+
 fn store(root: &Path) -> Store {
     Store {
         root: Some(root.join("agent")),

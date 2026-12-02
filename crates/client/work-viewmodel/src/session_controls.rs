@@ -177,6 +177,9 @@ pub fn block_wire(block: &work_core::MessageBlock) -> serde_json::Value {
     use work_core::{MessageBlock, ToolStatus};
     match block {
         MessageBlock::Text { id, text } => json!({ "kind": "text", "id": id, "text": text }),
+        MessageBlock::Failure { id, detail } => {
+            json!({ "kind": "failure", "id": id, "detail": detail })
+        }
         MessageBlock::Thinking { id, text } => {
             json!({ "kind": "thinking", "id": id, "text": text })
         }

@@ -43,6 +43,8 @@ pub struct Status {
     pub total: u64,
     pub installed: bool,
     pub can_install: bool,
+    pub collaboration: bool,
+    pub collaboration_error: Option<String>,
 }
 
 impl Status {
@@ -85,23 +87,42 @@ impl Owner {
 
 enum NodeSource {
     Embedded,
-    Extension(Option<&'static [u8]>),
+    Desktop,
 }
 
 impl NodeSource {
-    async fn start(&self, runtime: PathBuf) -> Result<Owner, Failure> {
+    async fn start(&self, runtime: PathBuf) -> Result<(Owner, bool, Option<String>), Failure> {
+        use crate::local_node::LocalNode;
         match self {
             Self::Embedded => crate::try_start_with(crate::LaunchOverrides {
                 rpi_bin: Some(runtime),
                 ..Default::default()
             })
-            .map(Owner::Embedded)
+            .map(|guard| (Owner::Embedded(guard), false, None))
             .map_err(Failure::from_startup),
-            Self::Extension(library) => crate::local_node::LocalNode::start(runtime, *library)
-                .await
-                .map(Owner::Extension)
-                .map_err(Failure::startup),
+            Self::Desktop => {
+                let mut error = None;
+                if collaboration_requested() {
+                    match LocalNode::start(runtime.clone(), true).await {
+                        Ok(guard) => return Ok((Owner::Extension(guard), true, None)),
+                        Err(reason) => error = Some(node_error(reason)),
+                    }
+                }
+                LocalNode::start(runtime, false)
+                    .await
+                    .map(|guard| (Owner::Extension(guard), false, error))
+                    .map_err(|error| Failure::startup(node_error(error)))
+            }
         }
+    }
+}
+
+fn node_error(error: crate::local_node::StartError) -> String {
+    use crate::local_node::StartError;
+    match error {
+        StartError::Missing => "尚未安装 rpi-node。本机协同需要该扩展。".into(),
+        StartError::Incompatible => "当前 rpi-node 不支持托管 Work 服务，需要兼容版本。".into(),
+        StartError::Startup(message) => message,
     }
 }
 
@@ -183,8 +204,8 @@ impl DesktopSetup {
     }
 
     #[must_use]
-    pub fn with_node_extension(library: Option<&'static [u8]>) -> Arc<Self> {
-        Self::with_source(NodeSource::Extension(library))
+    pub fn for_desktop() -> Arc<Self> {
+        Self::with_source(NodeSource::Desktop)
     }
 
     fn with_source(node: NodeSource) -> Arc<Self> {
@@ -243,13 +264,14 @@ impl DesktopSetup {
     }
 
     async fn run(&self, selection: Selection, mut cancel: watch::Receiver<bool>) {
-        let (guard, installed) = match self.prepare(selection, cancel.clone()).await {
-            Ok(ready) => ready,
-            Err(error) => {
-                self.finish_failure(error);
-                return;
-            }
-        };
+        let ((guard, collaboration, collaboration_error), installed) =
+            match self.prepare(selection, cancel.clone()).await {
+                Ok(ready) => ready,
+                Err(error) => {
+                    self.finish_failure(error);
+                    return;
+                }
+            };
         let supervised = matches!(guard, Owner::Extension(_));
         {
             let mut control = self
@@ -268,10 +290,12 @@ impl DesktopSetup {
             let mut status = self.snapshot();
             status.phase = Phase::Ready;
             status.installed = installed;
+            status.collaboration = collaboration;
+            status.collaboration_error = collaboration_error;
             status.message = if installed {
-                "rpi 安装成功，本机运行环境已就绪。".into()
+                "安装成功，本机工作区已就绪。".into()
             } else {
-                "本机运行环境已就绪".into()
+                "本机工作区已就绪".into()
             };
             self.status.send_replace(status);
         }
@@ -365,7 +389,7 @@ impl DesktopSetup {
         &self,
         selection: Selection,
         mut cancel: watch::Receiver<bool>,
-    ) -> Result<(Owner, bool), Failure> {
+    ) -> Result<((Owner, bool, Option<String>), bool), Failure> {
         let mut prepared = None;
         let local = match resolve(&selection).map_err(Failure::runtime)? {
             None if matches!(
@@ -451,14 +475,14 @@ impl DesktopSetup {
         status.version = Some(version);
         self.status.send_replace(status);
         ensure_running(&cancel)?;
-        let guard = self.node.start(path.clone()).await?;
+        let owner = self.node.start(path.clone()).await?;
         if prepared_install || matches!(selection, Selection::File(_)) {
             // Failure to save a preference must never discard a live owner.
             if let Err(error) = save_preference(&path) {
                 eprintln!("Unable to save rpi selection: {error}");
             }
         }
-        Ok((guard, prepared_install))
+        Ok((owner, prepared_install))
     }
 
     fn install_progress(&self, event: RuntimeInstallProgress, retry: u32) {
@@ -689,6 +713,77 @@ async fn find_with_system_command(
         return Ok(None);
     }
     Err(Failure::runtime("系统命令返回的 rpi 路径不可用。".into()))
+}
+
+fn collaboration_preference() -> Result<PathBuf, String> {
+    Ok(rpi_runtime::install_dir()?.join("work-collaboration"))
+}
+
+fn collaboration_requested() -> bool {
+    collaboration_preference().is_ok_and(|path| path.is_file())
+}
+
+/// Prepare the optional node on explicit request. The active workspace keeps
+/// running until the next launch, when the desktop can start it under rpi-node.
+///
+/// # Errors
+/// An install, compatibility check, or preference write can fail.
+pub async fn prepare_collaboration(path: &Path) -> Result<(), String> {
+    if !supports_collaboration(path).await {
+        let mut command = Command::new(path);
+        command
+            .args(["install", "rpi-node"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let output = tokio::time::timeout(Duration::from_secs(180), command.output())
+            .await
+            .map_err(|_| "安装 rpi-node 超时。")?
+            .map_err(|error| format!("无法运行 rpi-node 安装程序：{error}"))?;
+        if !output.status.success() {
+            let details: String = String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(600)
+                .collect();
+            return Err(format!("rpi-node 安装失败（{}）。{details}", output.status));
+        }
+        if !supports_collaboration(path).await {
+            return Err("已安装的 rpi-node 不支持托管 Work 服务。需要等待兼容版本发布。".into());
+        }
+    }
+    let preference = collaboration_preference()?;
+    if let Some(directory) = preference.parent() {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(preference, b"enabled\n").map_err(|error| error.to_string())
+}
+
+async fn supports_collaboration(runtime: &Path) -> bool {
+    use crate::local_node::{extension_command, installed_library};
+    let Ok(library) = installed_library() else {
+        return false;
+    };
+    let mut command = Command::from(extension_command(runtime, &library));
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+        .arg("--node=help")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    line.starts_with("Usage: rpi --node[")
+                        && line.split(['=', '|', ']']).any(|part| part == "service")
+                })
+        })
 }
 
 fn probe_command(path: &Path, directory: &Path) -> Command {

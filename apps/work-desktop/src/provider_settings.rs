@@ -22,10 +22,11 @@ pub(super) use definition::Field as DefinitionField;
 #[derive(Default)]
 pub(super) struct Panel {
     pending: Option<Task<()>>,
-    catalog: Option<Result<ProviderCatalog, ()>>,
+    catalog: Option<Result<ProviderCatalog, Option<String>>>,
     editor: Option<(String, CredentialChange)>,
     definition: Option<definition::Editor>,
     subscription: Option<quick_setup::Dialog>,
+    quick_setup: Option<quick_setup::QuickSetup>,
     extension_install: quick_setup::ExtensionInstall,
     definition_inputs: Option<[super::editor::SearchInput; DefinitionField::COUNT]>,
     pub(super) modal_focus: Option<FocusHandle>,
@@ -76,7 +77,10 @@ enum Notice {
 
 impl Panel {
     pub(super) fn editing(&self) -> bool {
-        self.editor.is_some() || self.definition.is_some() || self.subscription.is_some()
+        self.editor.is_some()
+            || self.definition.is_some()
+            || self.subscription.is_some()
+            || self.quick_setup.is_some()
     }
 
     pub(super) fn entering_subscription_callback(&self) -> bool {
@@ -98,6 +102,7 @@ impl Panel {
         self.editor = None;
         self.definition = None;
         self.subscription = None;
+        self.quick_setup = None;
         self.definition_inputs = None;
         self.modal_focus = None;
         self.switching = switching::Switch::default();
@@ -129,7 +134,10 @@ impl Shell {
         let read = node.read_provider_catalog();
         self.provider_settings.catalog = None;
         self.provider_settings.pending = Some(cx.spawn(async move |this, cx| {
-            let result = read.await.ok().and_then(Result::ok).ok_or(());
+            let result = match read.await {
+                Ok(result) => result.map_err(|error| Some(error.to_string())),
+                Err(_) => Err(None),
+            };
             let _ = this.update(cx, |shell, cx| {
                 let panel = &mut shell.provider_settings;
                 panel.pending = None;
@@ -280,7 +288,7 @@ impl Shell {
                     },
                     None => Notice::Unconfirmed,
                 });
-                panel.catalog = Some(observed.ok_or(()));
+                panel.catalog = Some(observed.ok_or(None));
                 cx.notify();
             });
         }));
@@ -299,7 +307,9 @@ impl Shell {
     pub(super) fn provider_modal(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
         let panel = &self.provider_settings;
         let focus = panel.modal_focus.as_ref()?;
-        let form = if let Some((id, change)) = &panel.editor {
+        let form = if let Some(setup) = &panel.quick_setup {
+            self.provider_quick_setup(setup, cx)
+        } else if let Some((id, change)) = &panel.editor {
             self.provider_credential_form(id, *change, cx)
         } else if let Some(dialog) = &panel.subscription {
             self.subscription_form(dialog, cx)
@@ -369,65 +379,74 @@ impl Shell {
         let panel = &self.provider_settings;
         let palette = self.palette;
         let pending = panel.pending.is_some();
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.provider_session_settings(cx))
-            .when_some(panel.writable_catalog(), |body, catalog| {
-                body.child(self.provider_quick_setup(catalog, cx))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        self.text(
-                            self.tr("节点模型供应商", "Node Model Providers"),
-                            15.0,
-                            palette.text,
+        let body =
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.provider_session_settings(cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            self.text(
+                                self.tr("节点模型供应商", "Node Model Providers"),
+                                15.0,
+                                palette.text,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when(self.node.is_some(), |heading| {
-                        heading.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    self.setting_choice(
-                                        "refresh-providers",
-                                        self.tr("刷新", "Refresh"),
-                                        false,
-                                    )
-                                    .when(pending, |button| button.opacity(0.6))
-                                    .on_click(cx.listener(
-                                        |shell, _, _, cx| shell.read_provider_catalog(cx),
-                                    )),
-                                )
-                                .when(panel.writable_catalog().is_some(), |actions| {
-                                    actions.child(
+                        .when(self.node.is_some(), |heading| {
+                            heading.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
                                         self.setting_choice(
-                                            "add-provider-definition",
-                                            self.tr("添加供应商", "Add Provider"),
+                                            "refresh-providers",
+                                            self.tr("刷新", "Refresh"),
                                             false,
                                         )
+                                        .when(pending, |button| button.opacity(0.6))
                                         .on_click(
-                                            cx.listener(|shell, _, window, cx| {
-                                                shell.open_provider_definition(
-                                                    None, false, window, cx,
-                                                )
+                                            cx.listener(|shell, _, _, cx| {
+                                                shell.read_provider_catalog(cx)
                                             }),
                                         ),
                                     )
-                                }),
-                        )
-                    }),
-            );
+                                    .when(panel.writable_catalog().is_some(), |actions| {
+                                        actions
+                                            .child(
+                                                self.setting_choice(
+                                                    "provider-quick-setup",
+                                                    self.tr("快速配置", "Quick Setup"),
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|shell, _, window, cx| {
+                                                    shell.open_provider_quick_setup(window, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                self.setting_choice(
+                                                    "add-provider-definition",
+                                                    self.tr("添加供应商", "Add Provider"),
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|shell, _, window, cx| {
+                                                    shell.open_provider_definition(
+                                                        None, false, window, cx,
+                                                    )
+                                                })),
+                                            )
+                                    }),
+                            )
+                        }),
+                );
         let body = body.when_some(panel.notice, |body, notice| {
             let message = match notice {
                 Notice::Saved {
@@ -481,14 +500,18 @@ impl Shell {
                 palette.muted,
             )),
             None => body,
-            Some(Err(())) => body.child(self.text(
-                self.tr(
-                    "无法读取节点的供应商配置。可刷新重试。",
-                    "Could not load the node’s providers. Refresh to retry.",
-                ),
-                13.0,
-                palette.danger,
-            )),
+            Some(Err(detail)) => body
+                .child(self.text(
+                    self.tr(
+                        "无法读取节点的供应商配置。可刷新重试。",
+                        "Could not load the node’s providers. Refresh to retry.",
+                    ),
+                    13.0,
+                    palette.danger,
+                ))
+                .when_some(detail.as_ref(), |body, detail| {
+                    body.child(self.text(detail.clone(), 13.0, palette.danger))
+                }),
             Some(Ok(catalog)) if catalog.providers.is_empty() => body.child(self.text(
                 self.tr(
                     "节点未报告已保存的供应商配置。",
@@ -551,6 +574,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(self.provider_logo(&provider.id))
                     .child(self.text(name.to_owned(), 14.0, palette.text))
                     .when(current, |row| {
                         row.child(self.text(self.tr("当前使用", "In Use"), 12.0, palette.success))

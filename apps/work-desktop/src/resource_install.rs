@@ -254,11 +254,10 @@ pub(super) struct Form {
 
 impl Shell {
     fn resource_project(&self) -> Option<Project> {
-        self.node.as_ref()?;
-        let project = self.snapshot.projects.get(self.project?)?;
+        let target = self.resource_project_target()?;
         Some(Project {
-            node: self.navigation_node_key(),
-            id: project.id.clone(),
+            node: target.node,
+            id: target.project,
         })
     }
 
@@ -351,7 +350,7 @@ impl Shell {
         let active_kind = if fixed_project {
             Some(NativeKind::Package)
         } else {
-            self.resource_tab.map(ResourceTab::kind)
+            self.resource_tab.and_then(ResourceTab::kind)
         };
         if active_kind != Some(kind)
             || self.resource_settings.install_form.is_some()
@@ -432,7 +431,7 @@ impl Shell {
     }
 
     fn can_change_resource(&self, resource: &NativeResource, action: Action) -> bool {
-        self.resource_tab.map(ResourceTab::kind) == Some(resource.kind)
+        self.resource_tab.and_then(ResourceTab::kind) == Some(resource.kind)
             && self.resource_settings.install_form.is_none()
             && !self.resource_install_in_progress()
             && resource.facts["installed"] == true

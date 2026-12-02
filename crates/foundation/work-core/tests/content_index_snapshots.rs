@@ -91,6 +91,7 @@ fn every_whole_message_event_uses_actual_slots_one_and_three() {
                 ],
                 thinking: Vec::new(),
                 authoritative: true,
+                failure: None,
             }
         );
         assert_eq!(run.apply(event.clone()), ApplyResult::Applied);

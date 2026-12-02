@@ -1698,7 +1698,9 @@ fn node_error(error: ClientError) -> NodeError {
             crate::LocalError::NotFound(_) => Kind::NotFound,
             crate::LocalError::DuplicateProject(_) => Kind::Conflict,
             crate::LocalError::Unsupported(_) => Kind::Unsupported,
-            crate::LocalError::Shutdown => Kind::Unavailable,
+            crate::LocalError::Shutdown | crate::LocalError::ProviderUnavailable(_) => {
+                Kind::Unavailable
+            }
             _ => Kind::Internal,
         },
         _ => Kind::Internal,

@@ -272,7 +272,7 @@ enum Section {
     Archives,
     Skills,
     ResourceCatalog,
-    ConversationResources,
+    ResourceConfiguration,
     FeatureEntries,
     ChatIntegrations,
     Collaboration,
@@ -311,7 +311,7 @@ impl Section {
                 (Self::Skills, "settings-skills", "list-checks"),
                 (Self::ResourceCatalog, "settings-resource-catalog", "blocks"),
                 (
-                    Self::ConversationResources,
+                    Self::ResourceConfiguration,
                     "settings-conversation-resources",
                     "folder",
                 ),
@@ -336,7 +336,7 @@ impl Section {
             Self::Archives => locale.text("已归档的聊天", "Archived Chats"),
             Self::Skills => locale.text("技能", "Skills"),
             Self::ResourceCatalog => locale.text("资源目录", "Resource Catalog"),
-            Self::ConversationResources => locale.text("会话资源配置", "Conversation Resources"),
+            Self::ResourceConfiguration => locale.text("资源配置", "Resource Configuration"),
             Self::FeatureEntries => locale.text("扩展功能入口", "Extension Feature Visibility"),
             Self::ChatIntegrations => locale.text("接入聊天软件", "Chat Integrations"),
             Self::Collaboration => locale.text("工作协同", "Collaboration"),
@@ -362,9 +362,9 @@ impl Section {
             Self::Shortcuts => "快捷键 shortcut keyboard",
             Self::Archives => "归档 恢复 archive",
             Self::Skills => "skill",
-            Self::ResourceCatalog => "技能 扩展 软件包 skill extension package",
-            Self::ConversationResources => {
-                "项目资源配置 主包 扩展 导入技能 project resource configuration package extension import skill"
+            Self::ResourceCatalog => "技能 扩展 软件包 插件 skill extension package plugin",
+            Self::ResourceConfiguration => {
+                "项目资源配置 会话资源配置 主包 扩展 导入技能 project resource configuration conversation resources package extension import skill"
             }
             Self::FeatureEntries => {
                 "目标模式 goal 功能开关 菜单 Host 模式 共享宿主 持久化 area Agent native-host"
@@ -440,7 +440,9 @@ impl Field {
             Self::UserAvatar => locale.text("用户头像", "User avatar"),
             Self::AssistantAvatar => locale.text("RPI 回复头像", "RPI reply avatar"),
             Self::CollaborationShortcut => Entry::Collaboration.label(locale),
-            Self::NearbyDiscovery => locale.text("可以被发现", "Allow Discovery"),
+            Self::NearbyDiscovery => {
+                locale.text("允许在局域网被发现", "Allow Discovery on Local Network")
+            }
             Self::WebEntry => locale.text("Web 访问", "Web Access"),
             Self::Layout => locale.text("消息布局", "Message layout"),
             Self::FontSize => locale.text("消息字号", "Message font size"),
@@ -502,8 +504,8 @@ impl Field {
                 "Show the Collaboration shortcut in the sidebar and compact navigation.",
             ),
             Self::NearbyDiscovery => locale.text(
-                "开启应用共享时，允许同一局域网中的设备发现本机节点。",
-                "Let devices on the same local network discover this node while app sharing is enabled.",
+                "开启「允许 RpiWork 连接」后，同一局域网中的设备才能发现本机。",
+                "Devices on the local network can discover this computer when RpiWork connections are allowed.",
             ),
             Self::WebEntry => locale.text(
                 "管理浏览器访问权限、监听端口和连接地址。",
@@ -1096,7 +1098,7 @@ impl Shell {
         if self.settings.open {
             self.select_settings_destination(
                 Destination {
-                    section: Section::ConversationResources,
+                    section: Section::ResourceConfiguration,
                     field: None,
                 },
                 window,
@@ -1107,7 +1109,7 @@ impl Shell {
                 return;
             }
             self.dismiss_drawer(window);
-            self.settings.section = Section::ConversationResources;
+            self.settings.section = Section::ResourceConfiguration;
             self.open_settings(window, cx);
             self.settings.browse = false;
             self.focus_settings_title(window);
@@ -1116,14 +1118,10 @@ impl Shell {
     }
 
     fn prepare_settings_resources(&mut self, cx: &mut Context<Self>) {
-        let scroll = Some(self.settings.content_scroll.clone());
+        let scroll = self.settings.content_scroll.clone();
         match self.settings.section {
-            Section::ResourceCatalog => self.open_resource_catalog(scroll, true, cx),
-            Section::ConversationResources => {
-                if self.node.is_some() && self.project.is_some() {
-                    self.open_resource_catalog(scroll, false, cx);
-                }
-            }
+            Section::ResourceCatalog => self.open_resource_catalog(Some(scroll), true, cx),
+            Section::ResourceConfiguration => self.prepare_resource_configuration(scroll),
             section if !section.resource_kinds().is_empty() => self.read_resource_catalog(cx),
             _ => (),
         }
@@ -1234,7 +1232,7 @@ impl Shell {
             self.read_chat_integrations(cx);
         } else if !matches!(
             destination.section,
-            Section::Collaboration | Section::ResourceCatalog | Section::ConversationResources
+            Section::Collaboration | Section::ResourceCatalog | Section::ResourceConfiguration
         ) && destination.section.resource_kinds().is_empty()
         {
             self.reset_resource_catalog();
@@ -1598,7 +1596,7 @@ impl Shell {
                     self.dismiss_settings_form(window, cx);
                 } else if matches!(
                     self.settings.section,
-                    Section::ResourceCatalog | Section::ConversationResources
+                    Section::ResourceCatalog | Section::ResourceConfiguration
                 ) && self.dismiss_resource_form(window, cx)
                 {
                     // The catalog form restores focus to its parent view.
@@ -1608,7 +1606,7 @@ impl Shell {
                     cx.notify();
                 } else if self.settings.compact && self.settings.browse {
                     self.toggle_settings_browse(window, cx);
-                } else if self.settings.section != Section::ConversationResources
+                } else if self.settings.section != Section::ResourceConfiguration
                     || !self.return_to_resource_sessions(window, cx)
                 {
                     self.close_settings(window, cx);
@@ -1787,7 +1785,7 @@ impl Shell {
                     self.resource_catalog_settings(catalog_width, window, cx)
                         .into_any_element(),
                 )],
-                Section::ConversationResources => vec![SettingsRow(
+                Section::ResourceConfiguration => vec![SettingsRow(
                     None,
                     self.project_resources_settings(catalog_width, window, cx)
                         .into_any_element(),
@@ -1830,7 +1828,7 @@ impl Shell {
                     .when(
                         matches!(
                             section,
-                            Section::ResourceCatalog | Section::ConversationResources
+                            Section::ResourceCatalog | Section::ResourceConfiguration
                         ),
                         |row| row.w(px(catalog_width)).max_w(px(catalog_width)),
                     )
@@ -2723,8 +2721,21 @@ impl Shell {
         if self.node_connection.open || !self.node.as_ref().is_some_and(Node::is_local) {
             return rows;
         }
+        if self.local_node_unavailable() {
+            return rows;
+        }
+        if !self.local_collaboration_enabled() {
+            rows.push(SettingsRow(
+                None,
+                self.local_collaboration_setup(cx).mt_6().into_any_element(),
+            ));
+            return rows;
+        }
         rows.extend([
-            self.settings_heading(self.tr("本机访问", "Local Access"), true),
+            SettingsRow(
+                None,
+                self.local_sharing_settings(cx).mt_6().into_any_element(),
+            ),
             self.settings_row(Field::NearbyDiscovery, self.discovery_settings_control(cx)),
             self.settings_row(Field::WebEntry, self.web_settings_control(cx)),
         ]);
@@ -3541,16 +3552,22 @@ mod tests {
             ("Provider Management", Section::Configuration, None),
             ("资源目录", Section::ResourceCatalog, None),
             ("Resource Catalog", Section::ResourceCatalog, None),
-            ("会话资源配置", Section::ConversationResources, None),
+            ("资源配置", Section::ResourceConfiguration, None),
             (
-                "Conversation Resources",
-                Section::ConversationResources,
+                "Resource Configuration",
+                Section::ResourceConfiguration,
                 None,
             ),
-            ("项目资源配置", Section::ConversationResources, None),
+            ("会话资源配置", Section::ResourceConfiguration, None),
+            (
+                "Conversation Resources",
+                Section::ResourceConfiguration,
+                None,
+            ),
+            ("项目资源配置", Section::ResourceConfiguration, None),
             (
                 "Project Resource Configuration",
-                Section::ConversationResources,
+                Section::ResourceConfiguration,
                 None,
             ),
             ("扩展功能入口", Section::FeatureEntries, None),

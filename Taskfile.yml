@@ -21,17 +21,7 @@ tasks:
     dir: '{{.TASKFILE_DIR}}'
     dotenv: ['{{.TASKFILE_DIR}}/.env.local']
     cmds:
-      - |
-        set -e
-        case '{{OS}}' in
-          windows) library=work_node_host.dll ;;
-          darwin) library=libwork_node_host.dylib ;;
-          linux) library=libwork_node_host.so ;;
-        esac
-        node_target="${CARGO_TARGET_DIR:-target}"
-        cargo rustc --locked --lib -p work-node-host --features plugin --target-dir "$node_target" --crate-type cdylib
-        export RPI_WORK_BUNDLED_NODE="$(cd "$node_target/debug" && pwd)/$library"
-        cargo run --locked --manifest-path apps/work-desktop/Cargo.toml -- {{.CLI_ARGS}}
+      - cargo run --locked --manifest-path apps/work-desktop/Cargo.toml -- {{.CLI_ARGS}}
 
   node:
     desc: 启动独立 HTTP 节点（13030；不是桌面工作空间）

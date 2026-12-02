@@ -118,8 +118,14 @@ pub(super) fn covered_events(snapshot: &Snapshot, annotated: &[Value]) -> Vec<bo
             }
             if let Some(history_index) = covering_message(&snapshot.messages, &used, &complete) {
                 used[history_index] = true;
-                for &index in &segment {
-                    covered[index] = true;
+                for &segment_index in &segment {
+                    // The persisted row may predate the failure metadata.
+                    covered[segment_index] = segment_index != index
+                        || work_core::api::events::assistant_failure(&complete).is_none()
+                        || work_core::api::events::assistant_failure(
+                            &snapshot.messages[history_index],
+                        )
+                        .is_some();
                 }
             }
             segment.clear();

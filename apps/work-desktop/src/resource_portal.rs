@@ -54,11 +54,17 @@ pub(super) struct Review {
 }
 
 impl ResourceTab {
-    fn portal_kind(self) -> &'static str {
+    fn portal_kind(self) -> Option<&'static str> {
         match self {
-            Self::Packages => "package",
-            Self::Extensions => "extension",
+            Self::Packages => Some("package"),
+            Self::Extensions => Some("extension"),
+            Self::Skills => Some("skill"),
+            Self::Plugins => None,
         }
+    }
+
+    fn portal_install_kind(self) -> Option<NativeKind> {
+        self.kind().filter(|kind| *kind != NativeKind::Skill)
     }
 }
 
@@ -78,7 +84,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.set_portal_mode(online, cx);
-        self.resource_search.focus.focus(window);
+        if self.resource_tab != Some(ResourceTab::Plugins) {
+            self.resource_search.focus.focus(window);
+        }
     }
 
     pub(super) fn set_portal_mode(&mut self, online: bool, cx: &mut Context<Self>) {
@@ -158,20 +166,24 @@ impl Shell {
     }
 
     fn read_portal(&mut self, page: u32, text: String, cx: &mut Context<Self>) {
-        let Some(kind) = self.resource_tab.map(ResourceTab::portal_kind) else {
+        let Some(kind) = self.resource_tab.and_then(ResourceTab::portal_kind) else {
             return;
         };
+        let lang = self.tr("zh", "en");
         let Some(node) = &self.node else { return };
         let panel = &mut self.resource_settings.portal;
         panel.query = PortalQuery {
             kind: kind.into(),
             q: text,
             page,
+            lang: lang.into(),
             ..PortalQuery::default()
         };
         panel.catalog = None;
         let read = node.read_portal_catalog(panel.query.clone());
+        let cancel = crate::data::AbortRead(read.abort_handle());
         panel.read = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
             let catalog = match read.await {
                 Ok(result) => result.map_err(|error| error.to_string()),
                 Err(_) => Err("读取官网目录失败".into()),
@@ -208,15 +220,16 @@ impl Shell {
         if catalog.items.is_empty() {
             body = body.child(self.text("官网目录没有匹配的资源。", 14.0, palette.muted));
         }
-        body.when(self.project.is_some(), |body| {
-            match &self.resource_settings.catalog {
+        body.when(
+            self.project.is_some() && self.resource_tab != Some(ResourceTab::Skills),
+            |body| match &self.resource_settings.catalog {
                 None => body.child(self.text("正在核对已安装资源…", 13.0, palette.muted)),
                 Some(Err(())) => {
                     body.child(self.text("无法确认已安装资源。", 13.0, palette.danger))
                 }
                 Some(Ok(_)) => body,
-            }
-        })
+            },
+        )
         .child({
             let columns = (width / 510.0).floor().clamp(1.0, 3.0);
             let gap = 8.0;
@@ -281,9 +294,8 @@ impl Shell {
     fn portal_row(&self, entry: &PortalPackage, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let description = portal_description(entry, self.tr("zh", "en") == "zh");
-        let installed = self
-            .resource_tab
-            .and_then(|tab| self.portal_installed(entry, tab.kind()));
+        let install_kind = self.resource_tab.and_then(ResourceTab::portal_install_kind);
+        let installed = install_kind.and_then(|kind| self.portal_installed(entry, kind));
         let header = div()
             .flex()
             .flex_wrap()
@@ -314,11 +326,13 @@ impl Shell {
                 row.child(self.text(label, 13.0, palette.success).flex_none())
             })
             .when(
-                entry.build_mode != "prebuilt" && installed.is_none(),
+                install_kind.is_some() && entry.build_mode != "prebuilt" && installed.is_none(),
                 |row| row.child(self.text("无在线安装包", 13.0, palette.muted)),
             )
             .when(
-                entry.build_mode == "prebuilt" && self.portal_install_ready(),
+                install_kind.is_some()
+                    && entry.build_mode == "prebuilt"
+                    && self.portal_install_ready(),
                 |row| {
                     let reviewed = entry.clone();
                     row.child(
@@ -357,7 +371,7 @@ impl Shell {
     }
 
     fn review_portal(&mut self, entry: PortalPackage, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self.resource_tab.map(ResourceTab::kind) else {
+        let Some(kind) = self.resource_tab.and_then(ResourceTab::portal_install_kind) else {
             return;
         };
         if !self.portal_install_ready() || entry.build_mode != "prebuilt" {
@@ -640,7 +654,7 @@ impl Shell {
             )
         } else {
             let (target, feedback, message) = install.result.as_ref()?;
-            if self.resource_tab.map(ResourceTab::kind) != Some(target.kind) {
+            if self.resource_tab.and_then(ResourceTab::kind) != Some(target.kind) {
                 return None;
             }
             (target, message.clone(), *feedback)

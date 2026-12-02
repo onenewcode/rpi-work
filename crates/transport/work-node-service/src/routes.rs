@@ -87,6 +87,9 @@ impl From<WorkspaceError> for ApiError {
             WorkspaceError::Local(LocalError::PortalUnavailable(message)) => {
                 Self(StatusCode::BAD_GATEWAY, message.into())
             }
+            WorkspaceError::Local(LocalError::ProviderUnavailable(message)) => {
+                Self(StatusCode::SERVICE_UNAVAILABLE, message.into())
+            }
             WorkspaceError::Local(LocalError::InvalidInput(message)) => {
                 Self(StatusCode::BAD_REQUEST, message)
             }
@@ -398,6 +401,7 @@ async fn perform(
             json!({"ok":true})
         }
         ("GET", ["providers"]) => json!(w.provider_catalog().await?),
+        ("GET", ["providers", "available"]) => json!(w.provider_available().await?),
         ("POST", ["providers"]) => {
             let request: work_node_api::api::ProviderMutation = typed_body(&body)?;
             json!(w.provider_mutate(request).await?)
@@ -650,7 +654,7 @@ async fn perform(
             ["sessions"]
                 | ["projects", _, "files"]
                 | ["projects", _, "git", "diff" | "status"]
-                | ["providers", "install-extension"]
+                | ["providers", "available" | "install-extension"]
         ) | (_, ["sessions", _, "configuration" | "access" | "dialogs"])
             | ("POST", ["providers", "subscription", _])
     ) {

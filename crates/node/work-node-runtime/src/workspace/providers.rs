@@ -1,5 +1,4 @@
-//! Native models.json/auth.json adapter. No resolver, network, shell or second
-//! provider registry: new native hosts read these same documented agent files.
+//! Native provider configuration and discovery through the node’s rpi executable.
 use super::resources::{conflict, invalid, plain_directory};
 use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError, WorkspaceFileLock};
 use fs2::FileExt;
@@ -9,8 +8,11 @@ use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{Read, Write},
+    process::Stdio,
     sync::Arc,
+    time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use work_node_api::api::{
     CredentialLocation, NativeReleaseBlock, NativeReleaseReport, ProviderAction, ProviderCatalog,
     ProviderDefinition, ProviderEntry, ProviderMutation, ProviderReceipt, StoredCredential,
@@ -616,7 +618,139 @@ fn mutate(store: &Store, request: &ProviderMutation) -> Result<ProviderReceipt, 
         requires_restart: true,
     })
 }
+fn discovery_unavailable() -> WorkspaceError {
+    LocalError::ProviderUnavailable("could not list supported providers with rpi").into()
+}
+
+fn model_provider_ids(output: &str) -> Option<Vec<String>> {
+    let output = output.trim();
+    if output.starts_with("No models available.") {
+        return Some(Vec::new());
+    }
+    let mut lines = output.lines();
+    if !lines.next()?.split_ascii_whitespace().eq([
+        "provider", "model", "context", "max-out", "thinking", "images",
+    ]) {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for line in lines {
+        let (id, model) = line.split_once("  ")?;
+        let id = id.trim();
+        if !id_ok(id) || model.trim().is_empty() {
+            return None;
+        }
+        ids.insert(id.to_owned());
+        if ids.len() > MAX_PROVIDERS {
+            return None;
+        }
+    }
+    Some(ids.into_iter().collect())
+}
+
+fn extension_provider_ids(output: &str) -> Option<Vec<String>> {
+    let response = output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|frame| frame["id"] == "work-providers" && frame["type"] == "response")?;
+    let data = &response["data"];
+    if response["success"] != true || data["kind"] != "message" || data["markdown"] != true {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for line in data["text"].as_str()?.lines().map(str::trim) {
+        let Some(row) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let (id, details) = row.split_once("` |")?;
+        if !id_ok(id) || !details.ends_with("` |") || details.matches('|').count() != 2 {
+            return None;
+        }
+        ids.insert(id.to_owned());
+        if ids.len() > MAX_PROVIDERS {
+            return None;
+        }
+    }
+    (!ids.is_empty()).then(|| ids.into_iter().collect())
+}
+
 impl LocalWorkspace {
+    async fn provider_discovery_output(
+        &self,
+        agent_dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut child = rpi_extcore::process::background_command(&self.inner.executable)
+                .current_dir(&self.inner.data)
+                .env("RPI_CODING_AGENT_DIR", agent_dir)
+                .env_remove("RPI_SESSION_ID")
+                .args(["--offline", "--no-approve"])
+                .args(args)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            if let Some(input) = input {
+                child.stdin.take()?.write_all(input).await.ok()?;
+            }
+            let mut output = Vec::new();
+            child
+                .stdout
+                .take()?
+                .take(LIMIT + 1)
+                .read_to_end(&mut output)
+                .await
+                .ok()?;
+            if output.len() as u64 > LIMIT || !child.wait().await.ok()?.success() {
+                return None;
+            }
+            String::from_utf8(output).ok()
+        })
+        .await
+        .ok()?
+    }
+
+    pub async fn provider_available(&self) -> Result<Vec<String>, WorkspaceError> {
+        let _lease = self.inner.lifecycle.read().await;
+        drop(self.lock()?);
+        let _permit = self
+            .inner
+            .resource_workers
+            .try_acquire()
+            .map_err(|_| conflict("provider discovery is busy"))?;
+        let agent_dir = self.inner.providers.root()?;
+        // RPC bootstrap requires credentials even for a command that makes no model request.
+        let (extension, models) = tokio::join!(
+            self.provider_discovery_output(
+                agent_dir,
+                &[
+                    "--no-session", "--no-skills", "--no-prompt-templates", "--no-context-files",
+                    "--mode", "rpc", "--provider", "openai", "--api-key", "local-provider-discovery",
+                ],
+                Some(b"{\"id\":\"work-providers\",\"type\":\"execute_command\",\"command\":\"/providers\"}\n"),
+            ),
+            self.provider_discovery_output(agent_dir, &["--list-models"], None),
+        );
+        let extension = extension.as_deref().and_then(extension_provider_ids);
+        let models = models.as_deref().and_then(model_provider_ids);
+        if extension.is_none() && models.is_none() {
+            return Err(discovery_unavailable());
+        }
+        let ids: BTreeSet<_> = extension.into_iter().chain(models).flatten().collect();
+        if ids.len() > MAX_PROVIDERS {
+            return Err(discovery_unavailable());
+        }
+        Ok(ids.into_iter().collect())
+    }
+
     async fn provider_io<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Store) -> Result<T, WorkspaceError> + Send + 'static,
@@ -633,7 +767,18 @@ impl LocalWorkspace {
         .map_err(|_| storage())?
     }
     pub async fn provider_catalog(&self) -> Result<ProviderCatalog, WorkspaceError> {
-        self.provider_io(|s| snapshot(s).map(|v| catalog(&v))).await
+        self.provider_io(|s| snapshot(s).map(|v| catalog(&v)))
+            .await
+            .map_err(|error| match error {
+                WorkspaceError::Local(LocalError::Service {
+                    kind: rpi_extcore::reply::ReplyKind::Unavailable,
+                    ..
+                }) => LocalError::ProviderUnavailable(
+                    "could not read the node’s models.json or auth.json provider configuration",
+                )
+                .into(),
+                error => error,
+            })
     }
     pub async fn provider_mutate(
         &self,

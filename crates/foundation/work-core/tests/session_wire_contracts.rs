@@ -163,6 +163,7 @@ fn connection_end_and_settlement_remain_distinct() {
     let EventKind::AgentSettled {
         outcome,
         usage: Some(usage),
+        ..
     } = event
     else {
         panic!("expected settlement usage")
@@ -195,6 +196,7 @@ fn public_text_allowlist_and_image_tool_results_are_unchanged() {
             snapshots: vec![("m-text-3".into(), "public".into())],
             thinking: Vec::new(),
             authoritative: true,
+            failure: None,
         }
     );
     for role in ["user", "tool", "toolResult"] {
@@ -245,6 +247,7 @@ fn public_text_allowlist_and_image_tool_results_are_unchanged() {
             snapshots: vec![("m-text-1".into(), "answer".into())],
             thinking: vec![("m-thinking-0".into(), "plan".into())],
             authoritative: true,
+            failure: None,
         }
     );
     let result = json!({"content":[{"type":"image","data":"fixture","mimeType":"image/png"},{"type":"text","text":"caption"}]});

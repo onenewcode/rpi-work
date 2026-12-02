@@ -744,9 +744,9 @@ fn node_error(error: WorkspaceError) -> NodeError {
                 error.raw_os_error()
             ),
         ),
-        WorkspaceError::Local(LocalError::PortalUnavailable(message)) => {
-            (Kind::Unavailable, message.into())
-        }
+        WorkspaceError::Local(
+            LocalError::PortalUnavailable(message) | LocalError::ProviderUnavailable(message),
+        ) => (Kind::Unavailable, message.into()),
         WorkspaceError::Local(LocalError::InvalidInput(message)) => (Kind::InvalidInput, message),
         WorkspaceError::Local(LocalError::NotFound(_)) => (Kind::NotFound, "not found".into()),
         WorkspaceError::Local(LocalError::DuplicateProject(_)) => {

@@ -14,6 +14,27 @@ impl AssetSource for Icons {
                 "../../../assets/branding/rpi-256.png"
             ))));
         }
+        let brand = match path {
+            "providers/claude" => {
+                Some(include_bytes!("../../../assets/icons/providers/claude.svg").as_slice())
+            }
+            "providers/openai" => {
+                Some(include_bytes!("../../../assets/icons/providers/openai.svg").as_slice())
+            }
+            "providers/gemini" => {
+                Some(include_bytes!("../../../assets/icons/providers/gemini.svg").as_slice())
+            }
+            "providers/deepseek" => {
+                Some(include_bytes!("../../../assets/icons/providers/deepseek.svg").as_slice())
+            }
+            "providers/openrouter" => {
+                Some(include_bytes!("../../../assets/icons/providers/openrouter.svg").as_slice())
+            }
+            _ => None,
+        };
+        if let Some(bytes) = brand {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         let shapes = match path {
             "history-back" => r#"<path d="m11 5-7 7 7 7M4 12h16"/>"#,
             "history-forward" => r#"<path d="m13 5 7 7-7 7M20 12H4"/>"#,

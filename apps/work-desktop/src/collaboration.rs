@@ -23,6 +23,8 @@ pub(super) struct Panel {
     copied: Option<String>,
     local: Option<work_host::http::Sharing>,
     local_pending: Option<Task<()>>,
+    setup_pending: Option<Task<()>>,
+    setup_result: Option<Result<(), String>>,
     local_error: Option<String>,
     modal: Option<(Modal, FocusHandle)>,
     port_notice: Option<String>,
@@ -193,7 +195,7 @@ impl Shell {
         let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
             return;
         };
-        if self.collaboration.local_pending.is_some() {
+        if !self.local_collaboration_enabled() || self.collaboration.local_pending.is_some() {
             return;
         }
         self.collaboration.local_error = None;
@@ -244,7 +246,10 @@ impl Shell {
     }
 
     pub(super) fn app_authorization_target(&self) -> Option<(String, &str)> {
-        if !self.node.as_ref()?.is_local() {
+        if !self.node.as_ref()?.is_local()
+            || !self.local_collaboration_enabled()
+            || self.collaboration.local_pending.is_some()
+        {
             return None;
         }
         app_authorization_target(self.collaboration.local.as_ref()?)
@@ -301,7 +306,85 @@ impl Shell {
         }
     }
 
-    fn local_sharing_settings(&self, cx: &Context<Self>) -> Div {
+    fn prepare_local_collaboration(&mut self, cx: &mut Context<Self>) {
+        if self.local_collaboration_enabled() || self.collaboration.setup_pending.is_some() {
+            return;
+        }
+        self.collaboration.setup_result = None;
+        let task = cx.background_executor().spawn(async {
+            let path = work_host::setup::runtime_executable()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            runtime.block_on(work_host::setup::prepare_collaboration(&path))
+        });
+        self.collaboration.setup_pending = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.setup_pending = None;
+                shell.collaboration.setup_result = Some(result);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn local_collaboration_setup(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let panel = &self.collaboration;
+        let pending = panel.setup_pending.is_some();
+        let ready = panel.setup_result.as_ref().is_some_and(Result::is_ok);
+        let error = match &panel.setup_result {
+            Some(Err(error)) => Some(error.clone()),
+            None if !pending => self.local_collaboration_error(),
+            _ => None,
+        };
+        let detail = if ready {
+            self.tr(
+                "rpi-node 已就绪。重启后可在此管理本机共享和 App 授权。",
+                "rpi-node is ready. Restart to manage local sharing and App authorization here.",
+            )
+        } else if pending {
+            self.tr(
+                "正在检查或安装 rpi-node…",
+                "Checking or installing rpi-node…",
+            )
+        } else {
+            self.tr("要让其他设备访问本机，请启用本机协同。需要时会安装 rpi-node。", "Enable local collaboration to allow access from other devices. rpi-node will be installed if needed.")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.collaboration_heading(self.tr("本机协同", "Local Collaboration")))
+            .child(self.text(detail, 13.0, palette.muted))
+            .when_some(error, |body, error| {
+                body.child(self.text(error, 13.0, palette.danger))
+            })
+            .when(!pending, |body| {
+                let label = if ready {
+                    self.tr("重启 RpiWork", "Restart RpiWork")
+                } else {
+                    self.tr("启用本机协同", "Enable Local Collaboration")
+                };
+                body.child(
+                    div().child(
+                        self.collaboration_button("enable-local-collaboration", label)
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                if ready {
+                                    cx.restart();
+                                } else {
+                                    shell.prepare_local_collaboration(cx);
+                                }
+                            })),
+                    ),
+                )
+            })
+    }
+
+    pub(super) fn local_sharing_settings(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let panel = &self.collaboration;
         let busy = panel.local_pending.is_some();
@@ -344,8 +427,8 @@ impl Shell {
                         .child(self.local_access_row(
                             self.tr("允许 RpiWork 连接", "Allow RpiWork Connections"),
                             self.tr(
-                                "供其他 RpiWork 客户端连接这台电脑。",
-                                "Let other RpiWork clients connect to this computer.",
+                                "开启后，其他 RpiWork 客户端可以连接本机，RPI Work App 可以扫码授权。",
+                                "Allow other RpiWork clients to connect and enable QR authorization for the RPI Work App.",
                             ),
                             if sharing.listening {
                                 ""
@@ -609,13 +692,13 @@ impl Shell {
         let enabled = panel
             .local
             .as_ref()
+            .filter(|sharing| sharing.listening && sharing.enabled)
             .and_then(|sharing| sharing.discovery_enabled);
-        let enabled = enabled.filter(|_| self.node.as_ref().is_some_and(Node::is_local));
         div().child(
             self.setting_switch("allow-node-discovery", enabled == Some(true))
                 .when(
                     enabled.is_none() || panel.local_pending.is_some(),
-                    |button| button.opacity(0.5).tab_stop(false),
+                    |button| button.opacity(0.5).tab_stop(false).cursor_default(),
                 )
                 .when_some(
                     enabled.filter(|_| panel.local_pending.is_none()),
@@ -808,7 +891,7 @@ impl Shell {
                 self.sharing_password_body(cx),
             ),
             Modal::Discovery => (
-                self.tr("节点发现", "Node Discovery"),
+                self.tr("查找附近节点", "Find Nearby Nodes"),
                 self.nearby_connections(cx),
             ),
             Modal::Web => (
@@ -968,12 +1051,7 @@ impl Shell {
             .flex_col()
             .gap_5()
             .child(current)
-            .children(self.local_node_recovery_banner(cx))
             .child(self.outgoing_connections(cx))
-            .when(
-                self.node.as_ref().is_some_and(Node::is_local) && !self.local_node_unavailable(),
-                |body| body.child(self.local_sharing_settings(cx)),
-            )
     }
 
     fn current_node_card(&self, windows: Vec<OpenNode>, cx: &Context<Self>) -> Div {
@@ -1005,6 +1083,7 @@ impl Shell {
                     ))
                     .child(self.text(title, 14.0, palette.text)),
             )
+            .children(self.local_node_recovery_status(true, cx))
             .when(!local, |body| {
                 body.when_some(self.collaboration_address(), |body, address| {
                     body.child(div().flex().child(self.node_address(&address).flex_1()))
@@ -1139,7 +1218,7 @@ impl Shell {
                     .child(
                         self.collaboration_button(
                             "nearby-nodes",
-                            self.tr("节点发现", "Node Discovery"),
+                            self.tr("查找附近节点", "Find Nearby Nodes"),
                         )
                         .on_click(cx.listener(|shell, _, window, cx| {
                             shell.open_collaboration_modal(Modal::Discovery, window, cx)
@@ -1336,16 +1415,40 @@ impl Shell {
 
     fn node_sharing_entry(&self, cx: &Context<Self>) -> Div {
         let address = self.collaboration_address();
+        let sharing = self.collaboration.local.as_ref();
+        let app_available = sharing.and_then(app_authorization_target).is_some();
         let can_authorize = self.app_authorization_target().is_some();
-        let app_unavailable = self
-            .collaboration
-            .local
-            .as_ref()
-            .filter(|sharing| !can_authorize && !sharing.address_hint.is_empty());
         div()
             .flex()
             .flex_col()
             .gap_2()
+            .when(app_available, |body| {
+                body.child(
+                    div().flex().child(
+                        self.collaboration_button(
+                            "authorize-device",
+                            self.tr("App 扫码授权", "App QR Authorization"),
+                        )
+                        .track_focus(&self.node_share.trigger.clone().tab_stop(can_authorize))
+                        .when(!can_authorize, |button| {
+                            button.opacity(0.5).cursor_default()
+                        })
+                        .when(can_authorize, |button| {
+                            button.on_click(
+                                cx.listener(|shell, _, window, cx| {
+                                    shell.show_node_share(window, cx)
+                                }),
+                            )
+                        }),
+                    ),
+                )
+            })
+            .when_some(
+                sharing.filter(|sharing| !app_available && !sharing.address_hint.is_empty()),
+                |body, sharing| {
+                    body.child(self.text(sharing.address_hint.clone(), 12.0, self.palette.muted))
+                },
+            )
             .when_some(address.as_deref(), |body, address| {
                 body.child(div().flex().child(self.node_address(address).flex_1()))
             })
@@ -1359,36 +1462,13 @@ impl Shell {
                     self.palette.muted,
                 ))
             })
-            .when_some(app_unavailable, |body, sharing| {
-                body.child(self.text(sharing.address_hint.clone(), 12.0, self.palette.muted))
-            })
-            .when(address.is_some() || can_authorize, |body| {
-                body.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .when_some(address.as_deref(), |row, address| {
-                            row.child(self.copy_node_address(
-                                "copy-node",
-                                self.tr("复制节点地址", "Copy Node Address"),
-                                address,
-                                cx,
-                            ))
-                        })
-                        .when(can_authorize, |row| {
-                            row.child(
-                                self.collaboration_button(
-                                    "authorize-device",
-                                    self.tr("App 扫码授权", "App QR Authorization"),
-                                )
-                                .track_focus(&self.node_share.trigger)
-                                .on_click(cx.listener(
-                                    |shell, _, window, cx| shell.show_node_share(window, cx),
-                                )),
-                            )
-                        }),
-                )
+            .when_some(address.as_deref(), |body, address| {
+                body.child(div().flex().child(self.copy_node_address(
+                    "copy-node",
+                    self.tr("复制节点地址", "Copy Node Address"),
+                    address,
+                    cx,
+                )))
             })
     }
 
