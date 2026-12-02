@@ -5,12 +5,15 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
 
 part 'history_reads.dart';
 part 'node_models.dart';
 part 'pairing_code.dart';
 part 'project_reads.dart';
 part 'queue_commands.dart';
+part 'recent_nodes.dart';
 part 'realtime.dart';
 part 'runtime_commands.dart';
 part 'session_branches.dart';
@@ -21,28 +24,128 @@ const _invalidResponse = 'The node returned an invalid response.';
 class WorkNode {
   static const sharedUsername = 'work';
 
-  WorkNode._(this.origin, this.nodeId, {PairingCode? pairing})
-    : _cookieName = _nodeCookieName(nodeId, paired: pairing != null),
-      _requiresSecureCookie = pairing != null,
-      _http = (pairing == null ? HttpClient() : _pinnedHttpClient(pairing))
-        ..connectionTimeout = _timeout
-        ..findProxy = ((_) => 'DIRECT');
+  WorkNode._(this.origin, this.nodeId, {String? certificatePin})
+    : _certificatePin = certificatePin,
+      _cookieName = _nodeCookieName(nodeId, paired: certificatePin != null),
+      _http = _nodeHttpClient(origin, certificatePin);
 
   final Uri origin;
   final String nodeId;
-  final HttpClient _http;
+  HttpClient _http;
+  String? _certificatePin;
   final String _cookieName;
-  final bool _requiresSecureCookie;
+  bool get _requiresSecureCookie => _certificatePin != null;
+  bool get usesPairing => _requiresSecureCookie;
   Cookie? _cookie;
   DateTime? _cookieExpiresAt;
   final _sockets = <WebSocket>{};
   bool _closed = false;
+  RecentNodes? _recent;
+  Future<void>? _restoreCredential;
+  Future<void>? _reconnecting;
+  bool _prefetching = false;
+
+  bool get keepsHistory => _recent != null;
+  bool needsAuthorization = false;
+
+  void markAuthorizationLost() {
+    needsAuthorization = true;
+    _confirmed = false;
+  }
+
+  RecentNode get recentNode => RecentNode._(origin, nodeId, _certificatePin);
+
+  void renewFrom(WorkNode authorized) {
+    if (_closed ||
+        origin != authorized.origin ||
+        nodeId != authorized.nodeId ||
+        _requiresSecureCookie != authorized._requiresSecureCookie) {
+      throw const NodeException('The address belongs to a different node.');
+    }
+    if (_certificatePin != authorized._certificatePin) {
+      _http.close(force: true);
+      for (final socket in _sockets) {
+        unawaited(_closeSocket(socket));
+      }
+      _sockets.clear();
+      _certificatePin = authorized._certificatePin;
+      _http = _nodeHttpClient(origin, _certificatePin);
+    }
+    _cookie = authorized._cookie;
+    _cookieExpiresAt = authorized._cookieExpiresAt;
+    _confirmed = true;
+    needsAuthorization = false;
+  }
+
+  Future<void> _ensureConnection() async {
+    await _restoreCredential;
+    _sessionCookie();
+    if (_confirmed) return;
+    final pending = _reconnecting ??= _verifyConnection();
+    try {
+      await pending;
+    } finally {
+      if (identical(_reconnecting, pending)) _reconnecting = null;
+    }
+  }
+
+  Future<void> _verifyConnection() async {
+    final actual = await _readPublicNodeId();
+    if (actual != nodeId) {
+      throw const NodeException(
+        'The address belongs to a different node.',
+        status: 401,
+      );
+    }
+    await _request(
+      'GET',
+      ['auth'],
+      verifyConnection: false,
+      decode: _requireAuth,
+    );
+  }
+
+  static Future<String> probeNearby(Uri locator) async {
+    final origin = _normalizeNodeOrigin('${locator.replace(scheme: 'https')}')
+        .replace(scheme: 'http', port: locator.port);
+    return _probe(origin);
+  }
+
+  static Future<String> _probe(Uri origin) async {
+    final node = WorkNode._(origin, '');
+    try {
+      return await node._readPublicNodeId();
+    } finally {
+      node.close();
+    }
+  }
+
+  Future<String> _readPublicNodeId() async {
+    final health = await _request(
+      'GET',
+      ['health'],
+      authenticated: false,
+      timeout: const Duration(seconds: 4),
+      decode: _object,
+    );
+    final id = health['nodeId'];
+    if (health['sharingEnabled'] != true ||
+        id is! String ||
+        !_validRealtimeId(id)) {
+      throw const NodeException('请使用已开启「工作协同」的 RPI Work 节点地址。');
+    }
+    return id;
+  }
 
   static Future<WorkNode> connect(
     PairingCode code, {
     bool Function()? isCurrent,
   }) async {
-    final node = WorkNode._(code.origin, code.nodeId, pairing: code);
+    final node = WorkNode._(
+      code.origin,
+      code.nodeId,
+      certificatePin: code._certSha256,
+    );
     try {
       void checkCode() {
         if (isCurrent?.call() == false) {
@@ -80,6 +183,7 @@ class WorkNode {
     String username,
     String password, {
     bool Function()? isCurrent,
+    String? expectedNodeId,
   }) async {
     if (username.trim() != sharedUsername) {
       throw const NodeException('共享登录的用户名为 work。');
@@ -91,23 +195,9 @@ class WorkNode {
     } on FormatException {
       throw const NodeException('请输入完整的 HTTPS 节点地址。');
     }
-    final probe = WorkNode._(origin, '');
-    final Json health;
-    try {
-      health = await probe._request(
-        'GET',
-        ['health'],
-        authenticated: false,
-        decode: _object,
-      );
-    } finally {
-      probe.close();
-    }
-    final nodeId = health['nodeId'];
-    if (health['sharingEnabled'] != true ||
-        nodeId is! String ||
-        !_validRealtimeId(nodeId)) {
-      throw const NodeException('请使用已开启「工作协同」的 RPI Work 节点地址。');
+    final nodeId = await _probe(origin);
+    if (expectedNodeId != null && nodeId != expectedNodeId) {
+      throw const NodeException('The address belongs to a different node.');
     }
     if (isCurrent?.call() == false) {
       throw const NodeException('登录已取消。');
@@ -149,37 +239,47 @@ class WorkNode {
     await _request(
       'GET',
       ['auth'],
-      decode: (value) {
-        if (_object(value)['authenticated'] != true) {
-          throw const NodeException(
-            'The node did not confirm authorization.',
-            status: 401,
-          );
-        }
-      },
+      verifyConnection: false,
+      decode: _requireAuth,
     );
+  }
+
+  static void _requireAuth(Object? value) {
+    if (_object(value)['authenticated'] != true) {
+      throw const NodeException(
+        'The node did not confirm authorization.',
+        status: 401,
+      );
+    }
   }
 
   bool _confirmed = false;
 
   Future<WorkspaceCatalog> catalog() async {
-    final projects = await _request(
-      'GET',
-      ['projects'],
-      decode: (value) => _array(
-        _object(value)['projects'],
-        (item) => WorkProject._fromJson(_object(item)),
+    final projectData = await _request('GET', ['projects'], decode: _object);
+    final sessionData = await _request('GET', ['sessions'], decode: _object);
+    final data = {
+      'projects': projectData['projects'],
+      'sessions': sessionData['sessions'],
+    };
+    final catalog = _decode(
+      () => WorkspaceCatalog(
+        projects: _array(
+          data['projects'],
+          (item) => WorkProject._fromJson(_object(item)),
+        ),
+        sessions: _array(
+          data['sessions'],
+          (item) => SessionSummary._fromJson(_object(item)),
+        ),
       ),
     );
-    final sessions = await _request(
-      'GET',
-      ['sessions'],
-      decode: (value) => _array(
-        _object(value)['sessions'],
-        (item) => SessionSummary._fromJson(_object(item)),
-      ),
-    );
-    return WorkspaceCatalog(projects: projects, sessions: sessions);
+    if (catalog == null) throw const NodeException(_invalidResponse);
+    final store = _recent;
+    if (store != null) {
+      store._save(() => store._write('${recentNode.key}/catalog.json', data));
+    }
+    return catalog;
   }
 
   Future<WorkProject> createProject(String name) => _request(
@@ -254,8 +354,10 @@ class WorkNode {
     _session(id, 'snapshot'),
     query: limit == null ? null : {'limit': '$limit'},
     decode: (value) {
-      final snapshot = SessionSnapshot._fromJson(_object(value));
+      final data = _object(value);
+      final snapshot = SessionSnapshot._fromJson(data);
       if (snapshot.sessionId != id) throw const FormatException();
+      _saveSnapshot(snapshot, data);
       return snapshot;
     },
   );
@@ -398,6 +500,7 @@ class WorkNode {
     if (_closed ||
         cookie == null ||
         (expires != null && !expires.isAfter(DateTime.now()))) {
+      if (keepsHistory && !_closed) markAuthorizationLost();
       throw const NodeException('Node authorization has ended.', status: 401);
     }
     return '${cookie.name}=${cookie.value}';
@@ -410,6 +513,7 @@ class WorkNode {
 
   Future<Uint8List> synthesizeReply(String text, String voice) async {
     const limit = 2 * 1024 * 1024;
+    if (keepsHistory) await _ensureConnection();
     final cookie = _sessionCookie();
     HttpClientRequest? pending;
     try {
@@ -460,8 +564,13 @@ class WorkNode {
     bool authenticated = true,
     bool mutation = false,
     bool captureCookie = false,
+    bool verifyConnection = true,
+    Duration timeout = _timeout,
     required T Function(Object?) decode,
   }) async {
+    if (keepsHistory && authenticated && verifyConnection) {
+      await _ensureConnection();
+    }
     final cookie = authenticated ? _sessionCookie() : null;
     final String? encoded;
     try {
@@ -474,7 +583,7 @@ class WorkNode {
     try {
       final request = await _http
           .openUrl(method, _url(path, query))
-          .timeout(_timeout);
+          .timeout(timeout);
       pending = request;
       request
         ..followRedirects = false
@@ -486,23 +595,28 @@ class WorkNode {
         request.write(encoded);
       }
       sent = true;
-      final response = await request.close().timeout(_timeout);
+      final response = await request.close().timeout(timeout);
       final status = response.statusCode;
       if (status < 200 || status >= 300) {
         unawaited(response.drain<void>().catchError((Object _) {}));
+        if (keepsHistory && (status == 401 || status == 403)) {
+          markAuthorizationLost();
+        }
         throw _httpError(status, mutation: mutation);
       }
       final result = decode(
-        jsonDecode(await utf8.decoder.bind(response).join().timeout(_timeout)),
+        jsonDecode(await utf8.decoder.bind(response).join().timeout(timeout)),
       );
       if (captureCookie) _captureCookie(response);
       if (method == 'GET' && path.length == 1 && path.single == 'auth') {
         _confirmed = true;
+        needsAuthorization = false;
       }
       return result;
     } on FormatException {
       throw NodeException(_invalidResponse, outcomeUnknown: mutation && sent);
     } on TimeoutException {
+      if (keepsHistory) _confirmed = false;
       pending?.abort();
       throw NodeException(
         'The node did not respond in time.',
@@ -516,6 +630,7 @@ class WorkNode {
         outcomeUnknown: mutation && sent,
       );
     } on IOException {
+      if (keepsHistory) _confirmed = false;
       throw NodeException(
         'The connection to the node failed.',
         outcomeUnknown: mutation && sent,
@@ -550,18 +665,23 @@ String _nodeCookieName(String nodeId, {required bool paired}) {
   return 'rpi_work_desktop_$hash';
 }
 
-HttpClient _pinnedHttpClient(PairingCode code) {
+HttpClient _nodeHttpClient(Uri origin, String? pin) =>
+    (pin == null ? HttpClient() : _pinnedHttpClient(origin, pin))
+      ..connectionTimeout = _timeout
+      ..findProxy = ((_) => 'DIRECT');
+
+HttpClient _pinnedHttpClient(Uri origin, String pin) {
   final context = SecurityContext(withTrustedRoots: false);
   return HttpClient(context: context)
     ..connectionFactory = (uri, proxyHost, proxyPort) async {
-      if (uri.origin != code.origin.origin ||
+      if (uri.origin != origin.origin ||
           proxyHost != null ||
           proxyPort != null) {
         throw const HandshakeException('Unexpected pairing endpoint.');
       }
 
       bool badCertificateCallback(X509Certificate certificate) =>
-          sha256.convert(certificate.der).toString() == code._certSha256;
+          sha256.convert(certificate.der).toString() == pin;
 
       final task = await SecureSocket.startConnect(
         uri.host,

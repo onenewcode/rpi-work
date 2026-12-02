@@ -8,6 +8,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
+import 'node/nearby_nodes.dart';
 import 'node/work_node.dart';
 import 'node_login.dart';
 import 'work_controls.dart';
@@ -44,6 +45,11 @@ class ConnectScreen extends StatefulWidget {
     this.notice,
     this.showUpdates,
     this.pickImage,
+    this.recent = const [],
+    this.openRecent,
+    this.discover,
+    this.expectedNodeId,
+    this.pairingLabel,
   });
 
   final Future<void> Function(PairingCode, bool Function()) connect;
@@ -51,6 +57,11 @@ class ConnectScreen extends StatefulWidget {
   final String? notice;
   final VoidCallback? showUpdates;
   final Future<XFile?> Function()? pickImage;
+  final List<RecentNode> recent;
+  final void Function(RecentNode)? openRecent;
+  final Future<List<NearbyNode>> Function()? discover;
+  final String? expectedNodeId;
+  final String? pairingLabel;
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
@@ -66,11 +77,15 @@ class _ConnectScreenState extends State<ConnectScreen>
   bool _picking = false;
   bool _connecting = false;
   int _attempt = 0;
+  List<NearbyNode> _nearby = const [];
+  bool _discovering = false;
+  bool _discoveryFailed = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(_discover());
   }
 
   @override
@@ -83,11 +98,29 @@ class _ConnectScreenState extends State<ConnectScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed ||
-        state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_discover());
       return;
     }
+    if (state == AppLifecycleState.inactive) return;
     _reset();
+  }
+
+  Future<void> _discover() async {
+    final discover = widget.discover;
+    if (discover == null || _discovering) return;
+    setState(() {
+      _discovering = true;
+      _discoveryFailed = false;
+    });
+    try {
+      final nodes = await discover();
+      if (mounted) setState(() => _nearby = nodes);
+    } on Exception {
+      if (mounted) setState(() => _discoveryFailed = true);
+    } finally {
+      if (mounted) setState(() => _discovering = false);
+    }
   }
 
   void _reset() {
@@ -131,6 +164,16 @@ class _ConnectScreenState extends State<ConnectScreen>
     }
     try {
       final code = PairingCode.parse(hits.single);
+      if (widget.expectedNodeId case final expected?
+          when code.nodeId != expected) {
+        setState(
+          () => _error = const _ConnectError(
+            '此二维码属于其他节点，请扫描所选节点的授权码。',
+            'This QR code belongs to another node. Scan the selected node’s authorization code.',
+          ),
+        );
+        return;
+      }
       setState(() => _code = code);
       _expiry = Timer(code.expiresAt.difference(DateTime.now()), () {
         if (!mounted || _code != code || _connecting) return;
@@ -254,180 +297,275 @@ class _ConnectScreenState extends State<ConnectScreen>
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Future<void> _openNearby(NearbyNode node) async {
+    _reset();
+    final connect = widget.connect;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ConnectScreen(
+          expectedNodeId: node.nodeId,
+          pairingLabel: node.origin.authority,
+          pickImage: widget.pickImage,
+          connect: (code, isCurrent) async {
+            await connect(code, isCurrent);
+            if (mounted && isCurrent()) Navigator.of(context).pop();
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _connectionLists(bool busy) {
+    final openRecent = widget.openRecent;
+    final known = widget.recent
+        .map((node) => (node.origin.host, node.nodeId))
+        .toSet();
+    final nearby = _nearby.where(
+      (node) => !known.contains((node.origin.host, node.nodeId)),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (openRecent != null) ...[
+          _sectionTitle(context.tr('最近连接', 'Recent connections')),
+          if (widget.recent.isEmpty)
+            _sectionNote(context.tr('暂无最近连接', 'No recent connections')),
+          for (final node in widget.recent)
+            WorkPanelAction(
+              icon: workNodeIcon,
+              label: node.origin.authority,
+              onPressed: busy ? null : () => openRecent(node),
+            ),
+          const SizedBox(height: 12),
+        ],
+        if (widget.discover != null) ...[
+          Row(
+            children: [
+              Expanded(
+                child: _sectionTitle(context.tr('附近节点', 'Nearby nodes')),
+              ),
+              IconButton(
+                tooltip: context.tr('重新发现附近节点', 'Refresh nearby nodes'),
+                icon: const Icon(LucideIcons300.radar, size: 19),
+                onPressed: _discovering || busy ? null : _discover,
+              ),
+            ],
+          ),
+          if (_discovering)
+            _sectionNote(context.tr('正在发现附近节点…', 'Discovering nearby nodes…'))
+          else if (nearby.isEmpty)
+            _sectionNote(
+              _discoveryFailed
+                  ? context.tr('暂时无法发现附近节点', 'Nearby discovery is unavailable')
+                  : context.tr('未发现可连接的附近节点', 'No nearby nodes found'),
+            ),
+          for (final node in nearby)
+            WorkPanelAction(
+              icon: LucideIcons300.monitor,
+              label: node.origin.authority,
+              onPressed: busy ? null : () => _openNearby(node),
+            ),
+          const SizedBox(height: 16),
+        ],
+      ],
+    );
+  }
+
+  Widget _sectionTitle(String label) => Semantics(
+    header: true,
+    child: Text(label, style: Theme.of(context).textTheme.titleSmall),
+  );
+
+  Widget _sectionNote(String label) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 8),
+    child: Text(label, style: Theme.of(context).textTheme.bodySmall),
+  );
+
+  Widget _connectionPanel({
+    required PairingCode? code,
+    required String? error,
+    required bool busy,
+  }) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border.all(color: colors.outlineVariant),
+        borderRadius: workPanelRadius,
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(LucideIcons300.monitor, color: colors.onSurfaceVariant),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Semantics(
+                    header: true,
+                    child: Text(
+                      widget.pairingLabel ??
+                          context.tr('连接到电脑', 'Connect to your computer'),
+                      style: theme.textTheme.titleMedium,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              widget.pairingLabel != null
+                  ? context.tr(
+                      '在这台电脑上打开「工作协同 → App 扫码授权」，生成并扫描授权二维码。',
+                      'On this computer, open Work Collaboration → App QR Authorization and scan the generated code.',
+                    )
+                  : context.tr(
+                      '在电脑的 RPI Work 中打开「工作协同」，查看连接地址、授权二维码或共享密码。',
+                      'Open Work Collaboration in RPI Work on your computer to find the connection address, authorization QR code, or shared password.',
+                    ),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+            if (code != null) ...[
+              const SizedBox(height: 14),
+              Semantics(
+                header: true,
+                child: Text(
+                  context.tr('确认一次性授权', 'Confirm one-time authorization'),
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+              const SizedBox(height: 6),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: colors.outline),
+                  borderRadius: workControlRadius,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: SelectableText(
+                    '${code.origin}',
+                    semanticsLabel: context.tr(
+                      '节点地址 ${code.origin}',
+                      'Node address ${code.origin}',
+                    ),
+                    contextMenuBuilder: workEditableMenu,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                context.tr(
+                  '仅在你确认这台电脑后授权。',
+                  'Authorize only after you verify this computer.',
+                ),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ],
+            if (error != null) ...[
+              const SizedBox(height: 10),
+              Semantics(
+                liveRegion: true,
+                child: Text(error, style: TextStyle(color: colors.error)),
+              ),
+            ],
+            const SizedBox(height: 16),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (code != null)
+                  OutlinedButton(
+                    onPressed: busy ? null : _reset,
+                    child: Text(context.tr('取消', 'Cancel')),
+                  )
+                else
+                  OutlinedButton.icon(
+                    onPressed: busy ? null : _pick,
+                    icon: const Icon(LucideIcons300.image),
+                    label: Text(
+                      _picking
+                          ? context.tr('正在读取…', 'Reading…')
+                          : context.tr('从相册选取', 'Choose photo'),
+                    ),
+                  ),
+                FilledButton.icon(
+                  onPressed: busy
+                      ? null
+                      : code != null
+                      ? _authorize
+                      : _openScanner,
+                  icon: Icon(
+                    code != null
+                        ? LucideIcons300.link
+                        : LucideIcons300.scanLine,
+                  ),
+                  label: Text(
+                    _connecting
+                        ? context.tr('正在授权…', 'Authorizing…')
+                        : code != null
+                        ? context.tr('授权并打开', 'Authorize and open')
+                        : context.tr('打开相机', 'Open camera'),
+                  ),
+                ),
+              ],
+            ),
+            if (widget.login case final login? when code == null) ...[
+              const SizedBox(height: 12),
+              const Divider(),
+              TextButton.icon(
+                onPressed: busy ? null : () => _manualLogin(login),
+                icon: const Icon(LucideIcons300.logIn),
+                label: Text(
+                  context.tr('用户名和密码登录', 'Sign in with username and password'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final code = _code;
     final error = _error?.label(context) ?? widget.notice;
     final busy = _picking || _connecting;
     return Scaffold(
       appBar: AppBar(title: const WorkWordmark()),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        child: WorkSettingsFooter(
-          onPressed: () =>
-              showWorkSettings(context, showUpdates: widget.showUpdates),
-        ),
-      ),
+      bottomNavigationBar: widget.pairingLabel == null
+          ? SafeArea(
+              top: false,
+              child: WorkSettingsFooter(
+                onPressed: () =>
+                    showWorkSettings(context, showUpdates: widget.showUpdates),
+              ),
+            )
+          : null,
       body: SafeArea(
         top: false,
-        child: Center(
+        child: Align(
+          alignment: Alignment.topCenter,
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 420),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  border: Border.all(color: colors.outlineVariant),
-                  borderRadius: workPanelRadius,
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            LucideIcons300.monitor,
-                            color: colors.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Semantics(
-                              header: true,
-                              child: Text(
-                                context.tr('连接到电脑', 'Connect to your computer'),
-                                style: theme.textTheme.titleMedium,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        context.tr(
-                          '在电脑的 RPI Work 中打开「工作协同」，查看连接地址、授权二维码或共享密码。',
-                          'Open Work Collaboration in RPI Work on your computer to find the connection address, authorization QR code, or shared password.',
-                        ),
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                      if (code != null) ...[
-                        const SizedBox(height: 14),
-                        Semantics(
-                          header: true,
-                          child: Text(
-                            context.tr(
-                              '确认一次性授权',
-                              'Confirm one-time authorization',
-                            ),
-                            style: theme.textTheme.titleSmall,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        DecoratedBox(
-                          decoration: BoxDecoration(
-                            border: Border.all(color: colors.outline),
-                            borderRadius: workControlRadius,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            child: SelectableText(
-                              '${code.origin}',
-                              semanticsLabel: context.tr(
-                                '节点地址 ${code.origin}',
-                                'Node address ${code.origin}',
-                              ),
-                              contextMenuBuilder: workEditableMenu,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          context.tr(
-                            '仅在你确认这台电脑后授权。',
-                            'Authorize only after you verify this computer.',
-                          ),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colors.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                      if (error != null) ...[
-                        const SizedBox(height: 10),
-                        Semantics(
-                          liveRegion: true,
-                          child: Text(
-                            error,
-                            style: TextStyle(color: colors.error),
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 16),
-                      Wrap(
-                        alignment: WrapAlignment.end,
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          if (code != null)
-                            OutlinedButton(
-                              onPressed: busy ? null : _reset,
-                              child: Text(context.tr('取消', 'Cancel')),
-                            )
-                          else
-                            OutlinedButton.icon(
-                              onPressed: busy ? null : _pick,
-                              icon: const Icon(LucideIcons300.image),
-                              label: Text(
-                                _picking
-                                    ? context.tr('正在读取…', 'Reading…')
-                                    : context.tr('从相册选取', 'Choose photo'),
-                              ),
-                            ),
-                          FilledButton.icon(
-                            onPressed: busy
-                                ? null
-                                : code != null
-                                ? _authorize
-                                : _openScanner,
-                            icon: Icon(
-                              code != null
-                                  ? LucideIcons300.link
-                                  : LucideIcons300.scanLine,
-                            ),
-                            label: Text(
-                              _connecting
-                                  ? context.tr('正在授权…', 'Authorizing…')
-                                  : code != null
-                                  ? context.tr('授权并打开', 'Authorize and open')
-                                  : context.tr('打开相机', 'Open camera'),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (widget.login case final login? when code == null) ...[
-                        const SizedBox(height: 12),
-                        const Divider(),
-                        TextButton.icon(
-                          onPressed: busy ? null : () => _manualLogin(login),
-                          icon: const Icon(LucideIcons300.logIn),
-                          label: Text(
-                            context.tr(
-                              '用户名和密码登录',
-                              'Sign in with username and password',
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (code == null) _connectionLists(busy),
+                  _connectionPanel(code: code, error: error, busy: busy),
+                ],
               ),
             ),
           ),

@@ -110,6 +110,9 @@ void main() {
 
 class _IdleNode extends Fake implements WorkNode {
   @override
+  bool get keepsHistory => false;
+
+  @override
   final origin = Uri.parse('https://workstation.example:13031');
 
   @override

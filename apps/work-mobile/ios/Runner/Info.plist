@@ -29,7 +29,11 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>从相册读取 RPI Work 授权二维码。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>连接持有项目和会话的 RPI Work 局域网节点。</string>
+	<string>自动发现并连接附近的 RPI Work 节点。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_rpi-node._tcp</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

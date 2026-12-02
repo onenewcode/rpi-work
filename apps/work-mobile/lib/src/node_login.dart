@@ -15,9 +15,10 @@ typedef NodeLogin = Future<void> Function(
 );
 
 class NodeLoginForm extends StatefulWidget {
-  const NodeLoginForm({super.key, required this.login});
+  const NodeLoginForm({super.key, required this.login, this.address});
 
   final NodeLogin login;
+  final Uri? address;
 
   @override
   State<NodeLoginForm> createState() => _NodeLoginFormState();
@@ -25,7 +26,7 @@ class NodeLoginForm extends StatefulWidget {
 
 class _NodeLoginFormState extends State<NodeLoginForm> {
   final _form = GlobalKey<FormState>();
-  final _address = TextEditingController();
+  late final _address = TextEditingController(text: widget.address?.toString());
   final _username = TextEditingController(text: WorkNode.sharedUsername);
   final _secret = TextEditingController();
   bool _busy = false;
@@ -76,6 +77,7 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
       children: [
         TextFormField(
           controller: _address,
+          readOnly: widget.address != null,
           enabled: !_busy,
           keyboardType: TextInputType.url,
           textInputAction: TextInputAction.next,

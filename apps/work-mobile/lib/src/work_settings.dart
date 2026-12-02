@@ -6,6 +6,7 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'conversation/read_aloud.dart';
 import 'work_controls.dart';
 import 'work_language.dart';
+import 'work_theme.dart';
 
 Future<void> showWorkSettings(
   BuildContext context, {
@@ -35,7 +36,7 @@ Future<void> showWorkSettings(
                   ),
                 if (nodeDetails != null)
                   _SettingsLink(
-                    icon: LucideIcons300.server,
+                    icon: workNodeIcon,
                     title: context.tr('节点连接', 'Node connection'),
                     onTap: () {
                       Navigator.pop(context);

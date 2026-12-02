@@ -27,12 +27,16 @@ class WorkspaceScreen extends StatefulWidget {
     required this.disconnect,
     required this.authorizationLost,
     this.showUpdates,
+    this.authorizationRevision = 0,
+    this.reauthorize,
   });
 
   final WorkNode node;
   final VoidCallback disconnect;
   final VoidCallback authorizationLost;
   final VoidCallback? showUpdates;
+  final int authorizationRevision;
+  final VoidCallback? reauthorize;
 
   @override
   State<WorkspaceScreen> createState() => _WorkspaceScreenState();
@@ -74,9 +78,25 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
+    if (widget.node.keepsHistory) unawaited(_restoreCatalog());
     unawaited(_refresh());
     unawaited(_loadPresentation());
     if (_foreground) _startRefreshTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant WorkspaceScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.authorizationRevision != widget.authorizationRevision) {
+      unawaited(_refresh(manual: true));
+    }
+  }
+
+  Future<void> _restoreCatalog() async {
+    final catalog = await widget.node.cachedCatalog();
+    if (mounted && _catalog == null && catalog != null) {
+      setState(() => _catalog = catalog);
+    }
   }
 
   void _startRefreshTimer() {
@@ -144,6 +164,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           _projectId = null;
         }
       });
+      if (widget.node.keepsHistory) {
+        unawaited(widget.node.cacheRecentSessions(catalog));
+      }
       if (_foreground && foregroundRevision == _foregroundRevision) {
         _notifySettlements(catalog.sessions);
       }
@@ -152,9 +175,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       _notificationBaseline = null;
       if (error.authorizationLost) {
         widget.authorizationLost();
-      } else {
-        setState(() => _error = error);
+        if (!widget.node.keepsHistory) return;
       }
+      setState(() => _error = error);
     }
   }
 
@@ -757,9 +780,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ),
         ),
         const Divider(),
+        if (widget.reauthorize case final reauthorize?)
+          WorkPanelAction(
+            icon: LucideIcons300.logIn,
+            label: context.tr('重新登录', 'Sign in again'),
+            onPressed: () {
+              Navigator.pop(context);
+              reauthorize();
+            },
+          ),
         WorkPanelAction(
-          icon: LucideIcons300.scanLine,
-          label: context.tr('断开连接', 'Disconnect'),
+          icon: LucideIcons300.logOut,
+          label: widget.node.keepsHistory
+              ? context.tr('返回连接列表', 'Back to connections')
+              : context.tr('断开连接', 'Disconnect'),
           onPressed: () {
             Navigator.pop(context);
             widget.disconnect();
@@ -814,6 +848,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             sessionStatusChanged: (status) =>
                 _sessionStatusChanged(selected.id, status),
             authorizationLost: widget.authorizationLost,
+            authorizationRevision: widget.authorizationRevision,
+            reauthorize: widget.reauthorize,
             openProject: current.projectId == null
                 ? null
                 : () => showProjectBrowser(
@@ -892,6 +928,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 child: const WorkWordmark(logoSize: 34),
                               ),
                             ),
+                            if (widget.node.keepsHistory)
+                              IconButton(
+                                tooltip: context.tr(
+                                  '返回连接列表',
+                                  'Back to connections',
+                                ),
+                                onPressed: widget.disconnect,
+                                icon: const Icon(workNodeIcon, size: 20),
+                              ),
                           ],
                         ),
                       ),
@@ -1060,7 +1105,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ? context.tr('正在保存更改', 'Saving changes')
                   : context.tr('正在读取项目和会话', 'Loading projects and sessions'),
             ),
-          if (_error case final error?) ...[
+          if (_error case final error?
+              when catalog == null || !widget.node.keepsHistory) ...[
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
               child: Semantics(
@@ -1151,7 +1197,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   Expanded(
                     child: _NavigationBranch(
                       title: widget.node.origin.authority,
-                      icon: LucideIcons300.server,
+                      icon: workNodeIcon,
                       expanded: _nodeOpen,
                       onPressed: () => setState(() => _nodeOpen = !_nodeOpen),
                     ),

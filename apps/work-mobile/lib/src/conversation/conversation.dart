@@ -130,6 +130,8 @@ class ConversationScreen extends StatefulWidget {
     this.openProjectLink,
     this.forkFromQuestion,
     required this.authorizationLost,
+    this.authorizationRevision = 0,
+    this.reauthorize,
   });
 
   final WorkNode node;
@@ -146,6 +148,8 @@ class ConversationScreen extends StatefulWidget {
   final bool Function(String? href)? openProjectLink;
   final Future<void> Function(String entryId)? forkFromQuestion;
   final VoidCallback authorizationLost;
+  final int authorizationRevision;
+  final VoidCallback? reauthorize;
 
   @override
   State<ConversationScreen> createState() => _ConversationScreenState();
@@ -216,7 +220,26 @@ class _ConversationScreenState extends State<ConversationScreen>
     _submission.addListener(_submissionChanged);
     _scroll.addListener(_updateLatestShortcut);
     unawaited(initializeReplyAutoRead());
+    if (widget.node.keepsHistory) unawaited(_restoreSnapshot());
     unawaited(_sync());
+  }
+
+  @override
+  void didUpdateWidget(covariant ConversationScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_active &&
+        oldWidget.authorizationRevision != widget.authorizationRevision) {
+      unawaited(_sync());
+    }
+  }
+
+  Future<void> _restoreSnapshot() async {
+    final snapshot = await widget.node.cachedSnapshot(_id);
+    if (!mounted || _transcript != null || snapshot == null) return;
+    final projection = Transcript.fromSnapshot(snapshot);
+    setState(() => _transcript = projection);
+    _trace.replace(snapshot, messages: projection.messages);
+    widget.previewChanged?.call(projection.latestPreview);
   }
 
   void _draftUpdated() => _submission.changeDraft(_draft.text);
@@ -295,7 +318,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       _loading = true;
       _online = false;
       _access = null;
-      _connectionError = null;
+      if (!widget.node.keepsHistory) _connectionError = null;
     });
     try {
       NodeException? openError;
@@ -319,6 +342,12 @@ class _ConversationScreenState extends State<ConversationScreen>
         }
       }
       if (!_current(generation)) return;
+      if (openError != null &&
+          widget.node.keepsHistory &&
+          _transcript != null) {
+        _liveFailed(generation, openError);
+        return;
+      }
       final snapshot = await widget.node.snapshot(
         _id,
         limit: access?.snapshotLimit == true ? _limit : null,
@@ -355,7 +384,10 @@ class _ConversationScreenState extends State<ConversationScreen>
         unawaited(_refreshRuntimeModels(generation));
       }
       widget.previewChanged?.call(projection.latestPreview);
-      if (openError != null) return;
+      if (openError != null) {
+        if (widget.node.keepsHistory) _liveFailed(generation, openError);
+        return;
+      }
       _live = widget.node
           .events(
             _id,
@@ -512,6 +544,14 @@ class _ConversationScreenState extends State<ConversationScreen>
       }
     }
     if (event.type == 'agent_settled') {
+      if (widget.node.keepsHistory) {
+        widget.node
+            .snapshot(
+              _id,
+              limit: _access?.snapshotLimit == true ? _limit : null,
+            )
+            .ignore();
+      }
       unawaited(_refreshRuntimeSummary());
       _checkReadback();
     } else if (!wasCaughtUp && _caughtUp) {
@@ -548,10 +588,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (!_current(generation)) return;
     if (error is NodeException && error.authorizationLost) {
       widget.authorizationLost();
-      return;
+      if (!widget.node.keepsHistory) return;
     }
     _cancelLive();
     _trace.interrupt();
+    if (widget.node.keepsHistory) _opened = false;
     setState(() {
       _loading = false;
       _online = false;
@@ -833,6 +874,35 @@ class _ConversationScreenState extends State<ConversationScreen>
       _submissionFinished(submission);
     }
     return pending.receipt.future;
+  }
+
+  void _showOfflineSend() {
+    final reauthorize = widget.node.needsAuthorization
+        ? widget.reauthorize
+        : null;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            reauthorize != null
+                ? context.tr(
+                    '请重新登录节点后再发送。',
+                    'Sign in to the node again to send messages.',
+                  )
+                : context.tr(
+                    '节点尚未连接，请连接后再发送。',
+                    'Connect to the node before sending.',
+                  ),
+          ),
+          action: reauthorize == null
+              ? null
+              : SnackBarAction(
+                  label: context.tr('重新登录', 'Sign in again'),
+                  onPressed: reauthorize,
+                ),
+        ),
+      );
   }
 
   Future<void> _send({bool continueRun = false}) async {
@@ -1912,6 +1982,10 @@ class _ConversationScreenState extends State<ConversationScreen>
     final stoppingLabel = context.tr('正在停止…', 'Stopping…');
     final runningLabel = context.tr('执行中', 'Running');
     final (status, statusIcon) = switch (sessionStatus) {
+      _ when widget.node.keepsHistory && _connectionError != null => (
+        context.tr('离线', 'Offline'),
+        LucideIcons300.unplug,
+      ),
       _ when _loading => (
         context.tr('正在同步…', 'Syncing…'),
         LucideIcons300.clock,
@@ -1957,7 +2031,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     };
     final notices = [
       if (!running && _runError != null) _runError!,
-      if (_connectionError case final error?) context.tr(error.$1, error.$2),
+      if (_connectionError case final error? when !widget.node.keepsHistory)
+        context.tr(error.$1, error.$2),
       if (_actionError case final error?) context.tr(error.$1, error.$2),
     ];
     final noticeLabel = context.tr('会话提示', 'Conversation notices');
@@ -2042,7 +2117,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                   IconButton(
                     tooltip: sessionNodeLabel,
                     onPressed: _showSessionNode,
-                    icon: const Icon(LucideIcons300.server, size: 19),
+                    icon: const Icon(workNodeIcon, size: 19),
                   ),
                 SizedBox.square(
                   dimension: 42,
@@ -2125,7 +2200,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                     final shortcuts = [
                       if (nodeInMenu)
                         shortcut(
-                          LucideIcons300.server,
+                          workNodeIcon,
                           sessionNodeLabel,
                           _showSessionNode,
                         ),
@@ -2641,7 +2716,9 @@ class _ConversationScreenState extends State<ConversationScreen>
   }) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final offline = widget.node.keepsHistory && !_caughtUp;
     final showQueue =
+        !offline &&
         running &&
         !_cancelRequested &&
         !_stopping &&
@@ -2649,12 +2726,19 @@ class _ConversationScreenState extends State<ConversationScreen>
         _draft.text.trim().isNotEmpty &&
         _submission._attachments.isEmpty;
     final showAbort =
-        running && !showQueue && _access?.commands.contains('abort') == true;
+        !offline &&
+        running &&
+        !showQueue &&
+        _access?.commands.contains('abort') == true;
     final showContinue =
+        !offline &&
         !running &&
         !_submission.hasDraft &&
         (_pendingResume || _canContinueRun);
-    final VoidCallback? action = showQueue
+    final VoidCallback? action =
+        offline && _submission.hasDraft && !_submission.sending
+        ? _showOfflineSend
+        : showQueue
         ? (_canQueue ? _enqueue : null)
         : showAbort
         ? (_canAbort ? _abort : null)

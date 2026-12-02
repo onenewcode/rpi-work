@@ -9,7 +9,10 @@ import 'package:flutter/services.dart';
 
 import 'src/android_updates.dart';
 import 'src/connect.dart';
+import 'src/node/nearby_nodes.dart';
 import 'src/node/work_node.dart';
+import 'src/node_login.dart';
+import 'src/work_controls.dart';
 import 'src/work_language.dart';
 import 'src/work_theme.dart';
 import 'src/workspace.dart';
@@ -82,7 +85,14 @@ class _WorkMobileAppState extends State<WorkMobileApp> {
 }
 
 class WorkHome extends StatefulWidget {
-  const WorkHome({super.key});
+  const WorkHome({
+    super.key,
+    this.recentNodes,
+    this.discover = discoverNearbyNodes,
+  });
+
+  final RecentNodes? recentNodes;
+  final Future<List<NearbyNode>> Function() discover;
 
   @override
   State<WorkHome> createState() => _WorkHomeState();
@@ -90,16 +100,35 @@ class WorkHome extends StatefulWidget {
 
 class _WorkHomeState extends State<WorkHome> {
   WorkNode? _node;
-  bool _authorizationExpired = false;
+  late final _recent = widget.recentNodes ?? RecentNodes();
+  List<RecentNode> _connections = const [];
+  int _authorizationRevision = 0;
   AndroidUpdates? _updates;
 
   @override
   void initState() {
     super.initState();
+    unawaited(_loadRecent());
     if (Platform.isAndroid) {
       _updates = AndroidUpdates(onAutomaticallyPrepared: _notifyUpdate)
         ..start();
     }
+  }
+
+  Future<void> _loadRecent() async {
+    final connections = await _recent.load();
+    if (mounted) setState(() => _connections = connections);
+  }
+
+  void _remember(WorkNode node) {
+    unawaited(_recent.remember(node).then((_) => _loadRecent()));
+  }
+
+  void _openRecent(RecentNode entry) {
+    if (_node != null) return;
+    final node = _recent.open(entry);
+    _remember(node);
+    setState(() => _node = node);
   }
 
   void _notifyUpdate() {
@@ -128,13 +157,15 @@ class _WorkHomeState extends State<WorkHome> {
     String address,
     String username,
     String password,
-    bool Function() isCurrent,
-  ) async {
+    bool Function() isCurrent, {
+    String? expectedNodeId,
+  }) async {
     final node = await WorkNode.login(
       address,
       username,
       password,
       isCurrent: isCurrent,
+      expectedNodeId: expectedNodeId,
     );
     _acceptNode(node, isCurrent);
   }
@@ -144,23 +175,75 @@ class _WorkHomeState extends State<WorkHome> {
       unawaited(node.logout().catchError((Object _) {}));
       return;
     }
-    setState(() {
-      _node = node;
-      _authorizationExpired = false;
-    });
+    _remember(node);
+    setState(() => _node = node);
   }
 
-  void _disconnect(WorkNode node, {bool expired = false}) {
+  void _disconnect(WorkNode node) {
     if (!mounted || !identical(_node, node)) return;
-    if (expired) {
-      node.close();
-    } else {
-      unawaited(node.logout().catchError((Object _) {}));
+    node.close();
+    setState(() => _node = null);
+  }
+
+  void _acceptRenewal(
+    WorkNode node,
+    WorkNode authorized,
+    bool Function() isCurrent,
+  ) {
+    if (!mounted || !identical(_node, node) || !isCurrent()) {
+      unawaited(authorized.logout().catchError((Object _) {}));
+      return;
     }
-    setState(() {
-      _node = null;
-      _authorizationExpired = expired;
-    });
+    node.renewFrom(authorized);
+    authorized.close();
+    _remember(node);
+    setState(() => _authorizationRevision++);
+  }
+
+  Future<void> _reauthorize(WorkNode node) {
+    if (node.usesPairing) {
+      return Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (screenContext) => ConnectScreen(
+            expectedNodeId: node.nodeId,
+            pairingLabel: node.origin.authority,
+            connect: (code, isCurrent) async {
+              if (code.origin != node.origin) {
+                throw const NodeException('此二维码使用不同的节点地址。请返回连接列表后重新配对。');
+              }
+              final authorized = await WorkNode.connect(
+                code,
+                isCurrent: isCurrent,
+              );
+              _acceptRenewal(node, authorized, isCurrent);
+              if (screenContext.mounted && isCurrent()) {
+                Navigator.of(screenContext).pop();
+              }
+            },
+          ),
+        ),
+      );
+    }
+    return showWorkPanel<void>(
+      context,
+      title: '重新登录节点',
+      englishTitle: 'Sign in to the node again',
+      avoidKeyboard: true,
+      builder: (_) => NodeLoginForm(
+        address: node.origin,
+        login: (address, username, secret, isCurrent) async {
+          bool current() => mounted && identical(_node, node) && isCurrent();
+          final authorized = await WorkNode.login(
+            address,
+            username,
+            secret,
+            isCurrent: current,
+            expectedNodeId: node.nodeId,
+          );
+          _acceptRenewal(node, authorized, current);
+        },
+      ),
+    );
   }
 
   @override
@@ -178,12 +261,9 @@ class _WorkHomeState extends State<WorkHome> {
       return ConnectScreen(
         connect: _connect,
         login: _login,
-        notice: _authorizationExpired
-            ? context.tr(
-                '节点授权已结束，请重新连接。',
-                'Node authorization expired. Reconnect to continue.',
-              )
-            : null,
+        recent: _connections,
+        openRecent: _openRecent,
+        discover: widget.discover,
         showUpdates: showUpdates,
       );
     }
@@ -192,7 +272,9 @@ class _WorkHomeState extends State<WorkHome> {
       node: node,
       showUpdates: showUpdates,
       disconnect: () => _disconnect(node),
-      authorizationLost: () => _disconnect(node, expired: true),
+      authorizationLost: node.markAuthorizationLost,
+      authorizationRevision: _authorizationRevision,
+      reauthorize: () => unawaited(_reauthorize(node)),
     );
   }
 }

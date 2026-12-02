@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:work_mobile/main.dart';
 import 'package:work_mobile/src/connect.dart';
+import 'package:work_mobile/src/node/nearby_nodes.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 
 const _origin = 'https://studio-node.example:13031';
@@ -86,6 +87,45 @@ class _Pairing {
 }
 
 void main() {
+  testWidgets(
+    'automatically discovers a nearby node and requires its authorization QR',
+    (tester) async {
+      final node = NearbyNode(
+        Uri.parse('http://192.0.2.20:13031'),
+        'studio-01',
+      );
+      final pairing = _Pairing(tester);
+      var scans = 0;
+      await tester.pumpWidget(
+        WorkMobileApp(
+          home: ConnectScreen(
+            pickImage: () async => pairing.image,
+            connect: (code, isCurrent) async {
+              expect(isCurrent(), isTrue);
+              pairing.submitted = code;
+            },
+            discover: () async {
+              scans++;
+              return [node];
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(scans, 1);
+      await tester.tap(find.text(node.origin.authority));
+      await tester.pumpAndSettle();
+      final wrong = _code(60).replaceFirst('studio-01', 'other-node');
+      await pairing.select([wrong]);
+      expect(find.text('此二维码属于其他节点，请扫描所选节点的授权码。'), findsOneWidget);
+      expect(pairing.submitted, isNull);
+      await pairing.select([_code(60)]);
+      await pairing.confirm();
+      expect(pairing.submitted?.nodeId, node.nodeId);
+      expect(pairing.submitted?.origin.scheme, 'https');
+    },
+  );
+
   testWidgets(
     'manual login validates credentials and stays usable above the keyboard',
     (tester) async {

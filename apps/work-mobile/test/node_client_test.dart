@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:work_mobile/src/node/work_node.dart';
 import 'package:work_mobile/src/project_browser.dart';
@@ -28,6 +29,102 @@ final _nodeHash = sha256
 final _cookie = 'rpi_work_desktop_$_nodeHash=$_token';
 
 void main() {
+  test('recent nodes keep history across outages and verify identity before resuming', () async {
+    final folder = await Directory.systemTemp.createTemp(
+      'rpi-mobile-node-test.',
+    );
+    addTearDown(() => folder.delete(recursive: true));
+    FlutterSecureStorage.setMockInitialValues({});
+    var sequence = 1;
+    final fixture = await _Fixture.start(
+      reply: (uri, _) => switch (uri.pathSegments.last) {
+        'projects' => {'projects': const []},
+        'sessions' => {
+          'sessions': [
+            {
+              'sessionId': _sessionId,
+              'title': 'Recent work',
+              'status': 'idle',
+              'updatedAt': sequence,
+              'lastSeq': sequence,
+            },
+          ],
+        },
+        'snapshot' => {
+          'sessionId': _sessionId,
+          'lastSeq': sequence,
+          'messages': [
+            {'role': 'user', 'content': 'message $sequence'},
+          ],
+        },
+        _ => null,
+      },
+    );
+    final node = await fixture.connect();
+    final store = RecentNodes(directory: () async => folder);
+    await store.remember(node);
+    final catalog = await node.catalog();
+    await node.cacheRecentSessions(catalog);
+    expect(
+      fixture.requests.where((request) => request.path.endsWith('/snapshot')),
+      hasLength(1),
+    );
+    for (
+      var tries = 0;
+      tries < 100 && await node.cachedSnapshot(_sessionId) == null;
+      tries++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    node.close();
+
+    final restarted = RecentNodes(directory: () async => folder);
+    final entries = await restarted.load();
+    expect(entries.single.nodeId, _nodeId);
+    final restored = restarted.open(entries.single);
+    addTearDown(restored.close);
+    expect(
+      (await restored.cachedCatalog())?.sessions.single.title,
+      'Recent work',
+    );
+    expect(
+      (await restored.cachedSnapshot(_sessionId))?.messages.single['content'],
+      'message 1',
+    );
+
+    fixture.available = false;
+    final offlineStart = fixture.requests.length;
+    await expectLater(
+      restored.prompt(_sessionId, 'pending text'),
+      throwsA(isA<NodeException>()),
+    );
+    expect(fixture.requests.skip(offlineStart).map((request) => request.path), [
+      '/api/v1/health',
+    ]);
+    fixture.available = true;
+    fixture.healthNodeId = 'replacement-node';
+    final replacedStart = fixture.requests.length;
+    await expectLater(restored.catalog(), throwsA(isA<NodeException>()));
+    expect(
+      fixture.requests.skip(replacedStart).map((request) => request.cookie),
+      [null],
+    );
+    expect((await restored.cachedSnapshot(_sessionId))?.lastSeq, 1);
+
+    fixture.healthNodeId = _nodeId;
+    sequence = 2;
+    expect((await restored.catalog()).sessions.single.lastSeq, 2);
+    expect(
+      (await restored.snapshot(_sessionId)).messages.single['content'],
+      'message 2',
+    );
+    expect(
+      fixture.requests.where((request) => request.path.endsWith('/commands')),
+      isEmpty,
+    );
+    expect(fixture.requests.last.cookie, _cookie);
+  });
+
   test('project links resolve paths and line anchors within the project', () {
     expect(projectFileLink('./docs/Setup%20Guide.md#L18'), (
       path: 'docs/Setup Guide.md',
@@ -449,7 +546,8 @@ class _Fixture {
   }
 
   final NodeTls tls;
-  final String healthNodeId;
+  String healthNodeId;
+  bool available = true;
   final String discoveryNodeId;
   final String helloEpoch;
   final String? redirectPath;
@@ -494,6 +592,11 @@ class _Fixture {
       body: await utf8.decoder.bind(request).join(),
     ));
     final response = request.response;
+    if (!available) {
+      response.statusCode = HttpStatus.serviceUnavailable;
+      await response.close();
+      return;
+    }
     if (path == redirectPath) {
       response.statusCode = HttpStatus.temporaryRedirect;
       response.headers.set(HttpHeaders.locationHeader, '/redirect-target');

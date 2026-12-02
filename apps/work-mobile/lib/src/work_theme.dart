@@ -1,3 +1,5 @@
+import 'package:lucide_icons_flutter/lucide_icons_300.dart';
+
 // Keep the framework Material theme shared with the Markdown renderer.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -209,6 +211,8 @@ ThemeData workTheme(Brightness brightness) {
     ),
   );
 }
+
+const workNodeIcon = LucideIcons300.cloudCog;
 
 class WorkWordmark extends StatelessWidget {
   const WorkWordmark({super.key, this.logoSize = 22});
