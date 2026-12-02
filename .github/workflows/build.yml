@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      cdn_release_tag:
+        description: Mirror an already published stable release to the CDN without rebuilding
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -24,6 +29,7 @@ env:
 jobs:
   gpui:
     name: GPUI desktop / ${{ matrix.package }}
+    if: ${{ !inputs.cdn_release_tag }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -60,7 +66,6 @@ jobs:
     env:
       GPUI_TARGET: ${{ matrix.target }}
       GPUI_PACKAGE: rpi-work-${{ matrix.package }}
-      GPUI_DOWNLOAD: RpiWork-${{ matrix.package }}
       GPUI_MACHINE: ${{ matrix.machine }}
     steps:
       - uses: actions/checkout@v6
@@ -73,7 +78,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential pkg-config libssl-dev libfontconfig1-dev libfreetype6-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev desktop-file-utils
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev
       - name: Locate the Windows SDK shader compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -102,6 +107,8 @@ jobs:
       - name: Build GPUI release from source
         env:
           RPI_WORK_GPUI_DISTRIBUTION: '1'
+          RPI_WORK_UPDATE_METADATA_URL: ${{ vars.RPI_WORK_UPDATE_METADATA_URL }}
+          RPI_WORK_UPDATE_RELEASES_URL: ${{ vars.RPI_WORK_UPDATE_RELEASES_URL }}
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package and verify the macOS application
         if: runner.os == 'macOS'
@@ -109,30 +116,24 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           dist=target/ci-dist
+          archive="$GPUI_PACKAGE.zip"
           package_dir=$(mktemp -d "$RUNNER_TEMP/work-desktop-package.XXXXXXXX")
-          app="$package_dir/RpiWork.app"
-          legacy_app="$package_dir/RPI Work.app"
+          # Published updaters require the original archive root and binary path.
+          app="$package_dir/RPI Work.app"
           bash ./apps/work-desktop/bundle-macos.sh "apps/work-desktop/target/$GPUI_TARGET/release/work-desktop" "$app"
           mkdir -p "$dist"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "$dist/$GPUI_DOWNLOAD.zip"
-          # Published updaters require the original archive root and binary path.
-          mv "$app" "$legacy_app"
-          ditto -c -k --sequesterRsrc --keepParent "$legacy_app" "$dist/$GPUI_PACKAGE.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$dist/$archive"
           cd "$dist"
           extracted=$(mktemp -d "$RUNNER_TEMP/work-desktop-verify.XXXXXXXX")
-          for archive in "$GPUI_DOWNLOAD.zip" "$GPUI_PACKAGE.zip"; do
-            unzip -tq "$archive"
-            ditto -x -k "$archive" "$extracted"
-            shasum -a 256 "$archive" > "$archive.sha256"
-            shasum -a 256 -c "$archive.sha256"
-          done
-          for app in "$extracted/RpiWork.app" "$extracted/RPI Work.app"; do
-            codesign --verify --strict "$app"
-            test "$(lipo -archs "$app/Contents/MacOS/work-gpui")" = "$GPUI_MACHINE"
-            test "$(plutil -extract CFBundleDisplayName raw "$app/Contents/Info.plist")" = 'RpiWork'
-            cmp "$GITHUB_WORKSPACE/assets/branding/rpi.icns" "$app/Contents/Resources/rpi.icns"
-          done
-          cmp "$extracted/RpiWork.app/Contents/MacOS/work-gpui" "$extracted/RPI Work.app/Contents/MacOS/work-gpui"
+          unzip -tq "$archive"
+          ditto -x -k "$archive" "$extracted"
+          app="$extracted/RPI Work.app"
+          codesign --verify --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/work-gpui")" = "$GPUI_MACHINE"
+          test "$(plutil -extract CFBundleDisplayName raw "$app/Contents/Info.plist")" = 'RpiWork'
+          cmp "$GITHUB_WORKSPACE/assets/branding/rpi.icns" "$app/Contents/Resources/rpi.icns"
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
       - name: Package and verify the Linux executable
         if: runner.os == 'Linux'
         shell: bash
@@ -141,7 +142,6 @@ jobs:
           export LC_ALL=C
           dist=target/ci-dist
           archive="$GPUI_PACKAGE.tar.gz"
-          portable="$GPUI_DOWNLOAD.tar.gz"
           mkdir -p "$dist"
           package_dir=$(mktemp -d "$RUNNER_TEMP/work-desktop-package.XXXXXXXX")
           # Keep the executable name expected by already-installed auto-updaters.
@@ -152,25 +152,9 @@ jobs:
           test -x "$extracted/work-gpui"
           machine=$(readelf -h "$extracted/work-gpui" | awk -F ': *' '$1 ~ /Machine$/ { print $2 }')
           test "$machine" = "$GPUI_MACHINE"
-          mkdir "$package_dir/RpiWork"
-          install -m 0755 "$package_dir/work-gpui" "$package_dir/RpiWork/RpiWork"
-          install -m 0755 apps/work-desktop/install-linux-launcher.sh "$package_dir/RpiWork/install-launcher.sh"
-          install -m 0644 assets/branding/rpi-512.png "$package_dir/RpiWork/rpi-512.png"
-          tar -czf "$dist/$portable" -C "$package_dir" RpiWork
-          tar -xzf "$dist/$portable" -C "$extracted"
-          cmp "$extracted/work-gpui" "$extracted/RpiWork/RpiWork"
-          data="$extracted/desktop-data"
-          XDG_DATA_HOME="$data" "$extracted/RpiWork/install-launcher.sh"
-          desktop_entry="$data/applications/com.pirust.rpiwork.desktop"
-          desktop-file-validate "$desktop_entry"
-          grep -Fx 'Name=RpiWork' "$desktop_entry"
-          grep -Fx 'Icon=com.pirust.rpiwork' "$desktop_entry"
-          cmp assets/branding/rpi-512.png "$data/icons/hicolor/512x512/apps/com.pirust.rpiwork.png"
           cd "$dist"
-          for file in "$archive" "$portable"; do
-            sha256sum "$file" > "$file.sha256"
-            sha256sum -c "$file.sha256"
-          done
+          sha256sum "$archive" > "$archive.sha256"
+          sha256sum -c "$archive.sha256"
       - name: Package and verify the Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
@@ -178,7 +162,6 @@ jobs:
         run: |
           $dist = 'target/ci-dist'
           $archive = "$env:GPUI_PACKAGE.zip"
-          $portable = "$env:GPUI_DOWNLOAD.zip"
           $binary = "apps/work-desktop/target/$env:GPUI_TARGET/release/work-desktop.exe"
           $packageDir = Join-Path $env:RUNNER_TEMP "work-desktop-package-$env:GPUI_TARGET"
           New-Item -ItemType Directory -Path $dist, $packageDir -Force | Out-Null
@@ -188,7 +171,8 @@ jobs:
           Compress-Archive -LiteralPath $exe -DestinationPath "$dist/$archive"
           $extracted = Join-Path $env:RUNNER_TEMP 'work-desktop-verify'
           Expand-Archive -LiteralPath "$dist/$archive" -DestinationPath $extracted
-          $bytes = Get-Content -LiteralPath "$extracted/work-gpui.exe" -AsByteStream -Raw
+          $exe = Join-Path $extracted 'work-gpui.exe'
+          $bytes = Get-Content -LiteralPath $exe -AsByteStream -Raw
           $header = [BitConverter]::ToInt32($bytes, 60)
           $signature = [BitConverter]::ToUInt32($bytes, $header)
           $machine = [BitConverter]::ToUInt16($bytes, ($header + 4))
@@ -200,15 +184,7 @@ jobs:
           if ($subsystem -ne 2) {
             throw ('Expected IMAGE_SUBSYSTEM_WINDOWS_GUI (2), found {0}' -f $subsystem)
           }
-          $branded = Join-Path $packageDir 'RpiWork.exe'
-          Copy-Item -LiteralPath $exe -Destination $branded
-          Compress-Archive -LiteralPath $branded -DestinationPath "$dist/$portable"
-          Expand-Archive -LiteralPath "$dist/$portable" -DestinationPath $extracted
-          $branded = Join-Path $extracted 'RpiWork.exe'
-          if ((Get-FileHash -LiteralPath $branded).Hash -ne (Get-FileHash -LiteralPath "$extracted/work-gpui.exe").Hash) {
-            throw 'Portable executable differs from the update executable'
-          }
-          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($branded)
+          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
           if ($info.ProductName -cne 'RpiWork' -or $info.FileDescription -cne 'RpiWork' -or $info.OriginalFilename -cne 'RpiWork.exe') {
             throw 'Expected RpiWork product information in the Windows executable'
           }
@@ -220,25 +196,35 @@ jobs:
               public static extern uint ExtractIconEx(string file, int index, IntPtr large, IntPtr small, uint count);
           }
           '@
-          if ([ExecutableIcons]::ExtractIconEx($branded, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne 1) {
+          if ([ExecutableIcons]::ExtractIconEx($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne 1) {
             throw 'Expected one embedded icon group in the Windows executable'
           }
-          foreach ($file in @($archive, $portable)) {
-            $hash = (Get-FileHash -LiteralPath "$dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $file" | Set-Content -LiteralPath "$dist/$file.sha256" -Encoding ascii
-          }
+          $hash = (Get-FileHash -LiteralPath "$dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content -LiteralPath "$dist/$archive.sha256" -Encoding ascii
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Build and package the RpiWork CLI
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          CLI_PACKAGE: rpi-work-cli-${{ matrix.package }}
+        run: |
+          cargo build --locked --release -p work-cli --bin rpi-work --target "$GPUI_TARGET"
+          python ./scripts/ci/package-work-cli.py "$GPUI_TARGET" "$CLI_PACKAGE"
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.GPUI_DOWNLOAD }}
+          name: ${{ env.GPUI_PACKAGE }}
           path: |
-            target/ci-dist/${{ env.GPUI_DOWNLOAD }}.*
             target/ci-dist/${{ env.GPUI_PACKAGE }}.*
+            target/ci-dist/rpi-work-cli-${{ matrix.package }}.*
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
 
   android:
     name: Flutter Android / arm64
+    if: ${{ !inputs.cdn_release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -267,6 +253,9 @@ jobs:
       - name: Build the ARM64 APK
         working-directory: apps/work-mobile
         shell: bash
+        env:
+          RPI_WORK_UPDATE_METADATA_URL: ${{ vars.RPI_WORK_UPDATE_METADATA_URL }}
+          RPI_WORK_UPDATE_RELEASES_URL: ${{ vars.RPI_WORK_UPDATE_RELEASES_URL }}
         run: |
           version_args=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -298,6 +287,7 @@ jobs:
 
   checks:
     name: Rust checks
+    if: ${{ !inputs.cdn_release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -346,13 +336,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
-          pattern: RpiWork-*
+          pattern: rpi-work-*
           path: target/release-assets
           merge-multiple: true
-      - uses: actions/download-artifact@v7
-        with:
-          name: rpi-work-android-arm64
-          path: target/release-assets
       - name: Verify packages and sign the GPUI update manifest
         shell: bash
         env:
@@ -367,6 +353,13 @@ jobs:
           apk=rpi-work-android-arm64.apk
           sha256sum -- "$apk" | diff - "$apk.sha256"
           cp -- "$apk" "$apk.sha256" ../release-upload/
+      - name: Verify the CLI release checksums
+        working-directory: target/release-assets
+        run: |
+          for archive in rpi-work-cli-{macos,linux}-{x64,arm64}.tar.gz rpi-work-cli-windows-{x64,arm64}.zip; do
+            sha256sum -- "$archive" | diff - "$archive.sha256"
+            cp -- "$archive" "$archive.sha256" ../release-upload/
+          done
       - name: Verify draft assets and publish the release
         shell: bash
         env:
@@ -375,9 +368,11 @@ jobs:
           tag=$GITHUB_REF_NAME
           cd target/release-upload
           assets=(gpui-update.json gpui-update.json.sig rpi-work-android-arm64.apk rpi-work-android-arm64.apk.sha256)
-          for archive in {RpiWork,rpi-work}-macos-{x64,arm64}.zip \
-                         {RpiWork,rpi-work}-linux-{x64,arm64}.tar.gz \
-                         {RpiWork,rpi-work}-windows-{x64,arm64}.zip; do
+          for archive in rpi-work-macos-{x64,arm64}.zip \
+                         rpi-work-linux-{x64,arm64}.tar.gz \
+                         rpi-work-windows-{x64,arm64}.zip \
+                         rpi-work-cli-{macos,linux}-{x64,arm64}.tar.gz \
+                         rpi-work-cli-windows-{x64,arm64}.zip; do
             assets+=("$archive" "$archive.sha256")
           done
           expected_assets=$(for asset in "${assets[@]}"; do
@@ -399,3 +394,35 @@ jobs:
             --jq '.assets[] | [.name, .size, .state] | @tsv')
           diff -u <(printf '%s\n' "$expected_assets" | sort) <(printf '%s\n' "$uploaded_assets" | sort)
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  cdn:
+    name: Publish and verify the CDN mirror
+    needs: release
+    if: >-
+      ${{ !cancelled() && (needs.release.result == 'success' ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.cdn_release_tag != '')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: rpi-work-release-cdn
+      queue: max
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Mirror published assets to RustFS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.cdn_release_tag || github.ref_name }}
+          RPI_RUSTFS_ENDPOINT: ${{ secrets.RPI_RUSTFS_ENDPOINT }}
+          RPI_RUSTFS_BUCKET: ${{ secrets.RPI_RUSTFS_BUCKET }}
+          RPI_RUSTFS_ACCESS_KEY: ${{ secrets.RPI_RUSTFS_ACCESS_KEY }}
+          RPI_RUSTFS_SECRET_KEY: ${{ secrets.RPI_RUSTFS_SECRET_KEY }}
+          RPI_CDN_BASE_URL: ${{ secrets.RPI_CDN_BASE_URL || vars.RPI_CDN_BASE_URL || 'https://assets.bigfisharc.cn' }}
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            args+=(--require-config)
+          fi
+          python3 ./scripts/ci/mirror-release-to-rustfs.py \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --cdn-base "$RPI_CDN_BASE_URL" "${args[@]}"

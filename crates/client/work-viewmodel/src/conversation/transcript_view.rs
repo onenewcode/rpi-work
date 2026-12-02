@@ -151,9 +151,11 @@ pub fn present_with_attachments(
         activity: Vec::new(),
         seen_tools: HashSet::new(),
         collapsed,
+        streaming_tail: false,
         attachment,
     };
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
+        builder.streaming_tail = index + 1 == rows.len() && phase == Some(&RunPhase::Text);
         match row.source {
             RowSource::History(index) => {
                 if let Some(message) = history.get(index) {
@@ -218,12 +220,43 @@ fn observation(
     )
 }
 
+// Some model endpoints send an explicit leading reasoning block in the text channel.
+// Limit the fallback to that position so Markdown examples keep their literal tags.
+fn tagged_reasoning(text: &str, streaming: bool) -> Option<(&str, &str)> {
+    let first_line = text.trim_start_matches(['\r', '\n']);
+    let tagged = first_line.trim_start_matches(' ');
+    if first_line.len() - tagged.len() >= 4 {
+        return None;
+    }
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<reasoning>", "</reasoning>"),
+    ] {
+        if let Some(rest) = tagged.strip_prefix(open) {
+            if let Some((reasoning, answer)) = rest.split_once(close) {
+                return Some((reasoning.trim(), answer.trim_start_matches(['\r', '\n'])));
+            }
+            let reasoning = rest
+                .rfind('<')
+                .filter(|&index| streaming && close.starts_with(&rest[index..]))
+                .map_or(rest, |index| &rest[..index]);
+            return Some((reasoning.trim(), ""));
+        }
+        if streaming && !tagged.is_empty() && open.starts_with(tagged) {
+            return Some(("", ""));
+        }
+    }
+    None
+}
+
 struct Builder<'a> {
     live_tools: HashMap<&'a str, (&'a str, &'a ToolStatus)>,
     parts: Vec<Part>,
     activity: Vec<ActivityItem>,
     seen_tools: HashSet<String>,
     collapsed: bool,
+    streaming_tail: bool,
     attachment: Option<AttachmentFilter>,
 }
 impl Builder<'_> {
@@ -286,9 +319,22 @@ impl Builder<'_> {
         reading_key: Option<String>,
         fork_entry_id: Option<&str>,
         role: &'static str,
-        text: String,
+        mut text: String,
         attachments: Vec<ContentRef>,
     ) {
+        if role == "assistant"
+            && let Some((reasoning, answer)) = tagged_reasoning(&text, self.streaming_tail)
+        {
+            if !reasoning.is_empty() {
+                self.activity.push(ActivityItem::Note {
+                    key: format!("{key}/thinking"),
+                    label: "思考过程",
+                    text: reasoning.to_owned(),
+                });
+            }
+            let answer_start = text.len() - answer.len();
+            text.drain(..answer_start);
+        }
         if !text.trim().is_empty() || !attachments.is_empty() {
             self.flush();
             self.parts.push(Part::Message {

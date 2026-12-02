@@ -108,6 +108,16 @@ pub struct FileContent {
     pub content: String,
 }
 
+pub const PROJECT_TEXT_MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectFileSave {
+    pub path: String,
+    pub expected_sha256: String,
+    pub content: String,
+}
+
 /// Maximum encoded project raster size; decoding/rendering is the caller's concern.
 pub const PROJECT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
 

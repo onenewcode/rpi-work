@@ -39,6 +39,7 @@ pub const WORK_NODE_OPERATIONS: &[&str] = &[
 #[derive(Default)]
 pub struct LaunchOverrides {
     pub rpi_bin: Option<std::path::PathBuf>,
+    pub runtime_launcher: Option<std::path::PathBuf>,
     pub data: Option<std::path::PathBuf>,
     pub http: http::LaunchOverrides,
 }
@@ -107,8 +108,17 @@ pub fn start_with(options: LaunchOverrides) -> Option<LocalGuard> {
 /// releases the startup claim, so repairing a path or a lock can be retried.
 /// A successfully published owner still consumes the process's single lifetime.
 pub fn try_start_with(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure> {
+    try_start(options, true)
+}
+
+/// Start the local owner for a one-shot local operation without any HTTP listener.
+pub fn try_start_private(options: LaunchOverrides) -> Result<LocalGuard, StartupFailure> {
+    try_start(options, false)
+}
+
+fn try_start(options: LaunchOverrides, collaboration: bool) -> Result<LocalGuard, StartupFailure> {
     claim_start(&STARTED).map_err(StartupFailure::internal)?;
-    let result = start_claimed(options, None, true);
+    let result = start_claimed(options, None, collaboration);
     if result.is_err() {
         STARTED.store(false, Ordering::Release);
     }
@@ -127,8 +137,15 @@ fn start_claimed(
     // the owner. A returned error leaves no live child or background service.
     let node_id = http::node_identity(&data).map_err(StartupFailure::internal)?;
     let client = Arc::new(
-        LocalWorkspace::new(runtime.rpi.clone(), runtime.data.clone())
-            .map_err(|error| StartupFailure::internal(error.to_string()))?,
+        match options.runtime_launcher {
+            Some(launcher) => LocalWorkspace::with_runtime_launcher(
+                runtime.rpi.clone(),
+                runtime.data.clone(),
+                launcher,
+            ),
+            None => LocalWorkspace::new(runtime.rpi.clone(), runtime.data.clone()),
+        }
+        .map_err(|error| StartupFailure::internal(error.to_string()))?,
     );
     components::register(&client).map_err(StartupFailure::internal)?;
     let private = control

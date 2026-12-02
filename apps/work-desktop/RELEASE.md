@@ -1,25 +1,22 @@
-## RpiWork v0.1.34
+## RpiWork v0.1.35
 
-### 聊天与工具
+### 桌面会话
 
-- 模型接口报错或额度不足时，在对应回复下显示错误详情。重新打开会话后仍可查看。
-- 支持拖选用户消息、回复正文和代码。同一条回复可以跨段落选中并复制。
-- 折叠工具组在工具启动、输出、结束及等待下一次模型回复时保留同一条摘要。
+- 点击菜单外部即可收起模型和思考等级菜单。点击另一项可直接切换菜单。
+- 回复较短时会靠近输入框。Markdown 表格行高随内容换行调整，长表格随会话滚动。
+- 模型在正文开头输出带标签的思考时，会话将思考放在可折叠区域，正文单独显示。
+- 支持双击选词、三击选段，代码和工具输出支持三击选行。
+- 本机托管的 `rpi` 可离线读取桌面使用说明，回答如何连接节点、审阅改动等问题。
 
-### 本机与协同
+### 项目文件与网页
 
-- 桌面应用统一使用 RpiWork 名称。旧安装仍能通过原有入口自动更新。
-- 本机工作区使用 `rpi`。启用本机协同后，应用准备官方 `rpi-node`，可在局域网发现节点并通过 HTTPS 为 RPI Work App 生成一次性扫码授权。
+- 右栏可预览 Markdown、静态 HTML 和常见图片。Markdown 和 HTML 可切换到源码，预览会使用当前编辑中的内容。
+- 本机文本文件支持编辑、保存和函数定位。远程文件支持只读浏览，也可将支持预览的文件保存为本机副本。
+- 网页标签使用 macOS WebKit、Windows WebView2 或 Linux X11 WebKitGTK。Linux Wayland 可将地址交给默认浏览器。
 
-### 资源与供应商
+### 插件与下载
 
-- 资源目录可浏览、搜索和安装官网 Skills。插件目录提供入口。
-- 资源配置按项目分组。新会话会加载项目保存的默认 Package、Skills 和扩展。
-- 供应商快速配置读取节点的 `rpi-provider` 目录并合并已有模型。读取失败时显示接口错误详情，支持重试。
+- 桌面插件页可查看和管理插件。独立 `rpi-work` CLI 提供 `install`、`update`、`remove` 和 `list`。
+- 桌面、CLI 和 Android ARM64 下载都提供 SHA-256 校验文件。Linux 桌面包使用 `work-gpui`，Windows 桌面包使用 `work-gpui.exe`。
 
-### 下载
-
-- 桌面端下载适合系统和架构的 `RpiWork-*` 包。macOS 解压后打开 `RpiWork.app`。Linux 解压后运行 `RpiWork`，需要支持 Vulkan 的图形驱动。Windows 解压后运行 `RpiWork.exe`。
-- Android ARM64 下载 `rpi-work-android-arm64.apk`。
-
-[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.33...v0.1.34)
+[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.34...v0.1.35)

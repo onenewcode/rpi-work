@@ -94,6 +94,84 @@ fn tool(status: ToolStatus) -> MessageBlock {
     }
 }
 #[test]
+fn tagged_reasoning_is_separate_during_streaming_and_after_history_takes_over() {
+    let phase = RunPhase::Text;
+    for (text, reasoning, answer) in [
+        ("<thi", None, None),
+        ("<think>draft plan</thi", Some("draft plan"), None),
+        (
+            "<think>draft plan</think>\n\n**Answer**",
+            Some("draft plan"),
+            Some("**Answer**"),
+        ),
+    ] {
+        let data = view(
+            &[],
+            &[MessageBlock::Text {
+                id: "reply-text-0".into(),
+                text: text.into(),
+            }],
+            phase.clone(),
+            PendingRequests::default(),
+        );
+        assert_reasoning_and_answer(&data, reasoning, answer);
+    }
+
+    for content in [
+        json!(" <think>draft plan</think>\n\n**Answer**"),
+        json!([{"type":"text","text":"<think>draft plan</think>\n\n**Answer**"}]),
+    ] {
+        let data = view(
+            &[json!({"role":"assistant", "entryId":"reply", "content":content})],
+            &[],
+            RunPhase::Settled(SettlementOutcome::Completed),
+            PendingRequests::default(),
+        );
+        assert_reasoning_and_answer(&data, Some("draft plan"), Some("**Answer**"));
+        assert_eq!(
+            data["parts"][0]["key"],
+            "activity/text/reply-text-0/thinking"
+        );
+        assert_eq!(data["parts"][1]["ratingEntryId"], "reply");
+    }
+}
+
+fn assert_reasoning_and_answer(data: &Value, reasoning: Option<&str>, answer: Option<&str>) {
+    let parts = data["parts"].as_array().unwrap();
+    assert_eq!(
+        parts.len(),
+        usize::from(reasoning.is_some()) + usize::from(answer.is_some())
+    );
+    if let Some(reasoning) = reasoning {
+        assert_eq!(parts[0]["kind"], "activity");
+        assert_eq!(parts[0]["items"][0]["text"], reasoning);
+    }
+    if let Some(answer) = answer {
+        let part = parts.last().unwrap();
+        assert_eq!(part["kind"], "message");
+        assert_eq!(part["text"], answer);
+    }
+}
+
+#[test]
+fn tagged_reasoning_preserves_markdown_examples_and_user_text() {
+    for (role, text) in [
+        ("assistant", "```xml\n<think>example</think>\n```"),
+        ("assistant", "Use <think>example</think> in the example."),
+        ("assistant", "    <think>indented example</think>"),
+        ("user", "<think>literal user input</think>"),
+    ] {
+        let data = view(
+            &[json!({"role":role,"entryId":"example","content":text})],
+            &[],
+            RunPhase::Ready,
+            PendingRequests::default(),
+        );
+        assert_reasoning_and_answer(&data, None, Some(text));
+    }
+}
+
+#[test]
 fn reading_keys_use_history_identity_without_replacing_render_keys() {
     let prompt = json!({"entryId": "user-id", "role": "user", "content": "prompt"});
     let reply = json!({"messageId": "answer-id", "role": "assistant", "content": [

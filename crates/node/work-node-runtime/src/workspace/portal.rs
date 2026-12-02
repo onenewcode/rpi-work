@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, process::Stdio, time::Duration};
+use work_downloads::{Url, append_path, optional_url, required_url};
 use work_node_api::api::{
     NativeKind, NativeManagement, NativeScope, PortalCatalog, PortalInstall, PortalInstallReceipt,
     PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
@@ -105,25 +106,38 @@ fn client() -> Result<reqwest::Client, WorkspaceError> {
         .build()
         .map_err(|_| unavailable("portal HTTP client unavailable"))
 }
-fn endpoint(path: &str) -> Result<url::Url, WorkspaceError> {
-    // This is a node administrator setting, never an input from the browser/catalog.
-    let base =
-        std::env::var("RPI_PORTAL_URL").unwrap_or_else(|_| "https://rpi.bigfisharc.cn".into());
-    let url = url::Url::parse(&format!(
-        "{}/api/packages{path}",
-        base.trim_end_matches('/')
-    ))
-    .map_err(|_| invalid("invalid node RPI_PORTAL_URL"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.query().is_some()
-    {
-        return Err(invalid("invalid node portal endpoint"));
-    }
-    Ok(url)
+fn endpoint(kind: &str, name: Option<&str>) -> Result<Url, WorkspaceError> {
+    let setting = match kind {
+        "skill" => Some("RPI_WORK_SKILLS_PORTAL_URL"),
+        "extension" => Some("RPI_WORK_EXTENSIONS_PORTAL_URL"),
+        "package" => Some("RPI_WORK_PACKAGES_PORTAL_URL"),
+        _ => None,
+    };
+    let configured = setting
+        .map(optional_url)
+        .transpose()
+        .map_err(|error| invalid(&error))?
+        .flatten();
+    let base = configured
+        .map_or_else(|| required_url("RPI_PORTAL_URL"), Ok)
+        .map_err(|error| invalid(&error))?;
+    Ok(match name {
+        Some(name) => append_path(base, &["api", "packages", name]),
+        None => append_path(base, &["api", "packages"]),
+    })
 }
+
+fn extension_cdn(request: &PortalInstall) -> Result<Option<Url>, WorkspaceError> {
+    let override_url = optional_url("RPI_CDN_BASE_URL").map_err(|error| invalid(&error))?;
+    if override_url.is_none()
+        && PROVIDER_PACKAGES.contains(&request.name.as_str())
+        && request.repository == PROVIDERS_REPO
+    {
+        return optional_url("RPI_WORK_PROVIDER_CDN_URL").map_err(|error| invalid(&error));
+    }
+    Ok(override_url)
+}
+
 async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, WorkspaceError> {
     let response = request
         .send()
@@ -158,6 +172,8 @@ fn installer(
     executable: &Path,
     stage: &Path,
     request: &PortalInstall,
+    manifest: Option<&Url>,
+    cdn: Option<&Url>,
 ) -> Result<tokio::process::Command, WorkspaceError> {
     validate_request(request)?;
     let mut command = rpi_extcore::process::background_command(executable);
@@ -191,15 +207,13 @@ fn installer(
         .env("USERPROFILE", stage)
         .env("RPI_CODING_AGENT_DIR", stage.join("agent"))
         .stdin(Stdio::null());
-    let repo = repository(&request.repository).unwrap();
-    if request.kind == Some(NativeKind::Package) {
-        let manifest = package_manifest_url(repo, request);
+    if let Some(manifest) = manifest {
         command.args([
             "package",
             "install",
             &request.name,
             "--manifest",
-            &manifest,
+            manifest.as_str(),
             "--scope",
             "global",
         ]);
@@ -208,23 +222,30 @@ fn installer(
             "install",
             &request.name,
             "--github",
-            repo,
+            repository(&request.repository).unwrap(),
             "--version",
             &request.version,
         ]);
-        if PROVIDER_PACKAGES.contains(&request.name.as_str())
-            && request.repository == PROVIDERS_REPO
-        {
-            command.args(["--cdn", "https://assets.bigfisharc.cn"]);
+        if let Some(cdn) = cdn {
+            command.args(["--cdn", cdn.as_str()]);
         }
     }
     Ok(command)
 }
 
-fn package_manifest_url(repo: &str, request: &PortalInstall) -> String {
-    format!(
-        "https://github.com/{repo}/releases/download/{}-v{}/release.json",
-        request.name, request.version
+fn package_manifest_url(base: Url, request: &PortalInstall) -> Url {
+    let repo = repository(&request.repository).expect("validated portal repository");
+    let (owner, repo) = repo.split_once('/').expect("validated repository slug");
+    append_path(
+        base,
+        &[
+            owner,
+            repo,
+            "releases",
+            "download",
+            &format!("{}-v{}", request.name, request.version),
+            "release.json",
+        ],
     )
 }
 
@@ -375,6 +396,7 @@ fn verified_library(
 fn verified_package(
     stage: &Path,
     request: &PortalInstall,
+    manifest_url: &Url,
 ) -> Result<(PathBuf, Value), WorkspaceError> {
     let receipt = read_json(&stage.join("acquisition.json"))?;
     let facts = &receipt["data"]["resource"];
@@ -390,8 +412,7 @@ fn verified_package(
         || facts["name"] != request.name
         || facts["version"] != request.version
         || facts["installed"] != true
-        || facts["source"]
-            != package_manifest_url(repository(&request.repository).unwrap(), request)
+        || facts["source"] != manifest_url.as_str()
         || digest.is_none_or(|digest| facts["observed"]["sha256"] != digest)
     {
         return Err(invalid(
@@ -426,7 +447,8 @@ impl LocalWorkspace {
         query: PortalQuery,
     ) -> Result<PortalCatalog, WorkspaceError> {
         let filters = catalog_query(&query)?;
-        let catalog: PortalCatalog = fetch(client()?.get(endpoint("")?).query(&filters)).await?;
+        let catalog: PortalCatalog =
+            fetch(client()?.get(endpoint(&query.kind, None)?).query(&filters)).await?;
         if catalog.items.len() > query.per_page as usize || catalog.meta.page != query.page {
             return Err(unavailable("portal returned invalid pagination"));
         }
@@ -441,8 +463,14 @@ impl LocalWorkspace {
         // Authorize the project before network, staging or process side effects.
         self.project_service(project)?;
         let _serial = self.inner.portal_install.lock().await;
+        let kind = request.kind.unwrap_or(NativeKind::Extension);
+        let catalog = if kind == NativeKind::Package {
+            "package"
+        } else {
+            "extension"
+        };
         let package: PortalPackage =
-            fetch(client()?.get(endpoint(&format!("/{}", request.name))?)).await?;
+            fetch(client()?.get(endpoint(catalog, Some(&request.name))?)).await?;
         if package.name != request.name
             || package.version != request.version
             || package.repository != request.repository
@@ -451,7 +479,6 @@ impl LocalWorkspace {
                 "portal identity/version changed; refresh and explicitly review again",
             ));
         }
-        let kind = request.kind.unwrap_or(NativeKind::Extension);
         if package.build_mode != "prebuilt"
             || !matches!(
                 (kind, package.kind.as_str()),
@@ -462,7 +489,7 @@ impl LocalWorkspace {
                 "portal resource type changed or no prebuilt release is available",
             ));
         }
-        let (stage, source, provenance) = self.acquire_portal_release(&request, kind).await?;
+        let (stage, source, provenance) = self.acquire_portal_release(&request).await?;
         let native = self
             .manage_resource_request(
                 project,
@@ -514,7 +541,8 @@ impl LocalWorkspace {
             }
             service
         };
-        let package: PortalPackage = fetch(client()?.get(endpoint("/rpi-provider")?)).await?;
+        let package: PortalPackage =
+            fetch(client()?.get(endpoint("extension", Some(PROVIDER))?)).await?;
         if package.name != PROVIDER
             || package.repository != PROVIDERS_REPO
             || package.kind != "extension"
@@ -533,9 +561,7 @@ impl LocalWorkspace {
             trusted: true,
         };
         validate_request(&request)?;
-        let (stage, source, provenance) = self
-            .acquire_portal_release(&request, NativeKind::Extension)
-            .await?;
+        let (stage, source, provenance) = self.acquire_portal_release(&request).await?;
         let Some(native) = self
             .install_global_extension(service, request.name, source, request.version.clone())
             .await?
@@ -562,8 +588,14 @@ impl LocalWorkspace {
     async fn acquire_portal_release(
         &self,
         request: &PortalInstall,
-        kind: NativeKind,
     ) -> Result<(PathBuf, PathBuf, Value), WorkspaceError> {
+        let (manifest, cdn) = if request.kind == Some(NativeKind::Package) {
+            let base =
+                required_url("RPI_WORK_PACKAGE_RELEASES_URL").map_err(|error| invalid(&error))?;
+            (Some(package_manifest_url(base, request)), None)
+        } else {
+            (None, extension_cdn(request)?)
+        };
         let root = std::fs::canonicalize(&self.inner.data)
             .map_err(LocalError::from)?
             .join("artifacts/portal");
@@ -586,8 +618,14 @@ impl LocalWorkspace {
             .write(true)
             .open(stage.join("installer.log"))
             .map_err(LocalError::from)?;
-        let mut command = installer(&executable, &stage, request)?;
-        let output = if kind == NativeKind::Package {
+        let mut command = installer(
+            &executable,
+            &stage,
+            request,
+            manifest.as_ref(),
+            cdn.as_ref(),
+        )?;
+        let output = if manifest.is_some() {
             std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -616,9 +654,9 @@ impl LocalWorkspace {
         }
         let verify_stage = stage.clone();
         let verify_request = request.clone();
-        let (source, provenance) = tokio::task::spawn_blocking(move || match kind {
-            NativeKind::Package => verified_package(&verify_stage, &verify_request),
-            _ => verified_library(&verify_stage, &verify_request),
+        let (source, provenance) = tokio::task::spawn_blocking(move || match manifest {
+            Some(url) => verified_package(&verify_stage, &verify_request, &url),
+            None => verified_library(&verify_stage, &verify_request),
         })
         .await
         .map_err(|_| unavailable("prebuilt verification worker failed"))??;
@@ -644,7 +682,15 @@ mod tests {
     #[test]
     fn command_is_structured_pinned_and_isolated() {
         let req = request();
-        let command = installer(Path::new("/native/rpi"), Path::new("/owned/stage"), &req).unwrap();
+        let cdn = Url::parse("https://mirror.test/extensions").unwrap();
+        let command = installer(
+            Path::new("/native/rpi"),
+            Path::new("/owned/stage"),
+            &req,
+            None,
+            Some(&cdn),
+        )
+        .unwrap();
         let command = command.as_std();
         assert_eq!(
             command
@@ -657,7 +703,9 @@ mod tests {
                 "--github",
                 "pi-rust/rpi-extension",
                 "--version",
-                "0.3.4"
+                "0.3.4",
+                "--cdn",
+                "https://mirror.test/extensions"
             ]
         );
         let env: std::collections::HashMap<_, _> = command.get_envs().collect();
@@ -682,8 +730,17 @@ mod tests {
             json!({"name": req.name, "version": req.version}).to_string(),
         )
         .unwrap();
-        let release = "https://github.com/pi-rust/rpi-extension/releases/download/rpi-todo-v0.3.4/release.json";
-        let command = installer(Path::new("/native/rpi"), &stage, &req).unwrap();
+        let release = "https://mirror.test/packages/pi-rust/rpi-extension/releases/download/rpi-todo-v0.3.4/release.json";
+        let manifest =
+            package_manifest_url(Url::parse("https://mirror.test/packages/").unwrap(), &req);
+        let command = installer(
+            Path::new("/native/rpi"),
+            &stage,
+            &req,
+            Some(&manifest),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
             [
@@ -709,16 +766,16 @@ mod tests {
         };
         save(&receipt);
         assert_eq!(
-            verified_package(&stage, &req).unwrap().0,
+            verified_package(&stage, &req, &manifest).unwrap().0,
             source.canonicalize().unwrap()
         );
         receipt["data"]["resource"]["version"] = json!("0.3.5");
         save(&receipt);
-        assert!(verified_package(&stage, &req).is_err());
+        assert!(verified_package(&stage, &req, &manifest).is_err());
         receipt["data"]["resource"]["version"] = json!(req.version);
         receipt["data"]["resource"]["path"] = json!(stage);
         save(&receipt);
-        assert!(verified_package(&stage, &req).is_err());
+        assert!(verified_package(&stage, &req, &manifest).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 # Keep desktop builds and release packaging in a standalone Cargo workspace.
 [workspace]
+members = ["agent-extension"]
 
 [package]
 name = "work-desktop"
@@ -16,7 +17,6 @@ description = "Native GPUI workbench for RPI Work."
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 keyring = { version = "3.6.3", features = ["apple-native"] }
-raw-window-handle = "0.6"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 gpui = "0.2.2"
@@ -26,28 +26,52 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+gtk = "0.18"
+x11rb = "0.13"
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+wry = { version = "0.53.5", default-features = false, features = ["os-webview", "x11"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
+wry = { version = "0.53.5", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 
 [dependencies]
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+gpui-component = { version = "0.5.1", features = ["tree-sitter-languages"] }
+gpui-component-assets = "0.5.1"
+html5ever = "0.27"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+markup5ever_rcdom = "0.3"
 qrcodegen = "1.8"
+raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rpi-extcore = { version = "=0.2.16", git = "https://github.com/pi-rust/rpi-extension", rev = "b26b7d2ac216fece915229d19145ac7ef8675426" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "process", "rt-multi-thread", "sync", "time"] }
+tree-sitter-c = "0.24.1"
+tree-sitter-c-sharp = "0.23.5"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-elixir = "0.3"
+tree-sitter-go = "0.23.4"
+tree-sitter-java = "0.23.5"
+tree-sitter-javascript = "0.23.1"
+tree-sitter-python = "0.23.6"
+tree-sitter-ruby = "0.23.1"
+tree-sitter-rust = "0.24"
+tree-sitter-swift = "0.7"
+tree-sitter-tags = "0.25.10"
+tree-sitter-typescript = "0.23.2"
 unicode-segmentation = "1"
 work-client = { path = "../../crates/client/work-client" }
 work-core = { path = "../../crates/foundation/work-core" }
 work-host = { path = "../../crates/host/work-host" }
+work-plugin-api = { path = "../../crates/foundation/work-plugin-api" }
 work-update = { path = "../../crates/update/work-update" }
 work-viewmodel = { path = "../../crates/client/work-viewmodel" }
 

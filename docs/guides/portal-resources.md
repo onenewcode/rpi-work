@@ -7,7 +7,7 @@
 - 浏览与筛选：类型、分类、关键词、排序、中文/英文、本页数量和分页。
 - 在线安装：具有精确语义版本、HTTPS GitHub 仓库和预编译分发协议的 **Extension**。
 - 单动态库扩展可安装；包含运行时附属文件（sidecars）的扩展会明确拒绝导入，避免只复制 DLL 后看似成功却无法运行。
-- Skill/Package 条目可以浏览，但尚不支持此在线安装入口。原有内置精选 Package/Skill 的安装流程不受影响。
+- Package 支持从发行清单在线安装。Skills 支持在线浏览，已有技能可从本地资源安装，Package 也可包含 Skills。
 - portal 当前的 `sort=downloads` 实际由后端按 stars 排序，因此界面标为「热度（portal 排序）」，不冒充下载量排序。
 - 语言切换使用目录返回的本地化字段；portal API 当前不以 `lang` 改写返回内容。
 
@@ -61,7 +61,27 @@ POST /api/v1/projects/{project}/portal/install
 
 返回 `native`（原生安装回执）和 `provenance`（隔离获取记录）。只有 `native.success=true` 且安装目录回读确认，UI 才显示安装完成。实际使用仍需会话加载及调用证据。
 
-节点默认目录地址为 `https://rpi.bigfisharc.cn`，管理员可通过 `RPI_PORTAL_URL` 设置可信目录入口；该变量不由浏览器或资源条目提供。
+## 下载源配置
+
+[config/downloads.json](../../config/downloads.json) 集中提供构建时默认值。原生桌面和节点进程可用同名环境变量覆盖。远程资源使用执行安装的节点配置。Android 更新源可在构建 APK 时通过同名环境变量覆盖。
+
+| 配置 | 用途 |
+| --- | --- |
+| `RPI_PORTAL_URL` | 共用资源目录根地址，默认 `https://rpi.bigfisharc.cn` |
+| `RPI_WORK_SKILLS_PORTAL_URL` | Skills 目录根地址，空值沿用共用目录 |
+| `RPI_WORK_EXTENSIONS_PORTAL_URL` | 扩展目录根地址，含供应商扩展，空值沿用共用目录 |
+| `RPI_WORK_PACKAGES_PORTAL_URL` | Package 目录根地址，空值沿用共用目录 |
+| `RPI_CDN_BASE_URL` | 交给 `rpi` 的扩展归档 CDN，含桌面安装 `rpi-node` |
+| `RPI_WORK_PROVIDER_CDN_URL` | `rpi-provider` 默认归档 CDN，优先使用 `RPI_CDN_BASE_URL` 的设置 |
+| `RPI_WORK_PACKAGE_RELEASES_URL` | Package 发行镜像根地址，默认 `https://github.com` |
+| `RPI_WORK_UPDATE_METADATA_URL` / `RPI_WORK_UPDATE_RELEASES_URL` | RpiWork 正式版本元数据及桌面、Android 下载根地址 |
+| `RPI_WORK_APP_DOWNLOAD_URL` | 桌面「工作协同」的 App 下载二维码和链接，默认使用最新正式 Android ARM64 APK |
+| `RPI_WORK_RUNTIME_METADATA_URL` / `RPI_WORK_RUNTIME_RELEASES_URL` | `rpi` 正式版本元数据及下载根地址 |
+| `RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS` | Android 构建时配置的下载重定向主机，逗号分隔 |
+
+目录服务须提供 `/api/packages` 和 `/api/packages/<name>`。Package 镜像须提供 `<owner>/<repo>/releases/download/<name>-v<version>/release.json` 以及同目录的归档。扩展清单仍由 `rpi` 根据审核过的 GitHub 仓库和版本读取。归档按所用 `rpi` 版本支持的 CDN 仓库规则下载及回退。
+
+更新元数据使用 GitHub Releases API 的响应格式，更新下载根地址须保留 `download/v<version>/<asset>` 布局。桌面清单签名、归档摘要和 Android APK 签名继续校验。目录允许 HTTP 或 HTTPS，发行和镜像使用 HTTPS。Package 也支持回环地址上的 HTTP，与 `rpi` 的 Package 安装器一致。
 
 ## 可复现实测
 

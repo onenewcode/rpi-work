@@ -15,13 +15,19 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URISyntaxException
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 /** The install source is independent of the connected Work node. */
 internal class AndroidUpdates(private val activity: MainActivity) {
-    private data class Release(val version: String, val bytes: Long) {
-        val url: URI get() = URI("https://github.com/pi-rust/rpi-work/releases/download/v$version/$APK")
+    private data class Release(val version: String, val bytes: Long, val url: URI)
+
+    private val latest by lazy { configuredUrl(BuildConfig.RPI_WORK_UPDATE_METADATA_URL) }
+    private val releases by lazy { configuredUrl(BuildConfig.RPI_WORK_UPDATE_RELEASES_URL) }
+    private val assetHosts by lazy {
+        BuildConfig.RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS.split(',')
+            .map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet() + releases.host.lowercase()
     }
 
     private val manager = activity.packageManager
@@ -88,12 +94,12 @@ internal class AndroidUpdates(private val activity: MainActivity) {
         if (!Build.SUPPORTED_ABIS.contains("arm64-v8a")) {
             throw UpdateError("正式更新包仅支持 ARM64 设备。")
         }
-        val metadata = JSONObject(readText(LATEST, 2 * 1024 * 1024))
+        val metadata = JSONObject(readText(latest, 2 * 1024 * 1024))
         val tag = metadata.optString("tag_name")
         val version = tag.removePrefix("v")
         val rank = versionRank(version)
         if (tag == version || rank == null || metadata.optBoolean("draft") || metadata.optBoolean("prerelease")) {
-            throw UpdateError("无法识别 GitHub 上的正式版本。")
+            throw UpdateError("无法识别更新源上的正式版本。")
         }
         val current = versionRank(installedPackage().versionName.orEmpty())
         val assets = metadata.getJSONArray("assets")
@@ -102,7 +108,7 @@ internal class AndroidUpdates(private val activity: MainActivity) {
         val size = published.singleOrNull { it.optString("name") == APK }?.optLong("size") ?: 0
         val hasChecksum = published.count { it.optString("name") == "$APK.sha256" } == 1
         val candidate = if ((current == null || rank > current) && size in 1..MAX_APK && hasChecksum) {
-            Release(version, size)
+            Release(version, size, URI("${releases.toASCIIString().trimEnd('/')}/download/v$version/$APK"))
         } else null
         if (candidate != release) prepared = null
         release = candidate
@@ -232,11 +238,27 @@ internal class AndroidUpdates(private val activity: MainActivity) {
         return sha.digest().joinToString("") { "%02x".format(it) }
     }
 
+    private fun configuredUrl(value: String): URI {
+        val uri = try {
+            URI(value)
+        } catch (_: URISyntaxException) {
+            throw UpdateError("更新来源配置无效。")
+        }
+        if (uri.scheme != "https" || uri.host == null || uri.userInfo != null ||
+            uri.port !in listOf(-1, 443) || uri.rawQuery != null || uri.rawFragment != null) {
+            throw UpdateError("更新来源配置无效。")
+        }
+        return uri
+    }
+
     private fun <T> fetch(source: URI, read: (InputStream) -> T): T {
+        val metadata = source == latest
+        val hosts = if (metadata) setOf(latest.host.lowercase()) else assetHosts
         var uri = source
         repeat(5) {
-            val hosts = if (source == LATEST) setOf("api.github.com") else ASSET_HOSTS
-            if (uri.scheme != "https" || uri.host !in hosts || uri.userInfo != null || uri.port !in listOf(-1, 443)) {
+            val host = uri.host?.lowercase()
+            if (uri.scheme != "https" || host == null || host !in hosts ||
+                uri.userInfo != null || uri.port !in listOf(-1, 443)) {
                 throw UpdateError("已拒绝非官方更新地址。")
             }
             val connection = (uri.toURL().openConnection() as HttpURLConnection).apply {
@@ -244,13 +266,13 @@ internal class AndroidUpdates(private val activity: MainActivity) {
                 connectTimeout = 12_000
                 readTimeout = 20_000
                 setRequestProperty("User-Agent", "RPI-Work-Android-Updater")
-                if (source == LATEST) setRequestProperty("Accept", "application/vnd.github+json")
+                if (metadata) setRequestProperty("Accept", "application/vnd.github+json")
             }
             try {
                 when (connection.responseCode) {
                     200 -> return connection.inputStream.use(read)
                     301, 302, 303, 307, 308 -> {
-                        if (source == LATEST) throw IOException()
+                        if (metadata) throw IOException()
                         uri = uri.resolve(connection.getHeaderField("Location") ?: throw IOException())
                     }
                     else -> throw IOException()
@@ -268,8 +290,6 @@ internal class AndroidUpdates(private val activity: MainActivity) {
         val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "rpi-work-update") }
         const val APK = "rpi-work-android-arm64.apk"
         const val MAX_APK = 128L * 1024 * 1024
-        val LATEST = URI("https://api.github.com/repos/pi-rust/rpi-work/releases/latest")
-        val ASSET_HOSTS = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
         val VERSION = Regex("(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]?)\\.(0|[1-9][0-9]?)")
         val CHECKSUM = Regex("([a-fA-F0-9]{64})[ \\t]+\\*?${Regex.escape(APK)}")
         fun versionRank(value: String): Int? = VERSION.matchEntire(value)?.destructured?.let { (major, minor, patch) ->

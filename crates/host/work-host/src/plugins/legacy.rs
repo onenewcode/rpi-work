@@ -1,5 +1,4 @@
-//! Device-local GPUI plugins. Contributions are data consumed by the composer.
-
+//! Legacy device-local plugin manifests, shared by the desktop and CLI.
 use std::{
     collections::HashSet,
     fs,
@@ -9,40 +8,31 @@ use std::{
 
 use serde_json::Value;
 
-use super::{composer_commands::is_builtin, session_storage};
+use super::is_builtin;
 
 const MAX_FILES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Default)]
-pub(super) struct Catalog {
-    plugins: Vec<Plugin>,
-    problems: Vec<String>,
+pub struct LegacyCatalog {
+    pub plugins: Vec<Plugin>,
+    pub problems: Vec<String>,
 }
 
-struct Plugin {
-    id: String,
-    prompts: Vec<Prompt>,
+pub struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub prompts: Vec<Prompt>,
 }
 
-pub(super) struct Prompt {
+pub struct Prompt {
     pub token: String,
     pub label: String,
     pub text: String,
 }
 
-impl Catalog {
-    pub fn load_local() -> Self {
-        let mut catalog = session_storage::directory("gpui-plugins")
-            .as_deref()
-            .map_or_else(Self::default, Self::load);
-        for problem in catalog.problems.drain(..) {
-            eprintln!("桌面插件：{problem}");
-        }
-        catalog
-    }
-
-    fn load(directory: &Path) -> Self {
+impl LegacyCatalog {
+    pub(super) fn load(directory: &Path) -> Self {
         let mut catalog = Self::default();
         match manifests(directory) {
             Ok(paths) => catalog.read_plugins(paths),
@@ -202,6 +192,7 @@ fn parse(value: &Value) -> Result<Plugin, String> {
     }
     Ok(Plugin {
         id: id.into(),
+        name: name.into(),
         prompts,
     })
 }
@@ -211,14 +202,15 @@ mod tests {
     use super::*;
 
     const EXAMPLE_FILE: &str = "workbench-starter.json";
-    const EXAMPLE: &str = include_str!("../examples/workbench-starter.json");
+    const EXAMPLE: &str =
+        include_str!("../../../../../apps/work-desktop/examples/workbench-starter.json");
 
     #[test]
     fn loads_example_prompts() {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join(EXAMPLE_FILE), EXAMPLE).unwrap();
-        let catalog = Catalog::load(directory.path());
-        assert!(catalog.problems.is_empty());
+        let catalog = LegacyCatalog::load(directory.path());
+        assert_eq!(catalog.problems, Vec::<String>::new());
         assert_eq!(
             catalog
                 .prompts()
@@ -249,7 +241,7 @@ mod tests {
         manifest["contributions"][0]["command"] = "unique-two".into();
         manifest["contributions"][1]["type"] = "futureType".into();
         fs::write(directory.path().join("z-future.json"), manifest.to_string()).unwrap();
-        let catalog = Catalog::load(directory.path());
+        let catalog = LegacyCatalog::load(directory.path());
         assert_eq!(catalog.plugins.len(), 1);
         assert_eq!(catalog.prompts().count(), 2);
         assert_eq!(catalog.problems.len(), 3);

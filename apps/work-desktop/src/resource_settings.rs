@@ -18,6 +18,8 @@ mod configuration;
 mod destination;
 #[path = "resource_install.rs"]
 mod install;
+#[path = "plugins/page.rs"]
+mod plugins;
 #[path = "resource_portal.rs"]
 mod portal;
 
@@ -59,6 +61,7 @@ pub(super) struct Panel {
     portal_install: portal::Install,
     extension_descriptions: Option<Vec<PortalPackage>>,
     description_read: Option<Task<()>>,
+    plugins: plugins::Page,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -211,6 +214,7 @@ impl Shell {
         self.resource_settings = Panel {
             install: std::mem::take(&mut self.resource_settings.install),
             portal_install: std::mem::take(&mut self.resource_settings.portal_install),
+            plugins: std::mem::take(&mut self.resource_settings.plugins),
             configuration: std::mem::take(&mut self.resource_settings.configuration),
             project_default_writes: std::mem::take(
                 &mut self.resource_settings.project_default_writes,
@@ -374,14 +378,7 @@ impl Shell {
             })
             .child(self.resource_toolbar(tab, width < 580.0, window, cx));
         let Some(kind) = tab.kind() else {
-            return body.child(self.text(
-                self.tr(
-                    "插件目录待开放。",
-                    "The plugin catalog is not available yet.",
-                ),
-                14.0,
-                palette.muted,
-            ));
+            return body.child(self.plugin_page(cx));
         };
         body.children(self.resource_install_notice(Some(kind)))
             .children(self.portal_install_notice())

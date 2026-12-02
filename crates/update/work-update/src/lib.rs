@@ -6,8 +6,28 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const REPOSITORY: &str = "pi-rust/rpi-work";
-pub const RELEASES_URL: &str = "https://github.com/pi-rust/rpi-work/releases";
+use work_downloads::{Url, append_path, optional_url, required_url};
+
+pub fn release_page() -> Result<Url, String> {
+    required_url("RPI_WORK_UPDATE_RELEASES_URL")
+}
+
+pub fn app_download_url() -> Result<Url, String> {
+    match optional_url("RPI_WORK_APP_DOWNLOAD_URL")? {
+        Some(url) => Ok(url),
+        None => Ok(append_path(
+            release_page()?,
+            &["latest", "download", "rpi-work-android-arm64.apk"],
+        )),
+    }
+}
+
+fn release_asset(version: &str, name: &str) -> Result<Url, String> {
+    Ok(append_path(
+        release_page()?,
+        &["download", &format!("v{version}"), name],
+    ))
+}
 pub const PUBLIC_KEY: &str = include_str!("../update-public-key.txt");
 const MAX_MANIFEST: usize = 256 * 1024;
 pub const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
@@ -36,11 +56,8 @@ pub struct Release {
     pub artifact: Artifact,
 }
 impl Release {
-    pub fn download_url(&self) -> String {
-        format!(
-            "{RELEASES_URL}/download/v{}/{}",
-            self.manifest.version, self.artifact.name
-        )
+    pub fn download_url(&self) -> Result<Url, String> {
+        release_asset(&self.manifest.version, &self.artifact.name)
     }
 }
 
@@ -169,9 +186,7 @@ async fn bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, S
 
 async fn latest_metadata(client: &reqwest::Client) -> Result<Option<serde_json::Value>, String> {
     let response = client
-        .get(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
-        ))
+        .get(required_url("RPI_WORK_UPDATE_METADATA_URL")?)
         .send()
         .await
         .map_err(|e| format!("无法连接更新服务：{e}"))?;
@@ -245,15 +260,16 @@ async fn signed_manifest(
     version: &str,
     name: &str,
 ) -> Result<Manifest, String> {
-    let url = format!("{RELEASES_URL}/download/v{version}/{name}");
+    let url = release_asset(version, name)?;
+    let signature_url = release_asset(version, &format!("{name}.sig"))?;
     let manifest = bounded(
-        client.get(&url).send().await.map_err(|e| e.to_string())?,
+        client.get(url).send().await.map_err(|e| e.to_string())?,
         MAX_MANIFEST,
     )
     .await?;
     let signature = bounded(
         client
-            .get(format!("{url}.sig"))
+            .get(signature_url)
             .send()
             .await
             .map_err(|e| e.to_string())?,

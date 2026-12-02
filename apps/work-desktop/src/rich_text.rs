@@ -5,13 +5,13 @@ use std::{ops::Range, time::Duration};
 use gpui::{
     AnyElement, App, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, IntoElement,
     RenderOnce, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task, TextAlign,
-    TextRun, TextStyle, UnderlineStyle, Window, combine_highlights, div, prelude::*, px,
+    TextRun, TextStyle, UnderlineStyle, Window, combine_highlights, div, prelude::*, px, relative,
 };
 use work_viewmodel::conversation::markdown::{CodeToken, Element as Tag, MarkdownView, Node};
 
 use super::{
     Shell,
-    text_selection::{SelectableRegion, SelectionFragments, highlight_selection},
+    text_selection::{SelectableRegion, SelectionFragments, TextBlock, highlight_selection},
 };
 use crate::{icons::icon, theme::Palette};
 
@@ -80,6 +80,7 @@ impl Shell {
         SelectableRegion::new(self.palette.info.opacity(0.24), |fragments| {
             SelectableCode {
                 text: text.to_owned().into(),
+                block: TextBlock::Plain,
                 highlights: Vec::new(),
                 fragments,
             }
@@ -151,6 +152,7 @@ impl Shell {
                             |fragments| {
                                 SelectableCode {
                                     text: display.into(),
+                                    block: TextBlock::Code,
                                     highlights,
                                     fragments,
                                 }
@@ -338,7 +340,8 @@ impl Markdown {
                 _ => None,
             })
             .collect();
-        let columns = rows.iter().map(|row| row.len()).max().unwrap_or(1);
+        let columns = rows.iter().map(|row| row.len()).max().unwrap_or(0).max(1);
+        let cell_width = relative(1.0 / columns as f32);
         let row_count = rows.len();
         let cell_font_size = self.font_size - 2.0;
         let border = self.palette.line;
@@ -348,8 +351,8 @@ impl Markdown {
             border
         };
         let viewport = div()
-            .min_w(px(0.0))
-            .max_h(px(560.0))
+            .w_full()
+            .min_w_0()
             .rounded(px(9.0))
             .border_1()
             .border_color(border)
@@ -363,6 +366,7 @@ impl Markdown {
                         div()
                             .id(("row", row))
                             .flex()
+                            .flex_none()
                             .when(row + 1 < row_count, |row| {
                                 row.border_b_1().border_color(self.palette.line)
                             })
@@ -375,8 +379,9 @@ impl Markdown {
                                 };
                                 Some(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
+                                        .flex_none()
+                                        .w(cell_width)
+                                        .min_w_0()
                                         .px(px(12.0))
                                         .py(px(8.0))
                                         .text_size(px(cell_font_size))
@@ -509,6 +514,7 @@ impl Markdown {
                     })
                     .child(div().flex_none().child(SelectableCode {
                         text: display,
+                        block: TextBlock::Code,
                         highlights,
                         fragments: self.fragments.clone(),
                     })),
@@ -562,6 +568,7 @@ impl RenderOnce for SelectableInline {
             window,
             cx,
             source.clone(),
+            TextBlock::Markdown,
             self.inline.links,
             |range, color| {
                 let runs = if let Some(range) = range {
@@ -578,14 +585,20 @@ impl RenderOnce for SelectableInline {
 #[derive(IntoElement)]
 struct SelectableCode {
     text: SharedString,
+    block: TextBlock,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     fragments: SelectionFragments,
 }
 
 impl RenderOnce for SelectableCode {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.fragments
-            .render_text(window, cx, self.text.clone(), Vec::new(), |range, color| {
+        self.fragments.render_text(
+            window,
+            cx,
+            self.text.clone(),
+            self.block,
+            Vec::new(),
+            |range, color| {
                 let text = StyledText::new(self.text);
                 if let Some(range) = range {
                     let highlight = HighlightStyle {
@@ -596,7 +609,8 @@ impl RenderOnce for SelectableCode {
                 } else {
                     text.with_highlights(self.highlights)
                 }
-            })
+            },
+        )
     }
 }
 

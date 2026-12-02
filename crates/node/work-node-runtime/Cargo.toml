@@ -40,6 +40,8 @@ work-core = { path = "../../foundation/work-core" }
 tempfile = "3"
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+work-downloads = { path = "../../foundation/work-downloads" }
+work-plugin-api = { path = "../../foundation/work-plugin-api" }
 rpi-extcore = { version = "=0.2.16", git = "https://github.com/pi-rust/rpi-extension", rev = "b26b7d2ac216fece915229d19145ac7ef8675426" }
 rpi-mcp-core = { version = "=0.1.1", git = "https://github.com/pi-rust/rpi-extension", rev = "b26b7d2ac216fece915229d19145ac7ef8675426" }
 sha2 = "0.10"

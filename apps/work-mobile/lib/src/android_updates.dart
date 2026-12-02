@@ -360,6 +360,7 @@ class AndroidUpdates extends ChangeNotifier with WidgetsBindingObserver {
     '更新包签名与当前安装不一致。请使用同一签名的正式版本。' => 'The update signature does not match the installed app. Use an official release with the same signature.',
     '请返回 RpiWork 后重试安装。' => 'Return to RpiWork and try installing again.',
     '下载超出发布文件大小。' => 'The download exceeded the published file size.',
+    '更新来源配置无效。' => 'The configured update source is invalid.',
     '已拒绝非官方更新地址。' => 'An unofficial update address was rejected.',
     _ => message,
   };

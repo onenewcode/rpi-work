@@ -24,6 +24,9 @@ test = false
 doc = false
 
 [dependencies]
+fs2 = "0.4"
+work-plugin-api = { path = "../../foundation/work-plugin-api" }
+work-downloads = { path = "../../foundation/work-downloads" }
 work-node-host = { path = "../work-node-host" }
 work-node-runtime = { path = "../../node/work-node-runtime" }
 work-update = { path = "../../update/work-update" }

@@ -62,6 +62,16 @@ impl LocalWorkspace {
     pub async fn file(&self, project_id: &str, path: &str) -> Result<FileContent, ClientError> {
         self.owner.file(project_id, path).await.map_err(Into::into)
     }
+    pub async fn save_project_file(
+        &self,
+        project_id: &str,
+        request: work_core::api::ProjectFileSave,
+    ) -> Result<(), ClientError> {
+        self.owner
+            .save_project_file(project_id, request)
+            .await
+            .map_err(Into::into)
+    }
     pub async fn image(
         &self,
         project_id: &str,

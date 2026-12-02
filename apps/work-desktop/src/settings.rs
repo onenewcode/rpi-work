@@ -31,7 +31,6 @@ use super::{
     feature_entries::{self, Entry, Visibility},
 };
 use crate::{
-    data::Node,
     icons::icon,
     theme::{self, CustomThemes, Palette},
     updates::{HostStatus, Status as UpdateStatus, Updates, VERSION},
@@ -60,7 +59,7 @@ const ABOUT_LINKS: [(&str, &str, &str, &str); 5] = [
         "release-page",
         "发布页",
         "Releases",
-        work_update::RELEASES_URL,
+        "https://github.com/pi-rust/rpi-work/releases",
     ),
     ("open-donation-page", "捐赠", "Donate", super::DONATION_URL),
 ];
@@ -370,7 +369,9 @@ impl Section {
                 "目标模式 goal 功能开关 菜单 Host 模式 共享宿主 持久化 area Agent native-host"
             }
             Self::ChatIntegrations => "飞书 企业微信 机器人 feishu lark wecom im-message",
-            Self::Collaboration => "节点 地址 局域网 连接 分享 二维码 node connection",
+            Self::Collaboration => {
+                "节点 地址 局域网 连接 分享 二维码 下载 App Android APK node connection download"
+            }
             Self::Advanced => "高级设置 advanced",
             Self::About => {
                 "RpiWork 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
@@ -582,8 +583,8 @@ impl Field {
             Self::UserAvatar => AvatarRole::User.switch_id().into(),
             Self::AssistantAvatar => AvatarRole::Assistant.switch_id().into(),
             Self::CollaborationShortcut => Entry::Collaboration.key().into(),
-            Self::NearbyDiscovery => Entry::Discovery.key().into(),
-            Self::WebEntry => Entry::Web.key().into(),
+            Self::NearbyDiscovery => "node.discovery.write".into(),
+            Self::WebEntry => "web-access-settings".into(),
             Self::Layout => ("settings-layout", 0usize).into(),
             Self::FontSize => ("settings-font-size", 0usize).into(),
             Self::Density => ("settings-density", 0usize).into(),
@@ -2714,32 +2715,29 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<SettingsRow> {
-        let mut rows = vec![SettingsRow(
-            None,
-            self.collaboration_settings(window, cx).into_any_element(),
-        )];
-        if self.node_connection.open || !self.node.as_ref().is_some_and(Node::is_local) {
-            return rows;
-        }
-        if self.local_node_unavailable() {
-            return rows;
-        }
-        if !self.local_collaboration_enabled() {
-            rows.push(SettingsRow(
+        if self.node_connection.open {
+            return vec![SettingsRow(
                 None,
-                self.local_collaboration_setup(cx).mt_6().into_any_element(),
-            ));
-            return rows;
+                self.node_connection_form(cx).into_any_element(),
+            )];
         }
-        rows.extend([
+        vec![
             SettingsRow(
                 None,
-                self.local_sharing_settings(cx).mt_6().into_any_element(),
+                self.collaboration_current_node(window, cx)
+                    .into_any_element(),
+            ),
+            SettingsRow(
+                None,
+                self.local_sharing_settings(cx).mt_5().into_any_element(),
             ),
             self.settings_row(Field::NearbyDiscovery, self.discovery_settings_control(cx)),
             self.settings_row(Field::WebEntry, self.web_settings_control(cx)),
-        ]);
-        rows
+            SettingsRow(
+                None,
+                self.collaboration_clients(cx).mt_5().into_any_element(),
+            ),
+        ]
     }
 
     fn goal_entry_status(&self, cx: &Context<Self>) -> Div {
@@ -3408,7 +3406,6 @@ impl Shell {
                 && field != Field::CodeNumbers
                 && field != Field::CollaborationShortcut
                 && field != Field::NearbyDiscovery
-                && field != Field::WebEntry
                 && field != Field::NotifyFinish);
         SettingsRow(
             Some(field),

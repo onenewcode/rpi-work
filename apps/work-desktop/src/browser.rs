@@ -1,26 +1,28 @@
-//! Workbench browser tabs backed by AppKit child views on macOS.
+//! Workbench webpage tabs backed by system web views.
 
-#[cfg(target_os = "macos")]
-use gpui::px;
-use gpui::{AnyElement, Context, Window, prelude::*};
+use gpui::{AnyElement, Context, Window, prelude::*, px};
 
-use super::Shell;
-#[cfg(target_os = "macos")]
-use super::project_files::Tab;
-#[cfg(target_os = "macos")]
+use super::{Shell, project_files::Tab};
 use crate::icons::icon;
+
+#[cfg(target_os = "macos")]
+use mac::Surface;
+#[cfg(not(target_os = "macos"))]
+#[path = "browser_system.rs"]
+mod system;
+#[cfg(not(target_os = "macos"))]
+use system::Surface;
 
 #[derive(Default)]
 pub(super) struct Tabs {
-    #[cfg(target_os = "macos")]
     next_id: u64,
-    #[cfg(target_os = "macos")]
-    items: Vec<(u64, mac::Surface)>,
+    items: Vec<(u64, Surface)>,
+    #[cfg(target_os = "linux")]
+    gtk_events: Option<gpui::Task<()>>,
 }
 
 impl Tabs {
     pub(super) fn restore_composer_focus(&self) {
-        #[cfg(target_os = "macos")]
         for (_, surface) in &self.items {
             surface.restore_focus();
         }
@@ -32,26 +34,23 @@ impl Tabs {
         window: &Window,
         cx: &mut Context<Shell>,
     ) {
-        #[cfg(target_os = "macos")]
         for (id, surface) in &self.items {
             if Some(*id) != active {
                 let surface = surface.clone();
                 window.defer(cx, move |_, _| surface.hide());
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (active, window, cx);
     }
 }
 
 impl Shell {
     pub(super) fn browser_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
-        let tabs = gpui::div().flex().flex_none().items_center().gap_1();
-        #[cfg(not(target_os = "macos"))]
-        let _ = (cx, palette);
-        #[cfg(target_os = "macos")]
-        let tabs = tabs
+        gpui::div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
             .children(self.browser.items.iter().map(|(id, _)| {
                 let id = *id;
                 let tab = Tab::Browser(id);
@@ -68,7 +67,11 @@ impl Shell {
                         )
                         .gap(px(5.0))
                         .child(icon("globe", 13.0, palette.muted))
-                        .child(self.text(format!("网页 {id}"), 12.0, palette.text))
+                        .child(self.text(
+                            format!("{} {id}", self.tr("网页", "Webpage")),
+                            12.0,
+                            palette.text,
+                        ))
                         .on_click(
                             cx.listener(move |shell, _, _, cx| shell.show_project_tab(tab, cx)),
                         ),
@@ -82,7 +85,7 @@ impl Shell {
                                     .child(icon("x", 14.0, palette.muted)),
                                 self.project_keyboard_enabled(),
                             ),
-                            format!("关闭网页 {id}"),
+                            format!("{} {id}", self.tr("关闭网页", "Close Webpage")),
                         )
                         .on_click(cx.listener(
                             move |shell, _, window, cx| {
@@ -91,6 +94,10 @@ impl Shell {
                                 {
                                     let (_, surface) = shell.browser.items.remove(index);
                                     window.defer(cx, move |_, _| drop(surface));
+                                    #[cfg(target_os = "linux")]
+                                    if shell.browser.items.is_empty() {
+                                        shell.browser.gtk_events = None;
+                                    }
                                     if shell.files.tab == tab {
                                         let next = shell
                                             .browser
@@ -116,33 +123,24 @@ impl Shell {
                         self.icon_button("add-browser-tab", "plus", 24.0),
                         self.project_keyboard_enabled(),
                     ),
-                    "新建网页标签",
+                    self.tr("打开网页", "Open Webpage"),
                 )
                 .on_click(cx.listener(|shell, _, window, cx| {
                     shell.add_browser_tab(window, cx);
                 })),
-            );
-        tabs
+            )
     }
 
     pub(super) fn open_browser_from_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        if let Some(id) = self
+            .files
+            .tab
+            .browser_id()
+            .or_else(|| self.browser.items.last().map(|(id, _)| *id))
         {
-            if let Some(id) = self
-                .files
-                .tab
-                .browser_id()
-                .or_else(|| self.browser.items.last().map(|(id, _)| *id))
-            {
-                self.show_project_tab(Tab::Browser(id), cx);
-            } else {
-                self.add_browser_tab(window, cx);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = window;
-            self.show_project_tab(super::project_files::Tab::Overview, cx);
+            self.show_project_tab(Tab::Browser(id), cx);
+        } else {
+            self.add_browser_tab(window, cx);
         }
     }
 
@@ -184,24 +182,93 @@ impl Shell {
         .detach();
     }
 
-    pub(super) fn browser_contents(&self, id: u64) -> AnyElement {
-        #[cfg(target_os = "macos")]
-        if let Some((_, surface)) = self.browser.items.iter().find(|(key, _)| *key == id) {
-            if self.search_input_open()
-                || self.session_context.open
-                || self.composer_config.menu_open()
-                || self.comment.is_some()
-                || self.project_form.open
-                || self.question.is_some()
-                || self.session_management.open()
-            {
-                return gpui::div().flex_1().into_any_element();
+    #[cfg(not(target_os = "macos"))]
+    fn add_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::{InputEvent, InputState};
+        let placeholder = self.tr("输入 HTTP(S) 地址", "Enter an HTTP(S) address");
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        self.browser.next_id += 1;
+        let id = self.browser.next_id;
+        let address_events = cx.subscribe(&address, move |shell, _, event, cx| {
+            if matches!(event, InputEvent::PressEnter { secondary: false }) {
+                shell.navigate_browser(id, cx);
             }
+        });
+        self.browser
+            .items
+            .push((id, Surface::new(address.clone(), address_events)));
+        self.show_project_tab(Tab::Browser(id), cx);
+        address.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn navigate_browser(&mut self, id: u64, cx: &mut Context<Self>) {
+        use work_viewmodel::conversation::markdown::safe_href;
+        let Some((_, surface)) = self.browser.items.iter().find(|(key, _)| *key == id) else {
+            return;
+        };
+        if let Some(url) = safe_href(surface.address.read(cx).value().trim()) {
+            if !system::can_embed() {
+                surface.set_notice(None);
+                cx.open_url(&url);
+                cx.notify();
+                return;
+            }
+            surface.navigate(url);
+            #[cfg(target_os = "linux")]
+            if self.browser.gtk_events.is_none() {
+                let timer = cx.background_executor().clone();
+                self.browser.gtk_events = Some(cx.spawn(async move |_, _| {
+                    loop {
+                        timer.timer(std::time::Duration::from_millis(16)).await;
+                        if gtk::is_initialized_main_thread() {
+                            for _ in 0..32 {
+                                if !gtk::events_pending() {
+                                    break;
+                                }
+                                gtk::main_iteration_do(false);
+                            }
+                        }
+                    }
+                }));
+            }
+        } else {
+            surface.hide();
+            surface.set_notice(Some(
+                self.tr(
+                    "请输入完整的 HTTP(S) 地址。",
+                    "Enter a complete HTTP(S) address.",
+                )
+                .into(),
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn browser_surface_available(&self) -> bool {
+        self.project_keyboard_enabled() && !self.composer_config.menu_open()
+    }
+
+    pub(super) fn browser_contents(&self, id: u64, cx: &Context<Self>) -> AnyElement {
+        #[cfg(target_os = "macos")]
+        let _ = cx;
+        if !self.browser_surface_available() {
+            return gpui::div().flex_1().into_any_element();
+        }
+        let Some((_, surface)) = self.browser.items.iter().find(|(key, _)| *key == id) else {
+            return gpui::div().into_any_element();
+        };
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.system_browser_contents(id, surface, cx)
+        }
+        #[cfg(target_os = "macos")]
+        {
             let dark = self.dark;
             let scope = self.navigation_revision;
             let annotatable = self.frame.is_some() && self.session.is_some();
             let surface = surface.clone();
-            return gpui::canvas(
+            gpui::canvas(
                 |_, _, _| (),
                 move |bounds, (), window, cx| {
                     // AppKit responder changes run after the GPUI element tree has been drawn.
@@ -213,10 +280,93 @@ impl Shell {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .into_any_element();
+            .into_any_element()
         }
-        let _ = id;
-        gpui::div().into_any_element()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn system_browser_contents(
+        &self,
+        id: u64,
+        surface: &Surface,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use gpui_component::input::Input;
+        use work_viewmodel::conversation::markdown::safe_href;
+        let address = surface.address.clone();
+        let external = address.clone();
+        let preview = surface.clone();
+        let notice = surface.notice();
+        let failure = self.tr(
+            "无法在右栏显示。可以用默认浏览器打开。",
+            "Could not show the page here. You can open it in your default browser.",
+        );
+        let palette = self.palette;
+        let keyboard = self.project_keyboard_enabled();
+        gpui::div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                gpui::div()
+                    .id(("webpage-address", id))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(gpui::div().flex_1().min_w_0().child(Input::new(&address)))
+                    .when(system::can_embed(), |toolbar| {
+                        toolbar.child(
+                            self.navigation_control(
+                                self.button("preview-webpage", self.tr("预览", "Preview")),
+                                keyboard,
+                            )
+                            .on_click(
+                                cx.listener(move |shell, _, _, cx| shell.navigate_browser(id, cx)),
+                            ),
+                        )
+                    })
+                    .child(
+                        self.navigation_control(
+                            self.button(
+                                "open-webpage-externally",
+                                self.tr("默认浏览器", "Default Browser"),
+                            ),
+                            keyboard,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let entered = external.read(cx).value();
+                            if let Some(url) = safe_href(entered.trim()) {
+                                cx.open_url(&url);
+                            }
+                        }),
+                    ),
+            )
+            .child(if let Some(notice) = notice {
+                gpui::div()
+                    .p_3()
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
+                    .child(notice)
+                    .into_any_element()
+            } else {
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.defer(cx, move |window, _| preview.mount(window, bounds, failure));
+                    },
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .into_any_element()
+            })
+            .into_any_element()
     }
 }
 

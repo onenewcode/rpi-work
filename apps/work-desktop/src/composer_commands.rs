@@ -8,13 +8,13 @@ use super::{DraftKey, Prompt, Shell};
 use crate::data::AbortRead;
 use crate::icons::icon;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Command {
     New,
     Status,
     Review,
     Compact,
-    Template(usize),
+    Template(String),
     Native(usize),
 }
 
@@ -32,10 +32,6 @@ impl Command {
             "message-circle",
         ),
     ];
-}
-
-pub(super) fn is_builtin(token: &str) -> bool {
-    Command::OPTIONS.iter().any(|option| option.1 == token)
 }
 
 #[derive(Default)]
@@ -356,12 +352,12 @@ impl Shell {
                 options.push((Command::Native(index), token, label, "blocks"));
             }
         }
-        for (index, prompt) in self.desktop_plugins.prompts().enumerate() {
+        for prompt in self.desktop_plugins.prompts() {
             if prompt.token[1..].starts_with(&name)
                 && !options.iter().any(|option| option.1 == prompt.token)
             {
                 options.push((
-                    Command::Template(index),
+                    Command::Template(prompt.token.clone()),
                     prompt.token.clone(),
                     prompt.label.clone(),
                     "blocks",
@@ -383,9 +379,13 @@ impl Shell {
         if !options.iter().any(|option| option.0 == command) {
             return;
         }
-        let replacement = match command {
-            Command::Template(index) => {
-                let Some(prompt) = self.desktop_plugins.prompts().nth(index) else {
+        let replacement = match &command {
+            Command::Template(token) => {
+                let Some(prompt) = self
+                    .desktop_plugins
+                    .prompts()
+                    .find(|prompt| &prompt.token == token)
+                else {
                     return;
                 };
                 prompt.text.clone()
@@ -396,7 +396,7 @@ impl Shell {
                     .slash_catalog
                     .result
                     .as_ref()
-                    .and_then(|catalog| catalog.commands.get(index))
+                    .and_then(|catalog| catalog.commands.get(*index))
                 else {
                     return;
                 };
@@ -470,7 +470,7 @@ impl Shell {
                 self.composer_commands.selected = selected;
                 self.composer_commands.scroll.scroll_to_item(selected);
             }
-            "tab" | "enter" => self.run_composer_command(options[index].0, window, cx),
+            "tab" | "enter" => self.run_composer_command(options[index].0.clone(), window, cx),
             "escape" => self.composer_commands.dismissed = true,
             _ => return false,
         }
@@ -559,7 +559,7 @@ impl Shell {
                             .child(self.text(token, 12.0, palette.text).flex_none())
                             .child(self.text(label, 12.0, palette.muted).min_w_0().truncate())
                             .on_click(cx.listener(move |shell, _, window, cx| {
-                                shell.run_composer_command(command, window, cx)
+                                shell.run_composer_command(command.clone(), window, cx)
                             }))
                     },
                 ))

@@ -4,8 +4,12 @@ pub use work_node_host::{
     StartupFailureKind, report_error, run_headless, run_node_service, start, startup_error,
     startup_failure, try_start_with,
 };
+/// Private handoff from the desktop owner to its node process and rpi launcher.
+pub const DESKTOP_AGENT_LIBRARY_ENV: &str = "RPI_WORK_DESKTOP_AGENT_LIBRARY";
+
 pub mod http;
 mod local_node;
+pub mod plugins;
 pub mod setup;
 
 /// Connect to the supervised node, or to an owner started by a library caller.

@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos.m");
     println!("cargo:rerun-if-changed=src/qr_mac.m");
     let target = std::env::var("CARGO_CFG_TARGET_OS");
+    embed_agent_extension(&out, target.as_deref().expect("Cargo target OS"));
     if target.as_deref() == Ok("windows") {
         let version = env!("CARGO_PKG_VERSION");
         let numeric = format!(
@@ -44,4 +45,47 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Vision");
         println!("cargo:rustc-link-lib=framework=WebKit");
     }
+}
+
+fn embed_agent_extension(out: &std::path::Path, os: &str) {
+    for path in [
+        "Cargo.lock",
+        "agent-extension/Cargo.toml",
+        "agent-extension/src",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let target = std::env::var("TARGET").expect("Cargo target triple");
+    // Use a separate build directory so the nested Cargo invocation never
+    // waits on the desktop workspace's own build-directory lock.
+    let build = out.join("agent-extension-target");
+    let status = std::process::Command::new(std::env::var_os("CARGO").expect("Cargo executable"))
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--manifest-path",
+            "agent-extension/Cargo.toml",
+            "--target",
+        ])
+        .arg(&target)
+        .arg("--target-dir")
+        .arg(&build)
+        .env("CARGO_BUILD_BUILD_DIR", build.join("build"))
+        .status()
+        .expect("start Cargo to build the desktop agent extension");
+    assert!(
+        status.success(),
+        "failed to build the desktop agent extension"
+    );
+    let library = match os {
+        "windows" => "work_desktop_agent.dll",
+        "macos" => "libwork_desktop_agent.dylib",
+        _ => "libwork_desktop_agent.so",
+    };
+    let library = build.join(target).join("release").join(library);
+    println!(
+        "cargo:rustc-env=RPI_WORK_DESKTOP_AGENT={}",
+        library.display()
+    );
 }

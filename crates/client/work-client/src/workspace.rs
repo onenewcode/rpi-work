@@ -362,6 +362,18 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn save_project_file(
+        &self,
+        project_id: &str,
+        request: work_core::api::ProjectFileSave,
+    ) -> Result<(), ClientError> {
+        match self {
+            Self::Remote(client) => client.save_project_file(project_id, request).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client.save_project_file(project_id, request).await,
+        }
+    }
+
     pub async fn image(
         &self,
         project_id: &str,

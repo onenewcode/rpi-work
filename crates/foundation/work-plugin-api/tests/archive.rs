@@ -1,0 +1,84 @@
+use std::io;
+use work_plugin_api::{Archive, Contribution};
+
+const EXAMPLE: &[u8] = include_bytes!("../../../../examples/work-plugin/plugin.json");
+const PACKAGE: &[u8] =
+    include_bytes!("../../../../examples/work-plugin/resources/review-kit/prompts/system.md");
+const SKILL: &[u8] =
+    include_bytes!("../../../../examples/work-plugin/resources/review-checklist/SKILL.md");
+const HOST: &str = "0.1.34";
+
+fn tar(extra: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    let mut archive = tar::Builder::new(Vec::new());
+    add(&mut archive, "plugin.json", EXAMPLE);
+    add(
+        &mut archive,
+        "resources/review-kit/prompts/system.md",
+        PACKAGE,
+    );
+    add(&mut archive, "resources/review-checklist/SKILL.md", SKILL);
+    extra(&mut archive);
+    archive.into_inner().unwrap()
+}
+
+fn add(archive: &mut tar::Builder<Vec<u8>>, path: &str, contents: &[u8]) {
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o644);
+    header.set_size(contents.len() as u64);
+    archive.append_data(&mut header, path, contents).unwrap();
+}
+
+#[test]
+fn documented_archive_is_portable_and_selects_the_expected_files() {
+    let bytes = tar(|_| {});
+    let archive = Archive::parse(&bytes, HOST).unwrap();
+    assert_eq!(archive.manifest().id, "example.review-workbench");
+    assert_eq!(archive.manifest().resources.len(), 2);
+    assert!(matches!(
+        archive.manifest().contributions[1],
+        Contribution::SettingsPanel { .. }
+    ));
+    assert_eq!(
+        archive
+            .files_under("resources/review-kit")
+            .collect::<Vec<_>>(),
+        [("prompts/system.md", PACKAGE)]
+    );
+    assert!(Archive::parse(&bytes, "0.1.33").is_err());
+}
+
+#[test]
+fn rejects_links_unclaimed_files_case_collisions_traversal_and_concatenation() {
+    let cases = [
+        tar(|archive| {
+            let mut link = tar::Header::new_ustar();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_link_name("/outside").unwrap();
+            archive
+                .append_data(&mut link, "resources/link", io::empty())
+                .unwrap();
+        }),
+        tar(|archive| add(archive, "unclaimed.txt", b"outside resources")),
+        tar(|archive| {
+            add(
+                archive,
+                "resources/Review-Kit/prompts/other.md",
+                b"case conflict",
+            )
+        }),
+        tar(|archive| {
+            let mut header = tar::Header::new_ustar();
+            header.as_mut_bytes()[..12].copy_from_slice(b"../escape.md");
+            header.set_size(0);
+            header.set_cksum();
+            archive.append(&header, io::empty()).unwrap();
+        }),
+    ];
+    for bytes in cases {
+        assert!(Archive::parse(&bytes, HOST).is_err());
+    }
+    let mut valid = tar(|_| {});
+    valid.extend(tar(|_| {}));
+    assert!(Archive::parse(&valid, HOST).is_err());
+}

@@ -62,7 +62,7 @@ fn hidden(name: &str) -> bool {
     ) || name.starts_with(".env")
 }
 
-fn browsable(path: &Path) -> bool {
+pub(super) fn browsable(path: &Path) -> bool {
     path.components().all(|component| {
         matches!(component, Component::Normal(name) if name.to_str().is_some_and(|name| !hidden(name)))
     })

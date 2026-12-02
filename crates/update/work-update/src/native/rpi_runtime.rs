@@ -1,4 +1,4 @@
-//! Download and install the native `rpi` runtime from its fixed GitHub release.
+//! Download and install the native `rpi` runtime from its configured stable release source.
 
 use super::sha256;
 use fs2::FileExt;
@@ -9,8 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const REPOSITORY: &str = "bigfish1913/pi-rust";
-const RELEASES_URL: &str = "https://github.com/bigfish1913/pi-rust/releases";
+use work_downloads::{append_path, required_url};
 const MAX_METADATA: usize = 512 * 1024;
 const MAX_CHECKSUM: usize = 4096;
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
@@ -78,9 +77,7 @@ async fn release_metadata() -> Result<RuntimeRelease, RuntimeInstallError> {
 
     let client = http_client()?;
     let response = client
-        .get(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
-        ))
+        .get(required_url("RPI_WORK_RUNTIME_METADATA_URL")?)
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
@@ -124,16 +121,17 @@ async fn release_metadata() -> Result<RuntimeRelease, RuntimeInstallError> {
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("GitHub rpi 下载包缺少 SHA-256 摘要")?
         .to_ascii_lowercase();
-    let fixed_url = |name: &str| format!("{RELEASES_URL}/download/{}/{}", metadata.tag_name, name);
-    // Use fixed repository URLs rather than forwarding arbitrary URLs from API metadata.
+    let base = required_url("RPI_WORK_RUNTIME_RELEASES_URL")?;
+    let asset_url =
+        |name: &str| append_path(base.clone(), &["download", &metadata.tag_name, name]).into();
     Ok(RuntimeRelease {
         version,
         target: target.into(),
         archive_name,
         archive_size: archive.size,
         archive_sha256,
-        archive_url: fixed_url(&archive.name),
-        checksum_url: fixed_url(&checksum.name),
+        archive_url: asset_url(&archive.name),
+        checksum_url: asset_url(&checksum.name),
     })
 }
 

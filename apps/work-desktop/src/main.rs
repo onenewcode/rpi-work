@@ -5,6 +5,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent;
 mod data;
 mod icons;
 #[cfg(target_os = "macos")]
@@ -24,16 +25,31 @@ fn main() {
     let first = std::env::args_os().nth(1);
     let service = first.as_deref() == Some(std::ffi::OsStr::new(work_host::SERVICE_FLAG));
     if service || first.as_deref() == Some(std::ffi::OsStr::new(work_host::LOCAL_SERVICE_FLAG)) {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let result = agent::node_options()
+            .and_then(|options| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|runtime| (runtime, options))
+            })
             .map_err(|error| error.to_string())
-            .and_then(|runtime| runtime.block_on(work_host::run_node_service(service)));
+            .and_then(|(runtime, options)| {
+                runtime.block_on(work_host::run_node_service(service, options))
+            });
         if let Err(error) = result {
             work_host::report_error(&format!("[rpi-work-node] {error}"));
             std::process::exit(1);
         }
         return;
+    }
+    if let Some(extension) = std::env::var_os(work_host::DESKTOP_AGENT_LIBRARY_ENV) {
+        match agent::forward(&extension) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                work_host::report_error(&format!("[rpi-work-agent] {error}"));
+                std::process::exit(1);
+            }
+        }
     }
     if first.as_deref() == Some(std::ffi::OsStr::new(work_update::native::gpui::APPLY_FLAG)) {
         let result = std::env::args_os()
@@ -77,6 +93,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     app.on_reopen(|_| macos::show_workbench());
     app.run(move |cx: &mut App| {
+        gpui_component::init(cx);
         updates::Updates::initialize(arguments, cx);
         if let Some((snapshot, node)) = workspace {
             open_workbench(snapshot, node, cx).expect("open workbench window");
@@ -91,7 +108,7 @@ fn open_workbench(
     snapshot: data::Snapshot,
     node: Option<data::Node>,
     cx: &mut App,
-) -> gpui::Result<gpui::WindowHandle<Shell>> {
+) -> gpui::Result<gpui::WindowHandle<gpui_component::Root>> {
     cx.open_window(window_options(cx), |window, cx| {
         let connected = node.is_some();
         let view = cx.new(|cx| Shell::new(snapshot, node, window.appearance(), cx));
@@ -99,8 +116,12 @@ fn open_workbench(
         if connected {
             view.update(cx, |shell, cx| shell.show_startup_changelog(window, cx));
         }
-        view
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })
+}
+
+fn workbench(root: &gpui_component::Root) -> Option<gpui::Entity<Shell>> {
+    root.view().clone().downcast::<Shell>().ok()
 }
 
 fn window_options(cx: &App) -> WindowOptions {
@@ -142,6 +163,7 @@ fn prepare_workbench(
         cx.observe_window_activation(window, |shell, window, cx| {
             if window.is_window_active() {
                 shell.collaboration_activated(cx);
+                shell.refresh_plugin_registrations(cx);
             }
         })
         .detach();

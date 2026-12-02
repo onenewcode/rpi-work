@@ -717,6 +717,16 @@ impl Node {
         })
     }
 
+    pub(super) fn install_plugin_resources(
+        client: WorkspaceClient,
+        bytes: Vec<u8>,
+        host_version: &str,
+    ) -> Result<Vec<work_plugin_api::PluginResourceResult>, String> {
+        Self::runtime()?
+            .block_on(client.install_local_plugin_resources(bytes, host_version))
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) fn import_native_skill(
         &self,
         project: String,
@@ -1074,6 +1084,21 @@ impl Node {
         let client = self.client.clone();
         self.runtime
             .spawn(async move { route.read(&client, &id).await })
+    }
+
+    pub(super) fn save_project_file(
+        &self,
+        project: String,
+        request: work_core::api::ProjectFileSave,
+    ) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "保存项目文件",
+                client.save_project_file(&project, request),
+            )
+            .await
+        })
     }
 
     pub(crate) fn project_line_counts(

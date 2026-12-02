@@ -36,6 +36,23 @@ use work_core::{ApplyResult, Event, EventKind, RunProjection};
 #[cfg(test)]
 use work_core::{ConnectionState, OutputMode, SettlementOutcome};
 
+/// Per-user configuration shared by native `RpiWork` clients on this device.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn native_config_directory() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    let root = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let root = std::env::var_os("HOME")
+        .map(|path| std::path::PathBuf::from(path).join("Library/Application Support"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|path| std::path::PathBuf::from(path).join(".config"))
+        });
+    root.map(|path| path.join("rpi-work"))
+}
+
 mod components;
 mod desktop_workspace;
 mod extensions;
@@ -566,6 +583,35 @@ impl WorkClient {
         let mut url = self.url(&format!("api/v1/projects/{project_id}/file"))?;
         url.query_pairs_mut().append_pair("path", path);
         self.get_url(url).await
+    }
+
+    pub async fn save_project_file(
+        &self,
+        project_id: &str,
+        request: work_core::api::ProjectFileSave,
+    ) -> Result<(), ClientError> {
+        if !self.is_local_control() {
+            return Err(unsupported("save_project_file", "remote node"));
+        }
+        let mut url = self.url("api/v1/local/projects/")?;
+        url.path_segments_mut()
+            .map_err(|()| ClientError::ProtocolMismatch("Invalid HTTP API URL".into()))?
+            .pop_if_empty()
+            .push(project_id)
+            .push("file");
+        let response = authenticated(
+            self.http.post(url).header("x-rpi-web", "1").json(&request),
+            self.bearer_token.as_deref(),
+        )
+        .send()
+        .await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let _: Value = self.decode(response).await?;
+        Err(ClientError::Protocol(
+            "invalid project file save response".into(),
+        ))
     }
 
     /// Fetch a bounded raster using the shared authenticated API client.

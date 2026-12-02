@@ -1,8 +1,10 @@
 use std::env::VarError;
 use url::Url;
 
+use crate::plugins;
+
 pub(crate) const DEFAULT_URL: &str = "http://127.0.0.1:13031/";
-pub(crate) const HELP: &str = r"work-cli — existing node client (never starts an agent by default)
+pub(crate) const HELP: &str = r"rpi-work — plugin manager and existing node client (never starts an agent by default)
 
 Usage: work-cli [--url URL | --node URL] [--password-stdin] COMMAND [ARGS]
        work-cli serve [--shutdown-stdin]
@@ -14,6 +16,17 @@ Authentication: RPI_WORK_PASSWORD or --password-stdin (one UTF-8 line, <=4096
 bytes including newline, then EOF; stdin overrides env). Passwords are never
 accepted as argv values. Authentication/cookies exist only for this invocation;
 auth does NOT save login for later commands. Prefer HTTPS for remote passwords.
+
+Local plugin commands:
+  rpi-work install ID|FILE.tar [--source github|cdn|URL]
+  rpi-work update [ID|--all] [--source github|cdn|URL]
+  rpi-work remove ID
+  rpi-work list
+  rpi-work search [TERM] [--source github|cdn|URL]
+Catalogs default to GitHub. RPI_WORK_PLUGIN_INDEX_URL overrides that default;
+RPI_WORK_PLUGIN_CDN_INDEX_URL configures the CDN catalog. Updates use the saved
+source unless --source is supplied. Installing trusts the selected source.
+Removing a plugin retains its globally installed rpi resources.
 
 HTTP commands (JSON stdout; errors stderr/nonzero):
   health                         Health probe (also checks auth)
@@ -73,6 +86,7 @@ impl Transport {
 pub(crate) enum Action {
     Help,
     Serve(bool),
+    Plugins(plugins::Command),
     Command { name: String, args: Vec<String> },
 }
 pub(crate) struct Cli {
@@ -144,6 +158,7 @@ pub(crate) fn parse_environment(
     let mut target = None;
     let mut password_stdin = false;
     let mut shutdown_stdin = false;
+    let mut plugin_source = None;
     let mut positional = Vec::new();
     let mut literal = false;
     let mut args = arguments.into_iter();
@@ -176,6 +191,16 @@ pub(crate) fn parse_environment(
                 password_stdin = true;
             }
             "--shutdown-stdin" => shutdown_stdin = true,
+            "--source" => {
+                if plugin_source.is_some() {
+                    return Err("specify --source only once".into());
+                }
+                plugin_source = Some(
+                    args.next()
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or("--source requires github, cdn, or a plugin index URL")?,
+                );
+            }
             // Legacy native options are validated against their command below.
             "--allow" | "--all" => positional.push(arg),
             _ if arg.starts_with('-') => {
@@ -195,6 +220,24 @@ pub(crate) fn parse_environment(
             action: Action::Help,
         });
     }
+    if matches!(name, "install" | "remove" | "update" | "list" | "search") {
+        if target.is_some() || password_stdin || shutdown_stdin {
+            return Err("Plugin commands operate on this device and accept no node or authentication options".into());
+        }
+        return Ok(Cli {
+            transport: Transport::Http,
+            endpoint: DEFAULT_URL.into(),
+            password_stdin: false,
+            action: Action::Plugins(plugins::Command::parse(
+                name,
+                &positional[1..],
+                plugin_source,
+            )?),
+        });
+    }
+    if plugin_source.is_some() {
+        return Err("--source is only valid with plugin install, update, or search".into());
+    }
     if name == "serve" {
         if positional.len() != 1 || target.is_some() || password_stdin {
             return Err("usage: work-cli serve [--shutdown-stdin]".into());
@@ -209,16 +252,26 @@ pub(crate) fn parse_environment(
     if shutdown_stdin {
         return Err("--shutdown-stdin is only valid with serve".into());
     }
+    node_command(positional, target, password_stdin, transport_env, url_env)
+}
+
+fn node_command(
+    mut positional: Vec<String>,
+    target: Option<String>,
+    password_stdin: bool,
+    transport_env: Result<String, VarError>,
+    url_env: Result<String, VarError>,
+) -> Result<Cli, String> {
     let transport_env = environment_value(transport_env, "RPI_WORK_TRANSPORT")?;
     let transport = Transport::parse(transport_env.as_deref())?;
-    let command_args = &positional[1..];
+    let name = positional.remove(0);
     if transport == Transport::Http {
-        validate_http(name, command_args)?;
+        validate_http(&name, &positional)?;
     } else {
         if target.is_some() || password_stdin {
             return Err("target/password options require HTTP transport".into());
         }
-        validate_native(name, command_args)?;
+        validate_native(&name, &positional)?;
     }
     let endpoint = if transport == Transport::Http {
         if let Some(target) = target {
@@ -230,7 +283,6 @@ pub(crate) fn parse_environment(
     } else {
         DEFAULT_URL.into()
     };
-    let name = positional.remove(0);
     Ok(Cli {
         transport,
         endpoint,

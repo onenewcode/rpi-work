@@ -3,6 +3,49 @@ use crate::{ClientError, WorkClient, WorkspaceClient};
 use serde_json::{Value, json};
 
 impl WorkspaceClient {
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+    pub async fn install_local_plugin_resources(
+        &self,
+        bytes: Vec<u8>,
+        host_version: &str,
+    ) -> Result<Vec<work_plugin_api::PluginResourceResult>, ClientError> {
+        match self {
+            Self::Remote(client) if client.is_local_control() => {
+                let response = crate::authenticated(
+                    client
+                        .http
+                        .post(client.url("api/v1/local/plugins")?)
+                        .header("x-rpi-web", "1")
+                        .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
+                        .query(&[("workVersion", host_version)])
+                        .body(bytes),
+                    client.bearer_token.as_deref(),
+                )
+                .send()
+                .await?;
+                client.decode(response).await
+            }
+            Self::Local(client) => {
+                let host_version = host_version.to_owned();
+                let archive = tokio::task::spawn_blocking(move || {
+                    work_plugin_api::Archive::parse(&bytes, &host_version)
+                })
+                .await
+                .map_err(|error| ClientError::ProtocolMismatch(error.to_string()))?
+                .map_err(ClientError::ProtocolMismatch)?;
+                client
+                    .node_owner()
+                    .install_local_plugin_resources(std::sync::Arc::new(archive))
+                    .await
+                    .map_err(Into::into)
+            }
+            Self::Remote(_) => Err(crate::unsupported(
+                "install plugin archives",
+                "local control required",
+            )),
+        }
+    }
+
     pub async fn portal_packages(
         &self,
         query: work_core::api::PortalQuery,

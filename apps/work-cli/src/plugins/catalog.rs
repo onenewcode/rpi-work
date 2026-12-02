@@ -1,0 +1,189 @@
+use std::{collections::HashSet, time::Duration};
+
+use reqwest::{Client, redirect::Policy};
+use semver::Version;
+use serde::Deserialize;
+use work_downloads::{Url, append_path, parse_url, required_url};
+use work_plugin_api::{Archive, MAX_ARCHIVE_BYTES, is_digest, is_plugin_id};
+
+const INDEX_URL: &str = "RPI_WORK_PLUGIN_INDEX_URL";
+const CDN_INDEX_URL: &str = "RPI_WORK_PLUGIN_CDN_INDEX_URL";
+const MAX_INDEX_BYTES: usize = 256 * 1024;
+
+pub(super) fn source(selected: Option<&str>, saved: Option<&str>) -> Result<Url, String> {
+    match selected.or(saved) {
+        None => required_url(INDEX_URL),
+        Some("cdn") => required_url(CDN_INDEX_URL),
+        Some("github") => work_downloads::bundled_url(INDEX_URL),
+        Some(url) => parse_url(INDEX_URL, url),
+    }
+}
+
+pub(super) fn http() -> Result<Client, String> {
+    Client::builder()
+        .user_agent("rpi-work-plugin-cli")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .redirect(Policy::custom(|attempt| {
+            let url = attempt.url();
+            let initial = &attempt.previous()[0];
+            if attempt.previous().len() > 5
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || !(url.scheme() == "https" || url.origin() == initial.origin())
+            {
+                attempt.error("Invalid plugin download redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|_| "Could not create the plugin download client".into())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Catalog {
+    schema_version: u32,
+    // Published GitHub and CDN indexes pin downloads to a release tag.
+    release_tag: Option<String>,
+    pub(super) plugins: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry {
+    pub(super) id: String,
+    pub(super) version: String,
+    pub(super) sha256: String,
+    size: usize,
+}
+
+impl Catalog {
+    pub(super) async fn fetch(client: &Client, url: &Url) -> Result<Self, String> {
+        let bytes = download(client, url.clone(), MAX_INDEX_BYTES, "plugin index").await?;
+        let catalog: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Invalid plugin index: {error}"))?;
+        let mut ids = HashSet::new();
+        if catalog.schema_version != 1
+            || catalog.plugins.len() > 512
+            || catalog.release_tag.as_deref().is_some_and(|tag| {
+                tag.strip_prefix('v')
+                    .and_then(|version| Version::parse(version).ok())
+                    .is_none_or(|version| !version.pre.is_empty() || !version.build.is_empty())
+            })
+            || catalog.plugins.iter().any(|entry| {
+                !is_plugin_id(&entry.id)
+                    || !ids.insert(&entry.id)
+                    || entry.version.len() > 64
+                    || Version::parse(&entry.version).is_err()
+                    || !is_digest(&entry.sha256)
+                    || !(512..=MAX_ARCHIVE_BYTES).contains(&entry.size)
+            })
+        {
+            return Err("Invalid or unsupported plugin index".into());
+        }
+        Ok(catalog)
+    }
+
+    pub(super) async fn archive(
+        &self,
+        client: &Client,
+        index: &Url,
+        entry: &Entry,
+    ) -> Result<(Archive, Vec<u8>), String> {
+        let file = format!("{}-{}.tar", entry.id, entry.version);
+        let url = archive_url(index, self.release_tag.as_deref(), &file)?;
+        let bytes = download(client, url, entry.size, &file).await?;
+        if bytes.len() != entry.size {
+            return Err(format!("Size mismatch for {file}"));
+        }
+        let archive = Archive::parse(&bytes, super::HOST_VERSION)?;
+        if archive.sha256() != entry.sha256 {
+            return Err(format!("SHA-256 mismatch for {file}"));
+        }
+        let manifest = archive.manifest();
+        if manifest.id != entry.id || manifest.version != entry.version {
+            return Err(format!("Plugin identity or version mismatch for {file}"));
+        }
+        Ok((archive, bytes))
+    }
+}
+
+fn archive_url(index: &Url, release_tag: Option<&str>, filename: &str) -> Result<Url, String> {
+    let mut base = index.clone();
+    let mut segments = base.path_segments_mut().expect("validated HTTP URL");
+    segments.pop();
+    if let Some(tag) = release_tag {
+        // Preserve the user-selected host and mirror prefix across redirects.
+        // Pin the TAR to the exact release that supplied its checked digest.
+        if index.path().ends_with("/latest/download/plugin-index.json") {
+            segments.pop().pop().extend(["download", tag]);
+        } else if !index
+            .path()
+            .ends_with(&format!("/download/{tag}/plugin-index.json"))
+        {
+            return Err("The plugin index URL does not match its release tag".into());
+        }
+    }
+    drop(segments);
+    Ok(append_path(base, &[filename]))
+}
+
+async fn download(client: &Client, url: Url, max: usize, label: &str) -> Result<Vec<u8>, String> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| format!("Could not download {label}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Could not download {label} (HTTP {})",
+            response.status().as_u16()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > max as u64)
+    {
+        return Err(format!("Download exceeds the size limit for {label}"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| format!("Could not read the full download for {label}"))?
+    {
+        if bytes.len() + chunk.len() > max {
+            return Err(format!("Download exceeds the size limit for {label}"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_urls_pin_the_release_and_keep_mirror_prefixes() {
+        let file = "studio.review-1.2.3+build.tar";
+        let prefix = "https://mirror.test/root/releases";
+        let wanted = format!("{prefix}/download/v2.0.0/{file}");
+        for path in ["latest/download", "download/v2.0.0"] {
+            let index = Url::parse(&format!("{prefix}/{path}/plugin-index.json")).unwrap();
+            assert_eq!(
+                archive_url(&index, Some("v2.0.0"), file).unwrap().as_str(),
+                wanted
+            );
+        }
+        let index = Url::parse(&format!("{prefix}/download/v1.0.0/plugin-index.json")).unwrap();
+        assert!(archive_url(&index, Some("v2.0.0"), file).is_err());
+        let local = Url::parse("http://127.0.0.1:9000/plugins/index.json").unwrap();
+        assert_eq!(
+            archive_url(&local, None, file).unwrap().as_str(),
+            format!("http://127.0.0.1:9000/plugins/{file}")
+        );
+    }
+}

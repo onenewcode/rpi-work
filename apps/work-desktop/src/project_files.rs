@@ -1,7 +1,7 @@
-//! Read-only project directory, source and change views.
+//! Project directory, source editors and change views.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
@@ -13,12 +13,19 @@ use work_core::api::ChangedFile;
 use work_viewmodel::diff_view::LineCounts;
 use work_viewmodel::{diff_view, file_view};
 
-use super::rich_text::{CopyCode, ReadingScroll};
+use super::rich_text::ReadingScroll;
 use super::{Overlay, Shell};
 use crate::icons::icon;
 
+#[path = "file_preview.rs"]
+mod file_preview;
 #[path = "file_tree.rs"]
 mod file_tree;
+#[path = "source_editor.rs"]
+mod source_editor;
+use source_editor::DocumentId;
+
+pub(super) const SPLIT_VIEW_WIDTH: f32 = 570.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -27,13 +34,11 @@ pub(super) enum Tab {
     Files,
     Changes,
     Git,
-    #[cfg(target_os = "macos")]
     Browser(u64),
 }
 
 impl Tab {
     pub(super) fn browser_id(self) -> Option<u64> {
-        #[cfg(target_os = "macos")]
         if let Self::Browser(id) = self {
             return Some(id);
         }
@@ -44,7 +49,6 @@ impl Tab {
         match self {
             Self::Overview | Self::Files | Self::Git => None,
             Self::Changes => Some(Route::Changes),
-            #[cfg(target_os = "macos")]
             Self::Browser(_) => None,
         }
     }
@@ -76,6 +80,15 @@ impl Route {
                 .await
                 .map(Contents::Directory),
             Self::Source(path) => {
+                if file_preview::image_format(&path).is_some() {
+                    let image = client.image(id, &path).await?;
+                    let preview = tokio::task::spawn_blocking(move || {
+                        file_preview::ImagePreview::decode(image.bytes)
+                    })
+                    .await
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                    return Ok(Contents::Image(preview));
+                }
                 let source = client.file(id, &path).await?;
                 if source.path != path {
                     return Err(ClientError::Protocol(
@@ -99,6 +112,7 @@ impl Route {
 pub(crate) enum Contents {
     Directory(FileListing),
     Source(FileContent),
+    Image(file_preview::ImagePreview),
     Changes(GitStatus),
     Diff(Diff),
 }
@@ -194,6 +208,10 @@ pub(super) struct Panel {
     route: Option<Route>,
     tree: file_tree::Tree,
     source_tabs: HashMap<String, SourceTabs>,
+    documents: source_editor::Documents,
+    show_source: HashSet<DocumentId>,
+    preview: Option<file_preview::Preview>,
+    open_error: Option<String>,
     sequence: u64,
     pending: Option<Pending>,
     result: Option<Result<Contents, String>>,
@@ -356,6 +374,10 @@ impl Shell {
             return;
         };
         tabs.paths.remove(index);
+        self.files.show_source.remove(&DocumentId {
+            project: project.id.clone(),
+            path: path.to_owned(),
+        });
         tabs.revealed.set(None);
         if tabs.active.as_deref() == Some(path) {
             tabs.active = tabs.paths.get(index).or_else(|| tabs.paths.last()).cloned();
@@ -370,11 +392,18 @@ impl Shell {
         self.cancel_comment();
         self.files.pending = None;
         self.files.result = None;
+        self.files.preview = None;
+        self.files.open_error = None;
         self.files.diff_scroll = ScrollHandle::new();
         self.files.route = route.clone();
+        self.prune_source_documents();
         self.files.sequence += 1;
         cx.notify();
         let Some(route) = route else { return };
+        if let Some(draft) = self.retained_source() {
+            self.files.result = Some(Ok(draft));
+            return;
+        }
         let Some(project) = self
             .project
             .and_then(|index| self.snapshot.projects.get(index))
@@ -495,17 +524,13 @@ impl Shell {
                 .child(self.review_panel(cx))
                 .into_any_element();
         }
-        let wide = width >= 570.0;
-        let content = match (&self.files.route, &self.files.result) {
-            (None, _) => self.project_note("选择文件以查看源码。", false),
-            (_, None) => self.project_note("正在读取…", false),
-            (_, Some(Err(error))) => self.project_note(error, true),
-            (_, Some(Ok(Contents::Source(file)))) => self.source_body(&file.path, &file.content),
-            _ => unreachable!("only source files are opened in source tabs"),
-        };
-        let source = match &self.files.result {
-            Some(Ok(Contents::Source(file))) => Some(file.content.as_str()),
-            _ => None,
+        let wide = width >= SPLIT_VIEW_WIDTH;
+        let content = match &self.files.route {
+            Some(Route::Source(path)) => self.project_file_panel(path, cx),
+            _ => self.project_note(
+                self.tr("选择文件以打开。", "Select a file to open it."),
+                false,
+            ),
         };
         div()
             .flex()
@@ -529,16 +554,7 @@ impl Shell {
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
-                            .when_some(self.files.route.as_ref(), |preview, route| match route {
-                                Route::Source(path) => {
-                                    preview.child(self.source_header(path, source))
-                                }
-                                _ => preview,
-                            })
-                            .child(self.source_viewport(
-                                content,
-                                source.is_some_and(|text| !text.is_empty()),
-                            )),
+                            .child(content),
                     ),
             )
             .into_any_element()
@@ -586,7 +602,11 @@ impl Shell {
                     |(index, (path, (name, parent)))| {
                         let selected = active == Some(index);
                         let open = path.clone();
-                        let close = path.clone();
+                        let close = DocumentId {
+                            project: project.id.clone(),
+                            path: path.clone(),
+                        };
+                        let dirty = self.source_tab_dirty(&close);
                         div()
                             .flex()
                             .flex_none()
@@ -613,7 +633,11 @@ impl Shell {
                                     .max_w(px(176.0))
                                     .child(
                                         self.text(
-                                            name.to_owned(),
+                                            if dirty {
+                                                format!("● {name}")
+                                            } else {
+                                                name.to_owned()
+                                            },
                                             12.0,
                                             if selected {
                                                 palette.text
@@ -659,7 +683,25 @@ impl Shell {
                                     .on_click(cx.listener(
                                         move |shell, _, window, cx| {
                                             shell.inspector_focus.focus(window);
-                                            shell.close_source_tab(&close, cx);
+                                            let target = close.clone();
+                                            shell.discard_source_edits(
+                                                &close,
+                                                window,
+                                                cx,
+                                                move |shell, cx| {
+                                                    if shell
+                                                        .snapshot
+                                                        .projects
+                                                        .get(shell.project.unwrap_or(usize::MAX))
+                                                        .is_some_and(|project| {
+                                                            project.id == target.project
+                                                        })
+                                                    {
+                                                        shell.files.documents.remove(&target);
+                                                        shell.close_source_tab(&target.path, cx);
+                                                    }
+                                                },
+                                            );
                                         },
                                     )),
                                     format!("关闭 {path}"),
@@ -967,24 +1009,19 @@ impl Shell {
                     })
                     .into_any_element()
             }
-            (Some(Route::Source(_)), Some(Ok(Contents::Source(file)))) => div()
+            (Some(Route::Source(path)), _) => div()
                 .id(("review-source", self.files.sequence))
                 .flex()
                 .flex_col()
-                .max_h(px(420.0))
+                .h(px(420.0))
                 .mt(px(15.0))
                 .border_1()
                 .border_color(palette.line)
                 .rounded(px(7.0))
                 .overflow_hidden()
-                .child(self.source_header(&file.path, Some(&file.content)))
-                .child(self.source_viewport(
-                    self.source_body(&file.path, &file.content),
-                    !file.content.is_empty(),
-                ))
+                .child(self.project_file_panel(path, cx))
                 .into_any_element(),
             (_, Some(Err(error))) => self.project_note(error, true),
-            (Some(Route::Source(_)), None) => self.project_note("正在读取源码…", false),
             _ => div().into_any_element(),
         };
         div()
@@ -1198,7 +1235,36 @@ impl Shell {
             .into_any_element()
     }
 
-    fn source_header(&self, path: &str, source: Option<&str>) -> Div {
+    fn project_file_panel(&self, path: &str, cx: &Context<Self>) -> AnyElement {
+        let text = matches!(&self.files.result, Some(Ok(Contents::Source(_))));
+        let rendered = text && self.text_preview_mode(path).is_some();
+        let body = match &self.files.result {
+            Some(Ok(Contents::Source(_))) if rendered => self.text_preview(),
+            Some(Ok(Contents::Source(file))) => self.source_editor_body(cx).unwrap_or_else(|| {
+                self.source_viewport(
+                    self.source_body(path, &file.content),
+                    !file.content.is_empty(),
+                )
+            }),
+            Some(Ok(Contents::Image(image))) => self.image_preview(image),
+            Some(Err(error)) => self.project_note(error, true),
+            _ => self.project_note(self.tr("正在读取…", "Loading…"), false),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.source_header(path, text, rendered, cx))
+            .when_some(self.files.open_error.as_deref(), |panel, error| {
+                panel.child(self.project_note(error, true))
+            })
+            .child(body)
+            .into_any_element()
+    }
+
+    fn source_header(&self, path: &str, text: bool, rendered: bool, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let (parent, name) = split_source_path(path);
         div()
@@ -1240,14 +1306,13 @@ impl Shell {
                     path.to_owned(),
                 ),
             )
-            .when_some(source, |header, source| {
-                header.child(CopyCode {
-                    code: SharedString::from(source.to_owned()),
-                    label: "复制代码",
-                    keyboard: self.project_keyboard_enabled(),
-                    palette,
-                })
+            .when(text, |header| {
+                header.children(self.preview_switch(path, cx))
             })
+            .when(text && !rendered, |header| {
+                header.children(self.source_editor_toolbar(cx))
+            })
+            .child(self.file_open_menu(path, cx))
     }
 
     fn source_viewport(&self, content: AnyElement, has_code: bool) -> AnyElement {

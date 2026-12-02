@@ -165,6 +165,36 @@ async fn supervised_local_client_uses_the_same_owner_over_private_http_and_ws() 
     assert!(local.is_local_control());
     assert!(local.auth().await.unwrap().authenticated);
     assert!(local.remembered_session(0).is_none());
+    let request = |address| {
+        reqwest::Client::new()
+            .post(format!(
+                "http://{address}/api/v1/local/plugins?workVersion=0.1.34"
+            ))
+            .header("x-rpi-web", "1")
+            .body("invalid tar")
+    };
+    assert_eq!(
+        request(private.address()).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        request(f.server.address())
+            .header("cookie", &f.cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        request(private.address())
+            .header("x-rpi-node-control", capability)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     assert!(
         local
             .projects()

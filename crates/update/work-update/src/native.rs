@@ -96,7 +96,7 @@ async fn fetch_archive(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
     let mut response = http_client()?
-        .get(release.download_url())
+        .get(release.download_url()?)
         .send()
         .await
         .map_err(|e| e.to_string())?

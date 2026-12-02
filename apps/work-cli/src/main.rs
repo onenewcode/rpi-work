@@ -1,6 +1,7 @@
 mod args;
 mod compat;
 mod password;
+mod plugins;
 
 use args::{Action, Cli, Transport};
 use serde::Serialize;
@@ -55,6 +56,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Action::Serve(shutdown_stdin) => work_host::run_headless(shutdown_stdin).await,
+        Action::Plugins(command) => Box::pin(plugins::run(command)).await,
         Action::Command { name, args } if cli.transport != Transport::Http => {
             // Compatibility mode is explicitly opt-in. Do not echo native errors:
             // an agent can include private content in its error text.

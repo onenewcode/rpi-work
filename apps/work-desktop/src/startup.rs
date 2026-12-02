@@ -12,7 +12,7 @@ use super::{InstallFeedback, Shell, editor::Buffer, icon};
 use crate::data::{Node, Snapshot};
 
 pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
-    let setup = DesktopSetup::for_desktop();
+    let setup = DesktopSetup::for_desktop(crate::agent::EXTENSION);
     crate::updates::Updates::set_local_owner(Arc::clone(&setup), cx);
     let owner = Arc::clone(&setup);
     cx.on_app_quit(move |_| {
@@ -28,7 +28,7 @@ pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
             shell.show_startup_changelog(window, cx);
             shell.start_runtime(setup, window, cx);
         });
-        view
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;
     Ok(())
 }
@@ -291,8 +291,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let view = window.replace_root(cx, |window, cx| {
-            Shell::new(snapshot, Some(node), window.appearance(), cx)
+        let view = cx.new(|cx| Shell::new(snapshot, Some(node), window.appearance(), cx));
+        window.replace_root(cx, |window, cx| {
+            gpui_component::Root::new(view.clone(), window, cx)
         });
         crate::prepare_workbench(&view, window, cx, true);
         view.update(cx, |shell, cx| {

@@ -1,10 +1,17 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val downloadConfig = rootProject.layout.projectDirectory.file("../../../config/downloads.json")
+val downloadDefaults = JsonSlurper().parseText(providers.fileContents(downloadConfig).asText.get()) as Map<*, *>
+
 android {
+    buildFeatures.buildConfig = true
     namespace = "com.pirust.rpiwork"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
@@ -24,8 +31,19 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-    }
 
+        for (key in listOf(
+            "RPI_WORK_UPDATE_METADATA_URL",
+            "RPI_WORK_UPDATE_RELEASES_URL",
+            "RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS",
+        )) {
+            val overrideValue = providers.environmentVariable(key).filter {
+                key == "RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS" || it.isNotBlank()
+            }
+            val value = overrideValue.orElse(downloadDefaults.getValue(key) as String)
+            buildConfigField("String", key, JsonOutput.toJson(value.get().trim()))
+        }
+    }
 }
 
 kotlin {

@@ -1,0 +1,17 @@
+{
+  "RPI_WORK_UPDATE_METADATA_URL": "https://api.github.com/repos/pi-rust/rpi-work/releases/latest",
+  "RPI_WORK_UPDATE_RELEASES_URL": "https://github.com/pi-rust/rpi-work/releases",
+  "RPI_WORK_APP_DOWNLOAD_URL": null,
+  "RPI_WORK_RUNTIME_METADATA_URL": "https://api.github.com/repos/bigfish1913/pi-rust/releases/latest",
+  "RPI_WORK_RUNTIME_RELEASES_URL": "https://github.com/bigfish1913/pi-rust/releases",
+  "RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS": "release-assets.githubusercontent.com,objects.githubusercontent.com",
+  "RPI_PORTAL_URL": "https://rpi.bigfisharc.cn",
+  "RPI_WORK_SKILLS_PORTAL_URL": null,
+  "RPI_WORK_EXTENSIONS_PORTAL_URL": null,
+  "RPI_WORK_PACKAGES_PORTAL_URL": null,
+  "RPI_CDN_BASE_URL": null,
+  "RPI_WORK_PROVIDER_CDN_URL": "https://assets.bigfisharc.cn",
+  "RPI_WORK_PLUGIN_INDEX_URL": "https://github.com/pi-rust/rpi-plugins/releases/latest/download/plugin-index.json",
+  "RPI_WORK_PLUGIN_CDN_INDEX_URL": "https://assets.bigfisharc.cn/rpi-plugins/releases/latest/download/plugin-index.json",
+  "RPI_WORK_PACKAGE_RELEASES_URL": "https://github.com"
+}

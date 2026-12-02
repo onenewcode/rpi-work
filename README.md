@@ -52,11 +52,13 @@ cargo clippy --manifest-path apps/work-desktop/Cargo.toml --all-targets -- -D wa
 CLI 示例：
 
 ```bash
-cargo run --locked -p work-cli -- --help
+cargo run --locked -p work-cli --bin rpi-work -- --help
 cargo run --locked -p work-cli -- projects
 cargo run --locked -p work-cli -- sessions
 cargo run --locked -p work-cli -- watch SESSION_ID
 ```
+
+使用 `rpi-work install`、`update`、`remove` 和 `list` 管理桌面插件，支持 GitHub、CDN、自定义目录和本地 TAR。参见[插件命令与发行源](docs/guides/work-plugin-spec.md#命令行安装)。
 
 更多开发入口见 [`Taskfile.yml`](Taskfile.yml)、[本机构建步骤](docs/guides/ci-builds.md) 和[测试与产物](docs/guides/testing-artifacts.md)。
 

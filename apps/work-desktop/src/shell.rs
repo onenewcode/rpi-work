@@ -15,7 +15,7 @@ mod collaboration;
 mod composer_commands;
 #[path = "composer_config.rs"]
 pub(crate) mod composer_config;
-#[path = "desktop_plugins.rs"]
+#[path = "plugins/mod.rs"]
 mod desktop_plugins;
 #[path = "draft_storage.rs"]
 mod draft_storage;
@@ -323,6 +323,7 @@ impl Row {
     fn spacing_before(&self, previous: Option<&Self>, compact: bool) -> f32 {
         let (comfortable, compact_spacing) = match (previous, self) {
             (None, _) => (0.0, 0.0),
+            (Some(_), Self::Failure { .. }) => (6.0, 4.0),
             (Some(Self::User { .. }), Self::User { .. }) => (14.0, 10.0),
             (Some(_), Self::User { .. }) => (28.0, 18.0),
             (Some(Self::User { .. }), _) => (18.0, 12.0),
@@ -607,6 +608,13 @@ impl Shell {
         };
         shell.apply_appearance(appearance, true);
         if !fixture {
+            cx.observe_global::<desktop_plugins::Store>(|shell, cx| {
+                shell
+                    .desktop_plugins
+                    .set_archives(cx.global::<desktop_plugins::Store>().clone());
+                cx.notify();
+            })
+            .detach();
             shell.start_session_catalog(cx);
             shell.start_remote_health(cx);
             shell.change_session(session, cx);
@@ -2612,7 +2620,7 @@ impl Shell {
                 )
             })
             .child(if let Some(id) = self.files.tab.browser_id() {
-                self.browser_contents(id)
+                self.browser_contents(id, cx)
             } else if self.files.is_overview() {
                 div()
                     .flex()
@@ -2935,34 +2943,9 @@ impl Shell {
                         })
                         .into_any_element()
                 }
-                Row::Failure { detail, .. } => div()
-                    .max_w_full()
-                    .min_w_0()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(palette.danger.opacity(0.35))
-                    .bg(palette.danger.opacity(0.08))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        self.text(
-                            self.tr("回复生成失败", "Reply failed"),
-                            13.0,
-                            palette.danger,
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when(!detail.is_empty(), |card| {
-                        card.child(
-                            div()
-                                .text_size(px(font_size))
-                                .text_color(palette.text)
-                                .mt_1()
-                                .line_height(px(self.preferences.line_height()))
-                                .child(self.selectable_message(detail)),
-                        )
-                    })
-                    .into_any_element(),
+                Row::Failure { key, detail } => {
+                    self.reply_failure(key, detail, cx).into_any_element()
+                }
                 Row::Activity { key, items } => {
                     self.activity_group(key, items, waiting_in_group && index + 1 == rows.len(), cx)
                 }
@@ -3008,6 +2991,8 @@ impl Shell {
         let mut transcript =
             div()
                 .id("transcript")
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -3071,8 +3056,12 @@ impl Shell {
                         .on_children_prepainted(reading_layout)
                         .flex()
                         .flex_col()
+                        .flex_none()
                         .w(px(reading_width))
                         .mx_auto()
+                        .when(has_messages && !browsing, |column| {
+                            column.min_h(relative(1.0)).justify_end()
+                        })
                         .children(rendered_rows)
                         .when_some(
                             self.load_error.as_ref().filter(|_| !browsing),
@@ -3252,6 +3241,47 @@ impl Shell {
                 shell.schedule_reading_save(cx);
                 cx.notify();
             }))
+    }
+
+    fn reply_failure(&self, key: &str, detail: &str, cx: &Context<Self>) -> Div {
+        let muted = self.palette.muted;
+        let label = self.text(self.tr("回复生成失败", "Reply failed"), 11.0, muted);
+        if detail.trim().is_empty() {
+            return label;
+        }
+        let open = self.reading.is_open(self.session, key, false);
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(
+                self.activity_disclosure("reply-failure", key, open, cx)
+                    .h(px(22.0))
+                    .px_0()
+                    .gap_1()
+                    .child(label)
+                    .child(icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        10.0,
+                        muted,
+                    )),
+            )
+            .when(open, |row| {
+                row.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .text_color(muted)
+                        .child(self.selectable_message(detail)),
+                )
+            })
     }
 
     fn activity_group(
@@ -4263,6 +4293,8 @@ impl Render for Shell {
         self.apply_appearance(window.appearance(), false);
         self.sync_composer_commands(window);
         self.sync_file_references(window, cx);
+        self.sync_source_editor(window, cx);
+        self.sync_file_preview(cx);
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         let navigation_layout = NavigationLayout::for_width(width);
@@ -4296,9 +4328,12 @@ impl Render for Shell {
             0.0
         };
         let remaining = width - rail - navigation;
+        let default_inspector_width = (width * 0.38)
+            .round()
+            .max(project_files::SPLIT_VIEW_WIDTH + 30.0);
         let dock_width = self
             .inspector_width
-            .unwrap_or((width * 0.38).round())
+            .unwrap_or(default_inspector_width)
             .clamp(320.0, (remaining - 350.0).max(320.0));
         let docked = self.desktop_inspector_open() && !overlay && !self.immersive;
         let full = docked && self.inspector_full;
@@ -4323,17 +4358,10 @@ impl Render for Shell {
         let inspector_drawer = overlay && self.overlay == Some(Overlay::Inspector);
         let inspector_visible = docked || inspector_drawer;
         self.browser.hide_inactive(
-            self.files.tab.browser_id().filter(|_| {
-                inspector_visible
-                    && self.changelog.is_none()
-                    && !self.search_input_open()
-                    && !self.session_context.open
-                    && self.comment.is_none()
-                    && !self.project_form.open
-                    && self.question.is_none()
-                    && !self.session_management.open()
-                    && !self.composer_config.menu_open()
-            }),
+            self.files
+                .tab
+                .browser_id()
+                .filter(|_| inspector_visible && self.browser_surface_available()),
             window,
             cx,
         );
@@ -4510,12 +4538,7 @@ impl Render for Shell {
                                         .bottom_0()
                                         .occlude()
                                         .child(self.overview(
-                                            if self.files.is_overview() {
-                                                (width - 20.0).min(560.0)
-                                            } else {
-                                                (width - 20.0)
-                                                    .min((width * 0.38).clamp(360.0, 560.0))
-                                            },
+                                            (width - 20.0).min(default_inspector_width),
                                             height,
                                             true,
                                             cx,

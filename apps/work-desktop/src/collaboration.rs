@@ -3,13 +3,16 @@
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Div, FocusHandle, FontWeight, SharedString, Task, Window,
-    WindowHandle, div, prelude::*, px,
+    App, ClipboardItem, Context, CursorStyle, Div, FocusHandle, FontWeight, SharedString, Stateful,
+    Task, Window, WindowHandle, div, prelude::*, px,
 };
 use work_client::DiscoveredNode;
 use work_viewmodel::connection::normalize_address;
 
-use super::{Shell, feature_entries::WEB_PACKAGE};
+use super::{Shell, node_share::Qr};
+
+const WEB_INSTALL: &str = "rpi install rpi-web";
+const WEB_GUIDE: &str = "https://github.com/pi-rust/rpi-extension/tree/main/packages/rpi-web";
 use crate::data::{AbortRead, Node};
 use crate::icons::{icon, remote_node_icon};
 
@@ -44,7 +47,7 @@ enum Modal {
 }
 
 struct OpenNode {
-    window: WindowHandle<Shell>,
+    window: WindowHandle<gpui_component::Root>,
     local: bool,
     online: bool,
     address: Option<String>,
@@ -81,8 +84,9 @@ fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
         .into_iter()
         .filter(|handle| *handle != window.window_handle())
         .filter_map(|handle| {
-            let window = handle.downcast::<Shell>()?;
-            let shell = window.read(cx).ok()?;
+            let window = handle.downcast::<gpui_component::Root>()?;
+            let view = crate::workbench(window.read(cx).ok()?)?;
+            let shell = view.read(cx);
             let local = shell.node.as_ref()?.is_local();
             Some(OpenNode {
                 window,
@@ -146,9 +150,14 @@ impl Shell {
                             for handle in cx
                                 .windows()
                                 .into_iter()
-                                .filter_map(|handle| handle.downcast::<Shell>())
+                                .filter_map(|handle| handle.downcast::<gpui_component::Root>())
                             {
-                                if handle.read(cx).is_ok_and(|other| other.settings.open) {
+                                if handle
+                                    .read(cx)
+                                    .ok()
+                                    .and_then(crate::workbench)
+                                    .is_some_and(|view| view.read(cx).settings.open)
+                                {
                                     let _ = handle.update(cx, |_, window, _| window.refresh());
                                 }
                             }
@@ -195,7 +204,10 @@ impl Shell {
         let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
             return;
         };
-        if !self.local_collaboration_enabled() || self.collaboration.local_pending.is_some() {
+        if self.local_node_unavailable()
+            || !self.local_collaboration_enabled()
+            || self.collaboration.local_pending.is_some()
+        {
             return;
         }
         self.collaboration.local_error = None;
@@ -273,37 +285,115 @@ impl Shell {
         self.collaboration.nearby = None;
     }
 
-    pub(super) fn web_access_summary(&self) -> &'static str {
-        match self.node.as_ref() {
-            None => self.tr(
-                "连接节点后查看 Web 访问状态。",
-                "Connect to a node to see its web access status.",
-            ),
-            Some(node) if !node.is_local() => self.tr(
-                "Web 访问由远程节点管理。",
-                "The remote node manages web access.",
-            ),
-            Some(_) if self.collaboration.local_pending.is_some() => {
-                self.tr("正在读取本机 Web 状态…", "Checking local web access…")
-            }
-            Some(_) => match &self.collaboration.local {
-                Some(sharing) if sharing.web.listening && sharing.web.enabled => {
-                    self.tr("本机 Web 访问已开启。", "Local web access is enabled.")
-                }
-                Some(sharing) if sharing.web.listening => self.tr(
-                    "本机 Web 入口可用，访问已关闭。",
-                    "The local web endpoint is ready and access is disabled.",
-                ),
-                Some(sharing) if !sharing.web.status.is_empty() => self.tr(
-                    "当前没有可用的本机 Web 入口。",
-                    "No local web endpoint is available.",
-                ),
-                _ => self.tr(
-                    "本机 Web 访问状态未知。",
-                    "Local web access status is unknown.",
-                ),
-            },
+    fn local_access(&self) -> Result<&work_host::http::Sharing, &str> {
+        if self.local_node_unavailable() {
+            return Err(self.tr("重连本机节点后可用。", "Reconnect the local node first."));
         }
+        match self.node.as_ref() {
+            None => {
+                return Err(self.tr("打开本机工作台后可用。", "Open the local workbench first."));
+            }
+            Some(node) if !node.is_local() => {
+                return Err(self.tr(
+                    "请在该节点所属的电脑上管理访问权限。",
+                    "Manage access on the computer that hosts this node.",
+                ));
+            }
+            Some(_) if !self.local_collaboration_enabled() => {
+                return Err(self.tr(
+                    "需要启用本机协同并重启 RpiWork。",
+                    "Enable Local Collaboration and restart RpiWork first.",
+                ));
+            }
+            Some(_) => (),
+        }
+        if let Some(sharing) = self.collaboration.local.as_ref() {
+            Ok(sharing)
+        } else if self.collaboration.local_pending.is_some() {
+            Err(self.tr("正在读取本机访问状态…", "Checking local access…"))
+        } else {
+            Err(self.tr(
+                "本机访问状态未知，请刷新状态。",
+                "Local access status is unknown. Refresh status to check again.",
+            ))
+        }
+    }
+
+    fn sharing_access(&self) -> Result<bool, &str> {
+        let sharing = self.local_access()?;
+        if sharing.listening {
+            Ok(sharing.enabled)
+        } else if sharing.status.is_empty() {
+            Err(self.tr(
+                "本机协同入口未就绪。",
+                "The local collaboration endpoint is unavailable.",
+            ))
+        } else {
+            Err(&sharing.status)
+        }
+    }
+
+    fn web_access(&self) -> Result<bool, &str> {
+        let sharing = self.local_access()?;
+        if sharing.web.listening {
+            Ok(sharing.web.enabled)
+        } else if !sharing.web.status.is_empty() {
+            Err(&sharing.web.status)
+        } else if !sharing.listening && !sharing.status.is_empty() {
+            Err(&sharing.status)
+        } else {
+            Err(self.tr(
+                "Work 网页入口未就绪，请查看 Web 安装与配置。",
+                "The Work web endpoint is unavailable. See Web Setup.",
+            ))
+        }
+    }
+
+    fn discovery_access(&self) -> Result<bool, &str> {
+        if !self.sharing_access()? {
+            return Err(self.tr(
+                "请先开启「允许 RpiWork 连接」。",
+                "Turn on Allow RpiWork Connections first.",
+            ));
+        }
+        self.local_access()?.discovery_enabled.ok_or_else(|| {
+            self.tr(
+                "当前 rpi-node 未提供局域网发现功能。",
+                "The current rpi-node does not provide LAN discovery.",
+            )
+        })
+    }
+
+    fn access_switch(
+        &self,
+        capability: &'static str,
+        state: Result<bool, &str>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let switch = self.setting_switch(capability, state == Ok(true));
+        match state {
+            Ok(enabled) if self.collaboration.local_pending.is_none() => {
+                switch.on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.refresh_local_sharing(Some((capability, !enabled)), cx)
+                }))
+            }
+            state => self.unavailable_control(
+                switch,
+                state
+                    .err()
+                    .unwrap_or_else(|| self.tr("正在更新本机访问状态…", "Updating local access…")),
+            ),
+        }
+    }
+
+    fn unavailable_control(&self, button: Stateful<Div>, reason: &str) -> Stateful<Div> {
+        self.navigation_tooltip(
+            button
+                .opacity(0.55)
+                .tab_stop(false)
+                .cursor(CursorStyle::OperationNotAllowed),
+            reason.to_owned(),
+        )
     }
 
     fn prepare_local_collaboration(&mut self, cx: &mut Context<Self>) {
@@ -330,7 +420,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn local_collaboration_setup(&self, cx: &Context<Self>) -> Div {
+    fn local_collaboration_setup(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let panel = &self.collaboration;
         let pending = panel.setup_pending.is_some();
@@ -357,7 +447,6 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.collaboration_heading(self.tr("本机协同", "Local Collaboration")))
             .child(self.text(detail, 13.0, palette.muted))
             .when_some(error, |body, error| {
                 body.child(self.text(error, 13.0, palette.danger))
@@ -387,82 +476,63 @@ impl Shell {
     pub(super) fn local_sharing_settings(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let panel = &self.collaboration;
-        let busy = panel.local_pending.is_some();
+        let local =
+            self.node.as_ref().is_some_and(Node::is_local) && !self.local_node_unavailable();
+        let needs_setup = local && !self.local_collaboration_enabled();
+        let access = self.sharing_access();
+        let refresh = self.collaboration_button(
+            "refresh-local-sharing",
+            self.tr("刷新状态", "Refresh Status"),
+        );
+        let refresh = if !local || needs_setup || panel.local_pending.is_some() {
+            self.unavailable_control(
+                refresh,
+                access
+                    .err()
+                    .unwrap_or_else(|| self.tr("正在刷新状态…", "Refreshing status…")),
+            )
+        } else {
+            refresh.on_click(cx.listener(|shell, _, _, cx| shell.refresh_local_sharing(None, cx)))
+        };
+        let password =
+            self.collaboration_button("set-sharing-password", self.tr("设置密码", "Set Password"));
+        let password = match access {
+            Ok(_) if panel.local_pending.is_none() => {
+                password.on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_collaboration_modal(Modal::SharingPassword, window, cx);
+                }))
+            }
+            _ => self.unavailable_control(
+                password,
+                access
+                    .err()
+                    .unwrap_or_else(|| self.tr("正在更新本机访问状态…", "Updating local access…")),
+            ),
+        };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(self.collaboration_heading(
-                        self.tr("其他设备访问本机", "Access from Other Devices"),
-                    ))
-                    .child(
-                        self.collaboration_button(
-                            "refresh-local-sharing",
-                            if busy {
-                                self.tr("更新中…", "Updating…")
-                            } else {
-                                self.tr("刷新状态", "Refresh Status")
-                            },
-                        )
-                        .tab_stop(!busy)
-                        .when(busy, |button| button.opacity(0.6).cursor_default())
-                        .when(!busy, |button| {
-                            button.on_click(
-                                cx.listener(|shell, _, _, cx| {
-                                    shell.refresh_local_sharing(None, cx)
-                                }),
-                            )
-                        }),
-                    ),
-            )
-            .when_some(panel.local.as_ref(), |body, sharing| {
-                body.child(
-                    self.divided_group()
-                        .child(self.local_access_row(
-                            self.tr("允许 RpiWork 连接", "Allow RpiWork Connections"),
-                            self.tr(
-                                "开启后，其他 RpiWork 客户端可以连接本机，RPI Work App 可以扫码授权。",
-                                "Allow other RpiWork clients to connect and enable QR authorization for the RPI Work App.",
-                            ),
-                            if sharing.listening {
-                                ""
-                            } else {
-                                &sharing.status
-                            },
-                            "node.sharing.write",
-                            sharing.listening.then_some(sharing.enabled),
-                            cx,
-                        ))
-                        .when(!sharing.warning.is_empty(), |group| {
-                            group.child(self.text(sharing.warning.clone(), 12.0, palette.danger))
-                        })
-                        .when(sharing.listening && sharing.enabled, |group| {
-                            group.child(self.node_sharing_entry(cx))
-                        }),
-                )
-            })
-            .when(
-                panel.local.is_none() && !busy && panel.local_error.is_none(),
-                |body| {
-                    body.child(self.text(
-                        self.tr(
-                            "尚未读取本机访问状态。",
-                            "Local access status has not been checked.",
-                        ),
-                        13.0,
-                        palette.muted,
-                    ))
-                },
-            )
-            .when_some(panel.local_error.as_ref(), |body, error| {
-                body.child(self.text(error.clone(), 13.0, palette.danger))
-            })
+            .child(div().flex().items_center().justify_between().gap_2()
+                .child(self.collaboration_heading(self.tr("其他设备访问本机", "Access from Other Devices")))
+                .child(refresh))
+            .when(needs_setup, |body| body.child(self.local_collaboration_setup(cx)))
+            .child(self.divided_group()
+                .child(div().flex().items_center().gap_2()
+                    .child(div().flex_1().min_w_0()
+                        .child(self.collaboration_heading(self.tr("允许 RpiWork 连接", "Allow RpiWork Connections")))
+                        .child(self.text(self.tr(
+                            "允许其他 RpiWork 客户端连接本机。",
+                            "Allow other RpiWork clients to connect to this computer.",
+                        ), 12.0, palette.muted)))
+                    .child(self.access_switch("node.sharing.write", access, cx)))
+                .when_some(access.err().or(panel.local_error.as_deref()), |group, reason| {
+                    group.child(self.text(reason.to_owned(), 12.0, palette.muted))
+                })
+                .when_some(self.local_access().ok().filter(|sharing| !sharing.warning.is_empty()), |group, sharing| {
+                    group.child(self.text(sharing.warning.clone(), 12.0, palette.danger))
+                })
+                .child(self.node_sharing_entry(password, access, cx)))
     }
 
     fn divided_group(&self) -> Div {
@@ -476,122 +546,58 @@ impl Shell {
             .pb_1()
     }
 
-    fn web_entry(&self, url: &str, cx: &Context<Self>) -> Div {
-        let palette = self.palette;
-        let Ok(address) = normalize_address(url, false) else {
-            return self.text(
-                self.tr("尚无可用的网页地址。", "No web address is available yet."),
-                12.0,
-                palette.muted,
-            );
+    fn web_entry(&self, access: Result<bool, &str>, cx: &Context<Self>) -> Div {
+        let address = match access {
+            Ok(true) => self
+                .local_access()
+                .ok()
+                .and_then(|sharing| normalize_address(&sharing.web.url, false).ok())
+                .ok_or_else(|| self.tr("尚无可用的网页地址。", "No web address is available yet.")),
+            Ok(false) => Err(self.tr("请先开启 Web 访问。", "Turn on Web Access first.")),
+            Err(reason) => Err(reason),
+        };
+        let open = self.collaboration_button("open-web", self.tr("打开网页", "Open Web Page"));
+        let (copy, open) = match address.as_deref() {
+            Ok(url) => {
+                let copy = self.copy_node_address(
+                    "copy-web",
+                    self.tr("复制网页地址", "Copy Web Address"),
+                    url,
+                    cx,
+                );
+                let url = url.to_owned();
+                (copy, open.on_click(move |_, _, cx| cx.open_url(&url)))
+            }
+            Err(reason) => (
+                self.unavailable_control(
+                    self.collaboration_button(
+                        "copy-web",
+                        self.tr("复制网页地址", "Copy Web Address"),
+                    ),
+                    reason,
+                ),
+                self.unavailable_control(open, reason),
+            ),
         };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().flex().child(self.node_address(&address).flex_1()))
-            .when(normalize_address(&address, true).is_err(), |group| {
-                group.child(self.text(
-                    self.tr(
-                        "此网页地址仅供本机访问。",
-                        "This web address is only accessible on this computer.",
-                    ),
-                    12.0,
-                    palette.muted,
-                ))
+            .when_some(address.ok(), |group, address| {
+                group
+                    .child(div().flex().child(self.node_address(&address).flex_1()))
+                    .when(normalize_address(&address, true).is_err(), |group| {
+                        group.child(self.text(
+                            self.tr(
+                                "此网页地址仅供本机访问。",
+                                "This web address is only accessible on this computer.",
+                            ),
+                            12.0,
+                            self.palette.muted,
+                        ))
+                    })
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(self.copy_node_address(
-                        "copy-web",
-                        self.tr("复制网页地址", "Copy Web Address"),
-                        &address,
-                        cx,
-                    ))
-                    .child(
-                        self.collaboration_button("open-web", self.tr("打开网页", "Open Web Page"))
-                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&address))),
-                    ),
-            )
-    }
-
-    fn local_access_row(
-        &self,
-        label: &str,
-        description: &str,
-        status: &str,
-        capability: &'static str,
-        enabled: Option<bool>,
-        cx: &Context<Self>,
-    ) -> Div {
-        let palette = self.palette;
-        let busy = self.collaboration.local_pending.is_some();
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        self.text(label.to_owned(), 14.0, palette.text)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(self.text(
-                        match enabled {
-                            Some(true) => format!("{} · {description}", self.tr("已开启", "On")),
-                            Some(false) => format!("{} · {description}", self.tr("已关闭", "Off")),
-                            None => self.tr("入口未就绪", "Endpoint unavailable").into(),
-                        },
-                        12.0,
-                        palette.muted,
-                    ))
-                    .when(!status.is_empty(), |column| {
-                        column.child(self.text(status.to_owned(), 12.0, palette.danger))
-                    }),
-            )
-            .when(capability == "node.sharing.write", |row| {
-                row.child(
-                    self.collaboration_button(
-                        "set-sharing-password",
-                        self.tr("设置密码", "Set Password"),
-                    )
-                    .tab_stop(!busy)
-                    .when(busy, |button| button.opacity(0.6).cursor_default())
-                    .when(!busy, |button| {
-                        button.on_click(cx.listener(|shell, _, window, cx| {
-                            shell.open_collaboration_modal(Modal::SharingPassword, window, cx);
-                        }))
-                    }),
-                )
-            })
-            .when_some(enabled, |row, enabled| {
-                row.child(
-                    self.button(
-                        capability,
-                        if enabled {
-                            self.tr("关闭", "Turn Off")
-                        } else {
-                            self.tr("开启", "Turn On")
-                        },
-                    )
-                    .border_1()
-                    .border_color(palette.line)
-                    .tab_index(0)
-                    .tab_stop(!busy)
-                    .focus(|button| button.bg(palette.hover))
-                    .when(busy, |button| button.opacity(0.6))
-                    .when(!busy, |button| {
-                        button.on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.refresh_local_sharing(Some((capability, !enabled)), cx)
-                        }))
-                    }),
-                )
-            })
+            .child(div().flex().flex_wrap().gap_2().child(copy).child(open))
     }
 
     fn refresh_nearby_nodes(&mut self, cx: &mut Context<Self>) {
@@ -637,6 +643,7 @@ impl Shell {
         scope.focus(window);
         self.search.clear();
         self.collaboration.port_notice = None;
+        self.collaboration.copied = None;
         self.collaboration.modal = Some((modal, scope));
         match modal {
             Modal::SharingPassword => {
@@ -687,38 +694,32 @@ impl Shell {
         self.collaboration.modal.as_ref().map(|(_, scope)| scope)
     }
 
-    pub(super) fn discovery_settings_control(&self, cx: &mut Context<Self>) -> Div {
-        let panel = &self.collaboration;
-        let enabled = panel
-            .local
-            .as_ref()
-            .filter(|sharing| sharing.listening && sharing.enabled)
-            .and_then(|sharing| sharing.discovery_enabled);
-        div().child(
-            self.setting_switch("allow-node-discovery", enabled == Some(true))
-                .when(
-                    enabled.is_none() || panel.local_pending.is_some(),
-                    |button| button.opacity(0.5).tab_stop(false).cursor_default(),
-                )
-                .when_some(
-                    enabled.filter(|_| panel.local_pending.is_none()),
-                    |button, enabled| {
-                        button.on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.refresh_local_sharing(
-                                Some(("node.discovery.write", !enabled)),
-                                cx,
-                            );
-                        }))
-                    },
-                ),
-        )
+    pub(super) fn discovery_settings_control(&self, cx: &Context<Self>) -> Stateful<Div> {
+        self.access_switch("node.discovery.write", self.discovery_access(), cx)
     }
 
-    pub(super) fn web_settings_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.collaboration_button("web-access-settings", self.tr("设置", "Settings"))
-            .on_click(cx.listener(|shell, _, window, cx| {
-                shell.open_collaboration_modal(Modal::Web, window, cx)
-            }))
+    pub(super) fn web_settings_control(&self, cx: &Context<Self>) -> Div {
+        let access = self.web_access();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.access_switch("node.web.write", access, cx))
+            .child(
+                self.setting_choice(
+                    "web-access-settings",
+                    if access.is_ok() {
+                        self.tr("Web 设置", "Web Settings")
+                    } else {
+                        self.tr("Web 安装与配置", "Web Setup")
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_collaboration_modal(Modal::Web, window, cx)
+                })),
+            )
     }
 
     pub(super) fn save_web_port(&mut self, cx: &mut Context<Self>) {
@@ -912,59 +913,39 @@ impl Shell {
     fn web_settings_body(&self, cx: &mut Context<Self>) -> Div {
         let panel = &self.collaboration;
         let palette = self.palette;
-        let body = div().flex().flex_col().gap_3().child(self.text(
-            self.web_access_summary(),
-            13.0,
-            palette.muted,
-        ));
-        let Some(sharing) = panel
-            .local
-            .as_ref()
-            .filter(|_| self.node.as_ref().is_some_and(Node::is_local))
-        else {
-            return body;
-        };
-        let body = body.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(self.text(
-                    format!("{WEB_PACKAGE} · {}", self.extension_status(WEB_PACKAGE)),
-                    12.0,
-                    palette.muted,
-                ))
-                .child(
-                    self.collaboration_button(
-                        "recheck-web-extension",
-                        self.tr("刷新状态", "Refresh Status"),
-                    )
-                    .on_click(cx.listener(|shell, _, _, cx| {
-                        shell.read_resource_catalog(cx);
-                        shell.refresh_local_sharing(None, cx);
-                    })),
-                ),
+        let access = self.web_access();
+        let sharing = self.local_access().ok();
+        let busy = panel.local_pending.is_some();
+        let refresh = self.collaboration_button(
+            "recheck-web-extension",
+            self.tr("刷新状态", "Refresh Status"),
         );
-        body.child(self.local_access_row(
-            self.tr("允许浏览器访问", "Allow Browser Access"),
-            self.tr(
-                "使用独立网页地址访问这台电脑。",
-                "Access this computer at its separate web address.",
-            ),
-            if sharing.web.listening {
-                ""
-            } else {
-                &sharing.web.status
-            },
-            "node.web.write",
-            sharing.web.listening.then_some(sharing.web.enabled),
-            cx,
-        ))
-        .when(sharing.web.listening && sharing.web.enabled, |body| {
-            body.child(self.web_entry(&sharing.web.url, cx))
-        })
-        .when_some(sharing.web_port.as_ref(), |body, state| {
+        let refresh = if busy
+            || !self.local_collaboration_enabled()
+            || !self.node.as_ref().is_some_and(Node::is_local)
+        {
+            self.unavailable_control(
+                refresh,
+                access
+                    .err()
+                    .unwrap_or_else(|| self.tr("正在刷新状态…", "Refreshing status…")),
+            )
+        } else {
+            refresh.on_click(cx.listener(|shell, _, _, cx| shell.refresh_local_sharing(None, cx)))
+        };
+        div().flex().flex_col().gap_3()
+            .child(div().flex().items_center().justify_between().gap_2()
+                .child(self.collaboration_heading(self.tr("允许浏览器访问", "Allow Browser Access")))
+                .child(self.access_switch("node.web.write", access, cx)))
+            .child(self.text(match access {
+                Ok(true) => self.tr("本机 Web 访问已开启。", "Local web access is enabled."),
+                Ok(false) => self.tr("本机 Web 入口已就绪，开启后可从浏览器访问。", "The local web endpoint is ready. Turn on access to connect in a browser."),
+                Err(reason) => reason,
+            }.to_owned(), 13.0, palette.muted))
+            .child(div().flex().child(refresh))
+            .child(self.web_entry(access, cx))
+            .when(access.is_err(), |body| body.child(self.web_setup_guide(cx)))
+            .when_some(sharing.and_then(|sharing| sharing.web_port.as_ref()), |body, state| {
             let editable = !state.overridden;
             body.child(self.text(self.tr("监听端口", "Listening Port"), 14.0, palette.text))
                 .when_some(state.listening, |body, port| {
@@ -1039,19 +1020,107 @@ impl Shell {
         )
     }
 
-    pub(super) fn collaboration_settings(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        if self.node_connection.open {
-            return self.node_connection_form(cx);
-        }
-        let current = self
-            .local_node_setup_card(cx)
-            .unwrap_or_else(|| self.current_node_card(other_nodes(window, cx), cx));
+    fn web_setup_guide(&self, cx: &Context<Self>) -> Div {
+        div().flex().flex_col().gap_2().child(
+            self.collaboration_heading(self.tr("准备 Work 网页入口", "Set Up the Work Web Endpoint")),
+        ).child(self.text(self.tr(
+            "如果缺少 Work 网页资源，将兼容的网页包解压至应用的 web 目录，或通过 RPI_WORK_HTTP_ASSETS 指定解压目录，然后重启 RpiWork。",
+            "If Work web assets are missing, extract a compatible bundle into the application’s web directory or set RPI_WORK_HTTP_ASSETS to the extracted directory, then restart RpiWork.",
+        ), 12.0, self.palette.muted)).child(div().flex().child(
+            self.collaboration_button("work-web-guide", self.tr("查看 Work 网页配置", "Work Web Setup Guide"))
+                .on_click(|_, _, cx| cx.open_url("https://github.com/pi-rust/rpi-work/blob/main/docs/guides/desktop-http.md#桌面直接提供-web")),
+        )).child(self.collaboration_heading(self.tr("安装独立 rpi-web", "Install Standalone rpi-web")))
+            .child(self.text(self.tr(
+                "也可在 rpi 中安装独立 Web 扩展。在项目目录运行 rpi --webserver=init，再运行 rpi --webserver，打开终端显示的地址。该入口独立于上方的 Work 网页开关。",
+                "You can also install the standalone Web extension in rpi. Run rpi --webserver=init in your project, then run rpi --webserver and open the URL it prints. This endpoint has its own settings.",
+            ), 12.0, self.palette.muted))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(self.collaboration_button("copy-web-install", self.tr("复制安装命令", "Copy Install Command"))
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(WEB_INSTALL.into()));
+                        shell.collaboration.copied = Some("web-install".into());
+                        cx.notify();
+                    })))
+                .child(self.collaboration_button("open-web-install-guide", self.tr("rpi-web 安装说明", "rpi-web Install Guide"))
+                    .on_click(|_, _, cx| cx.open_url(WEB_GUIDE))))
+            .when(self.collaboration.copied.as_deref() == Some("web-install"), |body| {
+                body.child(self.text(self.tr("已复制安装命令。", "Install command copied."), 12.0, self.palette.muted))
+            })
+    }
+
+    pub(super) fn collaboration_current_node(&self, window: &Window, cx: &Context<Self>) -> Div {
+        self.local_node_setup_card(cx)
+            .unwrap_or_else(|| self.current_node_card(other_nodes(window, cx), cx))
+    }
+
+    pub(super) fn collaboration_clients(&self, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
             .gap_5()
-            .child(current)
+            .child(self.app_download(cx))
             .child(self.outgoing_connections(cx))
+    }
+
+    fn app_download(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let card = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .p_4()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(palette.line);
+        let description = div().flex().flex_col().gap_2().child(
+            self.collaboration_heading(self.tr("下载 RpiWork App", "Download the RpiWork App")),
+        );
+        let Ok(url) = work_update::app_download_url() else {
+            return card.child(description.child(self.text(
+                self.tr(
+                    "App 下载地址配置无效。",
+                    "The App download address is invalid.",
+                ),
+                13.0,
+                palette.danger,
+            )));
+        };
+        let code = Qr::encode(url.as_str()).ok();
+        card.child(
+            description
+                .flex_grow()
+                .child(self.text(
+                    if code.is_some() {
+                        self.tr(
+                            "用手机相机扫码下载。",
+                            "Scan with your phone camera to download.",
+                        )
+                    } else {
+                        self.tr("通过链接下载。", "Use the link to download.")
+                    },
+                    13.0,
+                    palette.muted,
+                ))
+                .child(
+                    div().flex().child(
+                        self.collaboration_button(
+                            "app-download-link",
+                            self.tr("下载 Android APK", "Download Android APK"),
+                        )
+                        .child(icon("arrow-up-right", 13.0, palette.muted))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url.as_str()))),
+                    ),
+                ),
+        )
+        .when_some(code, |card, code| {
+            card.child(
+                div()
+                    .w(px(188.0))
+                    .max_w_full()
+                    .child(code.element(px(188.0))),
+            )
+        })
     }
 
     fn current_node_card(&self, windows: Vec<OpenNode>, cx: &Context<Self>) -> Div {
@@ -1413,62 +1482,78 @@ impl Shell {
             })
     }
 
-    fn node_sharing_entry(&self, cx: &Context<Self>) -> Div {
-        let address = self.collaboration_address();
-        let sharing = self.collaboration.local.as_ref();
-        let app_available = sharing.and_then(app_authorization_target).is_some();
-        let can_authorize = self.app_authorization_target().is_some();
+    fn node_sharing_entry(
+        &self,
+        password: Stateful<Div>,
+        access: Result<bool, &str>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let needs_sharing = self.tr(
+            "请先开启「允许 RpiWork 连接」。",
+            "Turn on Allow RpiWork Connections first.",
+        );
+        let address = match access {
+            Ok(true) => self.collaboration_address().ok_or_else(|| {
+                self.tr(
+                    "尚无可用的跨设备节点地址。",
+                    "No node address for other devices is available yet.",
+                )
+            }),
+            Ok(false) => Err(needs_sharing),
+            Err(reason) => Err(reason),
+        };
+        let copy_label = self.tr("复制节点地址", "Copy Node Address");
+        let copy = match address.as_deref() {
+            Ok(address) => self.copy_node_address("copy-node", copy_label, address, cx),
+            Err(reason) => {
+                self.unavailable_control(self.collaboration_button("copy-node", copy_label), reason)
+            }
+        };
+        let authorization = self.collaboration_button(
+            "authorize-device",
+            self.tr("App 扫码授权", "App QR Authorization"),
+        );
+        let authorization = if self.app_authorization_target().is_some() && access == Ok(true) {
+            authorization
+                .track_focus(&self.node_share.trigger.clone().tab_stop(true))
+                .on_click(cx.listener(|shell, _, window, cx| shell.show_node_share(window, cx)))
+        } else {
+            let reason = match access {
+                Err(reason) => reason,
+                Ok(false) => needs_sharing,
+                Ok(true) if self.collaboration.local_pending.is_some() => {
+                    self.tr("正在更新本机访问状态…", "Updating local access…")
+                }
+                Ok(true) => self
+                    .collaboration
+                    .local
+                    .as_ref()
+                    .map(|sharing| sharing.address_hint.as_str())
+                    .filter(|hint| !hint.is_empty())
+                    .unwrap_or_else(|| {
+                        self.tr(
+                            "App HTTPS 入口未就绪。",
+                            "The App HTTPS endpoint is unavailable.",
+                        )
+                    }),
+            };
+            self.unavailable_control(authorization, reason)
+        };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .when(app_available, |body| {
-                body.child(
-                    div().flex().child(
-                        self.collaboration_button(
-                            "authorize-device",
-                            self.tr("App 扫码授权", "App QR Authorization"),
-                        )
-                        .track_focus(&self.node_share.trigger.clone().tab_stop(can_authorize))
-                        .when(!can_authorize, |button| {
-                            button.opacity(0.5).cursor_default()
-                        })
-                        .when(can_authorize, |button| {
-                            button.on_click(
-                                cx.listener(|shell, _, window, cx| {
-                                    shell.show_node_share(window, cx)
-                                }),
-                            )
-                        }),
-                    ),
-                )
-            })
-            .when_some(
-                sharing.filter(|sharing| !app_available && !sharing.address_hint.is_empty()),
-                |body, sharing| {
-                    body.child(self.text(sharing.address_hint.clone(), 12.0, self.palette.muted))
-                },
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(password)
+                    .child(authorization)
+                    .child(copy),
             )
-            .when_some(address.as_deref(), |body, address| {
-                body.child(div().flex().child(self.node_address(address).flex_1()))
-            })
-            .when(address.is_none(), |body| {
-                body.child(self.text(
-                    self.tr(
-                        "暂无可分享的节点地址。",
-                        "No shareable node address is available.",
-                    ),
-                    12.0,
-                    self.palette.muted,
-                ))
-            })
-            .when_some(address.as_deref(), |body, address| {
-                body.child(div().flex().child(self.copy_node_address(
-                    "copy-node",
-                    self.tr("复制节点地址", "Copy Node Address"),
-                    address,
-                    cx,
-                )))
+            .when_some(address.ok(), |body, address| {
+                body.child(div().flex().child(self.node_address(&address).flex_1()))
             })
     }
 
@@ -1503,7 +1588,7 @@ impl Shell {
         label: &'static str,
         address: &str,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let copied = self.collaboration.copied.as_deref() == Some(kind);
         let address = address.to_owned();
         self.collaboration_button(

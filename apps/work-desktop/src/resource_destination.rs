@@ -90,9 +90,10 @@ impl Shell {
                 continue;
             }
             let Some(choice) = handle
-                .downcast::<Shell>()
+                .downcast::<gpui_component::Root>()
                 .and_then(|handle| handle.read(cx).ok())
-                .and_then(node_choice)
+                .and_then(crate::workbench)
+                .and_then(|view| node_choice(view.read(cx)))
             else {
                 continue;
             };

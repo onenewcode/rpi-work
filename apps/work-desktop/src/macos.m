@@ -5,6 +5,10 @@
 static __weak NSWindow *workbenchWindow;
 static NSStatusItem *workbenchStatusItem;
 
+double work_mac_double_click_interval(void) {
+    return NSEvent.doubleClickInterval;
+}
+
 void work_mac_show_workbench(void) {
     NSWindow *window = workbenchWindow;
     if (!window) return;

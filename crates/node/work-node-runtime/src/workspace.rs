@@ -40,6 +40,7 @@ pub mod operations;
 mod package_cli;
 mod packages;
 mod portal;
+mod project_file_save;
 mod project_git;
 mod providers;
 mod resources;
@@ -120,6 +121,7 @@ struct State {
 }
 struct Inner {
     executable: PathBuf,
+    runtime_launcher: Option<PathBuf>,
     data: PathBuf,
     control_root: PathBuf,
     projects_root: PathBuf,
@@ -261,6 +263,23 @@ impl LocalWorkspace {
             data,
             session_dir,
             std::env::var_os("RPI_WORK_PROJECTS_ROOT"),
+            None,
+        )
+    }
+
+    /// Use a frontend-owned native launcher for the workspace service.
+    /// Runtime information and unrelated subprocesses still use the selected executable.
+    pub fn with_runtime_launcher(
+        executable: PathBuf,
+        data: PathBuf,
+        launcher: PathBuf,
+    ) -> Result<Self, WorkspaceError> {
+        Self::with_session_dir_and_projects_root(
+            executable,
+            data,
+            None,
+            std::env::var_os("RPI_WORK_PROJECTS_ROOT"),
+            Some(launcher),
         )
     }
 
@@ -269,6 +288,7 @@ impl LocalWorkspace {
         data: PathBuf,
         session_dir: Option<PathBuf>,
         projects_root: Option<OsString>,
+        runtime_launcher: Option<PathBuf>,
     ) -> Result<Self, WorkspaceError> {
         local((|| {
             std::fs::create_dir_all(&data)?;
@@ -305,6 +325,7 @@ impl LocalWorkspace {
                         LocalError::Initialization("remote operation entropy unavailable".into())
                     })?,
                     executable,
+                    runtime_launcher,
                     data,
                     control_root,
                     projects_root,
@@ -385,7 +406,12 @@ impl LocalWorkspace {
             project: project.root,
             projects: Vec::new(),
             projects_root: Some(self.inner.projects_root.clone()),
-            rpi_bin: self.inner.executable.clone(),
+            rpi_bin: self
+                .inner
+                .runtime_launcher
+                .as_ref()
+                .unwrap_or(&self.inner.executable)
+                .clone(),
             session_dir: self.inner.session_dir.clone(),
             registry,
         };
@@ -1757,6 +1783,7 @@ mod tests {
             fixture.0.join("data"),
             None,
             Some(projects.clone().into_os_string()),
+            None,
         )
         .unwrap();
         let listing = run(client.project_folders("")).unwrap();

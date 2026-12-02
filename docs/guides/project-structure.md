@@ -8,6 +8,7 @@ apps/
 crates/
   foundation/
     work-node-api/       节点 DTO、NodeApi、会话/原生资源/realtime 契约
+    work-plugin-api/     Work 插件 TAR、清单和贡献项校验
     work-core/           重导出 API、事件规范化与运行投影、惰性扩展设计
   node/
     work-node-runtime/   实际 workspace owner、RPC/ACP、资源及源码服务
@@ -28,6 +29,7 @@ crates/
 assets/vendor/           正式应用使用的二维码、Mermaid 库及许可证
 design/prototype/        冻结的 HTML 原型和原型资源
 design/reui-codex/       React 工作台的迁移记录
+examples/work-plugin/    可打包导入的 Work 插件示例
 tests/
   e2e/                   正式应用的集成回归
   design/                HTML 原型及设计对照测试

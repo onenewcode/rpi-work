@@ -40,13 +40,13 @@ async fn handoff(input: &mut StdinLines) -> Result<Option<String>, String> {
     .map_err(|_| "Work node control handoff timed out")?
 }
 
-pub async fn run(collaboration: bool) -> Result<(), String> {
+pub async fn run(collaboration: bool, options: LaunchOverrides) -> Result<(), String> {
     let mut input = StdinLines::default();
     let Some(capability) = handoff(&mut input).await? else {
         return Ok(());
     };
     crate::claim_start(&crate::STARTED)?;
-    let guard = crate::start_claimed(LaunchOverrides::default(), Some(capability), collaboration)
+    let guard = crate::start_claimed(options, Some(capability), collaboration)
         .map_err(|error: StartupFailure| error.message)?;
     let control = guard
         .http

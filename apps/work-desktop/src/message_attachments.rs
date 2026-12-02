@@ -201,6 +201,10 @@ fn raster(encoded: &str, format: ImageFormat) -> Option<Arc<RenderImage>> {
     if image::guess_format(&bytes).ok()? != format {
         return None;
     }
+    preview_raster(&bytes, format)
+}
+
+pub(super) fn preview_raster(bytes: &[u8], format: ImageFormat) -> Option<Arc<RenderImage>> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);

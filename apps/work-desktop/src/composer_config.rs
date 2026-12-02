@@ -1,8 +1,14 @@
 //! Observed model and thinking choices, including initialization from a new draft.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
-use gpui::{Context, Corner, Div, FontWeight, Task, anchored, deferred, div, prelude::*, px};
+use gpui::{
+    Bounds, Context, Corner, Div, FontWeight, Pixels, Task, anchored, deferred, div, prelude::*, px,
+};
 use work_client::{ClientError, RuntimeState, SessionConfiguration, WorkspaceClient};
 use work_core::api::realtime::OperationRef;
 use work_viewmodel::config_requests::{ConfigField, bounded};
@@ -528,18 +534,29 @@ impl Shell {
             .flex_none()
             .child(button)
             .when_some(menu, |control, menu| {
-                control.child(
-                    div().absolute().left_0().bottom(px(34.0)).child(deferred(
-                        anchored()
-                            .anchor(Corner::BottomLeft)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(self.config_menu(menu, cx)),
-                    )),
-                )
+                let trigger_bounds = Rc::new(Cell::new(None));
+                control
+                    .on_children_prepainted({
+                        let trigger_bounds = trigger_bounds.clone();
+                        move |children, _, _| trigger_bounds.set(children.first().copied())
+                    })
+                    .child(
+                        div().absolute().left_0().bottom(px(34.0)).child(deferred(
+                            anchored()
+                                .anchor(Corner::BottomLeft)
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(self.config_menu(menu, trigger_bounds, cx)),
+                        )),
+                    )
             })
     }
 
-    fn config_menu(&self, menu: &Menu, cx: &mut Context<Self>) -> impl IntoElement {
+    fn config_menu(
+        &self,
+        menu: &Menu,
+        trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
         let is_model_menu = menu.field == ConfigField::Model;
         let empty = match &menu.choices {
@@ -566,6 +583,18 @@ impl Shell {
             .gap(px(2.0))
             .overflow_y_scroll()
             .occlude()
+            .on_mouse_down_out(
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, _, cx| {
+                    // Leave the trigger's click to toggle the menu after this capture handler.
+                    if !trigger_bounds
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&event.position))
+                        && shell.composer_config.close_menu()
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
             .bg(palette.bg)
             .rounded(px(10.0))
             .border_1()

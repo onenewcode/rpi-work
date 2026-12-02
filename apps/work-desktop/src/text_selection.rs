@@ -6,11 +6,15 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(not(target_os = "macos"))]
+use std::time::Duration;
+
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, CursorStyle, DispatchPhase, Entity, FocusHandle,
     Hsla, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce,
-    SharedString, StyledText, TextLayout, TextRun, Window, canvas, div, prelude::*, px,
+    SharedString, StyledText, Task, TextLayout, TextRun, Window, canvas, div, prelude::*, px,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone)]
 pub(super) struct SelectionFragments {
@@ -21,7 +25,76 @@ pub(super) struct SelectionFragments {
 
 struct Fragment {
     source: SharedString,
+    block: TextBlock,
     layout: Option<TextLayout>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TextBlock {
+    Markdown,
+    Plain,
+    Code,
+}
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Character,
+    Word,
+    Block,
+}
+
+impl Unit {
+    fn range(self, source: &str, offset: usize, block: TextBlock) -> Range<usize> {
+        match self {
+            Self::Character => offset..offset,
+            Self::Word => source
+                .split_word_bound_indices()
+                .map(|(start, word)| start..start + word.len())
+                .find(|range| range.contains(&offset))
+                .unwrap_or(offset..offset),
+            Self::Block => match block {
+                TextBlock::Markdown => 0..source.len(),
+                TextBlock::Plain => paragraph_at(source, offset),
+                TextBlock::Code => {
+                    let line = line_at(source, offset);
+                    line.start..trim_carriage_return(source, line.end)
+                }
+            },
+        }
+    }
+}
+
+fn line_at(source: &str, offset: usize) -> Range<usize> {
+    let start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |index| offset + index);
+    start..end
+}
+
+fn paragraph_at(source: &str, offset: usize) -> Range<usize> {
+    let line = line_at(source, offset);
+    let (mut start, mut end) = (line.start, line.end);
+    if !source[line].trim().is_empty() {
+        if let Some(before) = source[..start].strip_suffix('\n') {
+            for line in before
+                .rsplit('\n')
+                .take_while(|line| !line.trim().is_empty())
+            {
+                start -= line.len() + 1;
+            }
+        }
+        if let Some(after) = source[end..].strip_prefix('\n') {
+            for line in after.split('\n').take_while(|line| !line.trim().is_empty()) {
+                end += line.len() + 1;
+            }
+        }
+    }
+    start..trim_carriage_return(source, end)
+}
+
+fn trim_carriage_return(source: &str, end: usize) -> usize {
+    end - usize::from(source[..end].ends_with('\r'))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -41,16 +114,49 @@ impl Fragment {
     }
 }
 
+impl Endpoint {
+    fn position(&self) -> (usize, usize) {
+        (self.fragment, self.offset)
+    }
+
+    fn at(&self, offset: usize) -> Self {
+        Self {
+            offset,
+            ..self.clone()
+        }
+    }
+}
+
+struct Drag {
+    start: Endpoint,
+    end: Endpoint,
+    unit: Unit,
+}
+
+impl Drag {
+    fn extend(&self, point: &Endpoint, block: TextBlock) -> (Endpoint, Endpoint) {
+        let range = self.unit.range(&point.source, point.offset, block);
+        if point.position() < self.start.position() {
+            (self.end.clone(), point.at(range.start))
+        } else if point.position() >= self.end.position() {
+            (self.start.clone(), point.at(range.end))
+        } else {
+            (self.start.clone(), self.end.clone())
+        }
+    }
+}
+
 struct Selection {
     focus: FocusHandle,
     endpoints: Option<(Endpoint, Endpoint)>,
-    dragging: bool,
+    drag: Option<Drag>,
+    pending_link: Option<Task<()>>,
 }
 
 impl Selection {
     fn ordered_endpoints(&self) -> Option<(&Endpoint, &Endpoint)> {
         let (anchor, head) = self.endpoints.as_ref()?;
-        if (anchor.fragment, anchor.offset) <= (head.fragment, head.offset) {
+        if anchor.position() <= head.position() {
             Some((anchor, head))
         } else {
             Some((head, anchor))
@@ -78,6 +184,12 @@ impl Selection {
             text.len()
         };
         Some(from..to)
+    }
+
+    fn has_selection(&self) -> bool {
+        self.endpoints
+            .as_ref()
+            .is_some_and(|(anchor, head)| anchor.position() != head.position())
     }
 
     fn selected_text(&self, fragments: &[Fragment]) -> Option<String> {
@@ -121,7 +233,8 @@ impl RenderOnce for SelectableRegion {
         let state = window.use_keyed_state("text-selection", cx, |_, cx| Selection {
             focus: cx.focus_handle(),
             endpoints: None,
-            dragging: false,
+            drag: None,
+            pending_link: None,
         });
         let focus = state.read(cx).focus.clone();
         let _ = self.fragments.state.set(state.clone());
@@ -133,18 +246,29 @@ impl RenderOnce for SelectableRegion {
             .min_w_0()
             .on_key_down(move |event, window, cx| {
                 let modifiers = event.keystroke.modifiers;
-                if !super::primary_modifier(modifiers) || modifiers.shift || modifiers.alt {
-                    return;
-                }
+                let primary =
+                    super::primary_modifier(modifiers) && !modifiers.shift && !modifiers.alt;
                 let fragments = key_fragments.borrow();
                 match event.keystroke.key.as_str() {
-                    "c" => {
+                    "escape" if !modifiers.modified() => {
+                        if !key_state.read(cx).has_selection() {
+                            return;
+                        }
+                        key_state.update(cx, |selection, cx| {
+                            selection.endpoints = None;
+                            selection.drag = None;
+                            cx.notify();
+                        });
+                    }
+                    key if primary
+                        && (key == "c" || (cfg!(not(target_os = "macos")) && key == "insert")) =>
+                    {
                         let Some(text) = key_state.read(cx).selected_text(&fragments) else {
                             return;
                         };
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
-                    "a" => {
+                    "a" if primary => {
                         let Some(first) = fragments.first() else {
                             return;
                         };
@@ -154,7 +278,7 @@ impl RenderOnce for SelectableRegion {
                                 first.endpoint(0, 0),
                                 fragments[last].endpoint(last, fragments[last].source.len()),
                             ));
-                            selection.dragging = false;
+                            selection.drag = None;
                             cx.notify();
                         });
                     }
@@ -174,30 +298,32 @@ impl RenderOnce for SelectableRegion {
                                 return;
                             }
                             let current = drag_state.read(cx);
-                            if !current.dragging || !current.focus.is_focused(window) {
+                            let Some(drag) = current
+                                .drag
+                                .as_ref()
+                                .filter(|_| current.focus.is_focused(window))
+                            else {
                                 return;
-                            }
-                            if let Some(point) =
+                            };
+                            let Some((point, block)) =
                                 nearest_endpoint(&fragments.borrow(), event.position)
-                                && current
-                                    .endpoints
-                                    .as_ref()
-                                    .is_some_and(|(_, head)| *head != point)
-                            {
+                            else {
+                                return;
+                            };
+                            let endpoints = drag.extend(&point, block);
+                            if current.endpoints.as_ref() != Some(&endpoints) {
                                 drag_state.update(cx, |selection, cx| {
-                                    if let Some((_, head)) = &mut selection.endpoints {
-                                        *head = point;
-                                        cx.notify();
-                                    }
+                                    selection.endpoints = Some(endpoints);
+                                    cx.notify();
                                 });
                             }
                         });
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture
                                 && event.button == MouseButton::Left
-                                && state.read(cx).dragging
+                                && state.read(cx).drag.is_some()
                             {
-                                state.update(cx, |selection, _| selection.dragging = false);
+                                state.update(cx, |selection, _| selection.drag = None);
                             }
                         });
                     },
@@ -207,7 +333,10 @@ impl RenderOnce for SelectableRegion {
     }
 }
 
-fn nearest_endpoint(fragments: &[Fragment], position: Point<Pixels>) -> Option<Endpoint> {
+fn nearest_endpoint(
+    fragments: &[Fragment],
+    position: Point<Pixels>,
+) -> Option<(Endpoint, TextBlock)> {
     let distance =
         |value: Pixels, low: Pixels, high: Pixels| (low - value).max(value - high).max(px(0.0));
     let (index, fragment, layout) = fragments
@@ -221,7 +350,27 @@ fn nearest_endpoint(fragments: &[Fragment], position: Point<Pixels>) -> Option<E
                 distance(position.x, bounds.left(), bounds.right()),
             )
         })?;
-    Some(fragment.endpoint(index, byte_offset(layout, &fragment.source, position)))
+    let offset = byte_offset(layout, &fragment.source, position);
+    Some((fragment.endpoint(index, offset), fragment.block))
+}
+
+#[cfg(target_os = "windows")]
+fn double_click_interval() -> Duration {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDoubleClickTime() -> u32;
+    }
+    // SAFETY: GetDoubleClickTime takes no arguments and returns milliseconds.
+    Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
+}
+
+#[cfg(target_os = "macos")]
+use crate::macos::double_click_interval;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn double_click_interval() -> Duration {
+    // GPUI uses 400 ms for consecutive clicks on X11 and Wayland.
+    Duration::from_millis(400)
 }
 
 fn byte_offset(layout: &TextLayout, source: &str, position: Point<Pixels>) -> usize {
@@ -240,6 +389,7 @@ impl SelectionFragments {
         window: &mut Window,
         cx: &mut App,
         source: SharedString,
+        block: TextBlock,
         links: Vec<(Range<usize>, String)>,
         build: impl FnOnce(Option<Range<usize>>, Hsla) -> StyledText,
     ) -> AnyElement {
@@ -255,6 +405,7 @@ impl SelectionFragments {
         let index = fragments.len();
         fragments.push(Fragment {
             source: source.clone(),
+            block,
             layout: None,
         });
         let selection = state.read(cx);
@@ -281,15 +432,33 @@ impl SelectionFragments {
                     offset: byte_offset(&click_layout, &source, event.position),
                     source: source.clone(),
                 };
+                let extend = event.modifiers.shift && focus.is_focused(window);
                 focus.focus(window);
                 click_state.update(cx, |selection, cx| {
-                    let anchor = selection
-                        .endpoints
-                        .take()
-                        .filter(|_| event.modifiers.shift)
-                        .map_or_else(|| point.clone(), |(anchor, _)| anchor);
-                    selection.endpoints = Some((anchor, point));
-                    selection.dragging = true;
+                    selection.pending_link = None;
+                    let drag = if let Some((anchor, _)) =
+                        selection.endpoints.as_ref().filter(|_| extend)
+                    {
+                        Drag {
+                            start: anchor.clone(),
+                            end: anchor.clone(),
+                            unit: Unit::Character,
+                        }
+                    } else {
+                        let unit = match event.click_count {
+                            0 | 1 => Unit::Character,
+                            2 => Unit::Word,
+                            _ => Unit::Block,
+                        };
+                        let range = unit.range(&source, point.offset, block);
+                        Drag {
+                            start: point.at(range.start),
+                            end: point.at(range.end),
+                            unit,
+                        }
+                    };
+                    selection.endpoints = Some(drag.extend(&point, block));
+                    selection.drag = Some(drag);
                     cx.notify();
                 });
                 window.prevent_default();
@@ -301,11 +470,9 @@ impl SelectionFragments {
                     };
                     if click.down.button != MouseButton::Left
                         || click.up.button != MouseButton::Left
-                        || state
-                            .read(cx)
-                            .endpoints
-                            .as_ref()
-                            .is_some_and(|(anchor, head)| anchor != head)
+                        || click.down.click_count != 1
+                        || click.down.modifiers.shift
+                        || state.read(cx).has_selection()
                     {
                         return;
                     }
@@ -319,7 +486,22 @@ impl SelectionFragments {
                         .iter()
                         .find(|(range, _)| range.contains(&down) && range.contains(&up))
                     {
-                        cx.open_url(url);
+                        if super::primary_modifier(click.down.modifiers) {
+                            cx.open_url(url);
+                            return;
+                        }
+                        // Give a second press time to select the link text instead.
+                        let url = url.clone();
+                        state.update(cx, |selection, cx| {
+                            let delay = cx.background_executor().timer(double_click_interval());
+                            selection.pending_link = Some(cx.spawn(async move |state, cx| {
+                                delay.await;
+                                let _ = state.update(cx, |selection, cx| {
+                                    selection.pending_link = None;
+                                    cx.open_url(&url);
+                                });
+                            }));
+                        });
                     }
                 })
             })
@@ -368,4 +550,73 @@ pub(super) fn highlight_selection(
         start = end;
     }
     highlighted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_selection_respects_unicode_boundaries() {
+        let text = "你好 cafe\u{301}! 👩‍💻";
+        for (offset, expected) in [
+            (0, "你"),
+            (text.find('\u{301}').unwrap(), "cafe\u{301}"),
+            (text.find('👩').unwrap(), "👩‍💻"),
+        ] {
+            assert_eq!(
+                &text[Unit::Word.range(text, offset, TextBlock::Plain)],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn triple_click_uses_the_rendered_block_or_logical_line() {
+        let text = "第一行\r\n续行\r\n \t\r\n下一段";
+        let offset = text.find('续').unwrap();
+        assert_eq!(
+            &text[Unit::Block.range(text, offset, TextBlock::Plain)],
+            "第一行\r\n续行"
+        );
+        assert_eq!(
+            &text[Unit::Block.range(text, offset, TextBlock::Markdown)],
+            text
+        );
+        assert_eq!(
+            &text[Unit::Block.range(text, offset, TextBlock::Code)],
+            "续行"
+        );
+        assert_eq!(&text[paragraph_at(text, text.len())], "下一段");
+    }
+
+    #[test]
+    fn word_drag_keeps_the_origin_selected_in_both_directions() {
+        let origin = Endpoint {
+            fragment: 1,
+            offset: 0,
+            source: "second".into(),
+        };
+        let drag = Drag {
+            start: origin.clone(),
+            end: origin.at(6),
+            unit: Unit::Word,
+        };
+        let left = Endpoint {
+            fragment: 0,
+            offset: 2,
+            source: "first".into(),
+        };
+        let (anchor, head) = drag.extend(&left, TextBlock::Markdown);
+        assert_eq!((anchor.position(), head.position()), ((1, 6), (0, 0)));
+        let right = Endpoint {
+            fragment: 2,
+            offset: 2,
+            source: "third".into(),
+        };
+        let (anchor, head) = drag.extend(&right, TextBlock::Markdown);
+        assert_eq!((anchor.position(), head.position()), ((1, 0), (2, 5)));
+        let (anchor, head) = drag.extend(&origin.at(3), TextBlock::Markdown);
+        assert_eq!((anchor.position(), head.position()), ((1, 0), (1, 6)));
+    }
 }

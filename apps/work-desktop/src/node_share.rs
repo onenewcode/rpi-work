@@ -43,10 +43,10 @@ impl Share {
 }
 
 #[derive(Clone)]
-struct Qr(Rc<QrCode>);
+pub(super) struct Qr(Rc<QrCode>);
 
 impl Qr {
-    fn encode(payload: &str) -> Result<Self, qrcodegen::DataTooLong> {
+    pub(super) fn encode(payload: &str) -> Result<Self, qrcodegen::DataTooLong> {
         QrCode::encode_binary(payload.as_bytes(), QrCodeEcc::Medium).map(|code| Self(Rc::new(code)))
     }
 }
@@ -139,7 +139,7 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
 }
 
 impl Qr {
-    fn element(&self) -> impl IntoElement {
+    pub(super) fn element(&self, height: Pixels) -> impl IntoElement {
         let code = self.clone();
         canvas(
             |_, _, _| (),
@@ -167,7 +167,7 @@ impl Qr {
             },
         )
         .w_full()
-        .h(px(208.0))
+        .h(height)
     }
 }
 
@@ -338,7 +338,7 @@ impl Shell {
             .child(self.text(summary, 13.0, palette.muted))
             .when_some(share.ready.as_ref(), |dialog, (address, code)| {
                 dialog
-                    .child(code.element())
+                    .child(code.element(px(208.0)))
                     .child(self.text(address.clone(), 12.0, palette.muted).truncate())
             })
             .when(!ready, |dialog| match target {

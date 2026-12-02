@@ -22,6 +22,7 @@ tower-http = { version = "0.6", features = ["compression-br", "compression-gzip"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs"] }
 work-node-runtime = { path = "../../node/work-node-runtime", version = "0.1.0" }
 work-node-api = { path = "../../foundation/work-node-api", version = "0.1.0" }
+work-plugin-api = { path = "../../foundation/work-plugin-api" }
 rpi-node-core = "0.1.0"
 rpi-tts = "0.1.18"
 serde = { version = "1", features = ["derive"] }

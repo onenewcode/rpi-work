@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::{ffi::c_void, time::Duration};
 
 use gpui::{App, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -9,6 +9,12 @@ unsafe extern "C" {
     fn work_mac_install_icons(view: *mut c_void, bytes: *const u8, length: usize) -> bool;
     fn work_mac_show_workbench();
     fn work_mac_hide_workbench() -> bool;
+    fn work_mac_double_click_interval() -> f64;
+}
+
+pub(crate) fn double_click_interval() -> Duration {
+    // SAFETY: Called from the AppKit event thread. The function takes no pointers.
+    Duration::from_secs_f64(unsafe { work_mac_double_click_interval() })
 }
 
 pub(crate) fn install(window: &Window, cx: &App) {

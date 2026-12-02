@@ -9,6 +9,9 @@ pub struct Icons;
 
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("icons/") {
+            return gpui_component_assets::Assets.load(path);
+        }
         if path == "branding/rpi-256.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../../../assets/branding/rpi-256.png"

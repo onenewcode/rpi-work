@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
@@ -19,7 +19,8 @@ pub(crate) mod session_operations;
 mod timeline;
 
 pub(crate) fn router(access: Arc<crate::access::AccessState>) -> Router<Arc<ServerState>> {
-    Router::new()
+    let control = access.security.is_control();
+    let router = Router::new()
         .route("/.well-known/rpi-work-entry", get(hosted_entry))
         .route("/.well-known/rpi-node", get(node_discovery))
         .merge(crate::access::auth_router(access))
@@ -27,7 +28,15 @@ pub(crate) fn router(access: Arc<crate::access::AccessState>) -> Router<Arc<Serv
         .route("/api/v1/transports", get(crate::realtime::discovery))
         .route("/api/v1/{*path}", any(dispatch))
         .fallback(assets)
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024));
+    if control {
+        router.route(
+            "/api/v1/local/plugins",
+            post(dispatch_plugin).layer(DefaultBodyLimit::max(work_plugin_api::MAX_ARCHIVE_BYTES)),
+        )
+    } else {
+        router
+    }
 }
 async fn hosted_entry(State(state): State<Arc<ServerState>>) -> Response {
     if state.assets.is_none() && !state.web_proxy {
@@ -211,6 +220,34 @@ async fn dispatch(
             return error.into_response();
         }
     }
+    submit(&state, path, query, method, bytes, auth).await
+}
+
+async fn dispatch_plugin(
+    State(state): State<Arc<ServerState>>,
+    auth: Option<Extension<security::AuthLease>>,
+    Query(query): Query<HashMap<String, String>>,
+    bytes: Bytes,
+) -> Response {
+    submit(
+        &state,
+        "local/plugins".into(),
+        query,
+        Method::POST,
+        bytes,
+        auth,
+    )
+    .await
+}
+
+async fn submit(
+    state: &Arc<ServerState>,
+    path: String,
+    query: HashMap<String, String>,
+    method: Method,
+    bytes: Bytes,
+    auth: Option<Extension<security::AuthLease>>,
+) -> Response {
     let auth = auth.map(|Extension(lease)| lease);
     if path != "health" && auth.is_none() {
         return security::authentication_required();
@@ -230,9 +267,9 @@ async fn dispatch(
     };
     let message = crate::executor::ExecutorRequest::Http(request);
     if let Some(auth) = &auth {
-        if let Err(error) = crate::executor::publish_authenticated(&state, auth, message).await {
+        if let Err(error) = crate::executor::publish_authenticated(state, auth, message).await {
             return if error.code == work_node_api::api::realtime::RealtimeErrorCode::AccessDenied {
-                security::lease_failure(&state, auth)
+                security::lease_failure(state, auth)
             } else {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             };
@@ -305,6 +342,33 @@ async fn perform(
     bytes: Bytes,
     auth: Option<security::AuthLease>,
 ) -> Result<Response, ApiError> {
+    if method == Method::POST && path == "local/plugins" {
+        if !state.security.is_control() {
+            return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+        }
+        let version = query
+            .get("workVersion")
+            .filter(|version| version.len() <= 64)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing Work version".into()))?
+            .clone();
+        let archive =
+            tokio::task::spawn_blocking(move || work_plugin_api::Archive::parse(&bytes, &version))
+                .await
+                .map_err(|_| {
+                    ApiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "plugin archive worker failed".into(),
+                    )
+                })?
+                .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+        return Ok(Json(
+            state
+                .workspace
+                .install_local_plugin_resources(Arc::new(archive))
+                .await?,
+        )
+        .into_response());
+    }
     let body: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -320,6 +384,10 @@ async fn perform(
         }
         ("POST", ["local", "project-directory"]) if state.security.is_control() => {
             json!({"project":w.create_project_directory(text(&body,"name")?, std::path::Path::new(text(&body,"path")?), body["initGit"].as_bool().unwrap_or(false)).await?})
+        }
+        ("POST", ["local", "projects", id, "file"]) if state.security.is_control() => {
+            w.save_project_file(id, typed_body(&body)?).await?;
+            return Ok(StatusCode::NO_CONTENT.into_response());
         }
         ("GET", ["health"]) => {
             json!({"ok":true,"service":"rpi-work-desktop","version":env!("CARGO_PKG_VERSION"),"protocol":"rpi","nodeId":state.node_id,"sharingEnabled":state.sharing.enabled()})

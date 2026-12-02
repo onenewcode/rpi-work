@@ -87,7 +87,7 @@ impl Owner {
 
 enum NodeSource {
     Embedded,
-    Desktop,
+    Desktop(&'static [u8]),
 }
 
 impl NodeSource {
@@ -100,15 +100,15 @@ impl NodeSource {
             })
             .map(|guard| (Owner::Embedded(guard), false, None))
             .map_err(Failure::from_startup),
-            Self::Desktop => {
+            Self::Desktop(extension) => {
                 let mut error = None;
                 if collaboration_requested() {
-                    match LocalNode::start(runtime.clone(), true).await {
+                    match LocalNode::start(runtime.clone(), true, extension).await {
                         Ok(guard) => return Ok((Owner::Extension(guard), true, None)),
                         Err(reason) => error = Some(node_error(reason)),
                     }
                 }
-                LocalNode::start(runtime, false)
+                LocalNode::start(runtime, false, extension)
                     .await
                     .map(|guard| (Owner::Extension(guard), false, error))
                     .map_err(|error| Failure::startup(node_error(error)))
@@ -204,8 +204,8 @@ impl DesktopSetup {
     }
 
     #[must_use]
-    pub fn for_desktop() -> Arc<Self> {
-        Self::with_source(NodeSource::Desktop)
+    pub fn for_desktop(extension: &'static [u8]) -> Arc<Self> {
+        Self::with_source(NodeSource::Desktop(extension))
     }
 
     fn with_source(node: NodeSource) -> Arc<Self> {
@@ -731,8 +731,11 @@ fn collaboration_requested() -> bool {
 pub async fn prepare_collaboration(path: &Path) -> Result<(), String> {
     if !supports_collaboration(path).await {
         let mut command = Command::new(path);
+        command.args(["install", "rpi-node"]);
+        if let Some(cdn) = work_downloads::optional_url("RPI_CDN_BASE_URL")? {
+            command.args(["--cdn", cdn.as_str()]);
+        }
         command
-            .args(["install", "rpi-node"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .kill_on_drop(true);

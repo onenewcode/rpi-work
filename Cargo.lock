@@ -2628,12 +2628,16 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "work-cli"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "tokio",
  "url",
  "work-client",
+ "work-downloads",
  "work-host",
+ "work-plugin-api",
 ]
 
 [[package]]
@@ -2661,6 +2665,7 @@ dependencies = [
  "work-component-api",
  "work-core",
  "work-node-runtime",
+ "work-plugin-api",
 ]
 
 [[package]]
@@ -2685,9 +2690,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "work-downloads"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "work-host"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "libc",
  "rpi-node",
  "rpi-node-core",
@@ -2699,9 +2713,11 @@ dependencies = [
  "windows-sys 0.61.2",
  "work-client",
  "work-component-api",
+ "work-downloads",
  "work-http-runtime",
  "work-node-host",
  "work-node-runtime",
+ "work-plugin-api",
  "work-update",
 ]
 
@@ -2783,7 +2799,9 @@ dependencies = [
  "url",
  "work-component-api",
  "work-core",
+ "work-downloads",
  "work-node-api",
+ "work-plugin-api",
  "yaml_serde",
 ]
 
@@ -2816,6 +2834,19 @@ dependencies = [
  "work-http-runtime",
  "work-node-api",
  "work-node-runtime",
+ "work-plugin-api",
+]
+
+[[package]]
+name = "work-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "work-node-api",
 ]
 
 [[package]]
@@ -2835,6 +2866,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "work-downloads",
  "zip",
 ]
 

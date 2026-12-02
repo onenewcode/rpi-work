@@ -31,17 +31,22 @@ pub(crate) struct LocalNode {
 }
 
 impl LocalNode {
-    pub async fn start(runtime: PathBuf, collaboration: bool) -> Result<Self, StartError> {
+    pub async fn start(
+        runtime: PathBuf,
+        collaboration: bool,
+        extension: &'static [u8],
+    ) -> Result<Self, StartError> {
         let library = if collaboration {
             Some(installed_library()?)
         } else {
             None
         };
         let executable = runtime.clone();
-        let (process, ready, capability) =
-            tokio::task::spawn_blocking(move || Process::start(&executable, library.as_deref()))
-                .await
-                .map_err(|_| "无法启动本机节点")??;
+        let (process, ready, capability) = tokio::task::spawn_blocking(move || {
+            Process::start(&executable, library.as_deref(), extension)
+        })
+        .await
+        .map_err(|_| "无法启动本机节点")??;
         let address = control_address(&ready, collaboration)?;
         let connect = || {
             WorkClient::local_control(address, &capability)
@@ -208,15 +213,28 @@ pub(crate) fn extension_command(runtime: &Path, library: &Path) -> Command {
 struct Process {
     child: Option<Child>,
     tree: Option<process_tree::Tree>,
+    _desktop_agent: tempfile::TempDir,
 }
 
 impl Process {
     fn start(
         runtime: &Path,
         library: Option<&Path>,
+        extension: &[u8],
     ) -> Result<(Self, NodeReady, String), StartError> {
         let capability = work_http_runtime::random_secret()?;
         let desktop = std::env::current_exe().map_err(|_| "无法定位 RpiWork 程序")?;
+        let desktop_agent = tempfile::Builder::new()
+            .prefix("rpi-work-desktop-")
+            .tempdir()
+            .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
+        let extension_path = desktop_agent.path().join(format!(
+            "{}work_desktop_agent{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX,
+        ));
+        std::fs::write(&extension_path, extension)
+            .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
         let mut command = if let Some(library) = library {
             let mut command = extension_command(runtime, library);
             command
@@ -230,6 +248,7 @@ impl Process {
         };
         command
             .env("RPI_WORK_RPI_BIN", runtime)
+            .env(crate::DESKTOP_AGENT_LIBRARY_ENV, extension_path)
             // Desktop checks the managed runtime version independently of rpi startup.
             .env("RPI_DISABLE_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())
@@ -250,6 +269,7 @@ impl Process {
         let mut process = Self {
             child: Some(child),
             tree: Some(tree),
+            _desktop_agent: desktop_agent,
         };
         let mut stdout = BufReader::new(stdout.ok_or("本机节点缺少就绪管道")?);
         let mut stderr = BufReader::new(stderr.ok_or("本机节点缺少诊断管道")?);
