@@ -8,7 +8,10 @@ __pycache__/
 !.env.example
 playwright-report/
 test-results/
+
+# Operating system metadata (including Finder's temporary variants).
 .DS_Store
+.DS_Store?
 Thumbs.db
 
 # Local agent sessions and implementation coordination, not product sources.
