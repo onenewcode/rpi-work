@@ -2,15 +2,19 @@
 
 [简体中文](README.md) · **English**
 
-> WorkrPi provides a Rust/GPUI desktop workbench and a Flutter mobile client.
+> WorkrPi is a Rust/GPUI desktop workbench with a Flutter mobile client.
 
 [Latest release](https://github.com/pi-rust/rpi-work/releases/latest) · [All releases](https://github.com/pi-rust/rpi-work/releases) · [CI](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [Documentation](#documentation)
 
-The current release is **WorkrPi v0.1.37**, with GPUI desktop packages and a Flutter Android APK.
-
 > This project is released under the [MIT License](LICENSE). Commercial plans, official services, and paid support are still being planned; the MIT grant itself permits commercial use. See the [legal and commercial status](docs/legal/licensing.md) for details.
 
-## Launch GPUI
+## Release packages
+
+The WorkrPi desktop release is packaged as `WorkrPi.zip`. Extract it and open the folder for your operating system and CPU architecture. Open `WorkrPi.app` on macOS, run `WorkrPi.exe` on Windows, or run `WorkrPi` on Linux.
+
+The Android ARM64 app is published separately as `rpi-work-android-arm64.apk`.
+
+## Run WorkrPi desktop from source
 
 From the repository root:
 
@@ -24,7 +28,7 @@ task desktop
 cargo run --manifest-path apps/work-desktop/Cargo.toml
 ```
 
-The initial window contains a labeled, disconnected layout sample. To read projects, sessions, and messages from a running Work node:
+The initial window contains a labeled, disconnected layout sample. To read projects, sessions, and messages from a running node:
 
 ```bash
 task desktop -- --connect http://127.0.0.1:13031
