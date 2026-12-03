@@ -792,27 +792,27 @@ impl Panel {
         &mut self,
         query: &str,
         entries: &feature_entries::Visibility,
+        plugin_matches: usize,
         cx: &Context<Shell>,
     ) {
         let visibility = (entries.shows(Entry::Chat), entries.shows(Entry::RpiHost));
-        if self.last_query == query && self.last_entry_visibility == visibility {
-            return;
+        if self.last_query != query || self.last_entry_visibility != visibility {
+            self.last_query = query.to_owned();
+            self.last_entry_visibility = visibility;
+            self.search_results = if query.is_empty() {
+                Vec::new()
+            } else {
+                search_destinations(query)
+                    .into_iter()
+                    .filter(|result| result.section.visible(entries))
+                    .collect()
+            };
+            self.search_scroll.set_offset(point(px(0.0), px(0.0)));
         }
-        self.last_query = query.to_owned();
-        self.last_entry_visibility = visibility;
-        self.search_results = if query.is_empty() {
-            Vec::new()
-        } else {
-            search_destinations(query)
-                .into_iter()
-                .filter(|result| result.section.visible(entries))
-                .collect()
-        };
         self.search_focus
-            .resize_with(self.search_results.len(), || {
+            .resize_with(self.search_results.len() + plugin_matches, || {
                 cx.focus_handle().tab_stop(true)
             });
-        self.search_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
     fn reveal_section(&self) {
@@ -1184,6 +1184,7 @@ impl Shell {
         }
         self.provider_settings.leave();
         self.chat_integrations = Default::default();
+        self.plugin_ui.settings = None;
         self.settings.open = false;
         self.settings.browse = false;
         self.settings.target = None;
@@ -1208,6 +1209,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.plugin_ui.settings = None;
         if self.settings.section != destination.section && !self.close_resource_catalog() {
             self.clear_resource_detail();
         }
@@ -1264,6 +1266,35 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn settings_plugin_open(&self) -> bool {
+        self.settings.open
+    }
+
+    pub(super) fn open_plugin_settings(
+        &mut self,
+        surface: super::desktop_plugins::Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.open {
+            self.dismiss_drawer(window);
+            self.open_settings(window, cx);
+        }
+        if !self.settings.open {
+            return;
+        }
+        self.select_settings_destination(
+            Destination {
+                section: Section::General,
+                field: None,
+            },
+            window,
+            cx,
+        );
+        self.plugin_ui.settings = Some(surface);
+        cx.notify();
+    }
+
     pub(super) fn show_settings_form(&mut self) {
         self.settings.browse = false;
         self.settings.target = None;
@@ -1287,16 +1318,25 @@ impl Shell {
         if query.is_empty() || !self.search.buffer.is_committed() {
             return;
         }
+        let plugin_matches = self.plugin_settings_matches(query).count();
         self.settings
-            .update_search(query, &self.preferences.entries, cx);
-        if let Some(&first) = self.settings.search_results.first() {
-            if select {
+            .update_search(query, &self.preferences.entries, plugin_matches, cx);
+        if select {
+            if let Some(&first) = self.settings.search_results.first() {
                 self.select_settings_destination(first, window, cx);
             } else {
-                self.settings.search_focus[0].focus(window);
-                self.settings.search_scroll.scroll_to_item(0);
-                cx.notify();
+                let surface = self
+                    .plugin_settings_matches(query)
+                    .next()
+                    .map(|(_, surface)| surface);
+                if let Some(surface) = surface {
+                    self.open_plugin_settings(surface, window, cx);
+                }
             }
+        } else if let Some(first) = self.settings.search_focus.first() {
+            first.focus(window);
+            self.settings.search_scroll.scroll_to_item(0);
+            cx.notify();
         }
     }
 
@@ -1339,6 +1379,11 @@ impl Shell {
             .overflow_y_scroll()
             .flex()
             .flex_col();
+        let plugin_links = self.plugin_settings_links(
+            query,
+            &self.settings.search_focus[self.settings.search_results.len()..],
+            cx,
+        );
         if query.is_empty() {
             list = list.track_scroll(&self.settings.navigation_scroll);
             let mut focus = self.settings.navigation_focus.iter();
@@ -1357,7 +1402,10 @@ impl Shell {
                         }
                         self.setting_navigation_button(id)
                             .track_focus(focus)
-                            .when(section == tab, |button| button.bg(palette.hover))
+                            .when(
+                                self.plugin_ui.settings.is_none() && section == tab,
+                                |button| button.bg(palette.hover),
+                            )
                             .child(icon(
                                 shape,
                                 16.0,
@@ -1389,7 +1437,7 @@ impl Shell {
             }
         } else {
             list = list.track_scroll(&self.settings.search_scroll);
-            if self.settings.search_results.is_empty() {
+            if self.settings.search_results.is_empty() && plugin_links.is_empty() {
                 list = list.child(
                     self.text(
                         self.tr(
@@ -1499,7 +1547,7 @@ impl Shell {
                         },
                     ),
             )
-            .child(list)
+            .child(list.children(plugin_links))
     }
 
     fn setting_navigation_button(&self, id: impl Into<ElementId>) -> gpui::Stateful<Div> {
@@ -1702,9 +1750,10 @@ impl Shell {
         }
         let stacked = compact || form_open;
         let title = if connection_form {
-            self.tr("连接节点", "Connect to Node")
+            self.tr("连接节点", "Connect to Node").to_owned()
         } else {
-            section.label(self.preferences.locale)
+            self.plugin_settings_title()
+                .unwrap_or_else(|| section.label(self.preferences.locale).to_owned())
         };
         if self.settings.compact != compact {
             self.settings.compact = compact;
@@ -1733,8 +1782,13 @@ impl Shell {
         } else {
             self.search.buffer.text.trim()
         };
+        let plugin_matches = if query.is_empty() {
+            0
+        } else {
+            self.plugin_settings_matches(query).count()
+        };
         self.settings
-            .update_search(query, &self.preferences.entries, cx);
+            .update_search(query, &self.preferences.entries, plugin_matches, cx);
         let dialog_width = if connection_form {
             (width - 32.0).clamp(0.0, 500.0)
         } else {
@@ -1765,6 +1819,8 @@ impl Shell {
         let json_open = self.settings.json_open;
         let rows = if json_open || browse {
             Vec::new()
+        } else if !form_open && let Some(view) = self.plugin_settings_body(cx) {
+            vec![SettingsRow(None, view.into_any_element())]
         } else {
             match section {
                 Section::General => self.general_settings(cx),
@@ -1876,9 +1932,9 @@ impl Shell {
                     .child(
                         self.text(
                             if title_in_header {
-                                title
+                                title.clone()
                             } else {
-                                self.tr("设置", "Settings")
+                                self.tr("设置", "Settings").to_owned()
                             },
                             if title_in_header { 18.0 } else { 16.0 },
                             palette.text,
@@ -1945,9 +2001,9 @@ impl Shell {
             .w_full()
             .max_w(px(content_width))
             .flex_none()
-            .when(!title_in_header && section != Section::About, |title| {
-                title.mb(px(if catalog_browse { 12.0 } else { 24.0 })).child(
-                    self.text(section.label(self.preferences.locale), 28.0, palette.text)
+            .when(!title_in_header && section != Section::About, |heading| {
+                heading.mb(px(if catalog_browse { 12.0 } else { 24.0 })).child(
+                    self.text(title, 28.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
             })

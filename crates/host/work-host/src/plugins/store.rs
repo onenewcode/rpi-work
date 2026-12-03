@@ -1,19 +1,36 @@
 //! Device-wide archive plugin registrations. Native resources have their own owner.
 use std::{
-    fs,
     fs::File,
-    io::{Read, Write},
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
 };
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use work_plugin_api::{Archive, Contribution, Manifest, canonical_plugin_id, is_digest};
 
-use super::{is_builtin, legacy_catalog, settings_path};
+use super::{is_builtin, legacy_catalog_at, open_lock, settings_directory, write_settings};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_PLUGINS: usize = 24;
-const STORE_FILE: &str = "gpui-plugin-archives.json";
+const V1_FILE: &str = "gpui-plugin-archives.json";
+const V2_FILE: &str = "gpui-plugin-archives-v2.json";
+
+#[derive(Clone, Copy, Default)]
+enum Format {
+    #[default]
+    V1,
+    V2,
+}
+
+impl Format {
+    fn path(self, directory: &Path) -> PathBuf {
+        directory.join(match self {
+            Self::V1 => V1_FILE,
+            Self::V2 => V2_FILE,
+        })
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,31 +42,54 @@ pub struct Record {
     pub enabled: bool,
 }
 
+/// Device-wide archive registrations shared by the desktop and CLI.
+///
+/// The first committed v2 manifest copies the active registry into the v2 file.
+/// Older clients can still open the v1 file as a rollback snapshot. Once v2 exists,
+/// current clients use it exclusively, even when empty. Edits by an older client
+/// affect only its v1 view, so removed plugins cannot reappear in the current view.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Store {
     #[serde(default)]
     pub revision: u64,
     records: Vec<Record>,
+    #[serde(skip)]
+    format: Format,
 }
 
 impl Store {
     pub fn load() -> Result<Self, String> {
-        let path = settings_path(STORE_FILE)?;
-        let store: Self = match File::open(path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(MAX_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                if bytes.len() as u64 > MAX_BYTES {
-                    return Err("The plugin registration exceeds the device storage limit".into());
-                }
-                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+        Self::load_at(&settings_directory()?)
+    }
+
+    fn load_at(directory: &Path) -> Result<Self, String> {
+        if let Some(store) = Self::read_at(directory, Format::V2)? {
+            return Ok(store);
+        }
+        let fallback = Self::read_at(directory, Format::V1);
+        // A concurrent migration can commit while reading the v1 snapshot.
+        if let Some(store) = Self::read_at(directory, Format::V2)? {
+            return Ok(store);
+        }
+        Ok(fallback?.unwrap_or_default())
+    }
+
+    fn read_at(directory: &Path, format: Format) -> Result<Option<Self>, String> {
+        let file = match File::open(format.path(directory)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("The plugin registration exceeds the device storage limit".into());
+        }
+        let mut store: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        store.format = format;
         let mut ids = std::collections::HashSet::new();
         if store.records.len() > MAX_PLUGINS
             || store
@@ -59,7 +99,7 @@ impl Store {
         {
             return Err("Invalid installed plugin records".into());
         }
-        Ok(store)
+        Ok(Some(store))
     }
 
     #[must_use]
@@ -72,10 +112,25 @@ impl Store {
         source: Option<String>,
         previous: Option<&Record>,
     ) -> Result<Pending, String> {
-        let lock = lock()?;
-        let mut store = Self::load()?;
-        let manifest = current.manifest();
-        check_commands(&store, manifest)?;
+        Self::install_at(
+            &settings_directory()?,
+            current.manifest(),
+            current.sha256(),
+            source,
+            previous,
+        )
+    }
+
+    fn install_at(
+        directory: &Path,
+        manifest: &Manifest,
+        sha256: &str,
+        source: Option<String>,
+        previous: Option<&Record>,
+    ) -> Result<Pending, String> {
+        let lock = lock(directory)?;
+        let mut store = Self::load_at(directory)?;
+        check_commands(&store, manifest, directory)?;
         let id = canonical_plugin_id(&manifest.id);
         let installed = store
             .records
@@ -94,13 +149,13 @@ impl Store {
                 std::cmp::Ordering::Less => {
                     return Err("Cannot downgrade the installed plugin".into());
                 }
-                std::cmp::Ordering::Equal if record.sha256 != current.sha256() => {
+                std::cmp::Ordering::Equal if record.sha256 != sha256 => {
                     return Err("This plugin version is already registered with a different archive SHA-256".into());
                 }
                 _ => {}
             }
             record.manifest = manifest.clone();
-            record.sha256 = current.sha256().into();
+            record.sha256 = sha256.into();
             if source.is_some() {
                 record.source = source;
             }
@@ -111,21 +166,39 @@ impl Store {
             store.records.push(Record {
                 manifest: manifest.clone(),
                 source,
-                sha256: current.sha256().into(),
+                sha256: sha256.into(),
                 enabled: true,
             });
         }
         store
             .records
             .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+        if manifest.schema_version >= 2 {
+            store.format = Format::V2;
+        }
         store.bump_revision()?;
-        store.serialized()?;
-        Ok(Pending { store, _lock: lock })
+        let path = store.format.path(directory);
+        let bytes = store.serialized()?;
+        Ok(Pending {
+            store,
+            path,
+            bytes,
+            _lock: lock,
+        })
     }
 
     pub fn change(id: &str, enable: Option<bool>, host_version: &str) -> Result<Self, String> {
-        let _lock = lock()?;
-        let mut store = Self::load()?;
+        Self::change_at(&settings_directory()?, id, enable, host_version)
+    }
+
+    fn change_at(
+        directory: &Path,
+        id: &str,
+        enable: Option<bool>,
+        host_version: &str,
+    ) -> Result<Self, String> {
+        let _lock = lock(directory)?;
+        let mut store = Self::load_at(directory)?;
         let position = store
             .records
             .iter()
@@ -135,35 +208,36 @@ impl Store {
             if enable {
                 let manifest = &store.records[position].manifest;
                 manifest.validate(host_version)?;
-                check_commands(&store, manifest)?;
+                check_commands(&store, manifest, directory)?;
             }
             store.records[position].enabled = enable;
         } else {
             store.records.remove(position);
         }
         store.bump_revision()?;
-        store.save()?;
+        store.save_at(directory)?;
         Ok(store)
     }
 
     pub fn remove(previous: &Record) -> Result<(), String> {
-        Self::edit_record(previous, |records, index| {
+        Self::edit_record_at(&settings_directory()?, previous, |records, index| {
             records.remove(index);
         })
     }
 
     pub fn set_source(previous: &Record, source: String) -> Result<(), String> {
-        Self::edit_record(previous, |records, index| {
+        Self::edit_record_at(&settings_directory()?, previous, |records, index| {
             records[index].source = Some(source);
         })
     }
 
-    fn edit_record(
+    fn edit_record_at(
+        directory: &Path,
         previous: &Record,
         edit: impl FnOnce(&mut Vec<Record>, usize),
     ) -> Result<(), String> {
-        let _lock = lock()?;
-        let mut store = Self::load()?;
+        let _lock = lock(directory)?;
+        let mut store = Self::load_at(directory)?;
         let index = store
             .records
             .iter()
@@ -171,7 +245,7 @@ impl Store {
         check_previous(index.map(|index| &store.records[index]), Some(previous))?;
         edit(&mut store.records, index.expect("registration validated"));
         store.bump_revision()?;
-        store.save()
+        store.save_at(directory)
     }
 
     fn bump_revision(&mut self) -> Result<(), String> {
@@ -182,40 +256,30 @@ impl Store {
         Ok(())
     }
 
-    fn serialized(&self) -> Result<serde_json::Value, String> {
-        let value = serde_json::to_value(self).map_err(|error| error.to_string())?;
-        let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+    fn serialized(&self) -> Result<Vec<u8>, String> {
+        let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err("The plugin registration exceeds the device storage limit".into());
         }
-        Ok(value)
+        Ok(bytes)
     }
 
-    fn save(&self) -> Result<(), String> {
-        let path = settings_path(STORE_FILE)?;
-        let parent = path.parent().ok_or("Plugin settings parent unavailable")?;
-        let value = self.serialized()?;
-        let mut stage =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut stage, &value).map_err(|error| error.to_string())?;
-        stage
-            .flush()
-            .and_then(|()| stage.as_file().sync_all())
-            .map_err(|error| error.to_string())?;
-        stage.persist(path).map_err(|error| error.to_string())?;
-        Ok(())
+    fn save_at(&self, directory: &Path) -> Result<(), String> {
+        write_settings(&self.format.path(directory), &self.serialized()?)
     }
 }
 
 #[must_use = "commit the registration after installing its native resources"]
 pub struct Pending {
     store: Store,
+    path: PathBuf,
+    bytes: Vec<u8>,
     _lock: File,
 }
 
 impl Pending {
     pub fn commit(self) -> Result<Store, String> {
-        self.store.save()?;
+        write_settings(&self.path, &self.bytes)?;
         Ok(self.store)
     }
 }
@@ -231,24 +295,15 @@ fn check_previous(installed: Option<&Record>, previous: Option<&Record>) -> Resu
     Ok(())
 }
 
-fn lock() -> Result<File, String> {
-    let path = settings_path("gpui-plugin-archives.lock")?;
-    fs::create_dir_all(path.parent().ok_or("Plugin settings parent unavailable")?)
-        .map_err(|error| error.to_string())?;
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|error| error.to_string())?;
+fn lock(directory: &Path) -> Result<File, String> {
+    let file = open_lock(&directory.join("gpui-plugin-archives.lock"))?;
     FileExt::try_lock_exclusive(&file)
         .map_err(|error| format!("Plugin registry is busy or unavailable: {error}"))?;
     Ok(file)
 }
 
-fn check_commands(store: &Store, manifest: &Manifest) -> Result<(), String> {
-    let legacy = legacy_catalog();
+fn check_commands(store: &Store, manifest: &Manifest, directory: &Path) -> Result<(), String> {
+    let legacy = legacy_catalog_at(directory);
     if legacy.plugins.iter().any(|plugin| plugin.id == manifest.id) {
         return Err(format!(
             "Plugin ID {} is used by a legacy desktop plugin",
@@ -272,3 +327,7 @@ fn check_commands(store: &Store, manifest: &Manifest) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

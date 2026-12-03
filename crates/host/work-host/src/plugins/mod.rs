@@ -1,25 +1,57 @@
 //! Device-wide `RpiWork` plugin registrations and legacy manifests.
 #![allow(clippy::missing_errors_doc)]
 
-use std::path::PathBuf;
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 mod legacy;
+mod preferences;
 mod store;
 
 pub use legacy::{LegacyCatalog, Plugin, Prompt};
+pub use preferences::Preferences;
 pub use store::{Record, Store};
 
-fn settings_path(name: &str) -> Result<PathBuf, String> {
-    work_client::native_config_directory()
-        .map(|directory| directory.join(name))
-        .ok_or_else(|| "Plugin settings path unavailable".into())
+fn settings_directory() -> Result<PathBuf, String> {
+    work_client::native_config_directory().ok_or_else(|| "Plugin settings path unavailable".into())
+}
+
+fn open_lock(path: &Path) -> Result<File, String> {
+    fs::create_dir_all(path.parent().ok_or("Plugin settings parent unavailable")?)
+        .map_err(|error| error.to_string())?;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| error.to_string())
+}
+
+fn write_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Plugin settings parent unavailable")?;
+    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    stage
+        .write_all(bytes)
+        .and_then(|()| stage.flush())
+        .and_then(|()| stage.as_file().sync_all())
+        .map_err(|error| error.to_string())?;
+    stage.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[must_use]
 pub fn legacy_catalog() -> LegacyCatalog {
-    settings_path("gpui-plugins")
+    settings_directory()
         .as_deref()
-        .map_or_else(|_| LegacyCatalog::default(), LegacyCatalog::load)
+        .map_or_else(|_| LegacyCatalog::default(), legacy_catalog_at)
+}
+
+fn legacy_catalog_at(directory: &Path) -> LegacyCatalog {
+    LegacyCatalog::load(&directory.join("gpui-plugins"))
 }
 
 #[must_use]

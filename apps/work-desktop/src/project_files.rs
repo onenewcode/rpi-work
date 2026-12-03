@@ -459,6 +459,7 @@ impl Shell {
     }
 
     pub(super) fn show_project_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.plugin_ui.inspector = None;
         if self.files.tab != tab {
             self.files.tab = tab;
             self.reset_project_files(cx);
@@ -475,8 +476,9 @@ impl Shell {
             .into_iter()
             .map(|(tab, id, shape, label)| {
                 let palette = self.palette;
-                let selected =
-                    self.files.tab == tab || (self.files.tab == Tab::Git && tab == Tab::Changes);
+                let selected = self.plugin_ui.inspector.is_none()
+                    && (self.files.tab == tab
+                        || (self.files.tab == Tab::Git && tab == Tab::Changes));
                 let color = if selected {
                     palette.text
                 } else {

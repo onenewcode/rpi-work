@@ -52,6 +52,45 @@ fn documented_archive_is_portable_and_selects_the_expected_files() {
 }
 
 #[test]
+fn desktop_ui_example_is_an_installable_archive_with_every_outlet() {
+    use work_plugin_api::UiSlot;
+    let mut builder = tar::Builder::new(Vec::new());
+    add(
+        &mut builder,
+        "plugin.json",
+        include_bytes!("../../../../examples/work-plugin-ui/plugin.json"),
+    );
+    let bytes = builder.into_inner().unwrap();
+    let archive = Archive::parse(&bytes, "0.1.37").unwrap();
+    assert_eq!(archive.manifest().schema_version, 2);
+    let slots: std::collections::HashSet<_> = archive
+        .manifest()
+        .contributions
+        .iter()
+        .filter_map(|item| match item {
+            Contribution::Ui { slot, .. } => Some(*slot),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        std::collections::HashSet::from([
+            UiSlot::HomeCards,
+            UiSlot::SidebarEntries,
+            UiSlot::SidebarFooterActions,
+            UiSlot::ConversationMessageActions,
+            UiSlot::ConversationTurnAfter,
+            UiSlot::ConversationToolResult,
+            UiSlot::InspectorTabs,
+            UiSlot::ComposerActions,
+            UiSlot::ComposerFooterItems,
+            UiSlot::SettingsMenuItems,
+            UiSlot::SettingsSections,
+        ])
+    );
+}
+
+#[test]
 fn accepts_a_short_plugin_id_in_the_archive() {
     let mut manifest: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
     manifest["id"] = "review-workbench".into();

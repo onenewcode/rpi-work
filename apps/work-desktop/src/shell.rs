@@ -91,6 +91,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use desktop_plugins::Input as PluginInput;
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
     FontWeight, Hsla, MouseButton, MouseMoveEvent, ScrollHandle, SharedString, Task, Window,
@@ -100,6 +101,7 @@ use rpi_extcore::reply::ReplyKind;
 use serde_json::Value;
 use work_client::{ClientError, LocalError};
 use work_core::{ConnectionState, MessageBlock, RunPhase, RunProjection, SettlementOutcome};
+use work_plugin_api::UiSlot;
 use work_viewmodel::conversation::transcript_view::{
     self, ActivityItem, ContentRef, Part, ToolView,
 };
@@ -404,6 +406,7 @@ pub struct Shell {
     composer_commands: composer_commands::Menu,
     slash_catalog: composer_commands::SessionCatalog,
     desktop_plugins: desktop_plugins::Catalog,
+    plugin_ui: desktop_plugins::State,
     file_references: file_reference::Panel,
     creating_session: Option<Task<()>>,
     review_after_bind: Option<usize>,
@@ -444,6 +447,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let fixture = node.is_none();
+        let load_plugins = !fixture || snapshot.node.is_empty();
         let session = if fixture {
             snapshot
                 .sessions
@@ -557,10 +561,11 @@ impl Shell {
             composer_config: composer_config::Panel::default(),
             composer_commands: composer_commands::Menu::default(),
             slash_catalog: composer_commands::SessionCatalog::default(),
-            desktop_plugins: if fixture {
-                desktop_plugins::Catalog::default()
-            } else {
+            plugin_ui: desktop_plugins::State::default(),
+            desktop_plugins: if load_plugins {
                 desktop_plugins::Catalog::load_local()
+            } else {
+                desktop_plugins::Catalog::default()
             },
             file_references: file_reference::Panel::default(),
             creating_session: None,
@@ -607,7 +612,7 @@ impl Shell {
             traced: false,
         };
         shell.apply_appearance(appearance, true);
-        if !fixture {
+        if load_plugins {
             cx.observe_global::<desktop_plugins::Store>(|shell, cx| {
                 shell
                     .desktop_plugins
@@ -615,6 +620,15 @@ impl Shell {
                 cx.notify();
             })
             .detach();
+            cx.observe_global::<desktop_plugins::DevicePreferences>(|shell, cx| {
+                shell
+                    .desktop_plugins
+                    .set_preferences(cx.global::<desktop_plugins::DevicePreferences>().0.clone());
+                cx.notify();
+            })
+            .detach();
+        }
+        if !fixture {
             shell.start_session_catalog(cx);
             shell.start_remote_health(cx);
             shell.change_session(session, cx);
@@ -859,6 +873,7 @@ impl Shell {
         if changed {
             self.navigation.selected_in_project = false;
             self.transcript_search.reset();
+            self.plugin_ui.close_message_menu();
             self.user_history.reset();
             self.immersive = false;
             self.immersive_overlay = None;
@@ -1632,6 +1647,7 @@ impl Shell {
                             ),
                     ),
             )
+            .children(self.plugin_group("plugin-sidebar-entries", UiSlot::SidebarEntries, cx))
             .when(self.node.is_some() && self.project.is_some(), |sidebar| {
                 let checking = self.creation_readback.is_some();
                 let enabled =
@@ -1685,6 +1701,7 @@ impl Shell {
             .when(self.node.is_some(), |sidebar| {
                 sidebar.child(self.archives_button(cx))
             })
+            .children(self.plugin_group("plugin-sidebar-footer", UiSlot::SidebarFooterActions, cx))
             .when(self.overlay == Some(Overlay::Navigation), |sidebar| {
                 sidebar
                     .child(
@@ -2175,7 +2192,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.exit_immersive(window);
-        let same = self.files.tab == tab;
+        let same = self.plugin_ui.inspector.is_none() && self.files.tab == tab;
         if narrow {
             if same && self.overlay == Some(Overlay::Inspector) {
                 self.dismiss_drawer(window);
@@ -2556,7 +2573,12 @@ impl Shell {
                             .min_w(px(0.0))
                             .overflow_x_scroll()
                             .child(self.project_tabs(cx))
-                            .child(self.browser_tabs(cx)),
+                            .child(self.browser_tabs(cx))
+                            .children(self.plugin_items(
+                                UiSlot::InspectorTabs,
+                                PluginInput::default(),
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -2619,7 +2641,9 @@ impl Shell {
                         .map(|row| row.px_3()),
                 )
             })
-            .child(if let Some(id) = self.files.tab.browser_id() {
+            .child(if let Some(plugin) = self.plugin_inspector(cx) {
+                plugin
+            } else if let Some(id) = self.files.tab.browser_id() {
                 self.browser_contents(id, cx)
             } else if self.files.is_overview() {
                 div()
@@ -2766,12 +2790,18 @@ impl Shell {
     ) -> impl IntoElement {
         let palette = self.palette;
         if self.empty_workbench() {
-            return self.empty_workbench_view(cx).into_any_element();
+            return self
+                .empty_workbench_view(cx)
+                .children(self.plugin_group("plugin-home-cards", UiSlot::HomeCards, cx))
+                .into_any_element();
         }
         if self.session.is_none()
             && let Some(project) = self.project
         {
-            return self.project_welcome(project, cx).into_any_element();
+            return self
+                .project_welcome(project, cx)
+                .children(self.plugin_group("plugin-home-cards", UiSlot::HomeCards, cx))
+                .into_any_element();
         }
         let (history_rail, history_preview) = self
             .user_history_rail(window, cx)
@@ -2839,6 +2869,20 @@ impl Shell {
             && matches!(rows.last(), Some(Row::Activity { .. }));
         let waiting = waiting && !waiting_in_group && !self.tool_timings.any_running();
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
+        let tail_finished = context.map_or_else(
+            || {
+                self.frame.as_ref().is_none_or(|frame| {
+                    matches!(
+                        frame.projection.phase,
+                        RunPhase::Ready | RunPhase::Settled(_)
+                    )
+                }) && self.drafts.get(&self.draft_key()).is_none_or(|draft| {
+                    let pending = draft.pending();
+                    !pending.submitting && !pending.awaiting_reply
+                })
+            },
+            user_history::ContextPage::ends_at_latest_message,
+        );
         let rendered_rows = rows.iter().enumerate().map(|(index, row)| {
             let previous = index.checked_sub(1).and_then(|index| rows.get(index));
             let avatar = match row {
@@ -2987,6 +3031,34 @@ impl Shell {
                     },
                 )
                 .child(content)
+                .when_some(
+                    match row {
+                        Row::User { text, .. } => self.plugin_message_menu(row.key(), text, cx),
+                        Row::Assistant { source, .. } => {
+                            self.plugin_message_menu(row.key(), source, cx)
+                        }
+                        _ => None,
+                    },
+                    |row, actions| row.child(actions),
+                )
+                .when(
+                    matches!(row, Row::Assistant { reply: Some(_), .. })
+                        && match rows.get(index + 1) {
+                            Some(Row::User { .. }) => true,
+                            None => tail_finished,
+                            _ => false,
+                        },
+                    |outer| {
+                        outer.children(self.plugin_items(
+                            UiSlot::ConversationTurnAfter,
+                            PluginInput {
+                                instance: Some(row.key()),
+                                ..PluginInput::default()
+                            },
+                            cx,
+                        ))
+                    },
+                )
         });
         let mut transcript =
             div()
@@ -3788,6 +3860,20 @@ impl Shell {
                     }),
             )
             .children(detail)
+            .when(
+                !running && matches!(*status, "completed" | "failed"),
+                |card| {
+                    card.children(self.plugin_items(
+                        UiSlot::ConversationToolResult,
+                        PluginInput {
+                            instance: Some(key),
+                            tool: Some(name),
+                            message: None,
+                        },
+                        cx,
+                    ))
+                },
+            )
             .into_any_element()
     }
 
@@ -3825,6 +3911,7 @@ impl Shell {
             .items_center()
             .gap_2()
             .px(px(4.0))
+            .children(self.plugin_group("plugin-composer-footer", UiSlot::ComposerFooterItems, cx))
             .when(self.session.is_some(), |row| {
                 row.children(usage.into_iter().filter_map(|(shape, label, value)| {
                     Some(self.composer_metric(
@@ -4159,10 +4246,16 @@ impl Shell {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(2.0))
                                             .child(self.composer_add_button(cx))
-                                            .child(self.config_toolbar(&controls, cx)),
+                                            .child(self.config_toolbar(&controls, cx))
+                                            .children(self.plugin_group(
+                                                "plugin-composer-actions",
+                                                UiSlot::ComposerActions,
+                                                cx,
+                                            )),
                                     )
                                     .when(
                                         welcome
@@ -4290,6 +4383,7 @@ impl Render for Shell {
                 }
             }
         }
+        self.reconcile_plugin_surfaces();
         self.apply_appearance(window.appearance(), false);
         self.sync_composer_commands(window);
         self.sync_file_references(window, cx);
@@ -4419,6 +4513,10 @@ impl Render for Shell {
                         && !shell.focused_input_is_marked(window)
                         && (shell.dismiss_focused_history(window, cx)
                             || shell.close_transcript_search(window, cx)
+                            || (shell.plugin_ui.close_message_menu() && {
+                                shell.transcript_focus.focus(window);
+                                true
+                            })
                             || (shell.inspector_focus.contains_focused(window, cx)
                                 && shell.cancel_git_form(window, cx))
                             || shell.dismiss_project_form()

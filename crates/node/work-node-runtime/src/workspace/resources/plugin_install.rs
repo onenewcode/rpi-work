@@ -1,7 +1,7 @@
 //! Install a verified archive through the same global native resource owner.
 use super::{
-    LocalError, LocalWorkspace, NativeCatalog, NativeScope, WorkspaceError, conflict, invalid,
-    kind, plain_directory, workspace,
+    LocalError, LocalWorkspace, NativeCatalog, NativeResource, NativeScope, WorkspaceError,
+    conflict, invalid, kind, plain_directory, workspace,
 };
 use rpi_extcore::resources::{
     ResourceScope,
@@ -15,7 +15,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use work_plugin_api::{Archive, NativeKind, PluginResourceResult, Resource, Source, kind_name};
+use work_plugin_api::{
+    Archive, Manifest, NativeKind, PluginResourceResult, Resource, Source, is_digest, kind_name,
+};
 
 impl LocalWorkspace {
     /// The in-process caller presents the archive and obtains trust before calling.
@@ -38,8 +40,9 @@ impl LocalWorkspace {
         &self,
         archive: &Arc<Archive>,
     ) -> Result<Vec<PluginResourceResult>, WorkspaceError> {
-        let resources = &archive.manifest().resources;
-        if resources.is_empty() {
+        let manifest = archive.manifest();
+        let resources = &manifest.resources;
+        if !manifest.needs_local_resources() {
             return Ok(Vec::new());
         }
         let service = self.service_for_root(&self.inner.control_root)?;
@@ -49,6 +52,10 @@ impl LocalWorkspace {
         let catalog = self
             .catalog_for_scopes(&service, &[NativeScope::Global])
             .await?;
+        let dependencies = resolve_external_dependencies(&catalog, manifest)?;
+        if resources.is_empty() {
+            return Ok(dependencies);
+        }
         let stage = self.inner.data.join("artifacts/work-plugins");
         let archive_copy = archive.clone();
         let sources = tokio::task::spawn_blocking(move || stage_sources(&stage, &archive_copy))
@@ -113,7 +120,7 @@ impl LocalWorkspace {
         } else {
             catalog
         };
-        resources
+        let mut results = resources
             .iter()
             .zip(&sources)
             .map(|(resource, source)| {
@@ -124,7 +131,90 @@ impl LocalWorkspace {
                     sha256: verified_resource(&observed, resource, source.as_deref())?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, WorkspaceError>>()?;
+        let dependencies = if changed {
+            resolve_external_dependencies(&observed, manifest)?
+        } else {
+            dependencies
+        };
+        results.extend(dependencies);
+        Ok(results)
+    }
+}
+
+fn resolve_external_dependencies(
+    catalog: &NativeCatalog,
+    manifest: &Manifest,
+) -> Result<Vec<PluginResourceResult>, WorkspaceError> {
+    let mut results = Vec::new();
+    let mut problems = Vec::new();
+    for dependency in manifest.external_dependencies() {
+        let requirement = semver::VersionReq::parse(&dependency.version)
+            .map_err(|_| invalid("invalid plugin dependency version requirement"))?;
+        let mut candidates = catalog.resources.iter().filter(|entry| {
+            entry.scope == NativeScope::Global
+                && entry.kind == dependency.kind
+                && entry.name == dependency.name
+                && entry.facts["installed"] == true
+        });
+        let result = match (candidates.next(), candidates.next()) {
+            (None, _) => Err("missing from the local global catalog".into()),
+            (Some(_), Some(_)) => Err("multiple installed resources have this name".into()),
+            (Some(entry), None) => {
+                verify_dependency(entry, &requirement, dependency.sha256.as_deref())
+            }
+        };
+        match result {
+            Ok(sha256) => results.push(PluginResourceResult {
+                kind: dependency.kind,
+                name: dependency.name.clone(),
+                reused: true,
+                sha256: sha256.to_owned(),
+            }),
+            Err(problem) => problems.push(format!(
+                "{} {} ({}): {problem}",
+                kind_name(dependency.kind),
+                dependency.name,
+                dependency.version
+            )),
+        }
+    }
+    if problems.is_empty() {
+        Ok(results)
+    } else {
+        Err(conflict(&format!(
+            "Unresolved plugin dependencies: {}",
+            problems.join("; ")
+        )))
+    }
+}
+
+fn verify_dependency<'a>(
+    entry: &'a NativeResource,
+    requirement: &semver::VersionReq,
+    pinned: Option<&str>,
+) -> Result<&'a str, String> {
+    let facts = &entry.facts;
+    let version = facts["version"]
+        .as_str()
+        .ok_or("installed version is unavailable")?;
+    let version = semver::Version::parse(version).map_err(|_| "installed version is invalid")?;
+    if !requirement.matches(&version) {
+        return Err(format!("installed version {version} does not match"));
+    }
+    let digest = facts["observed"]["sha256"]
+        .as_str()
+        .filter(|digest| is_digest(digest))
+        .ok_or("installed SHA-256 is unavailable")?;
+    if pinned.is_some_and(|expected| expected != digest) {
+        return Err("installed SHA-256 does not match".into());
+    }
+    if (facts["ownership"] == "resource" && facts["recordedDigest"] == digest)
+        || (facts["ownership"] == "legacy-native" && pinned.is_some())
+    {
+        Ok(digest)
+    } else {
+        Err("installed content has changed or requires a verified global SHA-256".into())
     }
 }
 
@@ -332,4 +422,94 @@ fn verify_snapshot(
         plain_directory(&root.join(expected), false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolves_global_dependencies_and_reports_all_preflight_failures() {
+        let digest = "a".repeat(64);
+        let manifest: Manifest = serde_json::from_value(json!({
+            "schemaVersion": 2, "id": "review", "name": "Review", "version": "1.0.0",
+            "engines": {"work": "*"},
+            "dependencies": [
+                {"kind": "skill", "name": "checklist", "version": "^1"},
+                {"kind": "package", "name": "review-kit", "version": ">=2, <3"},
+                {"kind": "extension", "name": "review_helper", "version": "=3.0.0", "sha256": digest}
+            ],
+            "contributions": [{"type": "ui", "id": "card", "slot": "home.cards", "title": "Review"}]
+        })).unwrap();
+        manifest.validate("0.1.37").unwrap();
+        let entry = |kind, name: &str, scope, version, ownership| NativeResource {
+            reference: name.into(),
+            scope,
+            kind,
+            name: name.into(),
+            facts: json!({ "installed": true, "version": version, "ownership": ownership,
+                "recordedDigest": digest, "observed": {"sha256": digest} }),
+        };
+        let mut catalog = NativeCatalog {
+            protects_saved_references: true,
+            profile: json!({}),
+            diagnostics: Vec::new(),
+            resources: vec![
+                entry(
+                    NativeKind::Skill,
+                    "checklist",
+                    NativeScope::Project,
+                    "1.1.0",
+                    "resource",
+                ),
+                entry(
+                    NativeKind::Package,
+                    "review-kit",
+                    NativeScope::Global,
+                    "1.5.0",
+                    "resource",
+                ),
+                entry(
+                    NativeKind::Extension,
+                    "review_helper",
+                    NativeScope::Global,
+                    "3.0.0",
+                    "legacy-native",
+                ),
+            ],
+        };
+        catalog.resources[2].facts["observed"]["sha256"] = json!("b".repeat(64));
+        let error = resolve_external_dependencies(&catalog, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Skill checklist (^1): missing"));
+        assert!(
+            error.contains("Package review-kit (>=2, <3): installed version 1.5.0 does not match")
+        );
+        assert!(
+            error.contains("Extension review_helper (=3.0.0): installed SHA-256 does not match")
+        );
+
+        catalog.resources[0].scope = NativeScope::Global;
+        catalog.resources[1].facts["version"] = json!("2.0.1");
+        catalog.resources[2].facts["observed"]["sha256"] = json!(digest);
+        catalog.resources[2].facts["recordedDigest"] = serde_json::Value::Null;
+        let resolved = resolve_external_dependencies(&catalog, &manifest).unwrap();
+        assert_eq!(resolved.len(), 3);
+        assert!(
+            resolved
+                .iter()
+                .all(|result| result.reused && result.sha256 == digest)
+        );
+
+        let mut unpinned = manifest.clone();
+        unpinned.dependencies[2].sha256 = None;
+        assert!(resolve_external_dependencies(&catalog, &unpinned).is_err());
+        catalog.resources[0].facts["recordedDigest"] = json!("b".repeat(64));
+        let error = resolve_external_dependencies(&catalog, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("installed content has changed"));
+    }
 }

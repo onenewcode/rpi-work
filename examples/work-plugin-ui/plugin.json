@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 2,
+  "id": "review-workbench-ui",
+  "version": "1.0.0",
+  "name": "Review Workbench UI",
+  "engines": { "work": ">=0.1.37, <0.2.0" },
+  "contributions": [
+    {
+      "type": "ui",
+      "id": "home",
+      "slot": "home.cards",
+      "title": "Review workbench",
+      "text": "Open the review checklist for the current project.",
+      "scope": "project",
+      "action": { "type": "openPanel", "target": "review-panel" }
+    },
+    {
+      "type": "ui",
+      "id": "sidebar",
+      "slot": "sidebar.entries",
+      "title": "Review checklist",
+      "scope": "project",
+      "action": { "type": "openPanel", "target": "review-panel" }
+    },
+    {
+      "type": "ui",
+      "id": "sidebar-settings",
+      "slot": "sidebar.footer.actions",
+      "title": "Review preferences",
+      "action": { "type": "openSettings", "target": "review-settings" }
+    },
+    {
+      "type": "ui",
+      "id": "copy-for-review",
+      "slot": "conversation.message.actions",
+      "title": "Copy message for review",
+      "scope": "session",
+      "action": { "type": "copyMessage" }
+    },
+    {
+      "type": "ui",
+      "id": "reply-checklist",
+      "slot": "conversation.turn.after",
+      "title": "Review this reply",
+      "scope": "session",
+      "text": "Check the claims against the change and the test output.",
+      "action": { "type": "openPanel", "target": "review-panel" },
+      "when": { "section": "review-settings", "field": "show-reply-cards", "equals": true }
+    },
+    {
+      "type": "ui",
+      "id": "read-result",
+      "slot": "conversation.tool.result",
+      "title": "Check the source",
+      "scope": "session",
+      "tool": "read",
+      "text": "Verify the relevant lines and add a test for any behavior change."
+    },
+    {
+      "type": "ui",
+      "id": "review-panel",
+      "slot": "inspector.tabs",
+      "title": "Review",
+      "scope": "project",
+      "text": "1. Read the change.\n2. Check the edge cases.\n3. Run the focused tests."
+    },
+    {
+      "type": "ui",
+      "id": "request-review",
+      "slot": "composer.actions",
+      "title": "Draft review request",
+      "scope": "project",
+      "action": { "type": "insertDraft", "text": "Review the current changes. Start with correctness issues and test gaps, and cite the relevant files." }
+    },
+    {
+      "type": "ui",
+      "id": "review-context",
+      "slot": "composer.footer.items",
+      "scope": "session",
+      "title": "Review context",
+      "metric": "contextPercent",
+      "when": { "section": "review-settings", "field": "show-review-meter", "equals": true }
+    },
+    {
+      "type": "ui",
+      "id": "settings-entry",
+      "slot": "settings.menu.items",
+      "title": "Configure review workbench",
+      "action": { "type": "openSettings", "target": "review-settings" }
+    },
+    {
+      "type": "ui",
+      "id": "review-settings",
+      "slot": "settings.sections",
+      "title": "Review workbench preferences",
+      "text": "Choose where the review workbench appears on this device.",
+      "fields": [
+        { "type": "toggle", "id": "show-review-meter", "label": "Show the context meter", "default": true },
+        { "type": "toggle", "id": "show-reply-cards", "label": "Show review cards after replies", "default": true }
+      ]
+    }
+  ]
+}

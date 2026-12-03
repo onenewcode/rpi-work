@@ -1,9 +1,11 @@
 //! Versioned archive contract shared by the desktop preview and node installer.
 mod archive;
+mod ui;
 
 pub use archive::{Archive, MAX_ARCHIVE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+pub use ui::{UiAction, UiCondition, UiField, UiMetric, UiScope, UiSlot};
 pub use work_node_api::api::NativeKind;
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -27,6 +29,8 @@ pub struct Manifest {
     pub engines: Engines,
     #[serde(default)]
     pub resources: Vec<Resource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<Dependency>,
     #[serde(default)]
     pub contributions: Vec<Contribution>,
 }
@@ -47,6 +51,17 @@ pub struct Resource {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dependency {
+    pub kind: NativeKind,
+    pub name: String,
+    /// A Cargo SemVer version requirement.
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Source {
     Bundled { path: String },
@@ -55,7 +70,12 @@ pub enum Source {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Contribution {
     PromptTemplate {
         id: String,
@@ -67,6 +87,23 @@ pub enum Contribution {
         id: String,
         title: String,
         fields: Vec<PanelField>,
+    },
+    Ui {
+        id: String,
+        slot: UiSlot,
+        title: String,
+        #[serde(default)]
+        scope: UiScope,
+        #[serde(default)]
+        order: i32,
+        text: Option<String>,
+        metric: Option<UiMetric>,
+        tool: Option<String>,
+        action: Option<UiAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<UiCondition>,
+        #[serde(default)]
+        fields: Vec<UiField>,
     },
 }
 
@@ -125,22 +162,35 @@ pub fn is_digest(value: &str) -> bool {
 }
 
 impl Manifest {
+    pub fn needs_local_resources(&self) -> bool {
+        !self.resources.is_empty() || !self.dependencies.is_empty()
+    }
+
+    pub fn external_dependencies(&self) -> impl Iterator<Item = &Dependency> {
+        self.dependencies.iter().filter(|dependency| {
+            !self.resources.iter().any(|resource| {
+                dependency.kind == resource.kind && dependency.name == resource.name
+            })
+        })
+    }
+
     pub fn validate(&self, host_version: &str) -> Result<(), String> {
         let compatible = semver::VersionReq::parse(&self.engines.work)
             .ok()
             .zip(semver::Version::parse(host_version).ok())
             .is_some_and(|(required, host)| required.matches(&host));
-        if self.schema_version != 1 || self.engines.work.len() > 128 || !compatible {
+        if !matches!(self.schema_version, 1 | 2) || self.engines.work.len() > 128 || !compatible {
             return Err(format!(
                 "Unsupported plugin schema or Work requirement ({host_version})"
             ));
         }
+        let max_contributions = if self.schema_version == 1 { 8 } else { 32 };
         if !is_plugin_id(&self.id)
             || semver::Version::parse(&self.version).is_err()
             || !text(&self.name, 120, false)
             || self.resources.len() > 16
-            || self.contributions.len() > 8
-            || (self.resources.is_empty() && self.contributions.is_empty())
+            || self.contributions.len() > max_contributions
+            || (!self.needs_local_resources() && self.contributions.is_empty())
         {
             return Err("Invalid plugin identity, name or contribution count".into());
         }
@@ -163,6 +213,7 @@ impl Manifest {
                 return Err(format!("Invalid or duplicate resource {}", resource.name));
             }
         }
+        self.validate_dependencies()?;
         let mut ids = BTreeSet::new();
         let mut commands = BTreeSet::new();
         for contribution in &self.contributions {
@@ -187,9 +238,67 @@ impl Manifest {
                             text(&field.label, 120, false) && text(&field.text, 2048, true)
                         }),
                 ),
+                Contribution::Ui { id, .. } => (
+                    id,
+                    self.schema_version == 2 && ui::valid_contribution(contribution),
+                ),
             };
             if !valid || !identifier(id, 64, false) || !ids.insert(id) {
                 return Err(format!("Invalid or duplicate contribution {id}"));
+            }
+        }
+        ui::validate_targets(&self.contributions)
+    }
+
+    fn validate_dependencies(&self) -> Result<(), String> {
+        if (self.schema_version == 1 && !self.dependencies.is_empty())
+            || self.dependencies.len() > 16
+        {
+            return Err(
+                "Plugin dependencies require schema v2 and are limited to 16 entries".into(),
+            );
+        }
+        let mut keys = BTreeSet::new();
+        for dependency in &self.dependencies {
+            let label = format!("{} {}", kind_name(dependency.kind), dependency.name);
+            if !text(&dependency.version, 128, false) {
+                return Err(format!(
+                    "Invalid version requirement for dependency {label}"
+                ));
+            }
+            let requirement = semver::VersionReq::parse(&dependency.version)
+                .map_err(|_| format!("Invalid version requirement for dependency {label}"))?;
+            if !archive::portable_part(&dependency.name)
+                || dependency.name.starts_with('-')
+                || !keys.insert((
+                    kind_name(dependency.kind),
+                    dependency.name.to_ascii_lowercase(),
+                ))
+                || dependency
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|digest| !is_digest(digest))
+            {
+                return Err(format!("Invalid or duplicate dependency {label}"));
+            }
+            if let Some(resource) = self.resources.iter().find(|resource| {
+                resource.kind == dependency.kind && resource.name == dependency.name
+            }) {
+                let matches = semver::Version::parse(&resource.version)
+                    .is_ok_and(|version| requirement.matches(&version));
+                if !matches {
+                    return Err(format!(
+                        "Declared resource {label} {} does not satisfy dependency {}",
+                        resource.version, dependency.version
+                    ));
+                }
+                if let Some(digest) = &dependency.sha256
+                    && !matches!(&resource.source, Source::Global { sha256 } if sha256 == digest)
+                {
+                    return Err(format!(
+                        "Dependency {label} pins SHA-256 but its declared resource does not use the same global digest"
+                    ));
+                }
             }
         }
         Ok(())

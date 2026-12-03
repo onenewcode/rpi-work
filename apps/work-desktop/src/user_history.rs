@@ -179,14 +179,20 @@ pub(super) struct ContextPage {
     pub(super) highlight: Option<String>,
     before: Option<HistoryQuery>,
     after: Option<HistoryQuery>,
+    ends_at_latest_message: bool,
 }
 
 impl ContextPage {
+    pub(super) fn ends_at_latest_message(&self) -> bool {
+        self.ends_at_latest_message
+    }
+
     fn new(
         messages: Vec<Value>,
         highlight: Option<String>,
         before: Option<HistoryQuery>,
         after: Option<HistoryQuery>,
+        ends_at_latest_message: bool,
         start_at_top: bool,
     ) -> Self {
         let rows = present_rows(
@@ -215,6 +221,7 @@ impl ContextPage {
             highlight,
             before,
             after,
+            ends_at_latest_message,
         }
     }
 
@@ -230,6 +237,7 @@ impl ContextPage {
             highlight: Some(key),
             before: page.before.clone(),
             after: None,
+            ends_at_latest_message: false,
         }
     }
 }
@@ -367,6 +375,7 @@ impl Shell {
     }
 
     fn jump_to_live_user(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.plugin_ui.close_message_menu();
         self.user_history.clear_context();
         self.user_history.live_highlight = Some(key.clone());
         self.reading.jump_to_row(&self.transcript_scroll, key);
@@ -427,6 +436,7 @@ impl Shell {
             });
         });
         if context {
+            self.plugin_ui.close_message_menu();
             self.user_history.context_error = None;
             self.user_history.context_read = Some((task, abort));
         } else {
@@ -473,7 +483,14 @@ impl Shell {
                     .first_id
                     .filter(|_| page.has_more)
                     .map(HistoryQuery::Earlier);
-                let page = Rc::new(ContextPage::new(page.messages, None, before, None, false));
+                let page = Rc::new(ContextPage::new(
+                    page.messages,
+                    None,
+                    before,
+                    None,
+                    false,
+                    false,
+                ));
                 if context {
                     self.user_history.context = Some(page);
                 } else {
@@ -515,11 +532,13 @@ impl Shell {
                         .unwrap_or(&id);
                     format!("user/{physical_id}")
                 });
+                let ends_at_latest_message = after.is_none();
                 self.user_history.context = Some(Rc::new(ContextPage::new(
                     page.messages,
                     highlight,
                     before,
                     after,
+                    ends_at_latest_message,
                     query.after_id.is_some(),
                 )));
             }
@@ -918,6 +937,7 @@ impl Shell {
                         shell.open_native_user(id.clone(), leaf.clone(), window, cx)
                     }
                     Target::Legacy(page, key) => {
+                        shell.plugin_ui.close_message_menu();
                         shell.user_history.clear_context();
                         shell.user_history.context =
                             Some(Rc::new(ContextPage::select_legacy(page, key.clone())));
@@ -989,6 +1009,7 @@ impl Shell {
                     .child(
                         self.history_action("history-back-to-live", "回到最新消息")
                             .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.plugin_ui.close_message_menu();
                                 shell.user_history.clear_context();
                                 shell.user_history.live_highlight = None;
                                 let scroll = &shell.transcript_scroll;

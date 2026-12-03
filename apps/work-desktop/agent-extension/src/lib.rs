@@ -68,7 +68,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
     };
     let schema = StableToolSchema {
         name: StbString::from_string(TOOL.into()),
-        description: StbString::from_string("Read the bundled RpiWork Desktop guide for projects, conversations, drafts, attachments, approvals, review, settings, plugins, collaboration and reply formatting. Call for help using the desktop UI.".into()),
+        description: StbString::from_string("Read the bundled RpiWork Desktop guide for projects, conversations, drafts, attachments, approvals, review, settings, plugin installation and native dependencies, collaboration, and reply formatting. Call for help using the desktop UI and configuring plugin dependencies.".into()),
         parameters: StbString::from_string(r#"{"type":"object","properties":{},"additionalProperties":false}"#.into()),
     };
     let status = register(

@@ -2,12 +2,13 @@
 use std::sync::Arc;
 
 use gpui::{Context, Div, PathPromptOptions, Stateful, Task, div, prelude::*, px};
+use work_host::plugins::Preferences;
 use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, kind_name};
 
 use super::Shell;
 use crate::{
     data::Node,
-    shell::desktop_plugins::{HOST_VERSION, Store},
+    shell::desktop_plugins::{DevicePreferences, HOST_VERSION, Store},
 };
 
 #[derive(Default)]
@@ -26,20 +27,27 @@ impl Shell {
     pub(crate) fn refresh_plugin_registrations(&mut self, cx: &mut Context<Self>) {
         let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let observed = background
-                .spawn(async { work_host::plugins::Store::load() })
+            let (observed, preferences) = background
+                .spawn(async { (work_host::plugins::Store::load(), Preferences::load()) })
                 .await;
-            if let Ok(store) = observed {
-                let _ = this.update(cx, |shell, cx| {
-                    if store.revision > shell.desktop_plugins.archives.revision
-                        && cx
-                            .try_global::<Store>()
-                            .is_none_or(|current| current.revision < store.revision)
-                    {
-                        cx.set_global(Store(store));
-                    }
-                });
-            }
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(store) = observed
+                    && store.revision > shell.desktop_plugins.archives.revision
+                    && cx
+                        .try_global::<Store>()
+                        .is_none_or(|current| current.revision < store.revision)
+                {
+                    cx.set_global(Store(store));
+                }
+                if let Ok(preferences) = preferences
+                    && preferences.revision() > shell.desktop_plugins.preferences.revision()
+                    && cx
+                        .try_global::<DevicePreferences>()
+                        .is_none_or(|current| current.0.revision() < preferences.revision())
+                {
+                    cx.set_global(DevicePreferences(preferences));
+                }
+            });
         })
         .detach();
     }
@@ -61,6 +69,7 @@ impl Shell {
                 Err(error) => body.child(self.text(error.clone(), 13.0, palette.danger)),
             })
             .children(catalog.problems().map(|error| self.text(error.clone(), 13.0, palette.danger)))
+            .children(self.plugin_preference_error().map(|error| self.text(error.to_owned(), 13.0, palette.danger)))
             .child(self.text(self.tr("此设备的插件", "Plugins on This Device"), 15.0, palette.text))
             .when(catalog.archives.records().is_empty() && catalog.legacy().is_empty(), |body| {
                 body.child(self.text(self.tr("尚未安装插件。", "No plugins installed."), 13.0, palette.muted))
@@ -88,6 +97,10 @@ impl Shell {
                                 .child(self.text(field.label.clone(), 12.0, palette.muted))
                                 .child(self.text(field.text.clone(), 13.0, palette.text)))))
                     })))
+                    .when(enabled && compatible, |card| card.children(manifest.contributions.iter().filter_map(|item| {
+                        let Contribution::Ui { id, title, order, .. } = item else { return None; };
+                        Some(self.plugin_contribution_controls(&manifest.id, id, title, *order, cx))
+                    })))
                     .child(div().flex().flex_wrap().gap_2()
                         .child(self.plugin_button(gpui::SharedString::from(format!("plugin-toggle-{}", manifest.id)), if enabled { self.tr("停用", "Disable") } else { self.tr("启用", "Enable") }, !busy && (enabled || compatible))
                             .on_click(cx.listener(move |shell, _, _, cx| shell.change_plugin(id.clone(), Some(!enabled), cx))))
@@ -97,6 +110,82 @@ impl Shell {
             .children(catalog.legacy().iter().map(|plugin| div().p_3().rounded(px(8.0)).border_1().border_color(palette.line)
                 .child(self.text(plugin.name.clone(), 14.0, palette.text))
                 .child(self.text(format!("{} · {}", plugin.id, self.tr("本机旧版清单", "Local legacy manifest")), 12.0, palette.muted))))
+    }
+
+    fn plugin_contribution_controls(
+        &self,
+        plugin: &str,
+        contribution: &str,
+        title: &str,
+        default_order: i32,
+        cx: &Context<Self>,
+    ) -> Div {
+        let prefs = &self.desktop_plugins.preferences;
+        let hidden = prefs.is_hidden(plugin, contribution);
+        let order = prefs.order(plugin, contribution).unwrap_or(default_order);
+        let visibility_id =
+            gpui::SharedString::from(format!("plugin-visibility/{plugin}/{contribution}"));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.text(title.to_owned(), 13.0, self.palette.text))
+            .child(
+                self.plugin_button(
+                    visibility_id,
+                    if hidden {
+                        self.tr("显示", "Show")
+                    } else {
+                        self.tr("隐藏", "Hide")
+                    },
+                    true,
+                )
+                .on_click(cx.listener({
+                    let (plugin, contribution) = (plugin.to_owned(), contribution.to_owned());
+                    move |shell, _, _, cx| {
+                        let (plugin, contribution) = (plugin.clone(), contribution.clone());
+                        shell.save_plugin_preference(
+                            move || Preferences::set_hidden(&plugin, &contribution, !hidden),
+                            cx,
+                        );
+                    }
+                })),
+            )
+            .child(self.text(
+                format!("{} {order}", self.tr("排序", "Order")),
+                12.0,
+                self.palette.muted,
+            ))
+            .children(
+                [(-1_i32, "−"), (1_i32, "+")]
+                    .into_iter()
+                    .map(|(delta, label)| {
+                        let (plugin, contribution) = (plugin.to_owned(), contribution.to_owned());
+                        let id = gpui::SharedString::from(format!(
+                            "plugin-order/{plugin}/{contribution}/{delta}"
+                        ));
+                        let title = if delta < 0 {
+                            self.tr("减少排序值", "Decrease order")
+                        } else {
+                            self.tr("增加排序值", "Increase order")
+                        };
+                        self.navigation_tooltip(self.plugin_button(id, label, true), title)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                let (plugin, contribution) = (plugin.clone(), contribution.clone());
+                                shell.save_plugin_preference(
+                                    move || {
+                                        Preferences::set_order(
+                                            &plugin,
+                                            &contribution,
+                                            Some(order.saturating_add(delta)),
+                                        )
+                                    },
+                                    cx,
+                                );
+                            }))
+                    }),
+            )
     }
 
     fn plugin_button(
@@ -142,12 +231,27 @@ impl Shell {
                     palette.muted,
                 )
             }))
+            .children(manifest.dependencies.iter().map(|dependency| {
+                let required = self.tr("依赖", "Requires");
+                let kind = kind_name(dependency.kind);
+                let label = format!(
+                    "{required} {kind} {} · {}",
+                    dependency.name, dependency.version
+                );
+                let label = match &dependency.sha256 {
+                    Some(digest) => format!("{label} · SHA-256 {digest}"),
+                    None => label,
+                };
+                self.text(label, 13.0, palette.muted)
+            }))
             .children(manifest.contributions.iter().map(|item| {
                 let title = match item {
                     Contribution::PromptTemplate { command, label, .. } => {
                         format!("/{command} · {label}")
                     }
-                    Contribution::SettingsPanel { title, .. } => title.clone(),
+                    Contribution::SettingsPanel { title, .. } | Contribution::Ui { title, .. } => {
+                        title.clone()
+                    }
                 };
                 self.text(title, 13.0, palette.muted)
             }))
@@ -156,11 +260,15 @@ impl Shell {
     fn plugin_preview(&self, archive: &Archive, cx: &mut Context<Self>) -> Div {
         let manifest = archive.manifest();
         let busy = self.resource_settings.plugins.pending.is_some();
-        let available = manifest.resources.is_empty() || work_host::client().is_some();
+        let available = !manifest.needs_local_resources() || work_host::client().is_some();
         let native_code = manifest
             .resources
             .iter()
-            .any(|resource| resource.kind == NativeKind::Extension);
+            .any(|resource| resource.kind == NativeKind::Extension)
+            || manifest
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.kind == NativeKind::Extension);
         self.plugin_card(manifest)
             .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
             .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
@@ -226,13 +334,13 @@ impl Shell {
         let Some(preview) = page.preview.clone().filter(|_| page.pending.is_none()) else {
             return;
         };
-        let client = if preview.archive.manifest().resources.is_empty() {
-            None
-        } else {
+        let client = if preview.archive.manifest().needs_local_resources() {
             let Some(client) = work_host::client() else {
                 return;
             };
             Some(client)
+        } else {
+            None
         };
         let installed = self.tr("插件已安装。", "Plugin installed.");
         let installed_resource = self.tr("已安装", "Installed");

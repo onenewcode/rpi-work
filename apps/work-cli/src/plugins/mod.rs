@@ -8,7 +8,7 @@ use reqwest::Client;
 use semver::Version;
 use work_downloads::Url;
 use work_host::plugins::{Record, Store};
-use work_plugin_api::{Archive, canonical_plugin_id, is_plugin_id};
+use work_plugin_api::{Archive, canonical_plugin_id, is_plugin_id, kind_name};
 
 mod catalog;
 use catalog::Catalog;
@@ -243,7 +243,7 @@ impl Installer {
     ) -> Result<(), String> {
         let pending = Store::install(&archive, source, previous)?;
         let manifest = archive.manifest();
-        if !manifest.resources.is_empty() {
+        let resources = if manifest.needs_local_resources() {
             if self.owner.is_none() {
                 self.owner = Some(work_host::plugins::start_resource_owner()?);
             }
@@ -251,8 +251,10 @@ impl Installer {
             client
                 .install_local_plugin_resources(bytes, HOST_VERSION)
                 .await
-                .map_err(|error| error.to_string())?;
-        }
+                .map_err(|error| error.to_string())?
+        } else {
+            Vec::new()
+        };
         pending.commit().map_err(|error| {
             format!("Could not save the plugin registration: {error}. Retry with the same archive.")
         })?;
@@ -262,6 +264,19 @@ impl Installer {
             "Installed"
         };
         println!("{action} {} {}", manifest.id, manifest.version);
+        for dependency in &manifest.dependencies {
+            if let Some(resource) = resources.iter().find(|resource| {
+                resource.kind == dependency.kind && resource.name == dependency.name
+            }) {
+                println!(
+                    "Verified {} {} ({}) · SHA-256 {}",
+                    kind_name(resource.kind),
+                    resource.name,
+                    dependency.version,
+                    resource.sha256
+                );
+            }
+        }
         Ok(())
     }
 

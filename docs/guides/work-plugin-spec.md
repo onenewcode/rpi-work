@@ -1,4 +1,4 @@
-# RpiWork 插件归档规范 v1
+# RpiWork 插件归档规范
 
 RpiWork 插件是可在桌面安装的 TAR 归档。一份归档可组合工作台界面、原生 Package、独立 Skills 和预构建 rpi 扩展。每项资源可随包携带，也可精确引用本机 rpi 全局目录中已有的版本。只提供界面的归档可以独立安装。
 
@@ -27,7 +27,7 @@ rpi-work update --all
 rpi-work remove review-workbench
 ```
 
-`install`、`update` 和 `remove` 也接受目录或本机注册表中唯一的短名，例如 `review-workbench`。`install` 本地 TAR 或指定源表示信任该来源及插件随附的原生代码。包含全局资源的 TAR 需要本机已有可用的 `rpi`。CLI 会短时启动同一个本机资源所有者。若桌面或无头节点已占用同一数据目录，请先退出该本机宿主，再执行 CLI 安装或更新。仅含界面贡献的插件、查询和移除可以直接运行。已打开的桌面在窗口重新激活时读取注册变更。
+`install`、`update` 和 `remove` 也接受目录或本机注册表中唯一的短名，例如 `review-workbench`。`install` 本地 TAR 或指定源表示信任该来源及插件随附的原生代码。声明原生资源或依赖的 TAR 需要本机已有可用的 `rpi`。CLI 会短时启动同一个本机资源所有者。若桌面或无头节点已占用同一数据目录，请先退出该本机宿主，再执行 CLI 安装或更新。仅含界面贡献且没有原生依赖的插件、查询和移除可以直接运行。已打开的桌面在窗口重新激活时读取注册变更。
 
 更新默认使用安装时记录的目录。`update --all` 会跳过只从 TAR 导入的插件。可用 `update ID --source …` 将这类插件关联到发行源，或用 `install ./new-version.tar` 安装更高版本。更新保留当前启停状态，移除保留可被其他插件和会话使用的全局资源。同名全局资源须通过原生资源管理器处理版本冲突。
 
@@ -114,3 +114,52 @@ rpi-work search --source https://mirror.example/plugins/plugin-index.json
 - 归档格式和验证规则在共享 Rust 契约中，供桌面预览与运行时复用。[work-plugin-api](../../crates/foundation/work-plugin-api/src/lib.rs)
 - 桌面在 `src/plugins/` 下管理已注册的贡献项、设备存储和插件页。[插件目录](../../apps/work-desktop/src/plugins/mod.rs) · [插件页](../../apps/work-desktop/src/plugins/page.rs) · [设备注册](../../crates/host/work-host/src/plugins/store.rs)
 - 桌面通过本机私有控制接口传送预览时的同一份 TAR。节点重新校验，通过现有原生资源管理接口安装和回读。公共节点接口不提供 TAR 安装路由。[私有控制路由](../../crates/transport/work-node-service/src/routes.rs) · [节点安装器](../../crates/node/work-node-runtime/src/workspace/resources/plugin_install.rs)
+
+## 原生资源依赖 v2
+
+v2 清单可在顶层声明 `dependencies`，最多 16 项。每项通过 `kind` 和本机资源目录中的精确 `name` 标识一个 Extension、Skill 或 Package，`version` 使用 Cargo SemVer 范围。`sha256` 可选，填写资源目录报告的 `observed.sha256`。只声明 `dependencies` 的归档也可以安装。
+
+```json
+{
+  "dependencies": [
+    { "kind": "extension", "name": "review-helper", "version": ">=1.2, <2.0" },
+    { "kind": "skill", "name": "review-checklist", "version": "^1.0" },
+    { "kind": "package", "name": "review-kit", "version": "=2.4.1" }
+  ]
+}
+```
+
+- 同一归档的 `resources` 可以提供依赖，资源版本须满足声明的范围。随包资源和预构建扩展由归档校验覆盖。依赖指定摘要时，同名资源须使用 `global` 来源并指定相同摘要。
+- 其余依赖由本机 rpi 全局目录提供。受管理资源须有匹配的安装记录及实际摘要。由旧版原生安装器登记的资源须在依赖中固定摘要，并能从目录读到版本。项目作用域中的同名资源只可用于该项目的原生配置。
+- 桌面导入预览会列出依赖。桌面和 CLI 在安装或更新时先验证外部依赖，集中提示缺失、版本不符或摘要不符。需要一同安装的资源应随归档提供，外部依赖可通过原生资源管理器预先安装。归档注册和会话启用是两个操作，按项目和会话的现有资源配置选择要加载的内容。
+
+## 桌面挂载点 v2
+
+使用理解 `schemaVersion: 2` 的桌面与 CLI。v2 可混用原有 `promptTemplate`、`settingsPanel` 与新的 `ui` 贡献项，最多声明 32 项。归档、原生资源和版本约束沿用前面的规范。
+
+```sh
+COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-ui.tar \
+  -C examples/work-plugin-ui plugin.json
+```
+
+从「设置 → 集成 → 资源目录 → 插件」导入，或运行 `rpi-work install ./review-workbench-ui.tar`。安装后选择一个项目。首页和侧栏都有评审清单入口，点击后打开右侧页签。打开会话后可以在消息上复制正文用于评审，并用输入区按钮向草稿追加评审请求。设置中的开关会立即影响回合卡和页脚指标。[完整示例](../../examples/work-plugin-ui/plugin.json)
+
+| `slot` | 贡献 | 作用域与要求 |
+| --- | --- | --- |
+| `home.cards` | 首页和项目欢迎页卡片 | `device` 或 `project` 常用 |
+| `sidebar.entries` | 侧栏导航入口 | 需要 `action` |
+| `sidebar.footer.actions` | 侧栏底部动作 | 需要 `action` |
+| `conversation.message.actions` | 消息插件菜单项 | `session`，需要 `action` |
+| `conversation.turn.after` | 回合尾部卡片 | `session` |
+| `conversation.tool.result` | 工具结果下方卡片 | `session`，`tool` 为精确工具名称 |
+| `inspector.tabs` | 右侧页签 | 选中后展示内容 |
+| `composer.actions` | 输入区工具栏 | 需要 `action` |
+| `composer.footer.items` | 输入区页脚 | 使用 `metric` 时为 `session` |
+| `settings.menu.items` | 设置导航动作 | 打开插件设置页或右侧页签 |
+| `settings.sections` | 可搜索的插件设置页 | `fields` 支持 `toggle` 和 `choice` |
+
+- `ui` 贡献项必填 `id`、`slot` 和 `title`。`scope` 默认为 `device`，可设为 `project` 或 `session`。`order` 默认为 `0`，越小越靠前。插件页可隐藏单项并调整排序值。
+- `text` 是宿主渲染的纯文本。`metric` 可选 `inputTokens`、`outputTokens`、`contextPercent`。指标缺失时仅在有其他内容可显示时挂载。
+- `action` 支持 `openPanel`、`openSettings`、`insertDraft`、`copyText`、`copyMessage`。前两项的 `target` 是同一插件内对应贡献项的 ID，并须在来源作用域内可用。`insertDraft` 和 `copyText` 使用 `text`。`copyMessage` 只可在消息菜单使用，复制用户选中的那条消息。
+- `fields` 的 `toggle` 必填 `id`、`label` 和布尔 `default`。`choice` 还须给出非空 `options`，且字符串 `default` 必须在选项中。可用 `when: { "section": "设置贡献 ID", "field": "开关 ID", "equals": true }` 把某个贡献的可见性绑定到本插件的设置开关。
+- 首次安装 v2 后，当前 CLI 与桌面使用 `gpui-plugin-archives-v2.json`。原注册文件保留为旧版客户端的回退快照，旧版对该文件的后续修改只影响旧版视图。
