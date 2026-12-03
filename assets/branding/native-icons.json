@@ -13,6 +13,8 @@
     128,
     256
   ],
+  "macosArtworkScale": 0.8046875,
+  "macosCornerRadius": 214,
   "macosSizes": [
     128,
     256,
@@ -22,7 +24,8 @@
   "hashes": {
     "rpi-256.png": "0f0d7529361778c928b79e9637cc8db2b31a07bed20b6fb1748533fba90e2dea",
     "rpi-512.png": "90e0a95eb463de86c3d90c90f7f6bf8d93728db6a13ed331555f62c844a86195",
+    "rpi-macos-256.png": "95e31326deda1efa5f7ac4d119122a0a93066bbd7669a648a91a1b2d326ca34f",
     "rpi.ico": "f99b25fbb4a9d75a6393fb9cb048d9ea2df6881c4f7779bd59d05e8ca571cda2",
-    "rpi.icns": "cdc67a337e65921b658949adc02d363cc941b8ed92c0d39e7f5a8e7189ee2da0"
+    "rpi.icns": "8a62602ddbb8fb4c48b056eccb4982ae1b95176da5443e5a61d36ffa1b4cf19a"
   }
 }

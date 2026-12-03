@@ -37,19 +37,30 @@ bool work_mac_hide_workbench(void) {
 }
 @end
 
-bool work_mac_install_icons(void *view, const unsigned char *bytes, size_t length) {
+static NSImage *work_mac_image_from_bytes(const unsigned char *bytes, size_t length, CGFloat points) {
+    NSData *data = [NSData dataWithBytes:bytes length:length];
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    if (!image) return nil;
+    image.size = NSMakeSize(points, points);
+    return image;
+}
+
+bool work_mac_install_icons(
+    void *view,
+    const unsigned char *dock_bytes,
+    size_t dock_length,
+    const unsigned char *menu_bytes,
+    size_t menu_length
+) {
     NSWindow *window = ((__bridge NSView *)view).window;
     if (!window) return false;
     workbenchWindow = window;
     if (workbenchStatusItem) return true;
 
-    NSData *data = [NSData dataWithBytes:bytes length:length];
-    NSImage *dockImage = [[NSImage alloc] initWithData:data];
-    if (!dockImage) return false;
+    NSImage *dockImage = work_mac_image_from_bytes(dock_bytes, dock_length, 128);
+    NSImage *menuImage = work_mac_image_from_bytes(menu_bytes, menu_length, 18);
+    if (!dockImage || !menuImage) return false;
     NSApp.applicationIconImage = dockImage;
-
-    NSImage *menuImage = [dockImage copy];
-    menuImage.size = NSMakeSize(18, 18);
     menuImage.template = NO;
 
     NSStatusBar *bar = NSStatusBar.systemStatusBar;

@@ -5,21 +5,37 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { chromium } = require('../support/browser.cjs');
+const {
+  macosArtworkScale,
+  macosCornerRadius,
+  macosSizes,
+  buildMacosSvg,
+} = require('../../tools/dev/brand-icons.cjs');
 const root = path.resolve(__dirname, '../..');
 const directory = path.join(root, 'assets/branding');
+const macosOnly = process.argv.includes('--macos');
 const read = name => fs.readFileSync(path.join(directory, name));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 (async () => {
   const metadata = JSON.parse(read('native-icons.json'));
   const svg = read('rpi.svg');
   const mark = read('rpi-gear.png');
+  const macosSvg = buildMacosSvg(mark);
   assert.equal(metadata.markSource, 'rpi-gear.png');
   assert.equal(metadata.markSourceSha256, sha256(mark));
   assert(svg.toString().includes(`href="data:image/png;base64,${mark.toString('base64')}"`),
     'packaging icons must embed the exact supplied logo used by the UI');
   assert.equal(metadata.sourceSha256, sha256(svg));
   for (const [name, expected] of Object.entries(metadata.hashes)) assert.equal(sha256(read(name)), expected, name);
-  const frames = [{ name: 'PNG256', size: 256, bytes: read('rpi-256.png') }, { name: 'PNG512', size: 512, bytes: read('rpi-512.png') }];
+  assert.equal(metadata.macosArtworkScale, macosArtworkScale);
+  assert.equal(metadata.macosCornerRadius, macosCornerRadius);
+  assert.deepEqual(metadata.macosSizes, macosSizes);
+  const frames = [
+    { name: 'MacOSPNG256', size: 256, svg: macosSvg, bytes: read('rpi-macos-256.png') },
+  ];
+  if (!macosOnly) {
+    frames.push({ name: 'PNG256', size: 256, bytes: read('rpi-256.png') }, { name: 'PNG512', size: 512, bytes: read('rpi-512.png') });
+  }
   const ico = read('rpi.ico');
   assert.equal(ico.readUInt16LE(0), 0); assert.equal(ico.readUInt16LE(2), 1);
   assert.equal(ico.readUInt16LE(4), metadata.windowsSizes.length);
@@ -29,7 +45,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
     assert.equal(ico.readUInt16LE(entry+6), 32);
     const offset = ico.readUInt32LE(entry+12), length = ico.readUInt32LE(entry+8);
     assert(offset >= 6+16*metadata.windowsSizes.length && offset+length <= ico.length);
-    frames.push({ name: `ICO${size}`, size, bytes: ico.subarray(offset,offset+length) });
+    if (!macosOnly) frames.push({ name: `ICO${size}`, size, bytes: ico.subarray(offset,offset+length) });
   });
   const icns = read('rpi.icns');
   assert.equal(icns.toString('ascii',0,4), 'icns'); assert.equal(icns.readUInt32BE(4), icns.length);
@@ -37,7 +53,8 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
   for (let offset=8;offset<icns.length;) {
     const type=icns.toString('ascii',offset,offset+4), length=icns.readUInt32BE(offset+4);
     assert(length>8 && offset+length<=icns.length && sizes[type]);
-    actualSizes.push(sizes[type]); frames.push({ name:type,size:sizes[type],bytes:icns.subarray(offset+8,offset+length) });
+    actualSizes.push(sizes[type]);
+    frames.push({ name:type, size:sizes[type], svg:macosSvg, bytes:icns.subarray(offset+8,offset+length) });
     offset+=length;
   }
   assert.deepEqual(actualSizes,metadata.macosSizes);
@@ -47,10 +64,12 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
   assert.equal(android.markSourceSha256, sha256(mark));
   assert.deepEqual(android.adaptive, { layerPixels:432, markPixels:256, insetPixels:88 });
   for (const [name, expected] of Object.entries(android.hashes)) assert.equal(sha256(read(`android/${name}`)), expected, name);
-  for (const [density,size] of [['mdpi',48],['hdpi',72],['xhdpi',96],['xxhdpi',144],['xxxhdpi',192]]) {
-    frames.push({ name:`Android-${density}`,size,bytes:read(`android/mipmap-${density}/ic_launcher.png`) });
+  if (!macosOnly) {
+    for (const [density,size] of [['mdpi',48],['hdpi',72],['xhdpi',96],['xxhdpi',144],['xxxhdpi',192]]) {
+      frames.push({ name:`Android-${density}`,size,bytes:read(`android/mipmap-${density}/ic_launcher.png`) });
+    }
+    frames.push({ name:'Android-adaptive',size:432,markSize:256,inset:88,bytes:read('android/drawable-nodpi/rpi_launcher_foreground.png') });
   }
-  frames.push({ name:'Android-adaptive',size:432,markSize:256,inset:88,bytes:read('android/drawable-nodpi/rpi_launcher_foreground.png') });
   const adaptive = read('android/mipmap-anydpi-v26/ic_launcher.xml').toString();
   assert(adaptive.includes('@color/rpi_launcher_background') && adaptive.includes('@drawable/rpi_launcher_foreground'));
   assert(read('android/values/rpi_launcher.xml').toString().includes('#f4f1e9'));
@@ -78,13 +97,16 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
           }
         }
         return {width:actual.width,height:actual.height,maxDifference};
-      },{svg:svg.toString('base64'),png:frame.bytes.toString('base64'),size:frame.size,markSize:frame.markSize??frame.size,inset:frame.inset??0});
+      },{svg:(frame.svg??svg).toString('base64'),png:frame.bytes.toString('base64'),size:frame.size,markSize:frame.markSize??frame.size,inset:frame.inset??0});
       assert.equal(proof.width,frame.size);assert.equal(proof.height,frame.size);assert(proof.maxDifference<=2, `${frame.name}: SVG raster drift ${proof.maxDifference}`);
       results.push({name:frame.name,...proof});
       await page.close();
     }
   } finally {await browser.close();}
+  fs.mkdirSync('artifacts', { recursive: true });
   fs.writeFileSync('artifacts/icon-alignment-native-assets.json',JSON.stringify({passed:true,sourceSha256:sha256(svg),frames:results.filter(r=>!r.name.startsWith('Android-')),scope:'Local SVG/raster/container equivalence; not macOS/Android installation acceptance'},null,2));
-  fs.writeFileSync('artifacts/android-official-icon-assets.json',JSON.stringify({passed:true,sourceSha256:sha256(svg),frames:results.filter(r=>r.name.startsWith('Android-')),scope:'Committed legacy/adaptive pixel equivalence, not APK or device installation acceptance'},null,2));
-  console.log(`PASS ${frames.length} desktop and Android icon frames match the exact Web SVG; hashes, safe-zone padding and dimensions verified`);
+  if (!macosOnly) {
+    fs.writeFileSync('artifacts/android-official-icon-assets.json',JSON.stringify({passed:true,sourceSha256:sha256(svg),frames:results.filter(r=>r.name.startsWith('Android-')),scope:'Committed legacy/adaptive pixel equivalence, not APK or device installation acceptance'},null,2));
+  }
+  console.log(`PASS ${frames.length} ${macosOnly ? 'macOS' : 'desktop and Android'} icon frames match the exact Web SVG; hashes, safe-zone padding and dimensions verified`);
 })().catch(error=>{console.error(error);process.exitCode=1;});
