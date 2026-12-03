@@ -39,9 +39,14 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(scans, 1);
-    expect(find.text('最近会话'), findsOneWidget);
-    expect(find.text('项目'), findsOneWidget);
-    expect(find.text('梳理项目结构'), findsOneWidget);
+    expect(find.text('今天想做点什么？'), findsOneWidget);
+    expect(find.text('了解项目'), findsOneWidget);
+    expect(find.text('最近会话'), findsNothing);
+    await _openDrawer(tester);
+    expect(_drawerText('最近会话'), findsOneWidget);
+    expect(_drawerText('项目'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭会话侧栏'));
+    await tester.pumpAndSettle();
     expect(find.text('附近节点'), findsNothing);
     final composer = find.byKey(const ValueKey('welcome-composer'));
     expect(tester.widget<TextField>(composer).readOnly, isTrue);
@@ -49,10 +54,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('附近节点'), findsOneWidget);
     expect(find.text('连接节点后即可开始对话。'), findsOneWidget);
-    expect(scans, 1);
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('梳理项目结构'));
+    await tester.tap(find.text('了解项目'));
     await tester.pumpAndSettle();
     expect(find.text('附近节点'), findsOneWidget);
     await tester.tap(find.byType(BackButton));
@@ -120,7 +124,9 @@ void main() {
           ),
         ),
       );
-      await _waitForWidget(tester, find.text('Cached work'));
+      await _waitForWidget(tester, find.text('/work/alpha'));
+      await _openDrawer(tester);
+      expect(_drawerText('Cached work'), findsOneWidget);
       expect(find.text('附近节点'), findsNothing);
       await tester.tap(find.text('Cached work'));
       await _waitForWidget(tester, find.text('Cached reply'));
@@ -128,6 +134,37 @@ void main() {
     expect(find.text('Cached reply'), findsOneWidget);
     expect(find.byTooltip('离线'), findsOneWidget);
   });
+
+  testWidgets(
+    'uses the project shown on the draft card and allows switching it',
+    (tester) async {
+      _setViewport(tester, const Size(390, 820));
+      final node = _Node(_catalog())..commands = {'prompt'};
+      final draft = TextEditingController(text: 'Review the project');
+      addTearDown(draft.dispose);
+      await tester.pumpWidget(
+        WorkMobileApp(
+          home: WorkspaceScreen(
+            node: node,
+            welcomeDraft: draft,
+            disconnect: () => fail('Unexpected disconnect'),
+            authorizationLost: () => fail('Unexpected authorization loss'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('/work/alpha'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('/work/beta'));
+      await tester.pumpAndSettle();
+      expect(find.text('/work/beta'), findsOneWidget);
+      expect(node.sessionProjects, isEmpty);
+      await tester.tap(find.byTooltip('发送消息'));
+      await tester.pumpAndSettle();
+      expect(node.sessionProjects, ['beta']);
+      expect(node.prompts, [('new', 'Review the project')]);
+    },
+  );
 
   for (final interrupted in [false, true]) {
     testWidgets(
@@ -339,6 +376,8 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(const WorkMobileApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Open session sidebar'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();

@@ -70,6 +70,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   SessionSummary? _selected;
   String? _liveSessionStatus;
   String? _projectId;
+  String? _welcomeProjectId;
   NodeException? _error;
   Timer? _refreshTimer;
   Future<void>? _loading;
@@ -290,12 +291,33 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
+  WorkProject? get _welcomeProject {
+    final projects = _catalog?.projects ?? const <WorkProject>[];
+    final id =
+        _welcomeProjectId ??
+        _catalog?.sessions
+            .where((session) => session.id == _lastSessionId)
+            .firstOrNull
+            ?.projectId;
+    return projects.where((project) => project.id == id).firstOrNull ??
+        projects.firstOrNull;
+  }
+
+  Future<void> _selectWelcomeProject() async {
+    final projects = _catalog?.projects ?? const <WorkProject>[];
+    if (projects.isEmpty) return;
+    _welcomeFocus.unfocus();
+    final id = await _chooseProject(projects);
+    if (mounted && id != null) setState(() => _welcomeProjectId = id);
+  }
+
   Future<void> _sendWelcome() async {
     final draft = widget.welcomeDraft!;
     if (draft.text.trim().isEmpty) {
       await _focusWelcome();
       return;
     }
+    final visibleProjectId = _welcomeProject?.id;
     if (!await _ensureWelcomeConnection(refresh: true) || !mounted) return;
     final node = widget.node!;
     _welcomeFocus.unfocus();
@@ -304,11 +326,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       await _createProject();
       return;
     }
-    final projectId =
-        _projectId ??
-        (projects.length == 1
-            ? projects.single.id
-            : await _chooseProject(projects));
+    final projectId = projects.any((project) => project.id == visibleProjectId)
+        ? visibleProjectId
+        : await _chooseProject(projects);
     if (!mounted || projectId == null || _busy || draft.text.trim().isEmpty) {
       return;
     }
@@ -363,6 +383,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           sessions: _catalog?.sessions ?? const [],
         );
         _projectId = project.id;
+        _welcomeProjectId = project.id;
         _nodeOpen = true;
         _openProjects.add(project.id);
       });
@@ -370,7 +391,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   }
 
   Future<void> _newSession({String? inProject}) async {
-    if (widget.welcomeDraft != null && !await _ensureWelcomeConnection()) {
+    if (widget.welcomeDraft != null) {
+      setState(() {
+        _welcomeProjectId = inProject ?? _welcomeProjectId;
+        _selected = null;
+        _liveSessionStatus = null;
+      });
       return;
     }
     if (!mounted) return;
@@ -397,6 +423,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 icon: LucideIcons300.folder,
                 label: project.name,
                 description: project.path,
+                selected:
+                    widget.welcomeDraft != null &&
+                    project.id == _welcomeProject?.id,
                 onPressed: () => Navigator.pop(context, project.id),
               ),
           ],
@@ -908,6 +937,135 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     ),
   );
 
+  Widget _welcomeWorkspace(TextEditingController draft) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final project = _welcomeProject;
+    final busy = _busy || _checkingInput;
+    final chooseProject = project == null ? null : _selectWelcomeProject;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: theme.appBarTheme.systemOverlayStyle!,
+      child: Scaffold(
+        backgroundColor: colors.surfaceContainerLow,
+        drawer: _sessionDrawer(),
+        body: SafeArea(
+          child: Column(
+            children: [
+              Material(
+                color: colors.surface,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  child: Row(
+                    children: [
+                      Builder(
+                        builder: (context) => IconButton(
+                          tooltip: context.tr('打开会话侧栏', 'Open session sidebar'),
+                          onPressed: Scaffold.of(context).openDrawer,
+                          icon: const Icon(LucideIcons300.panelLeft, size: 21),
+                        ),
+                      ),
+                      Expanded(
+                        child: InkWell(
+                          onTap: busy ? null : chooseProject,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        project?.name ?? 'RpiWork',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.labelMedium
+                                            ?.copyWith(
+                                              color: colors.onSurfaceVariant,
+                                            ),
+                                      ),
+                                      Text(
+                                        context.tr('新建会话', 'New session'),
+                                        style: theme.textTheme.titleMedium
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                if (chooseProject != null)
+                                  const Icon(
+                                    LucideIcons300.chevronDown,
+                                    size: 18,
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: context.tr('节点连接', 'Node connections'),
+                        onPressed: widget.disconnect,
+                        icon: Icon(
+                          _online ? workNodeIcon : LucideIcons300.unplug,
+                          size: 20,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const Divider(),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final welcome = WorkspaceWelcome(
+                      draft: draft,
+                      focus: _welcomeFocus,
+                      online: _online,
+                      busy: busy,
+                      onInput: _focusWelcome,
+                      onSend: _sendWelcome,
+                      project: project,
+                      onChooseProject: chooseProject,
+                    );
+                    if (constraints.maxWidth < 760) return welcome;
+                    return Row(
+                      children: [
+                        SizedBox(
+                          width: 304,
+                          child: ColoredBox(
+                            color: colors.surface,
+                            child: Column(
+                              children: [
+                                Expanded(child: _navigationList()),
+                                WorkSettingsFooter(onPressed: _showSettings),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const VerticalDivider(),
+                        Expanded(child: welcome),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final selected = _selected;
@@ -985,6 +1143,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       );
     }
 
+    if (widget.welcomeDraft case final draft?) return _welcomeWorkspace(draft);
+
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -995,9 +1155,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         body: SafeArea(
           child: Center(
             child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: widget.welcomeDraft == null ? 720 : 1060,
-              ),
+              constraints: const BoxConstraints(maxWidth: 720),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(10, 8, 10, 12),
                 child: Material(
@@ -1033,13 +1191,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 style: theme.textTheme.titleMedium!.copyWith(
                                   fontWeight: FontWeight.w700,
                                 ),
-                                child: widget.welcomeDraft == null
-                                    ? const WorkWordmark(logoSize: 34)
-                                    : Text(context.tr('工作区', 'Workspace')),
+                                child: const WorkWordmark(logoSize: 34),
                               ),
                             ),
-                            if (widget.welcomeDraft != null ||
-                                node?.keepsHistory == true)
+                            if (node?.keepsHistory == true)
                               IconButton(
                                 tooltip: context.tr('节点连接', 'Node connections'),
                                 onPressed: widget.disconnect,
@@ -1049,46 +1204,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         ),
                       ),
                       const Divider(),
-                      if (widget.welcomeDraft case final draft?)
-                        Expanded(
-                          child: LayoutBuilder(
-                            builder: (context, constraints) {
-                              final welcome = WorkspaceWelcome(
-                                draft: draft,
-                                focus: _welcomeFocus,
-                                online: _online,
-                                busy: _busy || _checkingInput,
-                                onInput: _focusWelcome,
-                                onSend: _sendWelcome,
-                                projectName: _projectNames[_projectId],
-                              );
-                              if (constraints.maxWidth >= 760) {
-                                return Row(
-                                  children: [
-                                    SizedBox(
-                                      width: 355,
-                                      child: _navigationList(),
-                                    ),
-                                    const VerticalDivider(),
-                                    Expanded(child: welcome),
-                                  ],
-                                );
-                              }
-                              return Column(
-                                children: [
-                                  Expanded(
-                                    child: _navigationList(
-                                      welcome: welcome.shortcuts(context),
-                                    ),
-                                  ),
-                                  welcome.composer(context),
-                                ],
-                              );
-                            },
-                          ),
-                        )
-                      else
-                        Expanded(child: _navigationList()),
+                      Expanded(child: _navigationList()),
                       if (MediaQuery.viewInsetsOf(context).bottom == 0)
                         WorkSettingsFooter(onPressed: _showSettings),
                     ],
@@ -1110,7 +1226,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
-  Widget _navigationList({VoidCallback? closeDrawer, Widget? welcome}) {
+  Widget _navigationList({VoidCallback? closeDrawer}) {
     final compact = closeDrawer != null;
     final catalog = _catalog;
     final projects = catalog?.projects ?? const <WorkProject>[];
@@ -1180,7 +1296,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ? const EdgeInsets.fromLTRB(10, 6, 10, 12)
             : const EdgeInsets.fromLTRB(16, 12, 16, 16),
         children: [
-          ?welcome,
           Row(
             children: [
               Expanded(
@@ -1195,7 +1310,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               if (compact) ...[
                 IconButton(
                   tooltip: context.tr('新建会话', 'New session'),
-                  onPressed: _busy || projects.isEmpty
+                  onPressed:
+                      _busy || (projects.isEmpty && widget.welcomeDraft == null)
                       ? null
                       : () {
                           closeDrawer();
