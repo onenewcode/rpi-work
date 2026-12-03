@@ -17,6 +17,7 @@ futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["socks"] }
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }

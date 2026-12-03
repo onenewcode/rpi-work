@@ -22,11 +22,8 @@ pub fn app_download_url() -> Result<Url, String> {
     }
 }
 
-fn release_asset(version: &str, name: &str) -> Result<Url, String> {
-    Ok(append_path(
-        release_page()?,
-        &["download", &format!("v{version}"), name],
-    ))
+fn release_asset(base: Url, version: &str, name: &str) -> Url {
+    append_path(base, &["download", &format!("v{version}"), name])
 }
 pub const PUBLIC_KEY: &str = include_str!("../update-public-key.txt");
 const MAX_MANIFEST: usize = 256 * 1024;
@@ -57,7 +54,11 @@ pub struct Release {
 }
 impl Release {
     pub fn download_url(&self) -> Result<Url, String> {
-        release_asset(&self.manifest.version, &self.artifact.name)
+        Ok(release_asset(
+            release_page()?,
+            &self.manifest.version,
+            &self.artifact.name,
+        ))
     }
 }
 
@@ -184,13 +185,20 @@ async fn bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, S
     Ok(bytes)
 }
 
-async fn latest_metadata(client: &reqwest::Client) -> Result<Option<serde_json::Value>, String> {
+async fn latest_metadata(
+    client: &reqwest::Client,
+    mirror: Option<&Url>,
+) -> Result<Option<serde_json::Value>, String> {
+    let url = match mirror {
+        Some(base) => append_path(base.clone(), &["latest.json"]),
+        None => required_url("RPI_WORK_UPDATE_METADATA_URL")?,
+    };
     let response = client
-        .get(required_url("RPI_WORK_UPDATE_METADATA_URL")?)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("无法连接更新服务：{e}"))?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    if mirror.is_none() && response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     serde_json::from_slice(&bounded(response, MAX_MANIFEST).await?)
@@ -200,7 +208,7 @@ async fn latest_metadata(client: &reqwest::Client) -> Result<Option<serde_json::
 
 pub async fn check(current: &str) -> Result<Option<Release>, String> {
     let client = http_client()?;
-    let Some(metadata) = latest_metadata(&client).await? else {
+    let Some(metadata) = latest_metadata(&client, None).await? else {
         return Ok(None);
     };
     if has_asset(&metadata, GPUI_MANIFEST) && !has_asset(&metadata, "update.json") {
@@ -239,7 +247,7 @@ pub async fn check(current: &str) -> Result<Option<Release>, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let manifest = signed_manifest(&client, version, "update.json").await?;
+        let manifest = signed_manifest(&client, release_page()?, version, "update.json").await?;
         select_release(manifest, current, target())
     }
 }
@@ -257,11 +265,12 @@ fn has_asset(metadata: &serde_json::Value, name: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 async fn signed_manifest(
     client: &reqwest::Client,
+    base: Url,
     version: &str,
     name: &str,
 ) -> Result<Manifest, String> {
-    let url = release_asset(version, name)?;
-    let signature_url = release_asset(version, &format!("{name}.sig"))?;
+    let url = release_asset(base.clone(), version, name);
+    let signature_url = release_asset(base, version, &format!("{name}.sig"));
     let manifest = bounded(
         client.get(url).send().await.map_err(|e| e.to_string())?,
         MAX_MANIFEST,

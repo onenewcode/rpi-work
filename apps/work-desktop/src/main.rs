@@ -157,6 +157,7 @@ fn prepare_workbench(
     view.update(cx, |shell, cx| {
         cx.observe_global::<updates::Updates>(|_, cx| cx.notify())
             .detach();
+        shell.sync_update_network(cx);
         if ready {
             updates::Updates::start(shell.automatic_updates(), cx);
         }

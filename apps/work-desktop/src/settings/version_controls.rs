@@ -1,12 +1,20 @@
 use std::path::Path;
 
 use gpui::{
-    Context, Div, FontWeight, PathPromptOptions, PromptButton, PromptLevel, Window, div,
-    prelude::*, px,
+    Context, Div, Entity, FontWeight, PathPromptOptions, PromptButton, PromptLevel, Stateful,
+    Window, div, prelude::*, px,
 };
+use gpui_component::input::{Input, InputState};
+use work_update::native::gpui::{NetworkField, NetworkSettings};
 
-use super::{HostStatus, Shell, UpdateStatus, Updates};
+use super::{HostStatus, SaveStatus, Shell, UpdateStatus, Updates};
 use crate::updates::HostPathStatus;
+
+pub(super) struct NetworkForm {
+    proxy: Entity<InputState>,
+    cdn: Entity<InputState>,
+    error: Option<&'static str>,
+}
 
 fn app_candidate(status: &UpdateStatus) -> Option<(&str, bool)> {
     match status {
@@ -17,6 +25,152 @@ fn app_candidate(status: &UpdateStatus) -> Option<(&str, bool)> {
 }
 
 impl Shell {
+    pub(super) fn update_network_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        self.setting_choice(
+            "settings-update-network",
+            self.tr("代理设置和 CDN 加速", "Proxy and CDN Settings"),
+            self.settings.update_network_form.is_some(),
+        )
+        .track_focus(&self.settings.update_network_button)
+        .on_click(cx.listener(|shell, _, window, cx| {
+            if !shell.close_update_network(window, cx) {
+                shell.open_update_network(window, cx);
+            }
+        }))
+    }
+
+    fn open_update_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let network = &self.preferences.update_network;
+        let proxy = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:7890")
+                .default_value(network.proxy().unwrap_or_default().to_owned())
+        });
+        let cdn = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://cdn.example.com/rpi-work/releases")
+                .default_value(network.cdn().unwrap_or_default().to_owned())
+        });
+        proxy.update(cx, |input, cx| input.focus(window, cx));
+        self.settings.update_network_form = Some(NetworkForm {
+            proxy,
+            cdn,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_update_network(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings.update_network_form.take().is_none() {
+            return false;
+        }
+        self.settings.update_network_button.focus(window);
+        cx.notify();
+        true
+    }
+
+    fn save_update_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.settings.update_network_form else {
+            return;
+        };
+        let network =
+            NetworkSettings::parse(&form.proxy.read(cx).value(), &form.cdn.read(cx).value());
+        let error = match network {
+            Ok(network) => {
+                let previous = std::mem::replace(&mut self.preferences.update_network, network);
+                if self.settings.file.save(&mut self.preferences).is_ok() {
+                    self.device_preferences_changed();
+                    self.settings.save_status = SaveStatus::Saved;
+                    self.sync_update_network(cx);
+                    self.close_update_network(window, cx);
+                    return;
+                }
+                self.preferences.update_network = previous;
+                self.tr(
+                    "保存更新网络设置失败。",
+                    "Could not save update network settings.",
+                )
+            }
+            Err(NetworkField::Proxy) => {
+                form.proxy.update(cx, |input, cx| input.focus(window, cx));
+                self.tr(
+                    "请输入仅含主机和端口的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址。",
+                    "Enter an HTTP, HTTPS, SOCKS5, or SOCKS5H proxy URL with a host and optional port.",
+                )
+            }
+            Err(NetworkField::Cdn) => {
+                form.cdn.update(cx, |input, cx| input.focus(window, cx));
+                self.tr(
+                    "请输入 CDN 的 HTTPS 发布目录地址。",
+                    "Enter the HTTPS releases directory of the CDN.",
+                )
+            }
+        };
+        if let Some(form) = &mut self.settings.update_network_form {
+            form.error = Some(error);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn update_network_form(&self, cx: &Context<Self>) -> Option<Div> {
+        let form = self.settings.update_network_form.as_ref()?;
+        let palette = self.palette;
+        let field = |label, input| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(self.text(label, 13.0, palette.text))
+                .child(Input::new(input).cleanable(true))
+        };
+        Some(div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette.line)
+            .child(self.text(
+                self.tr(
+                    "用于 RpiWork 应用检查和下载更新。留空的字段沿用默认设置。",
+                    "Used to check for and download RpiWork app updates. Leave a field blank to use its default.",
+                ),
+                13.0,
+                palette.muted,
+            ))
+            .child(field(self.tr("代理地址", "Proxy URL"), &form.proxy))
+            .child(field(self.tr("CDN 发布目录", "CDN Releases URL"), &form.cdn))
+            .child(self.text(
+                self.tr("CDN 发布目录需提供 latest.json 和对应版本的下载文件。", "The CDN releases directory must provide latest.json and the versioned download files."),
+                12.0,
+                palette.muted,
+            ))
+            .when_some(form.error, |panel, error| {
+                panel.child(self.text(error, 13.0, palette.danger))
+            })
+            .child(
+                div().flex().flex_wrap().gap_2()
+                    .child(
+                        self.setting_choice("save-update-network", self.tr("保存", "Save"), true)
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.save_update_network(window, cx);
+                            })),
+                    )
+                    .child(
+                        self.setting_choice("cancel-update-network", self.tr("取消", "Cancel"), false)
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.close_update_network(window, cx);
+                            })),
+                    ),
+            )
+        )
+    }
+
     pub(super) fn confirm_app_update(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((version, ready)) = app_candidate(&cx.global::<Updates>().status) else {
             return;

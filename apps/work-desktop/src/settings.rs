@@ -17,6 +17,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use work_core::api::NativeKind;
+use work_update::native::gpui::NetworkSettings;
 use work_viewmodel::theme::theme_contract::Theme;
 
 pub(super) use self::avatars::AvatarRole;
@@ -129,6 +130,7 @@ pub(super) struct Preferences {
     pub(super) code_numbers: bool,
     pub(super) show_context: bool,
     automatic_updates: bool,
+    update_network: NetworkSettings,
     pub(super) detached_review: bool,
     pub(super) notify_finish: bool,
     pub(super) navigation: super::navigation::Preferences,
@@ -150,6 +152,7 @@ impl Default for Preferences {
             code_numbers: true,
             show_context: true,
             automatic_updates: true,
+            update_network: NetworkSettings::default(),
             detached_review: false,
             notify_finish: false,
             navigation: super::navigation::Preferences::default(),
@@ -194,6 +197,8 @@ impl Preferences {
             automatic_updates: value["automaticUpdates"]
                 .as_bool()
                 .unwrap_or(default.automatic_updates),
+            update_network: file::read_update_network(value.get("updateNetwork"))
+                .unwrap_or_default(),
             detached_review: value["detachedReview"]
                 .as_bool()
                 .unwrap_or(default.detached_review),
@@ -217,6 +222,10 @@ impl Preferences {
             "codeNumbers": self.code_numbers,
             "showContext": self.show_context,
             "automaticUpdates": self.automatic_updates,
+            "updateNetwork": {
+                "proxy": self.update_network.proxy().unwrap_or_default(),
+                "cdn": self.update_network.cdn().unwrap_or_default(),
+            },
             "detachedReview": self.detached_review,
             "notifyFinish": self.notify_finish,
             "navigation": self.navigation.value(),
@@ -568,7 +577,7 @@ impl Field {
                 "自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json"
             }
             Self::AppUpdate => {
-                "自动更新 更新日志 检查 下载 安装 重启 版本 update version changelog"
+                "自动更新 更新日志 代理设置和 CDN 加速 检查 下载 安装 重启 版本 update version changelog proxy and cdn settings"
             }
         }
     }
@@ -699,6 +708,8 @@ pub(super) struct Panel {
     reveal: bool,
     content_scroll: ScrollHandle,
     save_status: SaveStatus,
+    update_network_form: Option<version_controls::NetworkForm>,
+    update_network_button: FocusHandle,
     file: SettingsFile,
     _file_watcher: Option<Task<()>>,
     file_open_error: Option<String>,
@@ -778,6 +789,8 @@ impl Panel {
             reveal: false,
             content_scroll: ScrollHandle::new(),
             save_status: SaveStatus::Idle,
+            update_network_form: None,
+            update_network_button: cx.focus_handle().tab_stop(true),
             file,
             _file_watcher: watcher,
             file_open_error: None,
@@ -873,6 +886,10 @@ impl Shell {
         self.preferences.automatic_updates
     }
 
+    pub(crate) fn sync_update_network(&self, cx: &mut Context<Self>) {
+        Updates::set_network(self.preferences.update_network.clone(), cx);
+    }
+
     pub(super) fn apply_appearance(&mut self, appearance: WindowAppearance, force: bool) {
         let dark = match self.preferences.color {
             ColorMode::System => matches!(
@@ -927,6 +944,7 @@ impl Shell {
             if git_enabled != self.preferences.entries.shows(Entry::Git) {
                 self.reset_project_files(cx);
             }
+            self.sync_update_network(cx);
             Updates::set_automatic(self.preferences.automatic_updates, cx);
             if !self.settings.file.has_pending_changes(&self.preferences) {
                 self.settings.save_status = if self.settings.open {
@@ -1189,6 +1207,7 @@ impl Shell {
         self.settings.browse = false;
         self.settings.target = None;
         self.settings.reveal = false;
+        self.settings.update_network_form = None;
         self.close_settings_json();
         self.settings.file_open_error = None;
         if matches!(
@@ -1214,6 +1233,9 @@ impl Shell {
             self.clear_resource_detail();
         }
         let panel = &mut self.settings;
+        if destination.section != Section::About {
+            panel.update_network_form = None;
+        }
         panel.section = destination.section;
         panel.target = destination.field;
         panel.reveal = true;
@@ -1641,6 +1663,10 @@ impl Shell {
                     || self.close_rpi_host_modal(window, cx)
                 {
                     // Focus is restored by the modal close handler.
+                } else if self.settings.section == Section::About
+                    && self.close_update_network(window, cx)
+                {
+                    // Focus returns to the update network button.
                 } else if self.settings_form_open() {
                     self.dismiss_settings_form(window, cx);
                 } else if matches!(
@@ -1862,7 +1888,7 @@ impl Shell {
                         .into_any_element(),
                 )],
                 Section::About => vec![
-                    self.update_setting(available_content < 580.0, cx),
+                    self.update_setting(available_content < 720.0, cx),
                     SettingsRow(None, self.host_update_settings(cx).into_any_element()),
                     SettingsRow(None, self.about_settings().into_any_element()),
                 ],
@@ -2519,7 +2545,8 @@ impl Shell {
                     .on_click(
                         cx.listener(|shell, _, window, cx| shell.open_changelog(false, window, cx)),
                     ),
-                );
+                )
+                .child(self.update_network_button(cx));
         SettingsRow(
             Some(Field::AppUpdate),
             div()
@@ -2592,6 +2619,7 @@ impl Shell {
                             ),
                     )
                 })
+                .children(self.update_network_form(cx))
                 .into_any_element(),
         )
     }

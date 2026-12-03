@@ -12,13 +12,15 @@
 
 ## 更新源配置
 
-更新源默认使用 GitHub。要使用 RustFS CDN，在桌面启动环境中设置以下值，或将它们作为同名构建变量传给 Cargo 或 Flutter。GitHub Actions 也读取同名仓库变量。桌面运行时设置优先于构建时设置。
+在桌面「设置 → 关于 → 应用更新 → 代理设置和 CDN 加速」中填写更新网络地址。代理支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H，例如 `http://127.0.0.1:7890`。CDN 填提供 `latest.json` 的 HTTPS 发布目录，例如 `https://cdn.example.com/rpi-work/releases`。两个字段可以单独使用，也可以同时填写，让 CDN 请求经过代理。保存后，下次检查或下载更新即使用新设置。清空并保存可恢复该字段的默认设置。
+
+默认更新源为 GitHub。部署者也可在桌面启动环境中设置以下值，或将它们作为同名构建变量传给 Cargo 或 Flutter。GitHub Actions 也读取同名仓库变量。桌面优先使用界面保存的 CDN，其次为启动环境和构建时配置。
 
 ```env
 RPI_WORK_UPDATE_METADATA_URL=https://assets.bigfisharc.cn/rpi-work/releases/latest.json
 RPI_WORK_UPDATE_RELEASES_URL=https://assets.bigfisharc.cn/rpi-work/releases
 ```
 
-元数据采用 GitHub Release JSON 结构。下载根地址下按 `download/v<版本>/<文件>` 提供签名清单、桌面包和 APK。桌面的 App 下载二维码使用同一根地址下的 `latest/download/rpi-work-android-arm64.apk`，也可通过 `RPI_WORK_APP_DOWNLOAD_URL` 单独指定。 [CDN 发布流程](ci-builds.md#rustfs-cdn-镜像)
+`latest.json` 采用 GitHub Release JSON 结构。下载根地址下按 `download/v<版本>/<文件>` 提供签名清单、桌面包和 APK。桌面的 App 下载二维码使用部署者配置的下载根地址下的 `latest/download/rpi-work-android-arm64.apk`，也可通过 `RPI_WORK_APP_DOWNLOAD_URL` 单独指定。 [CDN 发布流程](ci-builds.md#rustfs-cdn-镜像)
 
 发布、签名和 CI 步骤见[构建与发布指南](ci-builds.md)。[旧版 Dioxus 更新记录](https://github.com/pi-rust/rpi-work/tree/8c57933a73c5313ddca618ff1a93eec6fc34d695/docs/guides/automatic-updates.md)保留旧安装包的行为与迁移背景。

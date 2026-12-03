@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use work_update::native::gpui::{NetworkField, NetworkSettings};
 
 use super::super::navigation::{Layout, SessionOrder};
 use super::{Locale, Preferences, avatars::Avatars};
@@ -198,6 +199,7 @@ fn validate(value: &Value) -> io::Result<()> {
     one_of(value, "color", &["system", "light", "dark"])?;
     one_of(value, "locale", &Locale::OPTIONS.map(Locale::id))?;
     Avatars::parse(value.get("avatars")).map_err(invalid)?;
+    read_update_network(value.get("updateNetwork"))?;
     let themes = CustomThemes::parse(value.get("customThemes")).map_err(invalid)?;
     if let Some(selected) = value.get("theme")
         && !selected
@@ -234,6 +236,27 @@ fn validate(value: &Value) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn read_update_network(value: Option<&Value>) -> io::Result<NetworkSettings> {
+    let Some(value) = value else {
+        return Ok(NetworkSettings::default());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("updateNetwork 必须是 JSON 对象。"))?;
+    let address = |key| match object.get(key) {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| invalid(format!("updateNetwork.{key} 必须是字符串。"))),
+        None => Ok(""),
+    };
+    NetworkSettings::parse(address("proxy")?, address("cdn")?).map_err(|field| {
+        invalid(match field {
+            NetworkField::Proxy => "updateNetwork.proxy 必须是有效的代理地址。",
+            NetworkField::Cdn => "updateNetwork.cdn 必须是有效的 HTTPS 下载根地址。",
+        })
+    })
 }
 
 fn one_of(object: &Value, key: &str, options: &[&str]) -> io::Result<()> {
@@ -335,6 +358,40 @@ fn merge_changes(document: &mut Value, baseline: &Value, edited: &Value) {
 mod tests {
     use super::*;
     use work_viewmodel::theme::theme_contract;
+
+    #[test]
+    fn update_network_persists_and_can_be_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gpui-settings.json");
+        fs::write(&path, br#"{"automaticUpdates":false}"#).unwrap();
+        let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
+        assert!(preferences.update_network == NetworkSettings::default());
+        let network = NetworkSettings::parse(
+            "http://127.0.0.1:7890",
+            "https://cdn.example.test/rpi-work/releases",
+        )
+        .unwrap();
+        preferences.update_network = network.clone();
+        file.save(&mut preferences).unwrap();
+
+        let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
+        assert!(preferences.update_network == network);
+        assert!(!preferences.automatic_updates);
+        assert!(file.reload(
+            Ok(Some(
+                br#"{"updateNetwork":{"cdn":"http://cdn.example.test"}}"#.to_vec()
+            )),
+            &mut preferences,
+        ));
+        assert!(file.problem.is_some());
+        assert!(preferences.update_network == network);
+
+        preferences.update_network = NetworkSettings::default();
+        file.save(&mut preferences).unwrap();
+        let (_, preferences) = SettingsFile::load(Some(path));
+        assert!(preferences.update_network == NetworkSettings::default());
+        assert!(!preferences.automatic_updates);
+    }
 
     #[test]
     fn custom_theme_persists_and_invalid_external_edits_keep_the_active_theme() {

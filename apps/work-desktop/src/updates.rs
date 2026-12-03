@@ -6,7 +6,7 @@ use work_host::setup::{self, DesktopSetup, RuntimeExecutable};
 use work_update::{
     Release,
     native::{
-        gpui as installer,
+        gpui::{self as installer, NetworkSettings},
         rpi_runtime::{self, RuntimeRelease},
     },
 };
@@ -90,6 +90,7 @@ pub(crate) struct Updates {
     host_job: u64,
     runtime: Option<Runtime>,
     automatic: bool,
+    network: NetworkSettings,
     started: bool,
     active: Option<Job>,
     serial: u64,
@@ -142,6 +143,7 @@ impl Updates {
             host_job: 0,
             runtime,
             automatic: true,
+            network: NetworkSettings::default(),
             started: false,
             active: None,
             serial: 0,
@@ -396,6 +398,12 @@ impl Updates {
         }
     }
 
+    pub fn set_network(network: NetworkSettings, cx: &mut App) {
+        if cx.global::<Self>().network != network {
+            cx.global_mut::<Self>().network = network;
+        }
+    }
+
     pub fn busy(&self) -> bool {
         matches!(
             self.status,
@@ -413,12 +421,13 @@ impl Updates {
             return;
         }
         let download = state.automatic;
+        let network = state.network.clone();
         Self::run(Status::Checking, automatic, cx, move |events| async move {
-            match installer::check(VERSION)
+            match installer::check(VERSION, &network)
                 .await
                 .map_err(|error| format!("检查更新失败：{error}"))?
             {
-                Some(release) if download => Self::fetch(release, &events).await,
+                Some(release) if download => Self::fetch(release, &network, &events).await,
                 Some(release) => Ok(Status::Available(release)),
                 None => Ok(Status::Current),
             }
@@ -426,10 +435,12 @@ impl Updates {
     }
 
     pub fn download(cx: &mut App) {
-        let Status::Available(release) = &cx.global::<Self>().status else {
+        let state = cx.global::<Self>();
+        let Status::Available(release) = &state.status else {
             return;
         };
         let release = release.clone();
+        let network = state.network.clone();
         Self::run(
             Status::Downloading {
                 version: release.manifest.version.clone(),
@@ -437,12 +448,13 @@ impl Updates {
             },
             false,
             cx,
-            move |events| async move { Self::fetch(release, &events).await },
+            move |events| async move { Self::fetch(release, &network, &events).await },
         );
     }
 
     async fn fetch(
         release: Release,
+        network: &NetworkSettings,
         events: &mpsc::UnboundedSender<Event>,
     ) -> Result<Status, String> {
         let version = release.manifest.version.clone();
@@ -451,7 +463,7 @@ impl Updates {
             version: version.clone(),
             percent,
         });
-        let update = installer::download(release, |received, total| {
+        let update = installer::download(release, network, |received, total| {
             let next = received.saturating_mul(100) / total.max(1);
             if next != percent {
                 percent = next;

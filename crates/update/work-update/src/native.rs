@@ -1,4 +1,4 @@
-use crate::{MAX_DOWNLOAD, Release, http_client};
+use crate::{MAX_DOWNLOAD, Release, Url, http_client};
 
 pub mod gpui;
 pub mod rpi_runtime;
@@ -69,7 +69,14 @@ pub async fn download(
     fs::create_dir(&directory).map_err(|e| e.to_string())?;
     let partial = directory.join("download.part");
     let result = async {
-        fetch_archive(release, &partial, &mut progress).await?;
+        fetch_archive(
+            &http_client()?,
+            release.download_url()?,
+            release,
+            &partial,
+            &mut progress,
+        )
+        .await?;
         if release.target.contains("android") {
             fs::rename(&partial, directory.join("update.apk")).map_err(|e| e.to_string())?;
         } else {
@@ -91,12 +98,14 @@ pub async fn download(
 }
 
 async fn fetch_archive(
+    client: &reqwest::Client,
+    url: Url,
     release: &Release,
     partial: &Path,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    let mut response = http_client()?
-        .get(release.download_url()?)
+    let mut response = client
+        .get(url)
         .send()
         .await
         .map_err(|e| e.to_string())?

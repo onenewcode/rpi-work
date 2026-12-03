@@ -2,7 +2,8 @@
 
 use super::{cache_dir, copy_limited, fetch_archive, safe_path, sha256, verify_download};
 use crate::{
-    GPUI_MANIFEST, Manifest, Release, has_asset, http_client, latest_metadata, signed_manifest,
+    GPUI_MANIFEST, Manifest, Release, Url, has_asset, http_client_builder, latest_metadata,
+    release_asset, release_page, signed_manifest,
 };
 use fs2::FileExt;
 use semver::Version;
@@ -96,16 +97,99 @@ fn select(manifest: Manifest, current: &str, target: &str) -> Result<Option<Rele
     }))
 }
 
-pub async fn check(current: &str) -> Result<Option<Release>, String> {
-    let client = http_client()?;
-    let Some(metadata) = latest_metadata(&client).await? else {
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NetworkSettings {
+    proxy: Option<Url>,
+    cdn: Option<Url>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum NetworkField {
+    Proxy,
+    Cdn,
+}
+
+impl NetworkSettings {
+    pub fn parse(proxy: &str, cdn: &str) -> Result<Self, NetworkField> {
+        let proxy = proxy.trim();
+        let cdn = cdn.trim();
+        Ok(Self {
+            proxy: if proxy.is_empty() {
+                None
+            } else {
+                Some(proxy_url(proxy).ok_or(NetworkField::Proxy)?)
+            },
+            cdn: if cdn.is_empty() {
+                None
+            } else {
+                Some(
+                    work_downloads::parse_url("RPI_WORK_UPDATE_RELEASES_URL", cdn)
+                        .map_err(|_| NetworkField::Cdn)?,
+                )
+            },
+        })
+    }
+
+    pub fn proxy(&self) -> Option<&str> {
+        self.proxy.as_ref().map(Url::as_str)
+    }
+
+    pub fn cdn(&self) -> Option<&str> {
+        self.cdn.as_ref().map(Url::as_str)
+    }
+
+    fn client(&self) -> Result<reqwest::Client, String> {
+        let mut builder = http_client_builder();
+        if let Some(proxy) = &self.proxy {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy.as_str())
+                    .map_err(|error| error.without_url().to_string())?,
+            );
+        }
+        builder.build().map_err(|error| error.to_string())
+    }
+
+    fn release_base(&self) -> Result<Url, String> {
+        match &self.cdn {
+            Some(cdn) => Ok(cdn.clone()),
+            None => release_page(),
+        }
+    }
+}
+
+fn proxy_url(value: &str) -> Option<Url> {
+    let (_, rest) = value.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || value.contains(['\\', '?', '#'])
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+        && url.host().is_some()
+        && matches!(url.path(), "" | "/"))
+    .then_some(url)
+}
+
+pub async fn check(current: &str, network: &NetworkSettings) -> Result<Option<Release>, String> {
+    let client = network.client()?;
+    let Some(metadata) = latest_metadata(&client, network.cdn.as_ref()).await? else {
         return Ok(None);
     };
     if !has_asset(&metadata, GPUI_MANIFEST)
         || metadata["draft"] == true
         || metadata["prerelease"] == true
     {
-        return Ok(None);
+        return if network.cdn.is_some() {
+            Err("CDN 未提供可用的桌面稳定版更新清单".into())
+        } else {
+            Ok(None)
+        };
     }
     let version = metadata["tag_name"]
         .as_str()
@@ -118,12 +202,14 @@ pub async fn check(current: &str) -> Result<Option<Release>, String> {
     if parsed <= Version::parse(current).map_err(|_| "当前版本无效")? {
         return Ok(None);
     }
-    let manifest = signed_manifest(&client, version, GPUI_MANIFEST).await?;
+    let manifest =
+        signed_manifest(&client, network.release_base()?, version, GPUI_MANIFEST).await?;
     select(manifest, current, crate::target())
 }
 
 pub async fn download(
     release: Release,
+    network: &NetworkSettings,
     progress: impl FnMut(u64, u64),
 ) -> Result<Prepared, String> {
     if release.target != crate::target()
@@ -137,7 +223,19 @@ pub async fn download(
         .prefix("download-")
         .tempdir_in(&root)
         .map_err(|error| error.to_string())?;
-    fetch_archive(&release, &download.path().join("package"), progress).await?;
+    let url = release_asset(
+        network.release_base()?,
+        &release.manifest.version,
+        &release.artifact.name,
+    );
+    fetch_archive(
+        &network.client()?,
+        url,
+        &release,
+        &download.path().join("package"),
+        progress,
+    )
+    .await?;
     Ok(Prepared { download, release })
 }
 
@@ -468,6 +566,51 @@ mod tests {
     use super::*;
     use crate::Artifact;
     use std::io::Write;
+
+    #[test]
+    fn validates_proxy_and_cdn_urls_independently() {
+        for proxy in [
+            " http://127.0.0.1:7890 ",
+            "https://proxy.example.test:8888",
+            "socks5://[::1]:1080",
+            "socks5h://localhost:1080",
+        ] {
+            let settings = NetworkSettings::parse(proxy, "").unwrap();
+            assert!(settings.client().is_ok());
+            assert!(settings.cdn().is_none());
+        }
+        for proxy in [
+            "localhost:7890",
+            "http:///localhost:7890",
+            "socks5://localhost/path",
+            "http://user@localhost:7890",
+        ] {
+            assert!(matches!(
+                NetworkSettings::parse(proxy, ""),
+                Err(NetworkField::Proxy)
+            ));
+        }
+        for cdn in [
+            "http://cdn.example.test",
+            "https://cdn.example.test/?token=secret",
+        ] {
+            assert!(matches!(
+                NetworkSettings::parse("", cdn),
+                Err(NetworkField::Cdn)
+            ));
+        }
+        let settings = NetworkSettings::parse("", "https://cdn.example.test/releases/").unwrap();
+        assert!(settings.proxy().is_none());
+        assert_eq!(
+            release_asset(
+                settings.release_base().unwrap(),
+                "1.2.3",
+                "gpui-update.json"
+            )
+            .as_str(),
+            "https://cdn.example.test/releases/download/v1.2.3/gpui-update.json"
+        );
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
