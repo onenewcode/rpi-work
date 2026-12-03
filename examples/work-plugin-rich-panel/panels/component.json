@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "review-workbench-panel",
+  "version": "1.0.0",
+  "title": "Review Workbench Panel",
+  "description": "Review checklist and evidence table for the project inspector.",
+  "panels": [
+    { "id": "review-guide", "title": "Review guide", "slot": "inspector.tabs", "entry": "guide.html", "protocol": 1 }
+  ],
+  "actions": {}
+}

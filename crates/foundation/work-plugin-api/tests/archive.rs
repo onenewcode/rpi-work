@@ -146,3 +146,79 @@ fn rejects_links_unclaimed_files_case_collisions_traversal_and_concatenation() {
     valid.extend(tar(|_| {}));
     assert!(Archive::parse(&valid, HOST).is_err());
 }
+
+#[test]
+fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries() {
+    let plugin = include_bytes!("../../../../examples/work-plugin-rich-panel/plugin.json");
+    let component =
+        include_bytes!("../../../../examples/work-plugin-rich-panel/panels/component.json");
+    let html = include_bytes!("../../../../examples/work-plugin-rich-panel/panels/guide.html");
+    let build = |plugin: &[u8], component: &[u8], html: &[u8], extra: bool| {
+        let mut builder = tar::Builder::new(Vec::new());
+        add(&mut builder, "plugin.json", plugin);
+        add(&mut builder, "panels/component.json", component);
+        add(&mut builder, "panels/guide.html", html);
+        if extra {
+            add(&mut builder, "panels/extra.html", b"unused");
+        }
+        builder.into_inner().unwrap()
+    };
+    let host = "0.1.37";
+    let bytes = build(plugin, component, html, false);
+    let archive = Archive::parse(&bytes, host).unwrap();
+    assert!(archive.manifest().resources.is_empty());
+    assert_eq!(
+        archive
+            .inspector_bundle()
+            .unwrap()
+            .html("review-guide")
+            .unwrap()
+            .as_bytes(),
+        html
+    );
+    let stored = archive.inspector_bundle().unwrap().to_stored().unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    changed["files"]["guide.html"] = serde_json::json!("<h2>Tampered</h2>");
+    assert!(
+        work_plugin_api::InspectorBundle::from_stored(
+            &serde_json::to_vec(&changed).unwrap(),
+            archive.manifest()
+        )
+        .is_err()
+    );
+
+    for (field, value) in [
+        ("id", serde_json::json!("another-plugin")),
+        ("version", serde_json::json!("2.0.0")),
+        (
+            "runtime",
+            serde_json::json!({"entryFlag": "run", "artifacts": {}}),
+        ),
+        (
+            "actions",
+            serde_json::json!({"call": {"capability":"node.read"}}),
+        ),
+    ] {
+        let mut invalid: serde_json::Value = serde_json::from_slice(component).unwrap();
+        invalid[field] = value;
+        let bytes = build(plugin, &serde_json::to_vec(&invalid).unwrap(), html, false);
+        assert!(Archive::parse(&bytes, host).is_err(), "accepted {field}");
+    }
+    for (field, value) in [
+        ("id", serde_json::json!("missing-tab")),
+        ("slot", serde_json::json!("settings")),
+        ("protocol", serde_json::json!(2)),
+        ("entry", serde_json::json!("other.html")),
+    ] {
+        let mut invalid: serde_json::Value = serde_json::from_slice(component).unwrap();
+        invalid["panels"][0][field] = value;
+        let bytes = build(plugin, &serde_json::to_vec(&invalid).unwrap(), html, false);
+        assert!(
+            Archive::parse(&bytes, host).is_err(),
+            "accepted panel {field}"
+        );
+    }
+    assert!(Archive::parse(&build(plugin, component, &[0xff], false), host).is_err());
+    assert!(Archive::parse(&build(plugin, component, &vec![b'a'; 65_537], false), host).is_err());
+    assert!(Archive::parse(&build(plugin, component, html, true), host).is_err());
+}

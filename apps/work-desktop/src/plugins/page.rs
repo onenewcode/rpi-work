@@ -271,6 +271,7 @@ impl Shell {
                 .any(|dependency| dependency.kind == NativeKind::Extension);
         self.plugin_card(manifest)
             .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
+            .when(archive.inspector_bundle().is_some(), |card| card.child(self.text(self.tr("含只读富面板，使用桌面原生排版。", "Includes a read-only rich panel rendered by the desktop."), 13.0, self.palette.muted)))
             .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
             .when(!available, |card| card.child(self.text(self.tr("需要已启动的本机 rpi 节点才能安装或核验全局资源。", "Start the local rpi node to install or verify global resources."), 13.0, self.palette.danger)))
             .child(div().flex().flex_wrap().gap_2()

@@ -103,16 +103,40 @@ pub struct Bundle {
 }
 impl Bundle {
     pub fn new(manifest: Manifest, files: BTreeMap<String, String>) -> Result<Self, String> {
-        let sha256 = digest(&manifest, &files)?;
-        let b = Self {
+        let bundle = Self::with_digest(manifest, files)?;
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    pub fn new_desktop_inspector(
+        manifest: Manifest,
+        files: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let bundle = Self::with_digest(manifest, files)?;
+        bundle.validate_desktop_inspector()?;
+        Ok(bundle)
+    }
+
+    fn with_digest(manifest: Manifest, files: BTreeMap<String, String>) -> Result<Self, String> {
+        Ok(Self {
+            sha256: digest(&manifest, &files)?,
             manifest,
             files,
-            sha256,
-        };
-        b.validate()?;
-        Ok(b)
+        })
     }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_slot("settings")
+    }
+
+    pub fn validate_desktop_inspector(&self) -> Result<(), String> {
+        if self.manifest.runtime.is_some() || !self.manifest.actions.is_empty() {
+            return Err("Desktop inspector bundles cannot declare a runtime or actions".into());
+        }
+        self.validate_for_slot("inspector.tabs")
+    }
+
+    fn validate_for_slot(&self, slot: &str) -> Result<(), String> {
         let m = &self.manifest;
         if let Some(runtime) = &m.runtime {
             runtime.validate()?;
@@ -147,7 +171,7 @@ impl Bundle {
                 || !ids.insert(&p.id)
                 || p.title.is_empty()
                 || p.title.len() > 160
-                || p.slot != "settings"
+                || p.slot != slot
                 || p.protocol != UI_PROTOCOL
                 || !self.files.contains_key(&p.entry)
             {

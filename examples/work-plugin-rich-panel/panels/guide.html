@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Review guide</title></head>
+<body>
+  <p>Use this checklist to decide whether a change is ready to merge.</p>
+  <h2>Evidence to collect</h2>
+  <table>
+    <thead><tr><th>Check</th><th>Evidence</th></tr></thead>
+    <tbody>
+      <tr><td>Scope</td><td>Each change has a reason tied to the request.</td></tr>
+      <tr><td>Behavior</td><td>Existing callers and workflows still work.</td></tr>
+      <tr><td>Verification</td><td>Tests exercise the changed behavior.</td></tr>
+    </tbody>
+  </table>
+  <h2>Before requesting review</h2>
+  <ol>
+    <li>Read the diff and identify user-visible changes.</li>
+    <li>Run the relevant tests and record any gaps.</li>
+  </ol>
+  <pre><code>git diff --check
+git status --short</code></pre>
+</body>
+</html>
