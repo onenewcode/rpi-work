@@ -19,12 +19,12 @@ COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench.tar \
 
 ```sh
 rpi-work search review
-rpi-work install pi-rust.review-workbench
+rpi-work install review-workbench
 rpi-work install ./review-workbench.tar
 rpi-work list
-rpi-work update pi-rust.review-workbench
+rpi-work update review-workbench
 rpi-work update --all
-rpi-work remove pi-rust.review-workbench
+rpi-work remove review-workbench
 ```
 
 `install`、`update` 和 `remove` 也接受目录或本机注册表中唯一的短名，例如 `review-workbench`。`install` 本地 TAR 或指定源表示信任该来源及插件随附的原生代码。包含全局资源的 TAR 需要本机已有可用的 `rpi`。CLI 会短时启动同一个本机资源所有者。若桌面或无头节点已占用同一数据目录，请先退出该本机宿主，再执行 CLI 安装或更新。仅含界面贡献的插件、查询和移除可以直接运行。已打开的桌面在窗口重新激活时读取注册变更。
@@ -50,7 +50,7 @@ rpi-work search --source https://mirror.example/plugins/plugin-index.json
 | 字段 | v1 契约 |
 | --- | --- |
 | `schemaVersion` | 整数 `1`，标识归档契约。 |
-| `id` | 稳定的发行者命名空间 ID，例如 `studio.review`。至少两个点分段，总长最多 64 字节。每段以小写字母开头，允许小写字母、数字和连字符，段末须为字母或数字。 |
+| `id` | 稳定的插件 ID，例如 `review-workbench` 或 `studio.review`。可使用单段或以点分隔的多段，总长最多 64 字节。每段以小写字母开头，允许小写字母、数字和连字符，段末须为字母或数字。 |
 | `version` | 插件发布的 SemVer。同一 ID 和版本的发行归档须保持相同字节。 |
 | `name` | 用户可见的非空单行名称，最多 120 个 UTF-8 字节。 |
 | `engines.work` | 适用桌面版本的 Cargo SemVer 版本要求，最多 128 字节。例如 `">=0.1.34, <0.2.0"`。版本范围应覆盖作者实际验证的 Work 构建。 |
@@ -104,7 +104,7 @@ rpi-work search --source https://mirror.example/plugins/plugin-index.json
 - 界面注册保存在桌面设备，适用于该设备的全部窗口，包括连接远程节点的窗口。原生安装的目标是运行桌面的本机 rpi 节点。需要原生资源的归档须在该节点就绪时安装，对不同节点分别管理资源。
 - 确认安装后，节点先校验归档内容和已有全局资源，再调用 rpi 安装。内带资源遇到同名条目时，只复用来源、版本和实际内容一致的资源。引用其他来源的已安装资源请使用 `global`。存在不匹配的资源时，使用独立资源名，或通过原生资源管理器处理已有资源。
 - 原生安装逐项提交。某项失败时，已确认的全局资源保留。导入同一归档可核对并继续。所有资源经 rpi 回读确认后才写入工作台注册。原生扩展安装验证磁盘状态，加载和执行由 rpi 的会话配置决定。安装页面会提示原生扩展所具有的进程权限。
-- 导入同 ID、更高版本的归档更新工作台注册，并保留原启停状态。更新失败保留旧注册。已经安装的原生资源可以复用。若同名原生资源需要变更，先通过原生资源管理器检查现有引用，再使用对应的新全局引用，或为新版原生资源采用新名称。
+- 导入同 ID、更高版本的归档更新工作台注册，并保留原启停状态。评审工作台从旧 ID 升级时以 `review-workbench` 保存注册。更新失败保留旧注册。已经安装的原生资源可以复用。若同名原生资源需要变更，先通过原生资源管理器检查现有引用，再使用对应的新全局引用，或为新版原生资源采用新名称。
 - 停用会隐藏界面贡献，移除会删除工作台注册。全局资源可供其他插件、项目和会话继续使用。需要释放原生资源时，通过资源目录管理，沿用已有的会话引用保护。旧 `gpui-plugins` JSON 清单继续读取，并在插件页显示来源。
 
 归档 SHA-256 可用于和发布者通过可信渠道公布的摘要核对。桌面导入依据用户确认，CLI 安装依据所选发布目录和归档摘要。

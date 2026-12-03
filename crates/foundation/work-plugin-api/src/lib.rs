@@ -106,7 +106,15 @@ fn identifier(value: &str, max: usize, dots: bool) -> bool {
 }
 
 pub fn is_plugin_id(value: &str) -> bool {
-    identifier(value, 64, true) && value.contains('.')
+    identifier(value, 64, true)
+}
+
+/// Canonical ID for the already-published Review Workbench plugin.
+pub fn canonical_plugin_id(value: &str) -> &str {
+    match value {
+        "pi-rust.review-workbench" => "review-workbench",
+        _ => value,
+    }
 }
 
 pub fn is_digest(value: &str) -> bool {

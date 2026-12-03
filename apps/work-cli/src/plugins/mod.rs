@@ -8,7 +8,7 @@ use reqwest::Client;
 use semver::Version;
 use work_downloads::Url;
 use work_host::plugins::{Record, Store};
-use work_plugin_api::Archive;
+use work_plugin_api::{Archive, canonical_plugin_id, is_plugin_id};
 
 mod catalog;
 use catalog::Catalog;
@@ -38,8 +38,8 @@ impl Command {
             }
             ("update", []) => Ok(Self::Update(None, source)),
             ("update", [id]) if id == "--all" => Ok(Self::Update(None, source)),
-            ("update", [id]) if valid_selector(id) => Ok(Self::Update(Some(id.clone()), source)),
-            ("remove", [id]) if source.is_none() && valid_selector(id) => {
+            ("update", [id]) if is_plugin_id(id) => Ok(Self::Update(Some(id.clone()), source)),
+            ("remove", [id]) if source.is_none() && is_plugin_id(id) => {
                 Ok(Self::Remove(id.clone()))
             }
             ("list", []) if source.is_none() => Ok(Self::List),
@@ -63,7 +63,7 @@ pub(crate) async fn run(command: Command) -> Result<(), String> {
             installer.finish(result)
         }
         Command::Install(id, selected) => {
-            if !valid_selector(&id) {
+            if !is_plugin_id(&id) {
                 return Err("Expected a plugin ID or a local TAR path".into());
             }
             let client = catalog::http()?;
@@ -125,14 +125,16 @@ fn local_archive(input: &str) -> bool {
     input.to_ascii_lowercase().ends_with(".tar") || input.contains(['/', '\\'])
 }
 
-fn valid_selector(value: &str) -> bool {
-    work_plugin_api::is_plugin_id(value)
-        || (!value.contains('.') && work_plugin_api::is_plugin_id(&format!("work.{value}")))
-}
-
 fn lookup<'a, T>(items: &'a [T], selector: &str, id: impl Fn(&T) -> &str) -> Result<&'a T, String> {
     if let Some(exact) = items.iter().find(|item| id(item) == selector) {
         return Ok(exact);
+    }
+    let canonical = canonical_plugin_id(selector);
+    if let Some(renamed) = items
+        .iter()
+        .find(|item| canonical_plugin_id(id(item)) == canonical)
+    {
+        return Ok(renamed);
     }
     if !selector.contains('.') {
         let mut matches = items
@@ -268,5 +270,22 @@ impl Installer {
             .owner
             .map_or(Ok(()), work_host::LocalGuard::checked_shutdown);
         result.and(shutdown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup;
+
+    #[test]
+    fn review_workbench_resolves_during_and_after_the_rename() {
+        let old = "pi-rust.review-workbench";
+        let new = "review-workbench";
+        let other = "studio.review-workbench";
+        assert_eq!(*lookup(&[new, other], old, |id| *id).unwrap(), new);
+        assert_eq!(*lookup(&[old, other], new, |id| *id).unwrap(), old);
+        assert_eq!(*lookup(&[new, other], new, |id| *id).unwrap(), new);
+        assert_eq!(*lookup(&[new, other], other, |id| *id).unwrap(), other);
+        assert!(lookup(&["studio.review", "example.review"], "review", |id| *id).is_err());
     }
 }

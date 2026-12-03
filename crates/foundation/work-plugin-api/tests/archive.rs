@@ -9,8 +9,12 @@ const SKILL: &[u8] =
 const HOST: &str = "0.1.34";
 
 fn tar(extra: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    tar_with_manifest(EXAMPLE, extra)
+}
+
+fn tar_with_manifest(manifest: &[u8], extra: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
     let mut archive = tar::Builder::new(Vec::new());
-    add(&mut archive, "plugin.json", EXAMPLE);
+    add(&mut archive, "plugin.json", manifest);
     add(
         &mut archive,
         "resources/review-kit/prompts/system.md",
@@ -45,6 +49,27 @@ fn documented_archive_is_portable_and_selects_the_expected_files() {
         [("prompts/system.md", PACKAGE)]
     );
     assert!(Archive::parse(&bytes, "0.1.33").is_err());
+}
+
+#[test]
+fn accepts_a_short_plugin_id_in_the_archive() {
+    let mut manifest: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
+    manifest["id"] = "review-workbench".into();
+    let bytes = tar_with_manifest(&serde_json::to_vec(&manifest).unwrap(), |_| {});
+    assert_eq!(
+        Archive::parse(&bytes, HOST).unwrap().manifest().id,
+        "review-workbench"
+    );
+    for invalid in [
+        "review/workbench",
+        "Review-workbench",
+        "review-workbench-",
+        ".review-workbench",
+    ] {
+        manifest["id"] = invalid.into();
+        let bytes = tar_with_manifest(&serde_json::to_vec(&manifest).unwrap(), |_| {});
+        assert!(Archive::parse(&bytes, HOST).is_err(), "accepted {invalid}");
+    }
 }
 
 #[test]

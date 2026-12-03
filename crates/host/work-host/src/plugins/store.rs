@@ -7,7 +7,7 @@ use std::{
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use work_plugin_api::{Archive, Contribution, Manifest, is_digest};
+use work_plugin_api::{Archive, Contribution, Manifest, canonical_plugin_id, is_digest};
 
 use super::{is_builtin, legacy_catalog, settings_path};
 
@@ -76,12 +76,16 @@ impl Store {
         let mut store = Self::load()?;
         let manifest = current.manifest();
         check_commands(&store, manifest)?;
+        let id = canonical_plugin_id(&manifest.id);
         let installed = store
             .records
             .iter_mut()
-            .find(|record| record.manifest.id == manifest.id);
+            .find(|record| canonical_plugin_id(&record.manifest.id) == id);
         check_previous(installed.as_deref(), previous)?;
         if let Some(record) = installed {
+            if manifest.id != record.manifest.id && manifest.id != id {
+                return Err(format!("This plugin is already registered as {id}"));
+            }
             let incoming =
                 semver::Version::parse(&manifest.version).map_err(|error| error.to_string())?;
             let installed = semver::Version::parse(&record.manifest.version)
@@ -256,7 +260,8 @@ fn check_commands(store: &Store, manifest: &Manifest) -> Result<(), String> {
             continue;
         };
         let token = format!("/{command}");
-        let registered = store.records.iter().filter(|entry| entry.manifest.id != manifest.id)
+        let id = canonical_plugin_id(&manifest.id);
+        let registered = store.records.iter().filter(|entry| canonical_plugin_id(&entry.manifest.id) != id)
             .flat_map(|entry| &entry.manifest.contributions).any(|contribution| {
                 matches!(contribution, Contribution::PromptTemplate { command: existing, .. } if existing == command)
             });
