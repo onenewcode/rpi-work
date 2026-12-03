@@ -41,6 +41,20 @@ void main() {
     expect(scans, 1);
     expect(find.text('今天想做点什么？'), findsOneWidget);
     expect(find.text('了解项目'), findsOneWidget);
+    final frame = find.byType(WorkComposerFrame);
+    final viewport = find.ancestor(
+      of: frame,
+      matching: find.byType(SingleChildScrollView),
+    );
+    final mark = find.byWidgetPredicate(
+      (widget) =>
+          widget is Image &&
+          widget.image == const AssetImage('assets/rpi-gear.png'),
+    );
+    final contentMiddle =
+        (tester.getTopLeft(mark).dy + tester.getBottomRight(frame).dy) / 2;
+    expect(contentMiddle, closeTo(tester.getCenter(viewport).dy, 1));
+    expect(tester.getCenter(frame).dx, tester.getCenter(viewport).dx);
     expect(find.text('最近会话'), findsNothing);
     await _openDrawer(tester);
     expect(_drawerText('最近会话'), findsOneWidget);

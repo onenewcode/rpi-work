@@ -7,6 +7,87 @@ import 'node/work_node.dart';
 import 'work_language.dart';
 import 'work_theme.dart';
 
+class WorkComposerFrame extends StatelessWidget {
+  const WorkComposerFrame({
+    super.key,
+    required this.focused,
+    required this.child,
+  });
+
+  final bool focused;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: workComposerRadius,
+        border: Border.all(
+          color: focused ? colors.onSurfaceVariant : colors.outline,
+        ),
+      ),
+      child: child,
+    );
+  }
+}
+
+class WorkComposerAction extends StatelessWidget {
+  const WorkComposerAction({
+    super.key,
+    required this.tooltip,
+    required this.onPressed,
+    required this.icon,
+    required this.primary,
+    this.loading = false,
+  });
+
+  final String tooltip;
+  final VoidCallback? onPressed;
+  final IconData icon;
+  final bool primary;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        padding: EdgeInsets.zero,
+        minimumSize: const Size.square(48),
+        shape: const CircleBorder(),
+      ),
+      icon: DecoratedBox(
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: primary ? colors.onSurface : colors.surfaceContainerHighest,
+        ),
+        child: SizedBox.square(
+          dimension: 32,
+          child: Center(
+            child: loading
+                ? SizedBox.square(
+                    dimension: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  )
+                : Icon(
+                    icon,
+                    size: 17,
+                    color: primary ? colors.surface : colors.onSurfaceVariant,
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 Future<T?> showWorkPanel<T>(
   BuildContext context, {
   required String title,

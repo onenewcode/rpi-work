@@ -946,13 +946,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: theme.appBarTheme.systemOverlayStyle!,
       child: Scaffold(
-        backgroundColor: colors.surfaceContainerLow,
+        backgroundColor: colors.surface,
         drawer: _sessionDrawer(),
         body: SafeArea(
           child: Column(
             children: [
               Material(
-                color: colors.surface,
+                color: theme.appBarTheme.backgroundColor,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 8,

@@ -2814,14 +2814,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: colors.surface,
-          borderRadius: workComposerRadius,
-          border: Border.all(
-            color: _composerFocused ? colors.onSurfaceVariant : colors.outline,
-          ),
-        ),
+      child: WorkComposerFrame(
+        focused: _composerFocused,
         child: Padding(
           padding: EdgeInsets.fromLTRB(12, compact ? 3 : 6, 6, 3),
           child: Flex(
@@ -2956,7 +2950,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                       onPressed: _canAbort ? _abort : null,
                       icon: const Icon(LucideIcons300.square, size: 17),
                     ),
-                  IconButton(
+                  WorkComposerAction(
                     tooltip: showQueue
                         ? context.tr('加入消息队列', 'Add to message queue')
                         : showAbort
@@ -2965,43 +2959,13 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ? context.tr('继续', 'Continue')
                         : context.tr('发送消息', 'Send message'),
                     onPressed: action,
-                    style: IconButton.styleFrom(
-                      padding: EdgeInsets.zero,
-                      minimumSize: const Size.square(48),
-                      shape: const CircleBorder(),
-                    ),
-                    icon: DecoratedBox(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: primary
-                            ? colors.onSurface
-                            : colors.surfaceContainerHighest,
-                      ),
-                      child: SizedBox.square(
-                        dimension: 32,
-                        child: Center(
-                          child: !showAbort && _submission.sending
-                              ? SizedBox.square(
-                                  dimension: 15,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: colors.onSurfaceVariant,
-                                  ),
-                                )
-                              : Icon(
-                                  showAbort
-                                      ? LucideIcons300.square
-                                      : showContinue
-                                      ? LucideIcons300.play
-                                      : LucideIcons300.arrowUp,
-                                  size: 17,
-                                  color: primary
-                                      ? colors.surface
-                                      : colors.onSurfaceVariant,
-                                ),
-                        ),
-                      ),
-                    ),
+                    primary: primary,
+                    loading: !showAbort && _submission.sending,
+                    icon: showAbort
+                        ? LucideIcons300.square
+                        : showContinue
+                        ? LucideIcons300.play
+                        : LucideIcons300.arrowUp,
                   ),
                 ],
               ),
