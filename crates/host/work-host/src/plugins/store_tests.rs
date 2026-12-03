@@ -112,3 +112,89 @@ fn invalid_v2_registry_does_not_restore_the_rollback_snapshot() {
         1
     );
 }
+
+#[test]
+fn desktop_inspector_content_follows_commit_disable_update_and_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path();
+    let make_archive = |version: &str, content: &str| {
+        let plugin = include_str!("../../../../../examples/work-plugin-rich-panel/plugin.json")
+            .replace("1.0.0", version);
+        let component =
+            include_str!("../../../../../examples/work-plugin-rich-panel/panels/component.json")
+                .replace("1.0.0", version);
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, text) in [
+            ("plugin.json", plugin.as_str()),
+            ("panels/component.json", component.as_str()),
+            ("panels/guide.html", content),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(text.len() as u64);
+            tar.append_data(&mut header, path, text.as_bytes()).unwrap();
+        }
+        work_plugin_api::Archive::parse(&tar.into_inner().unwrap(), "0.1.37").unwrap()
+    };
+    let starter = make_archive("1.0.0", "<p>Version one</p>");
+    let updated = make_archive("1.1.0", "<p>Version two</p>");
+    let id = starter.manifest().id.as_str();
+    let before = super::inspector_path(directory, starter.sha256()).unwrap();
+    let after = super::inspector_path(directory, updated.sha256()).unwrap();
+    drop(Store::install_archive_at(directory, &starter, None, None).unwrap());
+    assert!(!before.exists());
+    assert!(Store::load_at(directory).unwrap().records().is_empty());
+    Store::install_archive_at(directory, &starter, None, None)
+        .unwrap()
+        .commit()
+        .unwrap();
+    let initial = Store::load_at(directory).unwrap();
+    let record = &initial.records()[0];
+    assert_eq!(
+        record
+            .inspector_html_at(directory, "review-guide")
+            .unwrap()
+            .as_deref(),
+        Some("<p>Version one</p>")
+    );
+
+    let disabled = Store::change_at(directory, id, Some(false), "0.1.37").unwrap();
+    assert!(
+        disabled.records()[0]
+            .inspector_html_at(directory, "review-guide")
+            .unwrap()
+            .is_none()
+    );
+    assert!(before.exists());
+    let enabled = Store::change_at(directory, id, Some(true), "0.1.37").unwrap();
+    let previous = &enabled.records()[0];
+    let mut failed = Store::install_archive_at(directory, &updated, None, Some(previous)).unwrap();
+    failed.path = directory.join("blocked-registry");
+    fs::create_dir(&failed.path).unwrap();
+    assert!(failed.commit().is_err());
+    assert!(!after.exists());
+    assert!(before.exists());
+
+    let pending = Store::install_archive_at(directory, &updated, None, Some(previous)).unwrap();
+    assert!(!after.exists());
+    assert_eq!(
+        Store::load_at(directory).unwrap().records()[0].sha256,
+        starter.sha256()
+    );
+    pending.commit().unwrap();
+    assert!(!before.exists());
+    let installed = Store::load_at(directory).unwrap();
+    let record = &installed.records()[0];
+    assert_eq!(
+        record
+            .inspector_html_at(directory, "review-guide")
+            .unwrap()
+            .as_deref(),
+        Some("<p>Version two</p>")
+    );
+    Store::edit_record_at(directory, record, |records, index| {
+        records.remove(index);
+    })
+    .unwrap();
+    assert!(!after.exists());
+}

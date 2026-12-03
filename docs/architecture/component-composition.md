@@ -65,6 +65,8 @@ flowchart LR
 隔离 frame、主题令牌和 MessageChannel 动作桥不授予父页面 DOM 或凭据访问。
 组件不能把本机限定的能力改成远程可用。设备页保留连接和二维码授权等通用能力。
 
+桌面 TAR 插件也使用 Component Bundle 的面板身份、文档和摘要校验。桌面安装器只接受 `inspector.tabs` 的只读文档配置，并核对每个面板与同一插件的贡献。GPUI 在页签打开时将 HTML 投影成原生排版。插件注册保存归档摘要，文档按该摘要存储。Web 的节点组件安装仍走上面的 `settings` 面板、授权和调用协议。[桌面富面板归档规范](../guides/work-plugin-spec.md#右侧富面板)
+
 ## 远程访问专用面板
 
 Work 的 `work-http-component` 提供共享开关、监听 IP/端口、分享地址和新节点

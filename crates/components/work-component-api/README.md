@@ -21,12 +21,12 @@ The SHA-256 is a content identity/integrity check, not publisher authentication.
 Installing a user-supplied package requires explicit review of its identity and
 grants. Downloads must not carry node cookies or credentials.
 
-Current v1 intentionally supports self-contained HTML entry documents and the
-`settings` slot. The Bundle schema retains an optional native runtime descriptor
-with per-platform HTTPS URLs, sizes and hashes for future consumers. Work does
-not download, select or execute native code through its component installer;
-there is no node launcher in this workspace. Publisher signatures, rollback UI
-and additional slots are outside v1. An installed UI package is never reported
-as a loaded native extension. See the Work [architecture](../../docs/architecture/component-composition.md).
+The node component installer accepts self-contained HTML entries for the `settings`
+slot. The Bundle schema retains an optional native runtime descriptor with
+per-platform HTTPS URLs, sizes, and hashes. The desktop plugin installer uses a
+separate Bundle validator for `inspector.tabs` entries and requires an empty
+action map and an absent runtime descriptor. GPUI renders these documents using
+its native rich-text renderer. See the Work architecture for both consumers.
+[Component composition](../../../docs/architecture/component-composition.md)
 
 Run `cargo test -p work-component-api` for persistence, validation and capability tests.

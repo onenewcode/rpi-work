@@ -19,9 +19,7 @@ use image::ImageFormat;
 use work_viewmodel::conversation::markdown::{self, MarkdownView};
 
 use super::{Contents, Route, Shell, split_source_path};
-
-#[path = "static_html.rs"]
-mod static_html;
+use crate::shell::static_html;
 
 #[derive(Clone, Copy)]
 pub(super) enum TextPreview {

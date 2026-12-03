@@ -1,13 +1,15 @@
 //! Device-wide archive plugin registrations. Native resources have their own owner.
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use work_plugin_api::{Archive, Contribution, Manifest, canonical_plugin_id, is_digest};
+use work_plugin_api::{
+    Archive, Contribution, InspectorBundle, Manifest, canonical_plugin_id, is_digest,
+};
 
 use super::{is_builtin, legacy_catalog_at, open_lock, settings_directory, write_settings};
 
@@ -40,6 +42,58 @@ pub struct Record {
     pub source: Option<String>,
     pub sha256: String,
     pub enabled: bool,
+}
+
+impl Record {
+    pub fn inspector_html(&self, contribution: &str) -> Result<Option<String>, String> {
+        self.inspector_html_at(&settings_directory()?, contribution)
+    }
+
+    fn inspector_html_at(
+        &self,
+        directory: &Path,
+        contribution: &str,
+    ) -> Result<Option<String>, String> {
+        if !self.enabled || self.manifest.schema_version != 2 {
+            return Ok(None);
+        }
+        let path = inspector_path(directory, &self.sha256)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err("Expected a regular desktop component file".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        }
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut bytes = Vec::new();
+        file.take(InspectorBundle::MAX_STORED_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        let bundle = InspectorBundle::from_stored(&bytes, &self.manifest)?;
+        Ok(bundle.html(contribution).map(str::to_owned))
+    }
+}
+
+fn inspector_path(directory: &Path, sha256: &str) -> Result<PathBuf, String> {
+    if !is_digest(sha256) {
+        return Err("Invalid plugin archive SHA-256".into());
+    }
+    Ok(directory
+        .join("gpui-plugin-inspectors")
+        .join(format!("{sha256}.json")))
+}
+
+fn retire_inspector(directory: &Path, sha256: &str) {
+    if let Ok(path) = inspector_path(directory, sha256)
+        && let Err(error) = fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        eprintln!("Desktop inspector cleanup: {error}");
+    }
 }
 
 /// Device-wide archive registrations shared by the desktop and CLI.
@@ -112,13 +166,29 @@ impl Store {
         source: Option<String>,
         previous: Option<&Record>,
     ) -> Result<Pending, String> {
-        Self::install_at(
-            &settings_directory()?,
+        Self::install_archive_at(&settings_directory()?, current, source, previous)
+    }
+
+    fn install_archive_at(
+        directory: &Path,
+        current: &Archive,
+        source: Option<String>,
+        previous: Option<&Record>,
+    ) -> Result<Pending, String> {
+        let mut pending = Self::install_at(
+            directory,
             current.manifest(),
             current.sha256(),
             source,
             previous,
-        )
+        )?;
+        if let Some(inspector) = current.inspector_bundle() {
+            pending.inspector = Some((
+                inspector_path(directory, current.sha256())?,
+                inspector.to_stored()?,
+            ));
+        }
+        Ok(pending)
     }
 
     fn install_at(
@@ -137,6 +207,7 @@ impl Store {
             .iter_mut()
             .find(|record| canonical_plugin_id(&record.manifest.id) == id);
         check_previous(installed.as_deref(), previous)?;
+        let old_sha256 = installed.as_ref().map(|record| record.sha256.clone());
         if let Some(record) = installed {
             if manifest.id != record.manifest.id && manifest.id != id {
                 return Err(format!("This plugin is already registered as {id}"));
@@ -183,6 +254,9 @@ impl Store {
             store,
             path,
             bytes,
+            inspector: None,
+            cleanup_new: old_sha256.as_deref() != Some(sha256),
+            retired: old_sha256.filter(|digest| digest != sha256),
             _lock: lock,
         })
     }
@@ -204,6 +278,7 @@ impl Store {
             .iter()
             .position(|record| record.manifest.id == id)
             .ok_or("Plugin registration changed. Refresh the list.")?;
+        let mut removed = None;
         if let Some(enable) = enable {
             if enable {
                 let manifest = &store.records[position].manifest;
@@ -212,10 +287,13 @@ impl Store {
             }
             store.records[position].enabled = enable;
         } else {
-            store.records.remove(position);
+            removed = Some(store.records.remove(position));
         }
         store.bump_revision()?;
         store.save_at(directory)?;
+        if let Some(removed) = removed {
+            retire_inspector(directory, &removed.sha256);
+        }
         Ok(store)
     }
 
@@ -245,7 +323,15 @@ impl Store {
         check_previous(index.map(|index| &store.records[index]), Some(previous))?;
         edit(&mut store.records, index.expect("registration validated"));
         store.bump_revision()?;
-        store.save_at(directory)
+        store.save_at(directory)?;
+        if !store
+            .records
+            .iter()
+            .any(|record| record.sha256 == previous.sha256)
+        {
+            retire_inspector(directory, &previous.sha256);
+        }
+        Ok(())
     }
 
     fn bump_revision(&mut self) -> Result<(), String> {
@@ -274,12 +360,30 @@ pub struct Pending {
     store: Store,
     path: PathBuf,
     bytes: Vec<u8>,
+    inspector: Option<(PathBuf, Vec<u8>)>,
+    cleanup_new: bool,
+    retired: Option<String>,
     _lock: File,
 }
 
 impl Pending {
     pub fn commit(self) -> Result<Store, String> {
-        write_settings(&self.path, &self.bytes)?;
+        if let Some((path, bytes)) = &self.inspector {
+            let parent = path.parent().ok_or("Missing component storage directory")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            write_settings(path, bytes)?;
+        }
+        if let Err(error) = write_settings(&self.path, &self.bytes) {
+            if self.cleanup_new
+                && let Some((path, _)) = &self.inspector
+            {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        if let Some(retired) = &self.retired {
+            retire_inspector(self.path.parent().expect("registry has a parent"), retired);
+        }
         Ok(self.store)
     }
 }

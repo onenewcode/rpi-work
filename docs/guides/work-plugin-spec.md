@@ -45,7 +45,7 @@ rpi-work search --source https://mirror.example/plugins/plugin-index.json
 
 ## 归档和清单
 
-使用未压缩的 POSIX ustar。文件名建议为 `<id>-<version>.tar`。归档上限为 32 MiB、512 条记录，`plugin.json` 上限为 64 KiB。目录条目可省略，由文件路径推导。每个文件须归属一个声明的资源，`plugin.json` 例外。路径按 `/` 分段，最多 12 层、共 160 字节。每段允许 ASCII 字母、数字、点、下划线和连字符，最多 96 字节，禁止前导点、尾随点和 Windows 保留名。归档拒绝绝对路径、反斜杠、路径穿越、大小写冲突、重复路径、空目录、链接、特殊条目、PAX/GNU 扩展头和拼接归档。文件模式等 TAR 元数据不参与安装。
+使用未压缩的 POSIX ustar。文件名建议为 `<id>-<version>.tar`。归档上限为 32 MiB、512 条记录，`plugin.json` 上限为 64 KiB。目录条目可省略，由文件路径推导。除 `plugin.json` 外，每个文件须归属一个声明的资源或桌面富面板。路径按 `/` 分段，最多 12 层、共 160 字节。每段允许 ASCII 字母、数字、点、下划线和连字符，最多 96 字节，禁止前导点、尾随点和 Windows 保留名。归档拒绝绝对路径、反斜杠、路径穿越、大小写冲突、重复路径、空目录、链接、特殊条目、PAX/GNU 扩展头和拼接归档。文件模式等 TAR 元数据不参与安装。
 
 | 字段 | v1 契约 |
 | --- | --- |
@@ -163,3 +163,15 @@ COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-ui.tar \
 - `action` 支持 `openPanel`、`openSettings`、`insertDraft`、`copyText`、`copyMessage`。前两项的 `target` 是同一插件内对应贡献项的 ID，并须在来源作用域内可用。`insertDraft` 和 `copyText` 使用 `text`。`copyMessage` 只可在消息菜单使用，复制用户选中的那条消息。
 - `fields` 的 `toggle` 必填 `id`、`label` 和布尔 `default`。`choice` 还须给出非空 `options`，且字符串 `default` 必须在选项中。可用 `when: { "section": "设置贡献 ID", "field": "开关 ID", "equals": true }` 把某个贡献的可见性绑定到本插件的设置开关。
 - 首次安装 v2 后，当前 CLI 与桌面使用 `gpui-plugin-archives-v2.json`。原注册文件保留为旧版客户端的回退快照，旧版对该文件的后续修改只影响旧版视图。
+
+## 右侧富面板
+
+v2 插件可在 TAR 内附上 `panels/component.json` 和它引用的 UTF-8 HTML。组件清单沿用 Component Bundle schema 1，`id` 和 `version` 须与 `plugin.json` 一致，版本采用三段数字格式（如 `1.0.0`）。每个面板使用 `slot: "inspector.tabs"` 和 `protocol: 1`，`id` 对应同插件的页签贡献，`entry` 相对于 `panels/`。最多 16 个面板，每个 HTML 入口最多 64 KiB。`actions` 填写 `{}`。桌面安装器拒绝声明 `runtime` 或能力动作的面板包。
+
+```sh
+COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-panel.tar \
+  -C examples/work-plugin-rich-panel plugin.json panels
+rpi-work install ./review-workbench-panel.tar
+```
+
+选择项目后，从首页的评审卡片或右侧页签打开面板。桌面按需把 HTML 投影为原生标题、列表、表格、代码及格式化文字。链接和图片只显示文字，脚本、样式和表单不参与渲染。页签继承贡献的作用域、可见性和排序。文档缺失、读取失败或没有可见内容时，显示贡献里的 `text`。同一归档的更新和移除会随注册变更替换或释放面板内容。[富面板示例](../../examples/work-plugin-rich-panel/panels/component.json)

@@ -73,6 +73,8 @@ mod session_storage;
 mod settings;
 #[path = "startup.rs"]
 pub(crate) mod startup;
+#[path = "static_html.rs"]
+mod static_html;
 #[path = "text_selection.rs"]
 mod text_selection;
 #[path = "tool_timing.rs"]
@@ -4534,6 +4536,7 @@ impl Render for Shell {
         }
         let inspector_drawer = drawer && self.overlay == Some(Overlay::Inspector);
         let inspector_visible = docked || inspector_drawer;
+        self.sync_plugin_inspector(inspector_visible, cx);
         self.browser.hide_inactive(
             self.files
                 .tab

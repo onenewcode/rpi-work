@@ -1,4 +1,6 @@
-use crate::{MAX_MANIFEST_BYTES, Manifest, NativeKind, Source};
+use crate::{
+    InspectorBundle, MAX_MANIFEST_BYTES, Manifest, NativeKind, Source, panels::COMPONENT_MANIFEST,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,6 +16,7 @@ pub struct Archive {
     manifest: Manifest,
     sha256: String,
     files: BTreeMap<String, Vec<u8>>,
+    inspector: Option<InspectorBundle>,
 }
 
 impl Archive {
@@ -125,10 +128,19 @@ impl Archive {
         )
         .map_err(|error| error.to_string())?;
         manifest.validate(host_version)?;
+        let inspector = files
+            .get(COMPONENT_MANIFEST)
+            .map(|component| {
+                InspectorBundle::from_archive(&manifest, component, |path| {
+                    files.get(path).map(Vec::as_slice)
+                })
+            })
+            .transpose()?;
         let archive = Self {
             manifest,
             sha256: format!("{:x}", Sha256::digest(bytes)),
             files,
+            inspector,
         };
         archive.validate_contents()?;
         Ok(archive)
@@ -140,6 +152,10 @@ impl Archive {
 
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+
+    pub fn inspector_bundle(&self) -> Option<&InspectorBundle> {
+        self.inspector.as_ref()
     }
 
     pub fn file(&self, path: &str) -> Option<&[u8]> {
@@ -202,8 +218,16 @@ impl Archive {
                 Source::Global { .. } => (),
             }
         }
+        if let Some(bundle) = &self.inspector {
+            claim(&mut claimed, COMPONENT_MANIFEST.into())?;
+            for path in bundle.paths() {
+                claim(&mut claimed, path)?;
+            }
+        }
         if claimed.len() != self.files.len() {
-            return Err("Every payload file must belong to exactly one declared resource".into());
+            return Err(
+                "Every payload file must belong to exactly one resource or component panel".into(),
+            );
         }
         Ok(())
     }
@@ -239,6 +263,6 @@ pub(super) fn portable_part(part: &str) -> bool {
             && base.as_bytes()[3].is_ascii_digit())
 }
 
-fn portable_path(path: &str) -> bool {
+pub(super) fn portable_path(path: &str) -> bool {
     path.len() <= 160 && path.split('/').count() <= 12 && path.split('/').all(portable_part)
 }

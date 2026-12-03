@@ -1,15 +1,19 @@
 //! GPUI outlets and host actions for registered desktop plugins.
-use std::cell::OnceCell;
+use std::{cell::OnceCell, sync::Arc};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, FocusHandle, SharedString, Window, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Div, FocusHandle, SharedString, Task, Window, div,
+    prelude::*, px,
 };
 use serde_json::Value;
 use work_host::plugins::Preferences;
 use work_plugin_api::{Contribution, UiAction, UiField, UiMetric, UiScope, UiSlot};
-use work_viewmodel::observability::metrics::{Context as Usage, Metrics};
+use work_viewmodel::{
+    conversation::markdown::MarkdownView,
+    observability::metrics::{Context as Usage, Metrics},
+};
 
-use super::super::{Overlay, Shell, project_files::Tab};
+use super::super::{Overlay, Shell, project_files::Tab, static_html};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::shell) struct Key {
@@ -24,7 +28,7 @@ struct Binding {
     session: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub(in crate::shell) struct Surface {
     key: Key,
     binding: Binding,
@@ -33,11 +37,20 @@ pub(in crate::shell) struct Surface {
 #[derive(Default)]
 pub(in crate::shell) struct State {
     pub inspector: Option<Surface>,
+    inspector_document: Option<InspectorDocument>,
     pub settings: Option<Surface>,
     menu: Option<(Binding, String)>,
     usage: OnceCell<(Usage, Metrics)>,
     error: Option<String>,
     saving: bool,
+}
+
+struct InspectorDocument {
+    surface: Surface,
+    revision: u64,
+    request: Arc<()>,
+    result: Option<Result<Option<MarkdownView>, String>>,
+    _load: Task<()>,
 }
 
 impl State {
@@ -508,6 +521,69 @@ impl Shell {
         }
     }
 
+    pub(in crate::shell) fn sync_plugin_inspector(
+        &mut self,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .plugin_ui
+            .inspector
+            .as_ref()
+            .filter(|_| visible)
+            .and_then(|surface| {
+                self.plugin_surface(surface, UiSlot::InspectorTabs)?;
+                let record = self
+                    .desktop_plugins
+                    .archives
+                    .records()
+                    .iter()
+                    .find(|record| record.manifest.id == surface.key.plugin)?;
+                Some((surface, record))
+            });
+        let Some((surface, record)) = target else {
+            self.plugin_ui.inspector_document = None;
+            return;
+        };
+        let revision = self.desktop_plugins.archives.revision;
+        if self
+            .plugin_ui
+            .inspector_document
+            .as_ref()
+            .is_some_and(|document| document.surface == *surface && document.revision == revision)
+        {
+            return;
+        }
+        let surface = surface.clone();
+        let record = record.clone();
+        let contribution = surface.key.contribution.clone();
+        let request = Arc::new(());
+        let response = Arc::clone(&request);
+        let work = cx.background_executor().spawn(async move {
+            Ok(record
+                .inspector_html(&contribution)?
+                .and_then(|source| static_html::present_inspector(&source)))
+        });
+        let load = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(document) = &mut shell.plugin_ui.inspector_document
+                    && Arc::ptr_eq(&document.request, &response)
+                {
+                    document.result = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.plugin_ui.inspector_document = Some(InspectorDocument {
+            surface,
+            revision,
+            request,
+            result: None,
+            _load: load,
+        });
+    }
+
     pub(in crate::shell) fn plugin_inspector(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let surface = self.plugin_ui.inspector.as_ref()?;
         self.plugin_page_body(surface, UiSlot::InspectorTabs, cx)
@@ -521,6 +597,16 @@ impl Shell {
                     .child(view)
                     .into_any_element()
             })
+    }
+
+    fn plugin_inspector_document(
+        &self,
+        surface: &Surface,
+    ) -> Option<&Result<Option<MarkdownView>, String>> {
+        let document = self.plugin_ui.inspector_document.as_ref()?;
+        (document.surface == *surface)
+            .then_some(document.result.as_ref())
+            .flatten()
     }
 
     pub(in crate::shell) fn plugin_settings_title(&self) -> Option<String> {
@@ -637,6 +723,15 @@ impl Shell {
             return None;
         };
         let palette = self.palette;
+        let document = if slot == UiSlot::InspectorTabs {
+            self.plugin_inspector_document(surface)
+        } else {
+            None
+        };
+        let rich = match document {
+            Some(Ok(Some(view))) => Some(view),
+            _ => None,
+        };
         let mut page = div()
             .flex()
             .flex_col()
@@ -644,10 +739,30 @@ impl Shell {
             .when(slot == UiSlot::InspectorTabs, |page| {
                 page.child(self.text(title.clone(), 17.0, palette.text))
             })
-            .children(
-                text.iter()
-                    .map(|text| self.text(text.clone(), 13.0, palette.muted)),
-            )
+            .when_some(rich, |page, view| {
+                page.child(self.render_markdown(
+                    "plugin-inspector-document",
+                    view,
+                    false,
+                    self.project_keyboard_enabled(),
+                ))
+            })
+            .when(rich.is_none(), |page| {
+                page.children(
+                    text.iter()
+                        .map(|text| self.text(text.clone(), 13.0, palette.muted)),
+                )
+            })
+            .when(matches!(document, Some(Err(_))), |page| {
+                page.child(self.text(
+                    self.tr(
+                        "无法读取富面板。请重新安装插件。",
+                        "Could not read the rich panel. Reinstall the plugin.",
+                    ),
+                    12.0,
+                    palette.danger,
+                ))
+            })
             .children(
                 metric
                     .and_then(|metric| self.plugin_metric(metric))

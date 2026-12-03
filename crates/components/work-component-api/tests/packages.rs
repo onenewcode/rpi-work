@@ -112,3 +112,22 @@ fn corrupt_or_ungranted_packages_never_execute() {
     assert_eq!(host.call("granted", call(), true).unwrap(), json!("ok"));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn desktop_inspector_bundle_cannot_be_installed_as_a_node_component() {
+    let original = bundle("desktop-only");
+    let mut manifest = original.manifest;
+    manifest.panels[0].slot = "inspector.tabs".into();
+    manifest.actions.clear();
+    let bundle = Bundle::new_desktop_inspector(manifest, original.files).unwrap();
+    bundle.validate_desktop_inspector().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::open(root.path().into()).unwrap();
+    assert!(host
+        .install(InstallRequest {
+            bundle,
+            grants: BTreeSet::new(),
+        })
+        .is_err());
+    assert!(host.catalog().unwrap().is_empty());
+}

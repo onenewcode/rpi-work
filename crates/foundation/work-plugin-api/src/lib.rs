@@ -1,8 +1,10 @@
 //! Versioned archive contract shared by the desktop preview and node installer.
 mod archive;
+mod panels;
 mod ui;
 
 pub use archive::{Archive, MAX_ARCHIVE_BYTES};
+pub use panels::InspectorBundle;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub use ui::{UiAction, UiCondition, UiField, UiMetric, UiScope, UiSlot};

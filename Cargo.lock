@@ -2708,6 +2708,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
@@ -2846,6 +2847,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "work-component-api",
  "work-node-api",
 ]
 
