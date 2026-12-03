@@ -9,7 +9,7 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.85"
 publish = false
-description = "Native GPUI workbench for RPI Work."
+description = "Native GPUI workbench for WorkrPi."
 
 # macOS with Command Line Tools only (no Xcode) cannot run `xcrun metal` at build
 # time, so this prototype compiles gpui shaders at runtime. Release builds should

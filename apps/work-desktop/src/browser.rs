@@ -158,13 +158,15 @@ impl Shell {
             while let Some(selected) = selection.recv().await {
                 let _ = cx.update(|window, cx| {
                     let _ = this.update(cx, |shell, cx| {
-                        let docked = window.viewport_size().width > px(900.0);
-                        let visible = if docked {
-                            shell.overview_open
-                        } else {
+                        let visible = if shell
+                            .inspector_uses_drawer(f32::from(window.viewport_size().width))
+                        {
                             shell.overlay == Some(super::Overlay::Inspector)
+                        } else {
+                            shell.desktop_inspector_open()
                         };
                         if visible
+                            && !shell.immersive
                             && !shell.search_input_open()
                             && !shell.session_context.open
                             && !shell.composer_config.menu_open()

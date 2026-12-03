@@ -24,7 +24,7 @@ impl LocalWorkspace {
     ) -> Result<SessionConfiguration, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             let agent = self.inner.agents.prepare(id, false).await?;
             return Ok(SessionConfiguration {
                 protocol: agent.descriptor().identity.protocol,
@@ -79,7 +79,7 @@ impl LocalWorkspace {
         // a queued shutdown writer must not deadlock recursive read acquisition.
         let lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             let agent = self.inner.agents.prepare(id, false).await?;
             // Match command(): preparation is protected, but an unresponsive
             // runtime response must not prevent shutdown from stopping children.

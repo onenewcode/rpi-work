@@ -27,7 +27,7 @@ impl LocalWorkspace {
     pub async fn session_access(&self, id: &str) -> Result<SessionAccess, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             let agent = self.inner.agents.prepare(id, false).await?;
             let descriptor = agent.descriptor();
             return Ok(SessionAccess {
@@ -83,7 +83,7 @@ impl LocalWorkspace {
     ) -> Result<Option<Value>, WorkspaceError> {
         let lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if !self.inner.agents.contains(id)? {
+        if !self.contains_agent_session(id)? {
             return Ok(None);
         }
         let agent = self.inner.agents.prepare(id, false).await?;

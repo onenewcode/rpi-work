@@ -610,7 +610,7 @@ impl Shell {
 
     pub(super) fn resource_session_list(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
-        if self.node.is_none() || self.snapshot.projects.is_empty() {
+        if self.node.is_none() || self.snapshot.registered_projects().next().is_none() {
             let label = if self.node.is_none() {
                 self.tr(
                     "连接节点后可查看项目和会话。",
@@ -633,14 +633,34 @@ impl Shell {
                 .or_default()
                 .push(session);
         }
+        let node = self.navigation_node_key();
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .children(self.snapshot.projects.iter().map(|project| {
+            .children(self.snapshot.registered_projects().map(|(_, project)| {
                 let id = project.id.clone();
                 let mut conversations = sessions.remove(id.as_str()).unwrap_or_default();
-                conversations.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                let target = ProjectTarget {
+                    node: node.clone(),
+                    project: id.clone(),
+                };
+                let expanded = self
+                    .resource_settings
+                    .expanded_configuration_projects
+                    .contains(&target);
+                let heading = self.resource_project_heading(
+                    &project.name,
+                    conversations.len(),
+                    expanded,
+                    target,
+                    cx,
+                );
+                if expanded {
+                    conversations.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                } else {
+                    conversations.clear();
+                }
                 div()
                     .flex()
                     .flex_col()
@@ -655,14 +675,7 @@ impl Shell {
                             .gap_2()
                             .px_3()
                             .py_2()
-                            .child(icon("folder", 16.0, palette.muted).flex_none())
-                            .child(
-                                self.text(project.name.clone(), 15.0, palette.text)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate(),
-                            )
+                            .child(heading)
                             .child(
                                 self.resource_target_button(gpui::SharedString::from(format!(
                                     "project-config-{id}"
@@ -674,13 +687,6 @@ impl Shell {
                                 )),
                             ),
                     )
-                    .when(conversations.is_empty(), |group| {
-                        group.child(div().px_3().pb_3().child(self.text(
-                            self.tr("暂无会话", "No conversations yet"),
-                            13.0,
-                            palette.muted,
-                        )))
-                    })
                     .children(conversations.into_iter().map(|session| {
                         let id = session.id.clone();
                         let title = if session.title.is_empty() {
@@ -715,6 +721,72 @@ impl Shell {
                             )
                     }))
             }))
+    }
+
+    fn resource_project_heading(
+        &self,
+        name: &str,
+        count: usize,
+        expanded: bool,
+        target: ProjectTarget,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let palette = self.palette;
+        let caption = match count {
+            0 => self.tr("暂无会话", "No conversations yet").to_owned(),
+            1 => self.tr("1 条会话", "1 conversation").to_owned(),
+            count => format!("{count}{}", self.tr(" 条会话", " conversations")),
+        };
+        let heading = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .when(count > 0, |heading| {
+                heading.child(
+                    icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        12.0,
+                        palette.muted,
+                    )
+                    .flex_none(),
+                )
+            })
+            .child(icon("folder", 16.0, palette.muted).flex_none())
+            .child(
+                self.text(name.to_owned(), 15.0, palette.text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .child(self.text(caption, 12.0, palette.muted).flex_none());
+        if count == 0 {
+            return heading.pl(px(28.0)).pr_2().into_any_element();
+        }
+        self.button(
+            gpui::SharedString::from(format!("resource-project-{}", target.project)),
+            "",
+        )
+        .flex_1()
+        .min_w_0()
+        .h(px(36.0))
+        .tab_index(0)
+        .focus(|button| button.bg(palette.hover))
+        .child(heading)
+        .on_click(cx.listener(move |shell, _, _, cx| {
+            let projects = &mut shell.resource_settings.expanded_configuration_projects;
+            if !projects.remove(&target) {
+                projects.insert(target.clone());
+            }
+            cx.notify();
+        }))
+        .into_any_element()
     }
 
     fn resource_target_button(&self, id: impl Into<gpui::ElementId>) -> Stateful<Div> {

@@ -21,10 +21,10 @@ pub(super) fn load_aliases(data: &Path) -> Result<Vec<Alias>, LocalError> {
             let Ok(project) = workspace::Project::new(&alias.path) else {
                 continue;
             };
-            if aliases
-                .iter()
-                .any(|a| workspace::Project::new(&a.path).is_ok_and(|p| p.id == project.id))
-            {
+            if aliases.iter().any(|a| {
+                a.removed_project_id.as_deref() == Some(project.id.as_str())
+                    || workspace::Project::new(&a.path).is_ok_and(|p| p.id == project.id)
+            }) {
                 continue;
             }
             alias.path = project.root;
@@ -45,7 +45,10 @@ pub(super) fn migrate_registries(data: &Path, aliases: &[Alias]) -> Result<(), L
         // Registry::load treats only NotFound as empty; do not hide other I/O
         // errors (including a directory masquerading as a registry).
         let legacy = Registry::load(source).map_err(LocalError::Initialization)?;
-        for alias in aliases {
+        for alias in aliases
+            .iter()
+            .filter(|alias| alias.removed_project_id.is_none())
+        {
             let Ok(project) = workspace::Project::new(&alias.path) else {
                 continue;
             };
@@ -143,6 +146,7 @@ mod tests {
             Alias {
                 name: "project".into(),
                 path,
+                removed_project_id: None,
             }
         }
     }

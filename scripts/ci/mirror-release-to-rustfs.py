@@ -67,6 +67,10 @@ def check_assets(metadata, directory):
         raise ValueError("Desktop update manifest does not describe this release")
     archives = [APK, *(name for name in assets if name.startswith("rpi-work-cli-")
                        and name.endswith((".zip", ".tar.gz")))]
+    if "WorkrPi.zip" in assets or "WorkrPi.zip.sha256" in assets:
+        if "WorkrPi.zip" not in assets:
+            raise ValueError("Release contains a checksum without WorkrPi.zip")
+        archives.append("WorkrPi.zip")
     for artifact in manifest["artifacts"].values():
         name = artifact["name"]
         if (name not in assets or assets[name]["size"] != artifact["size"]

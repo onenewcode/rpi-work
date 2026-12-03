@@ -13,11 +13,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "RpiWork"
+            VALUE "FileDescription", "WorkrPi"
             VALUE "FileVersion", WORK_VERSION_STRING
-            VALUE "InternalName", "RpiWork"
-            VALUE "OriginalFilename", "RpiWork.exe"
-            VALUE "ProductName", "RpiWork"
+            VALUE "InternalName", "WorkrPi"
+            VALUE "OriginalFilename", "WorkrPi.exe"
+            VALUE "ProductName", "WorkrPi"
             VALUE "ProductVersion", WORK_VERSION_STRING
         END
     END

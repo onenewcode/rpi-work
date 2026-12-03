@@ -32,9 +32,9 @@ const EXECUTABLE: &str = if cfg!(windows) {
     "work-gpui"
 };
 const INSTALLABLE_EXECUTABLES: &[&str] = if cfg!(windows) {
-    &["RpiWork.exe", "RPI Work.exe", EXECUTABLE]
+    &["WorkrPi.exe", "RpiWork.exe", "RPI Work.exe", EXECUTABLE]
 } else if cfg!(target_os = "linux") {
-    &["RpiWork", "rpi-work", EXECUTABLE]
+    &["WorkrPi", "RpiWork", "rpi-work", EXECUTABLE]
 } else {
     &[EXECUTABLE]
 };
@@ -257,7 +257,7 @@ fn destination(executable: &Path) -> Result<PathBuf, String> {
             .iter()
             .any(|candidate| name == Some(OsStr::new(candidate)))
     {
-        return Err("请从原名发布包运行 RpiWork，以启用自动更新".into());
+        return Err("请从原名发布包运行 WorkrPi，以启用自动更新".into());
     }
     if cfg!(target_os = "macos") {
         executable
@@ -268,7 +268,7 @@ fn destination(executable: &Path) -> Result<PathBuf, String> {
                     && bundle.join(MAC_BINARY) == executable
             })
             .map(Path::to_owned)
-            .ok_or_else(|| "请从已解压的 RpiWork.app 启动".into())
+            .ok_or_else(|| "请从已解压的 WorkrPi.app 启动".into())
     } else {
         Ok(executable.to_owned())
     }
@@ -532,7 +532,7 @@ fn launch(plan: &InstallPlan, helper: &Path, error: Option<&str>) -> Result<(), 
     command
         .spawn()
         .map(drop)
-        .map_err(|error| format!("无法重新启动 RpiWork：{error}"))
+        .map_err(|error| format!("无法重新启动 WorkrPi：{error}"))
 }
 
 pub fn previous_install_succeeded() -> bool {
@@ -617,9 +617,14 @@ mod tests {
     fn updates_the_portable_and_legacy_executables_in_place() {
         let root = tempfile::tempdir().unwrap();
         let names = if cfg!(windows) {
-            ["RpiWork.exe", "RPI Work.exe", "work-gpui.exe"]
+            [
+                "WorkrPi.exe",
+                "RpiWork.exe",
+                "RPI Work.exe",
+                "work-gpui.exe",
+            ]
         } else {
-            ["RpiWork", "rpi-work", "work-gpui"]
+            ["WorkrPi", "RpiWork", "rpi-work", "work-gpui"]
         };
         for name in names {
             let executable = root.path().join(name);
@@ -632,7 +637,7 @@ mod tests {
     #[test]
     fn updates_the_branded_and_legacy_app_bundles_in_place() {
         let root = tempfile::tempdir().unwrap();
-        for name in ["RpiWork.app", "RPI Work.app"] {
+        for name in ["WorkrPi.app", "RpiWork.app", "RPI Work.app"] {
             let bundle = root.path().join(name);
             assert_eq!(destination(&bundle.join(MAC_BINARY)).unwrap(), bundle);
         }

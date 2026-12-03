@@ -505,6 +505,10 @@ async fn perform(
             json!({"project":w.create_project(text(&body,"name")?,optional(&body,"path"),body["initGit"].as_bool().unwrap_or(false)).await?})
         }
         ("GET", ["project-folders"]) => json!(w.project_folders(path_query).await?),
+        ("DELETE", ["projects", id]) => {
+            w.remove_project(id).await?;
+            json!({"ok":true})
+        }
         ("POST", ["projects", id, "rename"]) => {
             json!({"project":w.rename_project(id,text(&body,"name")?).await?})
         }

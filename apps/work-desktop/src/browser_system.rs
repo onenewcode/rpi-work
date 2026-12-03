@@ -254,7 +254,7 @@ fn workbench_xid(is_active: bool) -> Result<u32, Box<dyn std::error::Error>> {
         let title = connection
             .get_property(false, xid, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
             .reply();
-        if title.is_ok_and(|title| title.value == b"RpiWork") {
+        if title.is_ok_and(|title| title.value == crate::PRODUCT_NAME.as_bytes()) {
             if active == Some(xid) {
                 return Ok(xid);
             }
@@ -263,6 +263,6 @@ fn workbench_xid(is_active: bool) -> Result<u32, Box<dyn std::error::Error>> {
     }
     match (active, matches.as_slice()) {
         (None, [xid]) => Ok(*xid),
-        _ => Err("Could not identify the RpiWork X11 window".into()),
+        _ => Err("Could not identify the WorkrPi X11 window".into()),
     }
 }

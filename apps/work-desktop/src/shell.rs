@@ -201,6 +201,8 @@ const COMPACT_NAVIGATION_WIDTH: f32 = 700.0;
 const EXPANDED_NAVIGATION_WIDTH: f32 = 1200.0;
 const NAVIGATION_WIDTH: f32 = 275.0;
 const WORKBENCH_RAIL_WIDTH: f32 = 42.0;
+const MIN_DOCKED_CHAT_WIDTH: f32 = 600.0;
+const MIN_INSPECTOR_WIDTH: f32 = 320.0;
 const DONATION_URL: &str = "https://rpi.laofu.online/support.html";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -708,9 +710,9 @@ impl Shell {
 
     fn history_target(&self, forward: bool) -> Option<usize> {
         let available = |&index: &usize| {
-            self.session_history[index]
-                .1
-                .is_none_or(|session| self.snapshot.sessions[session].visible())
+            let (project, session) = self.session_history[index];
+            project.is_none_or(|project| !self.snapshot.projects[project].removed)
+                && session.is_none_or(|session| self.snapshot.sessions[session].visible())
         };
         if forward {
             (self.history_position + 1..self.session_history.len()).find(available)
@@ -1099,16 +1101,15 @@ impl Shell {
                 eprintln!("session event: {}", frame.event);
             }
         }
-        let final_access = frame.event.is_empty() || frame.event == "access";
+        let final_access = matches!(frame.event.as_str(), "" | "access" | "connection_online");
         let refresh_queue = final_access
             || matches!(frame.event.as_str(), "agent_start" | "turn_end")
-            || (self.queue.has_deferred(index)
-                && matches!(frame.event.as_str(), "agent_settled" | "connection_online"));
+            || (self.queue.has_deferred(index) && frame.event == "agent_settled");
         let refresh_config = final_access;
         let clear_config = frame.access.is_none();
         if matches!(
             frame.event.as_str(),
-            "connection_reconnecting" | "resync_required"
+            "connection_offline" | "connection_reconnecting" | "resync_required"
         ) {
             self.slash_catalog = composer_commands::SessionCatalog::default();
         }
@@ -1320,6 +1321,9 @@ impl Shell {
         }
         self.queue.clear_notice(index);
         let kind = input.kind();
+        if kind == "prompt" && self.rows.is_empty() {
+            self.reading.show_start(&self.transcript_scroll);
+        }
         draft.begin(include_draft, kind);
         if include_draft && let Some(storage) = &mut self.draft_storage {
             storage.persist(key, &self.drafts, &self.queue);
@@ -1474,6 +1478,19 @@ impl Shell {
             .min_h(px(17.0))
             .child(leading)
             .child(self.text(message, 13.0, color))
+    }
+
+    fn bounded_install_error(&self, id: &'static str, message: Div) -> Div {
+        div().min_w_0().w_full().child(
+            div()
+                .id(id)
+                .w_full()
+                .max_h(px(96.0))
+                .overflow_x_hidden()
+                .overflow_y_scroll()
+                .occlude()
+                .child(message.min_w_0().w_full()),
+        )
     }
 
     fn install_progress_bar(&self, percent: u64) -> Div {
@@ -2021,6 +2038,42 @@ impl Shell {
             .unwrap_or(self.navigation_layout == NavigationLayout::Expanded)
     }
 
+    fn navigation_widths(&self, width: f32) -> (f32, f32) {
+        let layout = NavigationLayout::for_width(width);
+        if layout == NavigationLayout::Drawer || self.immersive {
+            return (0.0, 0.0);
+        }
+        let navigation = if self
+            .navigation_open
+            .unwrap_or(layout == NavigationLayout::Expanded)
+        {
+            NAVIGATION_WIDTH
+        } else {
+            0.0
+        };
+        (WORKBENCH_RAIL_WIDTH, navigation)
+    }
+
+    fn inspector_uses_drawer(&self, width: f32) -> bool {
+        let (rail, navigation) = self.navigation_widths(width);
+        width - rail - navigation < MIN_DOCKED_CHAT_WIDTH + MIN_INSPECTOR_WIDTH
+    }
+
+    fn sync_inspector_layout(&mut self, drawer: bool) {
+        if self.immersive {
+            return;
+        }
+        if drawer && self.overlay.is_none() && self.desktop_inspector_open() {
+            self.overview_open = false;
+            self.overlay = Some(Overlay::Inspector);
+            self.resizing_inspector = false;
+        } else if !drawer && self.overlay == Some(Overlay::Inspector) {
+            self.overview_open = true;
+            self.auto_hide_empty_changes = false;
+            self.overlay = None;
+        }
+    }
+
     fn close_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_sidebar_display();
         self.dismiss_session_menu(window);
@@ -2076,7 +2129,7 @@ impl Shell {
             return false;
         }
         let width = window.viewport_size().width;
-        let full = width > px(900.0)
+        let full = !self.inspector_uses_drawer(f32::from(width))
             && !self.immersive
             && self.desktop_inspector_open()
             && self.inspector_full;
@@ -2097,7 +2150,7 @@ impl Shell {
                 self.toggle_navigation(width <= px(COMPACT_NAVIGATION_WIDTH), window, cx);
             }
             WorkbenchShortcut::Browser => {
-                self.toggle_inspector(self.browser_panel_tab(), width <= px(900.0), window, cx);
+                self.toggle_inspector(self.browser_panel_tab(), window, cx);
             }
             WorkbenchShortcut::Settings => self.open_settings(window, cx),
         }
@@ -2119,7 +2172,7 @@ impl Shell {
         let width = window.viewport_size().width;
         let visible = match self.overlay {
             Some(Overlay::Navigation) => width <= px(COMPACT_NAVIGATION_WIDTH),
-            Some(Overlay::Inspector) => width <= px(900.0),
+            Some(Overlay::Inspector) => true,
             None => false,
         };
         if visible {
@@ -2133,6 +2186,7 @@ impl Shell {
                 self.navigation.toggle.focus(window);
                 return true;
             }
+            self.overview_open = false;
             self.focus_composer(window);
         }
         visible
@@ -2164,12 +2218,14 @@ impl Shell {
             .take()
             .filter(|overlay| match overlay {
                 Overlay::Navigation => width <= px(COMPACT_NAVIGATION_WIDTH),
-                Overlay::Inspector => width <= px(900.0),
+                Overlay::Inspector => true,
             });
+        let drawer = self.inspector_uses_drawer(f32::from(width));
+        self.sync_inspector_layout(drawer);
         match self.overlay {
             Some(Overlay::Navigation) => self.navigation.first.focus(window),
             Some(Overlay::Inspector) => self.inspector_focus.focus(window),
-            None if self.inspector_full && width > px(900.0) && self.desktop_inspector_open() => {
+            None if self.inspector_full && self.desktop_inspector_open() => {
                 self.inspector_focus.focus(window);
             }
             None if self.immersive_toggle.is_focused(window) => self.focus_composer(window),
@@ -2186,30 +2242,33 @@ impl Shell {
                 && (self.project.is_none() || self.files.changes_empty() == Some(true)))
     }
 
+    fn reveal_inspector(&mut self, window: &mut Window) {
+        self.exit_immersive(window);
+        let drawer = self.inspector_uses_drawer(f32::from(window.viewport_size().width));
+        self.overview_open = !drawer;
+        self.overlay = drawer.then_some(Overlay::Inspector);
+        self.auto_hide_empty_changes = false;
+        self.inspector_focus.focus(window);
+    }
+
     fn toggle_inspector(
         &mut self,
         tab: project_files::Tab,
-        narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.exit_immersive(window);
-        let same = self.plugin_ui.inspector.is_none() && self.files.tab == tab;
-        if narrow {
-            if same && self.overlay == Some(Overlay::Inspector) {
-                self.dismiss_drawer(window);
-            } else {
-                self.overlay = Some(Overlay::Inspector);
-                self.inspector_focus.focus(window);
-            }
+        let drawer = self.inspector_uses_drawer(f32::from(window.viewport_size().width));
+        self.sync_inspector_layout(drawer);
+        if self.plugin_ui.inspector.is_some() || self.files.tab != tab {
+            self.reveal_inspector(window);
+        } else if self.overlay == Some(Overlay::Inspector) {
+            self.dismiss_drawer(window);
+        } else if self.desktop_inspector_open() {
+            self.overview_open = false;
+            self.focus_composer(window);
         } else {
-            self.overview_open = !same || !self.desktop_inspector_open();
-            self.auto_hide_empty_changes = false;
-            if self.overview_open {
-                self.inspector_focus.focus(window);
-            } else {
-                self.focus_composer(window);
-            }
+            self.reveal_inspector(window);
         }
         self.show_project_tab(tab, cx);
         cx.notify();
@@ -2299,8 +2358,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
-        let compact = width <= 700.0;
-        let overlay = width <= 900.0;
+        let compact = width <= COMPACT_NAVIGATION_WIDTH;
         let left_inset = if cfg!(target_os = "macos") {
             75.0
         } else {
@@ -2323,6 +2381,25 @@ impl Shell {
             .pl(px(left_inset))
             .child(
                 div()
+                    .id("header-drag-area")
+                    .absolute()
+                    .left(px(left_inset))
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .window_control_area(WindowControlArea::Drag)
+                    // Windows handles caption double-clicks in the non-client area.
+                    .when(!cfg!(target_os = "windows"), |area| {
+                        area.on_click(|event, window, _| {
+                            if event.click_count() == 2 && !window.is_fullscreen() {
+                                window.zoom_window();
+                            }
+                        })
+                    }),
+            )
+            .child(
+                div()
+                    .occlude()
                     .flex()
                     .items_center()
                     .gap(px(2.0))
@@ -2392,26 +2469,21 @@ impl Shell {
                     .min_w(px(0.0))
                     .gap_1()
                     .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
-                    .child(
                         self.text(self.title().to_owned(), 14.0, palette.text)
                             .font_weight(FontWeight::MEDIUM)
                             .truncate(),
                     )
                     .when(self.node.is_some() && self.session.is_some(), |header| {
-                        header.child(self.session_actions_button(cx))
+                        header.child(div().occlude().child(self.session_actions_button(cx)))
                     }),
             )
             .child({
                 let immersive = self.immersive;
                 let show_history = self.transcript_search_visible(
-                    inspector_visible && !overlay && self.inspector_full,
+                    inspector_visible && !self.inspector_uses_drawer(width) && self.inspector_full,
                 );
                 div()
+                    .occlude()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
@@ -2475,13 +2547,8 @@ impl Shell {
                                 )
                                 .when(inspector_visible, |button| button.bg(palette.subtle))
                                 .on_click(cx.listener(
-                                    move |shell, _, window, cx| {
-                                        shell.toggle_inspector(
-                                            shell.files.tab,
-                                            overlay,
-                                            window,
-                                            cx,
-                                        );
+                                    |shell, _, window, cx| {
+                                        shell.toggle_inspector(shell.files.tab, window, cx);
                                     },
                                 )),
                                 if inspector_visible {
@@ -2507,18 +2574,34 @@ impl Shell {
             .flex()
             .justify_center()
             .hover(|style| style.bg(self.palette.line.opacity(0.5)))
+            .when(self.resizing_inspector, |divider| {
+                // The pointer can pass the divider when the panel reaches its width limit.
+                divider.child(gpui::canvas(
+                    |_, _, _| (),
+                    |_, (), window, _| window.set_window_cursor_style(CursorStyle::ResizeLeftRight),
+                ))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
                         this.inspector_width = None;
-                        this.resizing_inspector = false;
-                        cx.notify();
-                    } else {
-                        this.resizing_inspector = true;
                     }
+                    this.resizing_inspector = event.click_count != 2;
+                    cx.notify();
                 }),
             )
+    }
+
+    fn finish_inspector_resize(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::take(&mut self.resizing_inspector) {
+            cx.notify();
+        }
     }
 
     fn overview(
@@ -2730,7 +2813,9 @@ impl Shell {
     }
 
     fn empty_workbench(&self) -> bool {
-        self.node.is_some() && self.session.is_none() && self.snapshot.projects.is_empty()
+        self.node.is_some()
+            && self.session.is_none()
+            && self.snapshot.registered_projects().next().is_none()
     }
 
     fn empty_workbench_view(&self, cx: &Context<Self>) -> Div {
@@ -4172,6 +4257,7 @@ impl Shell {
                             .when(
                                 self.comment.is_none()
                                     && !self.project_form.open
+                                    && self.project_form.removal.is_none()
                                     && self.question.is_none()
                                     && !self.session_management.open()
                                     && self.startup.is_none(),
@@ -4180,6 +4266,7 @@ impl Shell {
                             .when(
                                 self.comment.is_some()
                                     || self.project_form.open
+                                    || self.project_form.removal.is_some()
                                     || self.question.is_some()
                                     || self.session_management.open()
                                     || self.startup.is_some(),
@@ -4385,8 +4472,6 @@ impl Render for Shell {
         }
         self.reconcile_plugin_surfaces();
         self.apply_appearance(window.appearance(), false);
-        self.sync_composer_commands(window);
-        self.sync_file_references(window, cx);
         self.sync_source_editor(window, cx);
         self.sync_file_preview(cx);
         let width = f32::from(window.viewport_size().width);
@@ -4410,26 +4495,23 @@ impl Render for Shell {
             self.close_session_filter_menu();
         }
         let compact = navigation_layout == NavigationLayout::Drawer;
-        let overlay = width <= 900.0;
-        let rail = if compact || self.immersive {
-            0.0
-        } else {
-            WORKBENCH_RAIL_WIDTH
-        };
-        let navigation = if !compact && !self.immersive && self.desktop_navigation_open() {
-            NAVIGATION_WIDTH
-        } else {
-            0.0
-        };
+        let (rail, navigation) = self.navigation_widths(width);
         let remaining = width - rail - navigation;
+        let drawer = self.inspector_uses_drawer(width);
+        self.sync_inspector_layout(drawer);
+        self.sync_composer_commands(window);
+        self.sync_file_references(window, cx);
         let default_inspector_width = (width * 0.38)
             .round()
             .max(project_files::SPLIT_VIEW_WIDTH + 30.0);
         let dock_width = self
             .inspector_width
             .unwrap_or(default_inspector_width)
-            .clamp(320.0, (remaining - 350.0).max(320.0));
-        let docked = self.desktop_inspector_open() && !overlay && !self.immersive;
+            .clamp(
+                MIN_INSPECTOR_WIDTH,
+                (remaining - MIN_DOCKED_CHAT_WIDTH).max(MIN_INSPECTOR_WIDTH),
+            );
+        let docked = self.desktop_inspector_open() && !drawer && !self.immersive;
         let full = docked && self.inspector_full;
         let transcript_visible = self.transcript_search_visible(full);
         self.sync_transcript_search(
@@ -4443,13 +4525,14 @@ impl Render for Shell {
             || self.session_context.open
             || self.comment.is_some()
             || self.project_form.open
+            || self.project_form.removal.is_some()
             || self.question.is_some()
             || self.session_management.open()
-            || overlay && self.overlay.is_some()
+            || self.overlay.is_some()
         {
             self.composer_config.close_menu();
         }
-        let inspector_drawer = overlay && self.overlay == Some(Overlay::Inspector);
+        let inspector_drawer = drawer && self.overlay == Some(Overlay::Inspector);
         let inspector_visible = docked || inspector_drawer;
         self.browser.hide_inactive(
             self.files
@@ -4511,7 +4594,10 @@ impl Render for Shell {
                     if key == "escape"
                         && !modifiers.modified()
                         && !shell.focused_input_is_marked(window)
-                        && (shell.dismiss_focused_history(window, cx)
+                        && (shell.dismiss_node_connection_dialog(window, cx)
+                            || shell.dismiss_project_removal(window)
+                            || shell.close_project_node_picker(window)
+                            || shell.dismiss_focused_history(window, cx)
                             || shell.close_transcript_search(window, cx)
                             || (shell.plugin_ui.close_message_menu() && {
                                 shell.transcript_focus.focus(window);
@@ -4654,11 +4740,11 @@ impl Render for Shell {
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.resizing_inspector = false),
+                        cx.listener(Self::finish_inspector_resize),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.resizing_inspector = false),
+                        cx.listener(Self::finish_inspector_resize),
                     ),
             )
             .when(
@@ -4694,6 +4780,15 @@ impl Render for Shell {
             })
             .when(self.project_form.open, |body| {
                 body.child(gpui::deferred(self.render_project_form(cx)).with_priority(100))
+            })
+            .when_some(self.project_removal_dialog(cx), |body, dialog| {
+                body.child(gpui::deferred(dialog).with_priority(100))
+            })
+            .when_some(self.project_node_picker(window, cx), |body, picker| {
+                body.child(gpui::deferred(picker).with_priority(100))
+            })
+            .when_some(self.node_connection_dialog(cx), |body, dialog| {
+                body.child(gpui::deferred(dialog).with_priority(110))
             })
             .when_some(
                 self.question

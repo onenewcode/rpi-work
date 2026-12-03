@@ -336,8 +336,13 @@ impl Shell {
             .flat_map(|catalog| &catalog.commands);
         for (index, entry) in natives.enumerate() {
             let token = format!("/{}", entry.name);
+            let command_name = entry.name.to_ascii_lowercase();
+            let skill_matches = entry.kind == SlashCommandKind::Skill
+                && command_name
+                    .strip_prefix("skill:")
+                    .is_some_and(|skill| skill.starts_with(&name));
             if !options.iter().any(|option| option.1 == token)
-                && entry.name.to_ascii_lowercase().starts_with(&name)
+                && (command_name.starts_with(&name) || skill_matches)
             {
                 let label = if entry.description.is_empty() {
                     match entry.kind {
@@ -364,6 +369,20 @@ impl Shell {
                 ));
             }
         }
+        // Prefer the exact command, then an exact skill name typed without its namespace.
+        options.sort_by_key(|(_, token, _, _)| {
+            let token = &token[1..];
+            if token.eq_ignore_ascii_case(&name) {
+                0
+            } else if token
+                .strip_prefix("skill:")
+                .is_some_and(|skill| skill.eq_ignore_ascii_case(&name))
+            {
+                1
+            } else {
+                2
+            }
+        });
         Some((range, options))
     }
 
@@ -373,7 +392,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((range, options)) = self.command_options() else {
+        let Some((mut range, options)) = self.command_options() else {
             return;
         };
         if !options.iter().any(|option| option.0 == command) {
@@ -400,6 +419,10 @@ impl Shell {
                 else {
                     return;
                 };
+                if entry.kind == SlashCommandKind::Skill {
+                    // The host only expands a skill command at the start of the message.
+                    range.start = 0;
+                }
                 if entry.required_args.is_empty() {
                     format!("/{} ", entry.name)
                 } else {
@@ -413,21 +436,27 @@ impl Shell {
             }
             _ => String::new(),
         };
-        let key = self.draft_key();
-        let input = &mut self.drafts.entry(key).or_default().input;
-        input.replace_completion(range, &replacement);
-        self.composer_commands = Menu::default();
+        self.replace_command(range, &replacement);
         match command {
             Command::New => self.open_new_conversation(window, cx),
             Command::Status => self.open_session_context(window, cx),
             Command::Review => self.run_review(cx),
             Command::Template(_) | Command::Native(_) | Command::Compact => {
-                self.composer_commands.draft = Some((key, input.revision));
-                self.composer_commands.dismissed = true;
                 self.focus_composer(window);
             }
         }
         cx.notify();
+    }
+
+    fn replace_command(&mut self, range: Range<usize>, replacement: &str) {
+        let key = self.draft_key();
+        let input = &mut self.drafts.entry(key).or_default().input;
+        input.replace_completion(range, replacement);
+        self.composer_commands = Menu {
+            draft: Some((key, input.revision)),
+            dismissed: true,
+            ..Menu::default()
+        };
     }
 
     pub(super) fn composer_command_key(
@@ -455,12 +484,24 @@ impl Shell {
         };
         let len = options.len();
         if len == 0 {
-            if key == "escape" {
-                self.composer_commands.dismissed = true;
-                cx.notify();
-                return true;
+            match key {
+                "escape" => self.composer_commands.dismissed = true,
+                "tab" => {
+                    let Some((_, _, range, name)) = self.command_draft() else {
+                        return false;
+                    };
+                    if !name.strip_prefix("skill:").is_some_and(is_slash_name) {
+                        return false;
+                    }
+                    // Hosts without a skill catalog can still handle an explicit invocation.
+                    let replacement = format!("/{name} ");
+                    self.replace_command(0..range.end, &replacement);
+                    self.focus_composer(window);
+                }
+                _ => return false,
             }
-            return false;
+            cx.notify();
+            return true;
         }
         let index = self.composer_commands.selected.min(len - 1);
         match key {

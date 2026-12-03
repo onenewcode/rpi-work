@@ -137,8 +137,8 @@ impl Shell {
             .border_color(palette.line)
             .child(self.text(
                 self.tr(
-                    "用于 RpiWork 应用检查和下载更新。留空的字段沿用默认设置。",
-                    "Used to check for and download RpiWork app updates. Leave a field blank to use its default.",
+                    "用于 WorkrPi 应用检查和下载更新。留空的字段沿用默认设置。",
+                    "Used to check for and download WorkrPi app updates. Leave a field blank to use its default.",
                 ),
                 13.0,
                 palette.muted,
@@ -196,7 +196,7 @@ impl Shell {
             } else {
                 PromptLevel::Info
             },
-            &format!("{action} · RpiWork v{version}"),
+            &format!("{action} · WorkrPi v{version}"),
             Some(detail),
             &[
                 PromptButton::ok(action),
@@ -237,8 +237,8 @@ impl Shell {
             PromptLevel::Info,
             &format!("{action} · v{current} → v{version}"),
             Some(self.tr(
-                "将下载并验证官方 rpi 版本。下次打开 RpiWork 时启用，当前会话可继续运行。",
-                "Download and verify the official rpi release. It takes effect the next time you open RpiWork. Current conversations can keep running.",
+                "将下载并验证官方 rpi 版本。下次打开 WorkrPi 时启用，当前会话可继续运行。",
+                "Download and verify the official rpi release. It takes effect the next time you open WorkrPi. Current conversations can keep running.",
             )),
             &[PromptButton::ok(action), PromptButton::cancel(self.tr("稍后", "Later"))],
             cx,

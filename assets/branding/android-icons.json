@@ -1,6 +1,7 @@
 {
   "source": "rpi.svg",
-  "sourceSha256": "a60025a491fc46adebd04e00f79076476782bff83f1ca64d16770f9d9e697a38",
+  "sourceSha256": "d4102fc3b85676ff4c29dc4b244c3ab89c4b198a9aa07425931a9f6e0b7cc5cb",
+  "background": "#f4f1e9",
   "markSource": "rpi-gear.png",
   "markSourceSha256": "182645f4ef3e4f893134ad0d0ca6ecf3ee0e52c44a4ba7bf4f599991e0b45535",
   "generator": "tools/dev/generate-brand-icons.cjs",

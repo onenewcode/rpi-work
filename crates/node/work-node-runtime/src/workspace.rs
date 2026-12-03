@@ -113,11 +113,22 @@ fn unsupported(operation: &str, protocol: &str) -> WorkspaceError {
 struct Alias {
     name: String,
     path: PathBuf,
+    // Prevent older catalogues from restoring a removed registration on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_project_id: Option<String>,
 }
 struct State {
     aliases: Vec<Alias>,
     services: HashMap<String, Arc<Service>>,
     closed: bool,
+}
+
+impl State {
+    fn registered_projects(&self) -> impl Iterator<Item = &Alias> {
+        self.aliases
+            .iter()
+            .filter(|alias| alias.removed_project_id.is_none())
+    }
 }
 struct Inner {
     executable: PathBuf,
@@ -151,6 +162,13 @@ pub struct LocalWorkspace {
 
 fn local<T>(result: Result<T, LocalError>) -> Result<T, WorkspaceError> {
     result.map_err(WorkspaceError::Local)
+}
+fn active_project_removal() -> WorkspaceError {
+    LocalError::Service {
+        kind: ReplyKind::Conflict,
+        message: "Wait for this project's conversations to finish before removing it.".into(),
+    }
+    .into()
 }
 fn decode<T: for<'de> Deserialize<'de>>(reply: impl IntoReply) -> Result<T, WorkspaceError> {
     let reply = reply.into_reply();
@@ -302,7 +320,10 @@ impl LocalWorkspace {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
                     Err(error) => return Err(error.into()),
                 };
-            for alias in &aliases {
+            for alias in aliases
+                .iter()
+                .filter(|alias| alias.removed_project_id.is_none())
+            {
                 if let Ok(project) = public_project(alias) {
                     project_cache.insert(alias.path.clone(), project);
                 }
@@ -421,7 +442,7 @@ impl LocalWorkspace {
         Ok(service)
     }
     fn project_root(&self, id: &str) -> Result<PathBuf, LocalError> {
-        for alias in &self.lock()?.aliases {
+        for alias in self.lock()?.registered_projects() {
             if self
                 .public_project(alias)
                 .is_ok_and(|project| project.id == id)
@@ -440,13 +461,27 @@ impl LocalWorkspace {
     fn roots(&self) -> Result<Vec<PathBuf>, LocalError> {
         let mut roots: Vec<_> = self
             .lock()?
-            .aliases
-            .iter()
+            .registered_projects()
             .map(|a| a.path.clone())
             .collect();
         roots.push(self.inner.control_root.clone());
         Ok(roots)
     }
+    fn contains_agent_session(&self, id: &str) -> Result<bool, WorkspaceError> {
+        let Some(session) = self.inner.agents.find_summary(id)? else {
+            return Ok(false);
+        };
+        if let Some(project) = session.project_id
+            && local(self.lock())?
+                .aliases
+                .iter()
+                .any(|alias| alias.removed_project_id.as_deref() == Some(project.as_str()))
+        {
+            return Err(LocalError::NotFound(format!("session {id}")).into());
+        }
+        Ok(true)
+    }
+
     fn session_service(&self, id: &str) -> Result<Arc<Service>, WorkspaceError> {
         local((|| {
             for root in self.roots()? {
@@ -510,8 +545,7 @@ impl LocalWorkspace {
         // Legacy aliases that were already inaccessible on first upgrade have
         // no known core ID yet. Keep them on disk; expose them once accessible.
         Ok(state
-            .aliases
-            .iter()
+            .registered_projects()
             .filter_map(|alias| self.public_project(alias).ok())
             .collect())
     }
@@ -555,8 +589,7 @@ impl LocalWorkspace {
             })?;
             let mut state = self.lock()?;
             if let Some(existing) = state
-                .aliases
-                .iter()
+                .registered_projects()
                 .filter_map(|alias| self.public_project(alias).ok())
                 .find(|p| p.id == core.id)
             {
@@ -565,6 +598,7 @@ impl LocalWorkspace {
             let alias = Alias {
                 name,
                 path: core.root,
+                removed_project_id: None,
             };
             let project = public_project(&alias)?;
             {
@@ -577,6 +611,7 @@ impl LocalWorkspace {
                 Self::save_project_cache(&self.inner.data, &cache)?;
             }
             let mut aliases = state.aliases.clone();
+            aliases.retain(|previous| previous.path != alias.path);
             aliases.push(alias);
             self.save_aliases(&aliases)?;
             state.aliases = aliases;
@@ -634,6 +669,7 @@ impl LocalWorkspace {
             let mut aliases = state.aliases.clone();
             let alias = aliases
                 .iter_mut()
+                .filter(|alias| alias.removed_project_id.is_none())
                 .find(|a| self.public_project(a).is_ok_and(|p| p.id == project_id))
                 .ok_or_else(|| LocalError::NotFound(format!("project {project_id}")))?;
             alias.name = name;
@@ -643,6 +679,45 @@ impl LocalWorkspace {
             Ok(project)
         })())
     }
+    /// Unregister the project while preserving its directory and session registry.
+    pub async fn remove_project(&self, project_id: &str) -> Result<(), WorkspaceError> {
+        let _lease = self.inner.lifecycle.write().await;
+        let root = match self.project_root(project_id) {
+            Ok(root) => root,
+            Err(LocalError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let service = local(
+            self.lock()
+                .map(|state| state.services.get(project_id).cloned()),
+        )?;
+        if let Some(service) = service
+            && Self::project_sessions(&service)
+                .await?
+                .iter()
+                .any(|session| {
+                    matches!(
+                        session.activity,
+                        Some(SessionActivity::Running | SessionActivity::AwaitingApproval)
+                    )
+                })
+        {
+            return Err(active_project_removal());
+        }
+        self.inner.agents.unregister_project(project_id, || {
+            local((|| {
+                let mut state = self.lock()?;
+                let mut aliases = state.aliases.clone();
+                for alias in aliases.iter_mut().filter(|alias| alias.path == root) {
+                    alias.removed_project_id = Some(project_id.into());
+                }
+                self.save_aliases(&aliases)?;
+                state.aliases = aliases;
+                Ok(())
+            })())
+        })
+    }
+
     /// Browse an explicit directory; empty selects the configured projects root.
     pub async fn project_folders(&self, path: &str) -> Result<ProjectFolders, WorkspaceError> {
         local((|| {
@@ -769,7 +844,7 @@ impl LocalWorkspace {
         id: &str,
     ) -> Result<work_node_api::api::SessionAgentBinding, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             return self.inner.agents.binding(id);
         }
         self.get_session(id).await?;
@@ -792,7 +867,7 @@ impl LocalWorkspace {
             Some(id) => local(self.project_root(id))?,
             None => local(
                 self.lock()
-                    .map(|s| s.aliases.first().map(|a| a.path.clone())),
+                    .map(|s| s.registered_projects().next().map(|a| a.path.clone())),
             )?
             .unwrap_or_else(|| self.inner.control_root.clone()),
         };
@@ -808,41 +883,60 @@ impl LocalWorkspace {
     ) -> Result<Option<PreparedAgent>, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             return self.inner.agents.prepare(id, false).await.map(Some);
         }
         self.get_session(id).await?;
         Ok(None)
     }
-    pub async fn sessions(&self) -> Result<Vec<SessionSummary>, WorkspaceError> {
+    async fn project_sessions(service: &Service) -> Result<Vec<SessionSummary>, WorkspaceError> {
         #[derive(Deserialize)]
         struct Listing {
             sessions: Vec<SessionSummary>,
         }
-        let mut all = Vec::new();
-        let aliases = local(self.lock().map(|s| s.aliases.clone()))?;
-        for alias in aliases {
-            if workspace::Project::new(&alias.path).is_err() {
-                continue;
-            }
-            let service = local(self.service_for_root(&alias.path))?;
-            let listing: Listing = decode(
-                service::list_sessions(&service, service::SessionListQuery::default()).await,
-            )?;
-            all.extend(listing.sessions.into_iter().map(|mut summary| {
-                // extcore reports awaiting_input while a live dialog is open,
-                // until it observes the close event or the run settles.
-                summary.activity = Some(match summary.status.as_str() {
-                    "running" => SessionActivity::Running,
-                    "awaiting_input" => SessionActivity::AwaitingApproval,
-                    "ready" | "closed" | "offline" => SessionActivity::Inactive,
-                    _ => SessionActivity::Unknown,
-                });
-                summary
-            }));
+        let mut listing: Listing =
+            decode(service::list_sessions(service, service::SessionListQuery::default()).await)?;
+        for summary in &mut listing.sessions {
+            // extcore reports awaiting_input until a live dialog closes or the run settles.
+            summary.activity = Some(match summary.status.as_str() {
+                "running" => SessionActivity::Running,
+                "awaiting_input" => SessionActivity::AwaitingApproval,
+                "ready" | "closed" | "offline" => SessionActivity::Inactive,
+                _ => SessionActivity::Unknown,
+            });
         }
-        all.extend(self.inner.agents.summaries()?);
-        Ok(all)
+        Ok(listing.sessions)
+    }
+
+    pub async fn sessions(&self) -> Result<Vec<SessionSummary>, WorkspaceError> {
+        let mut sessions = Vec::new();
+        let aliases = local(self.lock().map(|state| state.aliases.clone()))?;
+        for alias in aliases
+            .iter()
+            .filter(|alias| alias.removed_project_id.is_none())
+        {
+            if workspace::Project::new(&alias.path).is_ok() {
+                let service = local(self.service_for_root(&alias.path))?;
+                sessions.extend(Self::project_sessions(&service).await?);
+            }
+        }
+        let removed: std::collections::HashSet<_> = aliases
+            .iter()
+            .filter_map(|alias| alias.removed_project_id.as_deref())
+            .collect();
+        sessions.extend(
+            self.inner
+                .agents
+                .summaries()?
+                .into_iter()
+                .filter(|session| {
+                    session
+                        .project_id
+                        .as_deref()
+                        .is_none_or(|project| !removed.contains(project))
+                }),
+        );
+        Ok(sessions)
     }
     pub async fn create_session(&self, project_id: Option<&str>) -> Result<String, WorkspaceError> {
         #[derive(Deserialize)]
@@ -856,7 +950,7 @@ impl LocalWorkspace {
         } else {
             let root = local(
                 self.lock()
-                    .map(|s| s.aliases.first().map(|a| a.path.clone())),
+                    .map(|s| s.registered_projects().next().map(|a| a.path.clone())),
             )?
             .unwrap_or_else(|| self.inner.control_root.clone());
             local(self.service_for_root(&root))?
@@ -929,7 +1023,7 @@ impl LocalWorkspace {
     }
     pub async fn get_session(&self, session_id: &str) -> Result<SessionSummary, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return self.inner.agents.summary(session_id);
         }
         let service = self.session_service(session_id)?;
@@ -958,7 +1052,7 @@ impl LocalWorkspace {
         title: &str,
     ) -> Result<SessionMutation, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return self.inner.agents.rename(session_id, title);
         }
         let service = self.session_service(session_id)?;
@@ -980,7 +1074,7 @@ impl LocalWorkspace {
         pinned: Option<bool>,
     ) -> Result<SessionPreferences, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return self.inner.agents.preferences(session_id, archived, pinned);
         }
         let service = self.session_service(session_id)?;
@@ -1004,7 +1098,7 @@ impl LocalWorkspace {
         title: Option<&str>,
     ) -> Result<SessionMutation, WorkspaceError> {
         let lease = self.inner.lifecycle.clone().read_owned().await;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("fork_session", "acp"));
         }
         let service = self.session_service(session_id)?;
@@ -1027,7 +1121,7 @@ impl LocalWorkspace {
         title: Option<&str>,
     ) -> Result<SessionMutation, WorkspaceError> {
         let lease = self.inner.lifecycle.clone().read_owned().await;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("clone_session", "acp"));
         }
         let service = self.session_service(session_id)?;
@@ -1047,7 +1141,7 @@ impl LocalWorkspace {
     pub async fn delete_session(&self, session_id: &str) -> Result<(), WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return self.inner.agents.delete(session_id).await;
         }
         let service = self.session_service(session_id)?;
@@ -1057,7 +1151,7 @@ impl LocalWorkspace {
     pub async fn open_session(&self, session_id: &str) -> Result<SessionSummary, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             self.inner.agents.prepare(session_id, false).await?;
             return self.inner.agents.summary(session_id);
         }
@@ -1067,7 +1161,7 @@ impl LocalWorkspace {
     }
     pub async fn snapshot(&self, session_id: &str) -> Result<Snapshot, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return self.inner.agents.snapshot(session_id);
         }
         let service = self.session_service(session_id)?;
@@ -1078,7 +1172,7 @@ impl LocalWorkspace {
         session_id: &str,
         payload: Value,
     ) -> Result<Value, WorkspaceError> {
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("tool_program_children", "acp"));
         }
         let request: rpi_extcore::service::tool_program_queries::ChildPageQuery =
@@ -1092,7 +1186,7 @@ impl LocalWorkspace {
         session_id: &str,
         payload: Value,
     ) -> Result<Value, WorkspaceError> {
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("tool_program_phases", "acp"));
         }
         let request: rpi_extcore::service::tool_program_queries::ChildPhaseQuery =
@@ -1106,7 +1200,7 @@ impl LocalWorkspace {
         session_id: &str,
         payload: Value,
     ) -> Result<Value, WorkspaceError> {
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("tool_program_body", "acp"));
         }
         let request: rpi_extcore::service::tool_program_queries::ChildBodyQuery =
@@ -1120,7 +1214,7 @@ impl LocalWorkspace {
         session_id: &str,
         payload: Value,
     ) -> Result<Value, WorkspaceError> {
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("tool_program_snapshot", "acp"));
         }
         let request: rpi_extcore::service::ChildSnapshotQuery =
@@ -1135,7 +1229,7 @@ impl LocalWorkspace {
         limit: u64,
     ) -> Result<Snapshot, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return Err(unsupported("message_pagination", "acp"));
         }
         let limit = usize::try_from(limit)
@@ -1158,17 +1252,10 @@ impl LocalWorkspace {
         session_id: &str,
         payload: Value,
     ) -> Result<HostResponse<T>, WorkspaceError> {
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             let ordered = payload.get("contentBlocks").is_some();
             if payload.get("images").is_some() {
                 return Err(unsupported("images", "acp; use contentBlocks"));
-            }
-            if ordered {
-                let agent = self.inner.agents.prepare(session_id, false).await?;
-                if !agent.supports_prompt_content() {
-                    return Err(unsupported("prompt_content", "acp agent image capability"));
-                }
-                access::validate_prompt_content(&payload, &access::native_prompt_profile())?;
             }
             let kind = payload["type"].as_str().unwrap_or_default();
             if !matches!(kind, "prompt" | "abort" | "cancel") {
@@ -1178,6 +1265,12 @@ impl LocalWorkspace {
                 .prepare_agent_session(session_id)
                 .await?
                 .ok_or_else(|| unsupported(kind, "acp"))?;
+            if ordered {
+                if !client.supports_prompt_content() {
+                    return Err(unsupported("prompt_content", "acp agent image capability"));
+                }
+                access::validate_prompt_content(&payload, &access::native_prompt_profile())?;
+            }
             let value = client.request(session_id, kind, payload.clone()).await?;
             return Ok(HostResponse {
                 response_type: "response".into(),
@@ -1313,7 +1406,7 @@ impl LocalWorkspace {
     ) -> Result<WorkspaceEventStream, WorkspaceError> {
         let _lease = self.inner.lifecycle.read().await;
         local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(session_id)? {
+        if self.contains_agent_session(session_id)? {
             return self
                 .inner
                 .agents
@@ -1551,7 +1644,7 @@ impl LocalWorkspace {
         session_id: &str,
         tools: &[String],
     ) -> Result<Value, WorkspaceError> {
-        if !self.inner.agents.contains(session_id)? {
+        if !self.contains_agent_session(session_id)? {
             let service = self.session_service(session_id)?;
             if service
                 .resource_configuration(session_id)
@@ -1759,6 +1852,55 @@ mod tests {
             "alias rename must not move the directory"
         );
     }
+    #[test]
+    fn removed_project_hides_agent_sessions_by_id_until_reregistered() {
+        let fixture = Fixture::new();
+        let directory = fixture.0.join("agent-project");
+        std::fs::create_dir(&directory).unwrap();
+        let client = fixture.client();
+        let project =
+            run(client.create_project("Agent project", directory.to_str(), false)).unwrap();
+        let registry = fixture.0.join("data/rpc/agent-sessions.json");
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "records": {"existing-agent": {
+                    "binding": {"backend": "codex"},
+                    "cwd": directory,
+                    "summary": {
+                        "sessionId": "existing-agent", "projectId": project.id,
+                        "title": "A preserved conversation", "status": "idle",
+                        "createdAt": 1, "updatedAt": 1, "lastSeq": 0
+                    }
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        drop(client);
+        let client = fixture.client();
+        assert!(run(client.get_session("existing-agent")).is_ok());
+        run(client.remove_project(&project.id)).unwrap();
+        drop(client);
+
+        let restarted = fixture.client();
+        assert!(run(restarted.sessions()).unwrap().is_empty());
+        assert!(matches!(
+            run(restarted.snapshot("existing-agent")),
+            Err(WorkspaceError::Local(LocalError::NotFound(_)))
+        ));
+        assert!(matches!(
+            run(restarted.delete_session("existing-agent")),
+            Err(WorkspaceError::Local(LocalError::NotFound(_)))
+        ));
+        let restored =
+            run(restarted.create_project("Agent project", directory.to_str(), false)).unwrap();
+        assert_eq!(restored.id, project.id);
+        let session = run(restarted.get_session("existing-agent")).unwrap();
+        assert_eq!(session.title.as_deref(), Some("A preserved conversation"));
+    }
+
     #[test]
     fn canonical_duplicate_registration_reuses_original_alias() {
         let fixture = Fixture::new();

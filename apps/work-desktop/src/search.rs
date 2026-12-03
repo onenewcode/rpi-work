@@ -4,7 +4,7 @@ use gpui::{
     Context, FocusHandle, FontWeight, MouseButton, ScrollHandle, Window, div, point, prelude::*, px,
 };
 
-use super::{Overlay, Shell, project_files::Tab};
+use super::{Shell, project_files::Tab};
 use crate::icons::icon;
 
 pub(super) struct Panel {
@@ -47,7 +47,7 @@ struct ResultRow<'a> {
 
 impl Shell {
     pub(super) fn search_input_open(&self) -> bool {
-        self.settings.open || self.workbench_search.open
+        self.settings.open || self.workbench_search.open || self.node_connection_dialog_open()
     }
 
     pub(super) fn open_workbench_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -121,9 +121,7 @@ impl Shell {
             }));
             results.extend(
                 self.snapshot
-                    .projects
-                    .iter()
-                    .enumerate()
+                    .registered_projects()
                     .filter(|(_, project)| matches(&project.name, ""))
                     .map(|(index, project)| ResultRow {
                         target: Target::Project(index),
@@ -273,11 +271,7 @@ impl Shell {
             }
             Target::NewConversation => self.open_new_conversation(window, cx),
             Target::Browser | Target::Files => {
-                if window.viewport_size().width <= px(900.0) {
-                    self.overlay = Some(Overlay::Inspector);
-                } else {
-                    self.overview_open = true;
-                }
+                self.reveal_inspector(window);
                 if matches!(target, Target::Browser) {
                     self.open_browser_from_search(window, cx);
                 } else {

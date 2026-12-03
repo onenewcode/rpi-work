@@ -418,8 +418,11 @@ impl Manager {
             start: tokio::sync::Mutex::new(()),
         })
     }
-    pub(super) fn contains(&self, id: &str) -> Result<bool, WorkspaceError> {
-        Ok(lock_store(&self.store)?.records.contains_key(id))
+    pub(super) fn find_summary(&self, id: &str) -> Result<Option<SessionSummary>, WorkspaceError> {
+        Ok(lock_store(&self.store)?
+            .records
+            .get(id)
+            .map(|record| record.summary.clone()))
     }
     pub(super) fn summaries(&self) -> Result<Vec<SessionSummary>, WorkspaceError> {
         let store = lock_store(&self.store)?;
@@ -448,11 +451,43 @@ impl Manager {
             })
             .collect())
     }
+    pub(super) fn unregister_project(
+        &self,
+        project: &str,
+        unregister: impl FnOnce() -> Result<(), WorkspaceError>,
+    ) -> Result<(), WorkspaceError> {
+        let mut live = local(self.live.lock().map_err(|_| LocalError::Poisoned))?;
+        let mut store = lock_store(&self.store)?;
+        let mut sessions = Vec::new();
+        for (id, record) in &store.records {
+            if record.summary.project_id.as_deref() != Some(project) {
+                continue;
+            }
+            if record.summary.status == "running"
+                || store.runtime.get(id).is_some_and(|runtime| {
+                    runtime.terminal.is_none() && !runtime.permissions.is_empty()
+                })
+            {
+                return Err(super::active_project_removal());
+            }
+            sessions.push(id.clone());
+        }
+        unregister()?;
+        for id in sessions {
+            store.runtime.remove(&id);
+            if let Some(agent) = live.remove(&id) {
+                tokio::spawn(async move {
+                    let _ = agent.client.stop().await;
+                    if let Some(task) = agent.task.lock().await.take() {
+                        let _ = task.await;
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
     pub(super) fn summary(&self, id: &str) -> Result<SessionSummary, WorkspaceError> {
-        lock_store(&self.store)?
-            .records
-            .get(id)
-            .map(|r| r.summary.clone())
+        self.find_summary(id)?
             .ok_or_else(|| WorkspaceError::Local(LocalError::NotFound(id.into())))
     }
     pub(super) fn binding(&self, id: &str) -> Result<SessionAgentBinding, WorkspaceError> {
@@ -944,7 +979,9 @@ impl PreparedAgent {
                 "Cross-session ACP operation rejected".into(),
             )));
         }
-        let store = lock_store(&self.store)?;
+        self.validate_runtime(&*lock_store(&self.store)?, id)
+    }
+    fn validate_runtime(&self, store: &Store, id: &str) -> Result<(), WorkspaceError> {
         match store.runtime.get(id) {
             Some(r) if r.generation == self.live.generation && r.terminal.is_none() => Ok(()),
             _ => Err(WorkspaceError::Runtime(RuntimeError::ChildExited(
@@ -953,9 +990,9 @@ impl PreparedAgent {
         }
     }
     fn stream(&self, after: u64) -> Result<WorkspaceEventStream, WorkspaceError> {
-        self.validate(&self.id)?;
-        // Append and subscribe share one mutex: no replay/live handoff gap.
+        // Append, subscribe and revoke access under the same mutex.
         let store = lock_store(&self.store)?;
+        self.validate_runtime(&store, &self.id)?;
         let replay: Vec<_> = store.records[&self.id]
             .journal
             .iter()
@@ -1140,6 +1177,7 @@ impl PreparedAgent {
                 })?;
                 let mut completion = {
                     let mut store = lock_store(&self.store)?;
+                    self.validate_runtime(&store, id)?;
                     if store.records[id].summary.status == "running" {
                         return Err(WorkspaceError::Runtime(RuntimeError::Acp(
                             "ACP session still has an active turn".into(),

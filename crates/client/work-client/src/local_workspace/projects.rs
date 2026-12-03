@@ -41,6 +41,12 @@ impl LocalWorkspace {
             .await
             .map_err(Into::into)
     }
+    pub async fn remove_project(&self, project_id: &str) -> Result<(), ClientError> {
+        self.owner
+            .remove_project(project_id)
+            .await
+            .map_err(Into::into)
+    }
     pub async fn project_folders(&self, path: &str) -> Result<ProjectFolders, ClientError> {
         self.owner.project_folders(path).await.map_err(Into::into)
     }

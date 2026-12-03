@@ -2,7 +2,11 @@
 set -euo pipefail
 
 bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
-[[ -x "$bundle/RpiWork" && -f "$bundle/rpi-512.png" ]]
+binary="$bundle/WorkrPi"
+if [[ ! -x "$binary" ]]; then
+    binary="$bundle/RpiWork"
+fi
+[[ -x "$binary" && -f "$bundle/rpi-512.png" ]]
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 [[ "$data" == /* ]] || data="$HOME/.local/share"
 icon_dir="$data/icons/hicolor/512x512/apps"
@@ -22,14 +26,14 @@ exec_path=${exec_path//%/%%}
 exec_path=${exec_path//$'\t'/\\t}
 
 install -d -- "$icon_dir" "$applications" "$launcher_dir"
-ln -sfn -- "$bundle/RpiWork" "$launcher"
+ln -sfn -- "$binary" "$launcher"
 install -m 0644 -- "$bundle/rpi-512.png" "$icon_dir/$app_id.png"
 entry=$(mktemp "$applications/.$app_id.XXXXXXXX")
 trap 'rm -f -- "$entry"' EXIT
 cat > "$entry" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=RpiWork
+Name=WorkrPi
 Exec="$exec_path"
 Icon=$app_id
 StartupWMClass=$app_id

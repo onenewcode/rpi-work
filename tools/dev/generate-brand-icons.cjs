@@ -9,19 +9,23 @@ const root = path.resolve(__dirname, '../..');
 const folder = path.join(root, 'assets/branding');
 (async () => {
   const mark = fs.readFileSync(path.join(folder, 'rpi-gear.png'));
-  const source = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="rpi">
-  <rect width="32" height="32" rx="6" fill="#f4f1e9" />
+  const iconSource = background => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="rpi">
+  <rect width="32" height="32" rx="6" fill="${background}" />
   <image x="3" y="3" width="26" height="26" href="data:image/png;base64,${mark.toString('base64')}" />
 </svg>
 `);
+  const source = iconSource('#ffffff');
+  const androidBackground = '#f4f1e9';
+  const androidSource = iconSource(androidBackground);
   fs.writeFileSync(path.join(folder, 'rpi.svg'), source);
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH });
   const frames = new Map();
+  const androidFiles = new Map();
   let foreground;
   try {
     const page = await browser.newPage();
     await page.route('http**://**', route => route.abort());
-    for (const size of [16, 24, 32, 48, 64, 72, 96, 128, 144, 192, 256, 512, 1024]) {
+    async function render(svg, size) {
       const png = await page.evaluate(async ({ svg, size }) => {
         const image = new Image();
         const sized = atob(svg).replace('<svg ', `<svg width="${size}" height="${size}" `);
@@ -31,8 +35,14 @@ const folder = path.join(root, 'assets/branding');
         canvas.width = canvas.height = size;
         canvas.getContext('2d').drawImage(image, 0, 0, size, size);
         return canvas.toDataURL('image/png').split(',')[1];
-      }, { svg: source.toString('base64'), size });
-      frames.set(size, Buffer.from(png, 'base64'));
+      }, { svg: svg.toString('base64'), size });
+      return Buffer.from(png, 'base64');
+    }
+    for (const size of [16, 24, 32, 48, 64, 128, 256, 512, 1024]) {
+      frames.set(size, await render(source, size));
+    }
+    for (const [density, size] of [['mdpi',48],['hdpi',72],['xhdpi',96],['xxhdpi',144],['xxxhdpi',192]]) {
+      androidFiles.set(`mipmap-${density}/ic_launcher.png`, await render(androidSource, size));
     }
     // Android adaptive icons have a 108dp layer. Keep the entire official mark
     // in a centered 64dp box so launcher masks retain the entire gear.
@@ -43,14 +53,10 @@ const folder = path.join(root, 'assets/branding');
       const canvas = document.createElement('canvas'); canvas.width = canvas.height = 432;
       canvas.getContext('2d').drawImage(image, 88, 88, 256, 256);
       return canvas.toDataURL('image/png').split(',')[1];
-    }, source.toString('base64')), 'base64');
+    }, androidSource.toString('base64')), 'base64');
   } finally { await browser.close(); }
-  const androidFiles = new Map();
-  for (const [density, size] of [['mdpi',48],['hdpi',72],['xhdpi',96],['xxhdpi',144],['xxxhdpi',192]]) {
-    androidFiles.set(`mipmap-${density}/ic_launcher.png`, frames.get(size));
-  }
   androidFiles.set('drawable-nodpi/rpi_launcher_foreground.png', foreground);
-  androidFiles.set('values/rpi_launcher.xml', Buffer.from('<resources><color name="rpi_launcher_background">#f4f1e9</color></resources>\n'));
+  androidFiles.set('values/rpi_launcher.xml', Buffer.from(`<resources><color name="rpi_launcher_background">${androidBackground}</color></resources>\n`));
   androidFiles.set('mipmap-anydpi-v26/ic_launcher.xml', Buffer.from('<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/rpi_launcher_background" />\n    <foreground android:drawable="@drawable/rpi_launcher_foreground" />\n</adaptive-icon>\n'));
   const androidHashes = {};
   for (const [file, bytes] of androidFiles) {
@@ -60,6 +66,7 @@ const folder = path.join(root, 'assets/branding');
   }
   fs.writeFileSync(path.join(folder, 'android-icons.json'), JSON.stringify({
     source: 'rpi.svg', sourceSha256: createHash('sha256').update(source).digest('hex'),
+    background: androidBackground,
     markSource: 'rpi-gear.png', markSourceSha256: createHash('sha256').update(mark).digest('hex'),
     generator: 'tools/dev/generate-brand-icons.cjs', adaptive: { layerPixels: 432, markPixels: 256, insetPixels: 88 },
     hashes: androidHashes,

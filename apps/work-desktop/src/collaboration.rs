@@ -9,12 +9,12 @@ use gpui::{
 use work_client::DiscoveredNode;
 use work_viewmodel::connection::normalize_address;
 
-use super::{Shell, node_share::Qr};
+use super::{Shell, feature_entries::WEB_PACKAGE, node_share::Qr};
+use crate::data::{AbortRead, Node};
+use crate::icons::{icon, remote_node_icon};
 
 const WEB_INSTALL: &str = "rpi install rpi-web";
 const WEB_GUIDE: &str = "https://github.com/pi-rust/rpi-extension/tree/main/packages/rpi-web";
-use crate::data::{AbortRead, Node};
-use crate::icons::{icon, remote_node_icon};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -46,11 +46,11 @@ enum Modal {
     SharingPassword,
 }
 
-struct OpenNode {
-    window: WindowHandle<gpui_component::Root>,
-    local: bool,
+pub(super) struct OpenNode {
+    pub(super) window: WindowHandle<gpui_component::Root>,
+    pub(super) local: bool,
     online: bool,
-    address: Option<String>,
+    pub(super) address: Option<String>,
     identity: Option<String>,
 }
 
@@ -78,7 +78,7 @@ fn app_authorization_target(sharing: &work_host::http::Sharing) -> Option<(Strin
     .then_some((address, node_id))
 }
 
-fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
+pub(super) fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
     let mut nodes = cx
         .windows()
         .into_iter()
@@ -101,15 +101,15 @@ fn other_nodes(window: &Window, cx: &App) -> Vec<OpenNode> {
     nodes
 }
 
-pub(super) fn activate_open_node(
+pub(super) fn find_open_node(
     address: &str,
     identity: Option<&str>,
     window: &Window,
-    cx: &mut App,
-) -> bool {
+    cx: &App,
+) -> Option<WindowHandle<gpui_component::Root>> {
     other_nodes(window, cx)
         .into_iter()
-        .filter(|node| {
+        .find(|node| {
             matches_node(
                 address,
                 identity,
@@ -117,11 +117,7 @@ pub(super) fn activate_open_node(
                 node.identity.as_deref(),
             )
         })
-        .any(|node| {
-            node.window
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        })
+        .map(|node| node.window)
 }
 
 impl Shell {
@@ -301,8 +297,8 @@ impl Shell {
             }
             Some(_) if !self.local_collaboration_enabled() => {
                 return Err(self.tr(
-                    "需要启用本机协同并重启 RpiWork。",
-                    "Enable Local Collaboration and restart RpiWork first.",
+                    "需要启用本机协同并重启 WorkrPi。",
+                    "Enable Local Collaboration and restart WorkrPi first.",
                 ));
             }
             Some(_) => (),
@@ -343,8 +339,8 @@ impl Shell {
             Err(&sharing.status)
         } else {
             Err(self.tr(
-                "Work 网页入口未就绪，请查看 Web 安装与配置。",
-                "The Work web endpoint is unavailable. See Web Setup.",
+                "Work 网页入口未就绪。",
+                "The Work web endpoint is unavailable.",
             ))
         }
     }
@@ -352,8 +348,8 @@ impl Shell {
     fn discovery_access(&self) -> Result<bool, &str> {
         if !self.sharing_access()? {
             return Err(self.tr(
-                "请先开启「允许 RpiWork 连接」。",
-                "Turn on Allow RpiWork Connections first.",
+                "请先开启「允许 WorkrPi 连接」。",
+                "Turn on Allow WorkrPi Connections first.",
             ));
         }
         self.local_access()?.discovery_enabled.ok_or_else(|| {
@@ -449,11 +445,14 @@ impl Shell {
             .gap_2()
             .child(self.text(detail, 13.0, palette.muted))
             .when_some(error, |body, error| {
-                body.child(self.text(error, 13.0, palette.danger))
+                body.child(self.bounded_install_error(
+                    "collaboration-install-error",
+                    self.text(error, 13.0, palette.danger),
+                ))
             })
             .when(!pending, |body| {
                 let label = if ready {
-                    self.tr("重启 RpiWork", "Restart RpiWork")
+                    self.tr("重启 WorkrPi", "Restart WorkrPi")
                 } else {
                     self.tr("启用本机协同", "Enable Local Collaboration")
                 };
@@ -520,10 +519,10 @@ impl Shell {
             .child(self.divided_group()
                 .child(div().flex().items_center().gap_2()
                     .child(div().flex_1().min_w_0()
-                        .child(self.collaboration_heading(self.tr("允许 RpiWork 连接", "Allow RpiWork Connections")))
+                        .child(self.collaboration_heading(self.tr("允许 WorkrPi 连接", "Allow WorkrPi Connections")))
                         .child(self.text(self.tr(
-                            "允许其他 RpiWork 客户端连接本机。",
-                            "Allow other RpiWork clients to connect to this computer.",
+                            "允许其他 WorkrPi 客户端连接本机。",
+                            "Allow other WorkrPi clients to connect to this computer.",
                         ), 12.0, palette.muted)))
                     .child(self.access_switch("node.sharing.write", access, cx)))
                 .when_some(access.err().or(panel.local_error.as_deref()), |group, reason| {
@@ -661,7 +660,7 @@ impl Shell {
                 {
                     self.search.buffer.replace(None, &port.to_string());
                 }
-                self.refresh_local_sharing(None, cx);
+                self.read_collaboration_status(cx);
             }
         }
         cx.notify();
@@ -709,11 +708,7 @@ impl Shell {
             .child(
                 self.setting_choice(
                     "web-access-settings",
-                    if access.is_ok() {
-                        self.tr("Web 设置", "Web Settings")
-                    } else {
-                        self.tr("Web 安装与配置", "Web Setup")
-                    },
+                    self.tr("Web 设置", "Web Settings"),
                     false,
                 )
                 .on_click(cx.listener(|shell, _, window, cx| {
@@ -840,8 +835,8 @@ impl Shell {
             .gap_3()
             .child(self.text(
                 self.tr(
-                    "共享密码用于 RpiWork、手机 App 和浏览器登录。新密码在下次启动 RpiWork 时生效。",
-                    "RpiWork, the mobile app, and browsers use this shared password. The new password takes effect the next time RpiWork starts.",
+                    "共享密码用于 WorkrPi、手机 App 和浏览器登录。新密码在下次启动 WorkrPi 时生效。",
+                    "WorkrPi, the mobile app, and browsers use this shared password. The new password takes effect the next time WorkrPi starts.",
                 ),
                 13.0,
                 palette.muted,
@@ -877,7 +872,7 @@ impl Shell {
             )
             .when_some(panel.password_result.as_ref(), |body, result| {
                 let (text, color) = match result {
-                    Ok(()) => (self.tr("密码已保存，重启 RpiWork 后生效。", "Password saved. Restart RpiWork to apply it."), palette.text),
+                    Ok(()) => (self.tr("密码已保存，重启 WorkrPi 后生效。", "Password saved. Restart WorkrPi to apply it."), palette.text),
                     Err(error) => (error.as_str(), palette.danger),
                 };
                 body.child(self.text(text.to_owned(), 13.0, color))
@@ -915,36 +910,17 @@ impl Shell {
         let palette = self.palette;
         let access = self.web_access();
         let sharing = self.local_access().ok();
-        let busy = panel.local_pending.is_some();
-        let refresh = self.collaboration_button(
-            "recheck-web-extension",
-            self.tr("刷新状态", "Refresh Status"),
-        );
-        let refresh = if busy
-            || !self.local_collaboration_enabled()
-            || !self.node.as_ref().is_some_and(Node::is_local)
-        {
-            self.unavailable_control(
-                refresh,
-                access
-                    .err()
-                    .unwrap_or_else(|| self.tr("正在刷新状态…", "Refreshing status…")),
-            )
-        } else {
-            refresh.on_click(cx.listener(|shell, _, _, cx| shell.refresh_local_sharing(None, cx)))
-        };
         div().flex().flex_col().gap_3()
             .child(div().flex().items_center().justify_between().gap_2()
-                .child(self.collaboration_heading(self.tr("允许浏览器访问", "Allow Browser Access")))
+                .child(self.collaboration_heading(self.tr("Work 网页入口", "Work Web Endpoint")))
                 .child(self.access_switch("node.web.write", access, cx)))
             .child(self.text(match access {
                 Ok(true) => self.tr("本机 Web 访问已开启。", "Local web access is enabled."),
                 Ok(false) => self.tr("本机 Web 入口已就绪，开启后可从浏览器访问。", "The local web endpoint is ready. Turn on access to connect in a browser."),
                 Err(reason) => reason,
             }.to_owned(), 13.0, palette.muted))
-            .child(div().flex().child(refresh))
             .child(self.web_entry(access, cx))
-            .when(access.is_err(), |body| body.child(self.web_setup_guide(cx)))
+            .when(sharing.is_some() && access.is_err(), |body| body.child(self.work_web_setup_guide()))
             .when_some(sharing.and_then(|sharing| sharing.web_port.as_ref()), |body, state| {
             let editable = !state.overridden;
             body.child(self.text(self.tr("监听端口", "Listening Port"), 14.0, palette.text))
@@ -1018,34 +994,97 @@ impl Shell {
             panel.port_notice.as_ref().or(panel.local_error.as_ref()),
             |body, notice| body.child(self.text(notice.clone(), 12.0, palette.text)),
         )
+        .child(self.web_extension_settings(cx))
     }
 
-    fn web_setup_guide(&self, cx: &Context<Self>) -> Div {
+    fn work_web_setup_guide(&self) -> Div {
         div().flex().flex_col().gap_2().child(
             self.collaboration_heading(self.tr("准备 Work 网页入口", "Set Up the Work Web Endpoint")),
         ).child(self.text(self.tr(
-            "如果缺少 Work 网页资源，将兼容的网页包解压至应用的 web 目录，或通过 RPI_WORK_HTTP_ASSETS 指定解压目录，然后重启 RpiWork。",
-            "If Work web assets are missing, extract a compatible bundle into the application’s web directory or set RPI_WORK_HTTP_ASSETS to the extracted directory, then restart RpiWork.",
+            "如果缺少 Work 网页资源，将兼容的网页包解压至应用的 web 目录，或通过 RPI_WORK_HTTP_ASSETS 指定解压目录，然后重启 WorkrPi。",
+            "If Work web assets are missing, extract a compatible bundle into the application’s web directory or set RPI_WORK_HTTP_ASSETS to the extracted directory, then restart WorkrPi.",
         ), 12.0, self.palette.muted)).child(div().flex().child(
             self.collaboration_button("work-web-guide", self.tr("查看 Work 网页配置", "Work Web Setup Guide"))
-                .on_click(|_, _, cx| cx.open_url("https://github.com/pi-rust/rpi-work/blob/main/docs/guides/desktop-http.md#桌面直接提供-web")),
-        )).child(self.collaboration_heading(self.tr("安装独立 rpi-web", "Install Standalone rpi-web")))
-            .child(self.text(self.tr(
-                "也可在 rpi 中安装独立 Web 扩展。在项目目录运行 rpi --webserver=init，再运行 rpi --webserver，打开终端显示的地址。该入口独立于上方的 Work 网页开关。",
-                "You can also install the standalone Web extension in rpi. Run rpi --webserver=init in your project, then run rpi --webserver and open the URL it prints. This endpoint has its own settings.",
-            ), 12.0, self.palette.muted))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(self.collaboration_button("copy-web-install", self.tr("复制安装命令", "Copy Install Command"))
+                .on_click(|_, _, cx| cx.open_url("https://github.com/pi-rust/rpi-work/blob/main/docs/guides/desktop-http.md#独立入口和后台运行")),
+        ))
+    }
+
+    fn web_extension_settings(&self, cx: &Context<Self>) -> Div {
+        let installed = self.confirmed_extension(WEB_PACKAGE);
+        let status = self.extension_status(WEB_PACKAGE);
+        let refresh = self.collaboration_button(
+            "recheck-web-extension",
+            self.tr("刷新状态", "Refresh Status"),
+        );
+        let refresh = if self.node.is_some() {
+            refresh.on_click(cx.listener(|shell, _, _, cx| shell.read_collaboration_status(cx)))
+        } else {
+            self.unavailable_control(refresh, status)
+        };
+        let (detail, guide) = if installed {
+            (
+                self.tr(
+                    "首次使用时，在项目目录运行 rpi --webserver=init。之后用 rpi --webserver 启动，打开终端显示的地址。",
+                    "Run rpi --webserver=init once in the project directory. Start with rpi --webserver and open the address printed in the terminal.",
+                ),
+                self.tr("rpi-web 使用说明", "rpi-web Usage Guide"),
+            )
+        } else {
+            (
+                self.tr(
+                    "如需安装，请在当前节点的终端运行安装命令，再点「刷新状态」。",
+                    "To install, run the install command in a terminal on the current node, then click Refresh Status.",
+                ),
+                self.tr("rpi-web 安装说明", "rpi-web Install Guide"),
+            )
+        };
+        let heading = self
+            .collaboration_heading(self.tr("独立 rpi-web 扩展", "Standalone rpi-web Extension"));
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .when(!installed, |row| {
+                row.child(
+                    self.collaboration_button(
+                        "copy-web-install",
+                        self.tr("复制安装命令", "Copy Install Command"),
+                    )
                     .on_click(cx.listener(|shell, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(WEB_INSTALL.into()));
                         shell.collaboration.copied = Some("web-install".into());
                         cx.notify();
-                    })))
-                .child(self.collaboration_button("open-web-install-guide", self.tr("rpi-web 安装说明", "rpi-web Install Guide"))
-                    .on_click(|_, _, cx| cx.open_url(WEB_GUIDE))))
-            .when(self.collaboration.copied.as_deref() == Some("web-install"), |body| {
-                body.child(self.text(self.tr("已复制安装命令。", "Install command copied."), 12.0, self.palette.muted))
+                    })),
+                )
             })
+            .child(
+                self.collaboration_button("open-web-install-guide", guide)
+                    .on_click(|_, _, cx| cx.open_url(WEB_GUIDE)),
+            );
+        self.divided_group()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading)
+                    .child(refresh),
+            )
+            .child(self.text(status, 13.0, self.palette.text))
+            .child(self.text(detail, 12.0, self.palette.muted))
+            .child(actions)
+            .when(
+                !installed && self.collaboration.copied.as_deref() == Some("web-install"),
+                |body| {
+                    body.child(self.text(
+                        self.tr("已复制安装命令。", "Install command copied."),
+                        12.0,
+                        self.palette.muted,
+                    ))
+                },
+            )
     }
 
     pub(super) fn collaboration_current_node(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -1058,8 +1097,8 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_5()
-            .child(self.app_download(cx))
             .child(self.outgoing_connections(cx))
+            .child(self.app_download(cx))
     }
 
     fn app_download(&self, cx: &Context<Self>) -> Div {
@@ -1074,7 +1113,7 @@ impl Shell {
             .border_1()
             .border_color(palette.line);
         let description = div().flex().flex_col().gap_2().child(
-            self.collaboration_heading(self.tr("下载 RpiWork App", "Download the RpiWork App")),
+            self.collaboration_heading(self.tr("下载 WorkrPi App", "Download the WorkrPi App")),
         );
         let Ok(url) = work_update::app_download_url() else {
             return card.child(description.child(self.text(
@@ -1489,8 +1528,8 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Div {
         let needs_sharing = self.tr(
-            "请先开启「允许 RpiWork 连接」。",
-            "Turn on Allow RpiWork Connections first.",
+            "请先开启「允许 WorkrPi 连接」。",
+            "Turn on Allow WorkrPi Connections first.",
         );
         let address = match access {
             Ok(true) => self.collaboration_address().ok_or_else(|| {

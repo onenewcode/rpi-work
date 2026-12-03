@@ -12,6 +12,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 (async () => {
   const metadata = JSON.parse(read('native-icons.json'));
   const svg = read('rpi.svg');
+  assert.match(svg.toString(), /<rect\b[^>]*fill="#ffffff"/);
   const mark = read('rpi-gear.png');
   assert.equal(metadata.markSource, 'rpi-gear.png');
   assert.equal(metadata.markSourceSha256, sha256(mark));
@@ -43,17 +44,19 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
   assert.deepEqual(actualSizes,metadata.macosSizes);
   const android = JSON.parse(read('android-icons.json'));
   assert.equal(android.sourceSha256, sha256(svg));
+  assert.equal(android.background, '#f4f1e9');
+  const androidSvg = Buffer.from(svg.toString().replace('fill="#ffffff"', `fill="${android.background}"`));
   assert.equal(android.markSource, 'rpi-gear.png');
   assert.equal(android.markSourceSha256, sha256(mark));
   assert.deepEqual(android.adaptive, { layerPixels:432, markPixels:256, insetPixels:88 });
   for (const [name, expected] of Object.entries(android.hashes)) assert.equal(sha256(read(`android/${name}`)), expected, name);
   for (const [density,size] of [['mdpi',48],['hdpi',72],['xhdpi',96],['xxhdpi',144],['xxxhdpi',192]]) {
-    frames.push({ name:`Android-${density}`,size,bytes:read(`android/mipmap-${density}/ic_launcher.png`) });
+    frames.push({ name:`Android-${density}`,size,svg:androidSvg,bytes:read(`android/mipmap-${density}/ic_launcher.png`) });
   }
-  frames.push({ name:'Android-adaptive',size:432,markSize:256,inset:88,bytes:read('android/drawable-nodpi/rpi_launcher_foreground.png') });
+  frames.push({ name:'Android-adaptive',size:432,markSize:256,inset:88,svg:androidSvg,bytes:read('android/drawable-nodpi/rpi_launcher_foreground.png') });
   const adaptive = read('android/mipmap-anydpi-v26/ic_launcher.xml').toString();
   assert(adaptive.includes('@color/rpi_launcher_background') && adaptive.includes('@drawable/rpi_launcher_foreground'));
-  assert(read('android/values/rpi_launcher.xml').toString().includes('#f4f1e9'));
+  assert(read('android/values/rpi_launcher.xml').toString().includes(android.background));
   const browser = await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH});
   const results=[];
   try {
@@ -78,7 +81,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
           }
         }
         return {width:actual.width,height:actual.height,maxDifference};
-      },{svg:svg.toString('base64'),png:frame.bytes.toString('base64'),size:frame.size,markSize:frame.markSize??frame.size,inset:frame.inset??0});
+      },{svg:(frame.svg??svg).toString('base64'),png:frame.bytes.toString('base64'),size:frame.size,markSize:frame.markSize??frame.size,inset:frame.inset??0});
       assert.equal(proof.width,frame.size);assert.equal(proof.height,frame.size);assert(proof.maxDifference<=2, `${frame.name}: SVG raster drift ${proof.maxDifference}`);
       results.push({name:frame.name,...proof});
       await page.close();
@@ -86,5 +89,5 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
   } finally {await browser.close();}
   fs.writeFileSync('artifacts/icon-alignment-native-assets.json',JSON.stringify({passed:true,sourceSha256:sha256(svg),frames:results.filter(r=>!r.name.startsWith('Android-')),scope:'Local SVG/raster/container equivalence; not macOS/Android installation acceptance'},null,2));
   fs.writeFileSync('artifacts/android-official-icon-assets.json',JSON.stringify({passed:true,sourceSha256:sha256(svg),frames:results.filter(r=>r.name.startsWith('Android-')),scope:'Committed legacy/adaptive pixel equivalence, not APK or device installation acceptance'},null,2));
-  console.log(`PASS ${frames.length} desktop and Android icon frames match the exact Web SVG; hashes, safe-zone padding and dimensions verified`);
+  console.log(`PASS ${frames.length} desktop and Android icon frames match their SVG; hashes, safe-zone padding and dimensions verified`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

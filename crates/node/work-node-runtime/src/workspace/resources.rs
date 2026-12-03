@@ -284,7 +284,7 @@ pub(super) fn immutable(path: &Path, bytes: &[u8]) -> Result<(), WorkspaceError>
 }
 impl LocalWorkspace {
     pub(super) fn native_service(&self, id: &str) -> Result<Arc<Service>, WorkspaceError> {
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             return Err(unsupported("exact native resources", "acp"));
         }
         self.session_service(id)

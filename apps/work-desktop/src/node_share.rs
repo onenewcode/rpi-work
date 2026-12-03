@@ -98,7 +98,7 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
     let version = value["v"].as_u64();
     let kind = value["type"].as_str();
     if (version, kind) == (Some(2), Some("rpi-work-node-auth")) {
-        return Err("请使用 RPI Work App 扫描此授权二维码。".into());
+        return Err("请使用 WorkrPi App 扫描此授权二维码。".into());
     }
     let address = normalize_address(
         value["address"].as_str().ok_or("二维码缺少节点地址。")?,
@@ -134,7 +134,7 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
                 },
             ))
         }
-        _ => Err("请选择 RPI Work 节点地址或授权二维码。".into()),
+        _ => Err("请选择 WorkrPi 节点地址或授权二维码。".into()),
     }
 }
 
@@ -293,8 +293,8 @@ impl Shell {
         let target = self.app_authorization_target();
         let can_issue = target.is_some() && !busy;
         let summary = self.tr(
-            "请使用可信设备上的 RPI Work App 扫码。授权仅可使用一次，最多有效两分钟。",
-            "Scan with the RPI Work App on a trusted device. The code can be used once and expires within two minutes.",
+            "请使用可信设备上的 WorkrPi App 扫码。授权仅可使用一次，最多有效两分钟。",
+            "Scan with the WorkrPi App on a trusted device. The code can be used once and expires within two minutes.",
         );
         let dialog = div()
             .id("node-share-dialog")
@@ -446,7 +446,7 @@ mod tests {
         for raw in [&payload, &encoded] {
             assert_eq!(
                 parse_node_code(raw, 60).err().as_deref(),
-                Some("请使用 RPI Work App 扫描此授权二维码。")
+                Some("请使用 WorkrPi App 扫描此授权二维码。")
             );
         }
         assert!(authorization_payload(address, "node-a", grant("node-b", 120), 60).is_err());

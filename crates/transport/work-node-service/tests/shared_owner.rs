@@ -144,6 +144,68 @@ async fn rpc_and_http_share_owner_and_event_replay() {
 }
 
 #[tokio::test]
+async fn removing_a_project_preserves_its_files_and_sessions_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let local = owner(&root);
+    let project = local.create_project("shared", None, false).await.unwrap();
+    let sibling = local.create_project("keep", None, false).await.unwrap();
+    let file = PathBuf::from(&project.path).join("keep.txt");
+    std::fs::write(&file, "keep this file").unwrap();
+    let data = root.path().join("data");
+    let legacy_catalogue = data.join("projects.json");
+    std::fs::copy(data.join("rpc/projects.json"), legacy_catalogue).unwrap();
+    let session = legacy_fixture::seed_legacy(&data, &project.id, "preserved-session");
+    let mut server = HttpServer::start(local.node_owner(), config()).unwrap();
+    let http = WorkClient::new(&format!("http://{}/", server.address())).unwrap();
+    assert!(matches!(http.remove_project(&project.id).await,
+        Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 401));
+    assert!(http.login("111111").await.unwrap().authenticated);
+    assert_eq!(
+        http.get_session(&session).await.unwrap().session_id,
+        session
+    );
+    http.remove_project(&project.id).await.unwrap();
+    local.remove_project(&project.id).await.unwrap();
+    assert_eq!(local.projects().await.unwrap(), vec![sibling.clone()]);
+    assert!(
+        http.sessions()
+            .await
+            .unwrap()
+            .iter()
+            .all(|item| item.session_id != session)
+    );
+    assert!(http.get_session(&session).await.is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep this file");
+    server.drain().await.unwrap();
+    local.shutdown().await;
+    drop(server);
+    drop(local);
+
+    let reopened = owner(&root);
+    assert_eq!(reopened.projects().await.unwrap(), vec![sibling]);
+    let restored = reopened
+        .create_project("shared again", Some(&project.path), false)
+        .await
+        .unwrap();
+    assert_eq!(restored.id, project.id);
+    assert_eq!(
+        reopened.get_session(&session).await.unwrap().session_id,
+        session
+    );
+    // The catalogue can still identify a project on a disconnected drive.
+    let moved = root.path().join("temporarily-unmounted");
+    std::fs::rename(&project.path, &moved).unwrap();
+    assert_eq!(reopened.projects().await.unwrap().len(), 2);
+    reopened.remove_project(&project.id).await.unwrap();
+    assert_eq!(reopened.projects().await.unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(moved.join("keep.txt")).unwrap(),
+        "keep this file"
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // One authenticated client exercises the complete boundary.
 async fn security_and_port_conflict_do_not_claim_another_node() {
     let root = tempfile::tempdir().unwrap();

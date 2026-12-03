@@ -1,4 +1,4 @@
-//! Native GPUI workbench for RpiWork.
+//! Native GPUI workbench for WorkrPi.
 //!
 //! Everything renderer-independent comes from `work-viewmodel`; this binary only
 //! provides windowing, layout and input.
@@ -20,6 +20,8 @@ use gpui::{
     px, size,
 };
 use shell::Shell;
+
+const PRODUCT_NAME: &str = "WorkrPi";
 
 fn main() {
     let first = std::env::args_os().nth(1);
@@ -94,6 +96,7 @@ fn main() {
     app.on_reopen(|_| macos::show_workbench());
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        shell::editor::bind_keys(cx);
         updates::Updates::initialize(arguments, cx);
         if let Some((snapshot, node)) = workspace {
             open_workbench(snapshot, node, cx).expect("open workbench window");
@@ -130,7 +133,7 @@ fn window_options(cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(520.0), px(480.0))),
         titlebar: Some(TitlebarOptions {
-            title: Some("RpiWork".into()),
+            title: Some(PRODUCT_NAME.into()),
             appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(point(px(12.0), px(13.0))),
         }),

@@ -312,6 +312,14 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn remove_project(&self, project_id: &str) -> Result<(), ClientError> {
+        match self {
+            Self::Remote(client) => client.remove_project(project_id).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client.remove_project(project_id).await,
+        }
+    }
+
     pub async fn project_folders(&self, path: &str) -> Result<ProjectFolders, ClientError> {
         match self {
             Self::Remote(client) => client.project_folders(path).await,
@@ -986,16 +994,19 @@ impl WorkspaceClient {
     pub(crate) async fn snapshot_stream(
         &self,
         session_id: &str,
-    ) -> Result<(Snapshot, EventStream, bool), ClientError> {
+    ) -> Result<(Snapshot, EventStream, crate::SessionAccess), ClientError> {
         let access = self.session_access(session_id).await?;
-        self.snapshot_stream_with_access(session_id, &access).await
+        let (snapshot, stream) = self
+            .snapshot_stream_with_access(session_id, &access)
+            .await?;
+        Ok((snapshot, stream, access))
     }
 
     async fn snapshot_stream_with_access(
         &self,
         session_id: &str,
         access: &crate::SessionAccess,
-    ) -> Result<(Snapshot, EventStream, bool), ClientError> {
+    ) -> Result<(Snapshot, EventStream), ClientError> {
         if self.is_local() {
             // subscribe() acquires the bounded core replay and receiver eagerly.
             let stream = self.subscribe(session_id, 0).await?;
@@ -1020,7 +1031,7 @@ impl WorkspaceClient {
                     _ => Some(event),
                 }
             });
-            Ok((snapshot, Box::pin(stream), access.snapshot_limit))
+            Ok((snapshot, Box::pin(stream)))
         } else {
             let snapshot = if access.snapshot_limit {
                 self.snapshot_with_limit(session_id, MESSAGE_PAGE_SIZE)
@@ -1029,7 +1040,7 @@ impl WorkspaceClient {
                 self.snapshot(session_id).await?
             };
             let stream = self.subscribe(session_id, snapshot.last_seq).await?;
-            Ok((snapshot, stream, access.snapshot_limit))
+            Ok((snapshot, stream))
         }
     }
     pub async fn connect_session(
@@ -1061,7 +1072,7 @@ impl WorkspaceClient {
         session_id: String,
         access: &crate::SessionAccess,
     ) -> Result<SessionConnection, ClientError> {
-        let (snapshot, stream, snapshot_limit) = self
+        let (snapshot, stream) = self
             .snapshot_stream_with_access(&session_id, access)
             .await?;
         let (messages, projection) = snapshot_state(&snapshot)?;
@@ -1076,7 +1087,7 @@ impl WorkspaceClient {
             session_id,
             projection,
             stream,
-            snapshot_limit,
+            access: access.clone(),
             message_page_info,
             history_len: messages.len(),
             messages,

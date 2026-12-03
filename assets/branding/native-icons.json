@@ -1,6 +1,6 @@
 {
   "source": "rpi.svg",
-  "sourceSha256": "a60025a491fc46adebd04e00f79076476782bff83f1ca64d16770f9d9e697a38",
+  "sourceSha256": "d4102fc3b85676ff4c29dc4b244c3ab89c4b198a9aa07425931a9f6e0b7cc5cb",
   "markSource": "rpi-gear.png",
   "markSourceSha256": "182645f4ef3e4f893134ad0d0ca6ecf3ee0e52c44a4ba7bf4f599991e0b45535",
   "generator": "tools/dev/generate-brand-icons.cjs",
@@ -20,9 +20,9 @@
     1024
   ],
   "hashes": {
-    "rpi-256.png": "0f0d7529361778c928b79e9637cc8db2b31a07bed20b6fb1748533fba90e2dea",
-    "rpi-512.png": "90e0a95eb463de86c3d90c90f7f6bf8d93728db6a13ed331555f62c844a86195",
-    "rpi.ico": "f99b25fbb4a9d75a6393fb9cb048d9ea2df6881c4f7779bd59d05e8ca571cda2",
-    "rpi.icns": "cdc67a337e65921b658949adc02d363cc941b8ed92c0d39e7f5a8e7189ee2da0"
+    "rpi-256.png": "3bad9eae6c3d2366b5f0ff188f771dcb645cc45cbf0235bfe777547701f3dc8b",
+    "rpi-512.png": "998bf35ad267e10813dae8d77f28042fbd9b6ee4cf34e917798b356c8e3c6a82",
+    "rpi.ico": "fd1471cf5718f069cbae4f2de9f798b79c4f3e73638f40c5d224d04494cae55f",
+    "rpi.icns": "e2f891d987f2bdcd039f3bb2b4cc750a8d3f7d33a833055fe142a8776ab7b579"
   }
 }

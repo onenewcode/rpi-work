@@ -572,6 +572,20 @@ impl Shell {
         } else {
             self.tr("安装或配置 rpi", "Install or Configure rpi")
         };
+        let status = self.text(
+            setup
+                .read_error
+                .as_ref()
+                .unwrap_or(&setup.status.message)
+                .clone(),
+            12.0,
+            palette.muted,
+        );
+        let status = if setup.read_error.is_some() || setup.status.phase == Phase::Failed {
+            self.bounded_install_error("local-node-setup-error", status)
+        } else {
+            status
+        };
         Some(
             div()
                 .flex()
@@ -594,11 +608,7 @@ impl Shell {
                     13.0,
                     palette.muted,
                 ))
-                .child(self.text(
-                    setup.read_error.as_ref().unwrap_or(&setup.status.message).clone(),
-                    12.0,
-                    palette.muted,
-                ))
+                .child(status)
                 .child(div().child(
                     self.runtime_button("setup-local-node", label, !setup.busy(), true)
                         .on_click(cx.listener(|shell, _, window, cx| {
@@ -778,6 +788,11 @@ impl Shell {
             || self.text(message.to_owned(), 13.0, palette.text),
             |state| self.install_feedback("runtime-install-status", message.to_owned(), state),
         );
+        let status_text = if failed {
+            self.bounded_install_error("runtime-install-error", status_text)
+        } else {
+            status_text
+        };
         let phase = div()
             .rounded(px(8.0))
             .border_1()

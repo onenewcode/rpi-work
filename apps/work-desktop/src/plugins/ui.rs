@@ -476,16 +476,9 @@ impl Shell {
     }
 
     fn show_plugin_panel(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
-        self.exit_immersive(window);
         self.show_project_tab(Tab::Overview, cx);
         self.plugin_ui.inspector = Some(surface);
-        self.auto_hide_empty_changes = false;
-        if window.viewport_size().width <= px(900.0) {
-            self.overlay = Some(Overlay::Inspector);
-        } else {
-            self.overview_open = true;
-        }
-        self.inspector_focus.focus(window);
+        self.reveal_inspector(window);
         cx.notify();
     }
 

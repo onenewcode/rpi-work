@@ -366,8 +366,16 @@ impl Shell {
         let append = self.creating_session.is_none()
             && self.creation_readback.is_none()
             && !self.session_fork.in_flight();
+        let removed_projects: std::collections::HashSet<_> = self
+            .snapshot
+            .projects
+            .iter()
+            .filter(|project| project.removed)
+            .map(|project| project.id.as_str())
+            .collect();
         let sessions = &mut self.snapshot.sessions;
         let count = sessions.len();
+        let mut changed = false;
         let mut indices: HashMap<_, _> = sessions
             .iter()
             .enumerate()
@@ -379,6 +387,9 @@ impl Shell {
         let mut requests = Vec::new();
         let mut pending = HashMap::new();
         for session in listed {
+            if removed_projects.contains(session.project_id.as_str()) {
+                continue;
+            }
             let id = session.id.clone();
             let existing = indices.get(&id).copied();
             if existing.is_some_and(|index| sessions[index].deleted) {
@@ -428,6 +439,12 @@ impl Shell {
                 Observation::None => {}
             }
             if existing.is_some() {
+                // The first prompt or another client can name an existing session.
+                let current = &mut sessions[index];
+                if current.title != session.title {
+                    current.title = session.title;
+                    changed = true;
+                }
                 activities[index] = activity;
             } else {
                 indices.insert(session.id.clone(), index);
@@ -435,8 +452,8 @@ impl Shell {
                 sessions.push(session);
             }
         }
-        let mut changed = sessions.len() != count;
-        if changed {
+        if sessions.len() != count {
+            changed = true;
             self.session_catalog_revision = self.session_catalog_revision.wrapping_add(1);
         }
         for (session, activity) in sessions.iter_mut().zip(activities) {

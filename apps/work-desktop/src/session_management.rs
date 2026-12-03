@@ -1150,7 +1150,7 @@ impl Shell {
             .sessions
             .iter()
             .enumerate()
-            .filter(|(_, session)| session.archived && !session.deleted)
+            .filter(|(_, session)| session.archived && !session.deleted && !session.project_removed)
             .peekable();
         div()
             .flex()

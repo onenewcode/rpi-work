@@ -291,6 +291,14 @@ impl Reading {
         scroll.set_offset(point(scroll.offset().x, offset));
     }
 
+    pub(super) fn show_start(&self, scroll: &ScrollHandle) {
+        let top = px(0.0);
+        self.scroll_to(scroll, top);
+        let mut state = self.viewport.borrow_mut();
+        state.last_layout_offset = Some(top);
+        state.restore = Some(Position::Offset(top));
+    }
+
     pub(super) fn jump_to_row(&self, scroll: &ScrollHandle, key: String) {
         let mut state = self.viewport.borrow_mut();
         let offset = scroll.offset().y;

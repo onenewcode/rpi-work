@@ -18,17 +18,17 @@ fn main() {
         let resource = out.join("windows.rc");
         std::fs::copy("src/windows.rc", &resource).expect("stage Windows resource script");
         std::fs::copy("../../assets/branding/rpi.ico", out.join("rpi.ico"))
-            .expect("stage RpiWork icon");
+            .expect("stage WorkrPi icon");
         std::fs::write(
             out.join("work-version.h"),
             format!(
                 "#define WORK_VERSION_NUMERIC {numeric}\n#define WORK_VERSION_STRING \"{version}\"\n"
             ),
         )
-        .expect("stage RpiWork version");
+        .expect("stage WorkrPi version");
         embed_resource::compile_for(resource, ["work-desktop"], embed_resource::NONE)
             .manifest_required()
-            .expect("embed RpiWork Windows icon and version information");
+            .expect("embed WorkrPi Windows icon and version information");
     }
     if target.as_deref() == Ok("macos") {
         let mut compiler = cc::Build::new();

@@ -5,16 +5,27 @@ use std::ops::Range;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, GlobalElementId,
-    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    div, fill, point, prelude::*, px, relative, size,
+    InspectorElementId, IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton, Pixels,
+    Point, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use work_viewmodel::conversation::code_tokens;
 
 const JSON_GUTTER: f32 = 52.0;
+const COMPOSER_CONTEXT: &str = "WorkbenchComposer";
 
 use super::{Shell, provider_settings::DefinitionField};
+
+gpui::actions!(workbench, [CompleteComposer]);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "tab",
+        CompleteComposer,
+        Some(COMPOSER_CONTEXT),
+    )]);
+}
 
 #[derive(Default)]
 pub(crate) struct Buffer {
@@ -390,7 +401,10 @@ impl Shell {
 
     fn text_input(&self, field: InputField, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = match field {
-            InputField::Search => field.focus(self).clone().tab_stop(self.settings.open),
+            InputField::Search => field
+                .focus(self)
+                .clone()
+                .tab_stop(self.settings.open || self.node_connection_dialog_open()),
             InputField::ResourceSearch
             | InputField::NodeCredential
             | InputField::ProviderDefinition(_)
@@ -445,6 +459,20 @@ impl Shell {
             })
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::input_key))
+            .when(
+                field == InputField::Composer && self.navigation_keyboard_enabled(),
+                |input| {
+                    input.key_context(COMPOSER_CONTEXT).on_action(cx.listener(
+                        |shell, _: &CompleteComposer, window, cx| {
+                            if shell.composer_is_marked()
+                                || !shell.handle_composer_suggestion("tab", window, cx)
+                            {
+                                cx.propagate();
+                            }
+                        },
+                    ))
+                },
+            )
             .when(
                 matches!(
                     field,
@@ -585,7 +613,11 @@ impl Shell {
         click_count: usize,
         cx: &mut Context<Self>,
     ) {
-        self.input_dragging = true;
+        let select_entire_draft = !extend
+            && click_count >= 2
+            && field == InputField::Composer
+            && self.navigation_keyboard_enabled();
+        self.input_dragging = !select_entire_draft;
         let Some(layout) = self.input_layout(field) else {
             return;
         };
@@ -600,9 +632,10 @@ impl Shell {
         let offset = char_boundary(&buffer.text, offset);
         let previous = (buffer.anchor, buffer.head, buffer.marked.take());
         if !extend && click_count >= 2 {
-            if provider
-                && (click_count >= 3
-                    || field == InputField::ProviderDefinition(DefinitionField::Key))
+            if select_entire_draft
+                || provider
+                    && (click_count >= 3
+                        || field == InputField::ProviderDefinition(DefinitionField::Key))
             {
                 buffer.select_all();
             } else if let Some((start, word)) = buffer
@@ -619,6 +652,19 @@ impl Shell {
         if (buffer.anchor, buffer.head, &buffer.marked) != (previous.0, previous.1, &previous.2) {
             cx.notify();
         }
+    }
+
+    fn handle_composer_suggestion(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.file_reference_key(key, cx) || self.composer_command_key(key, window, cx) {
+            window.prevent_default();
+            return true;
+        }
+        false
     }
 
     fn input_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,7 +715,7 @@ impl Shell {
         }
         if field == InputField::Composer
             && !modifiers.modified()
-            && (self.file_reference_key(key, cx) || self.composer_command_key(key, window, cx))
+            && self.handle_composer_suggestion(key, window, cx)
         {
             cx.stop_propagation();
             return;

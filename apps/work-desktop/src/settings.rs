@@ -40,8 +40,8 @@ use crate::{
 const ABOUT_LINKS: [(&str, &str, &str, &str); 5] = [
     (
         "work-repo",
-        "RpiWork 仓库",
-        "RpiWork Repository",
+        "WorkrPi 仓库",
+        "WorkrPi Repository",
         "https://github.com/pi-rust/rpi-work",
     ),
     (
@@ -383,7 +383,7 @@ impl Section {
             }
             Self::Advanced => "高级设置 advanced",
             Self::About => {
-                "RpiWork 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
+                "WorkrPi 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
             }
         }
     }
@@ -514,12 +514,12 @@ impl Field {
                 "Show the Collaboration shortcut in the sidebar and compact navigation.",
             ),
             Self::NearbyDiscovery => locale.text(
-                "开启「允许 RpiWork 连接」后，同一局域网中的设备才能发现本机。",
-                "Devices on the local network can discover this computer when RpiWork connections are allowed.",
+                "开启「允许 WorkrPi 连接」后，同一局域网中的设备才能发现本机。",
+                "Devices on the local network can discover this computer when WorkrPi connections are allowed.",
             ),
             Self::WebEntry => locale.text(
-                "管理浏览器访问权限、监听端口和连接地址。",
-                "Manage browser access, the listening port, and the connection address.",
+                "管理 Work 网页入口，并检查独立 rpi-web 扩展。",
+                "Manage the Work web endpoint and check the standalone rpi-web extension.",
             ),
             Self::Layout => locale.text(
                 "在适合长文阅读的布局与经典聊天布局间切换。",
@@ -1059,7 +1059,7 @@ impl Shell {
         }
     }
 
-    fn read_collaboration_status(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_collaboration_status(&mut self, cx: &mut Context<Self>) {
         self.refresh_local_sharing(None, cx);
         self.read_resource_catalog(cx);
     }
@@ -2050,7 +2050,7 @@ impl Shell {
                                     .flex_wrap()
                                     .items_baseline()
                                     .gap_x_2()
-                                    .child(self.text("RpiWork", 22.0, palette.text)
+                                    .child(self.text(crate::PRODUCT_NAME, 22.0, palette.text)
                                         .font_weight(FontWeight::SEMIBOLD))
                                     .child(self.text(format!("v{VERSION}"), 13.0, palette.muted)),
                             )

@@ -216,6 +216,41 @@ async fn scenarios() {
             .is_err()
     );
 
+    let project_dir = data.join("existing-project");
+    std::fs::create_dir(&project_dir).unwrap();
+    let path = project_dir.to_str().unwrap();
+    let project = host
+        .create_project("Existing", Some(path), false)
+        .await
+        .unwrap();
+    let project_session = host
+        .create_session_with_backend(Some(&project.id), "codex")
+        .await
+        .unwrap();
+    let previous = host
+        .prepare_agent_session(&project_session)
+        .await
+        .unwrap()
+        .unwrap();
+    host.remove_project(&project.id).await.unwrap();
+    assert!(
+        prompt(previous.clone(), &project_session, "revoked")
+            .await
+            .is_err()
+    );
+    assert!(host.prepare_agent_session(&project_session).await.is_err());
+    let restored = host
+        .create_project("Existing", Some(path), false)
+        .await
+        .unwrap();
+    assert_eq!(restored.id, project.id);
+    assert!(
+        prompt(previous, &project_session, "still revoked")
+            .await
+            .is_err()
+    );
+    assert!(host.snapshot(&project_session).await.is_ok());
+
     host.shutdown().await;
     assert!(matches!(
         direct
@@ -225,10 +260,6 @@ async fn scenarios() {
             work_node_runtime::runtime::RuntimeError::ChildExited(_)
         ))
     ));
-    // The fixture has already proven ownership, cancellation, stale handles,
-    // and clean shutdown above. A second owner restart requires a real ACP
-    // runtime and is covered by the dedicated lifecycle suite; do not make
-    // this deterministic protocol fixture race a replacement child on CI.
     drop((a, b, direct, events));
     drop(host);
     std::fs::remove_dir_all(data).unwrap();

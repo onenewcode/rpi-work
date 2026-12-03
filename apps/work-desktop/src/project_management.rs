@@ -1,10 +1,51 @@
 //! Register existing directories on the connected node.
 
-use gpui::{Context, Div, PathPromptOptions, Task, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, FocusHandle, PathPromptOptions, Task, Window, WindowHandle, div, prelude::*,
+    px,
+};
+use gpui_component::{
+    IconName, Root, Sizable,
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+};
 use work_client::{ClientError, Project, ProjectFolders, WorkspaceClient};
 use work_viewmodel::config_requests::bounded;
 
-use super::{Overlay, Shell, editor::Buffer, rejected};
+use super::{Overlay, Shell, collaboration::other_nodes, editor::Buffer, rejected};
+
+pub(super) struct NodePicker {
+    focus: FocusHandle,
+    error: Option<&'static str>,
+}
+
+pub(super) struct Removal {
+    project: usize,
+    focus: FocusHandle,
+    cancel: FocusHandle,
+    pending: bool,
+    error: Option<String>,
+}
+
+pub(super) fn open_project_in_window(handle: WindowHandle<Root>, cx: &mut App) -> bool {
+    handle
+        .update(cx, |root, window, cx| {
+            let Some(view) = crate::workbench(root) else {
+                return false;
+            };
+            view.update(cx, |shell, cx| {
+                if shell.local_node_unavailable()
+                    || !(shell.navigation_keyboard_enabled() || shell.project_form.open)
+                {
+                    return false;
+                }
+                window.activate_window();
+                shell.open_project_form_on_current_node(window, cx);
+                true
+            })
+        })
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Field {
@@ -28,6 +69,8 @@ impl Field {
 #[derive(Default)]
 pub(super) struct Form {
     pub(super) open: bool,
+    pub(super) node_picker: Option<NodePicker>,
+    pub(super) removal: Option<Removal>,
     field: Field,
     rename: Option<String>,
     name: Buffer,
@@ -328,6 +371,13 @@ impl Shell {
                         shell.dismiss_project_form();
                         shell.project_form = Form::default();
                         if let Some(item) = shell.snapshot.projects.get_mut(index) {
+                            if item.removed {
+                                for session in &mut shell.snapshot.sessions {
+                                    if session.project_id == project.id {
+                                        session.project_removed = false;
+                                    }
+                                }
+                            }
                             *item = project.into();
                         } else {
                             shell.snapshot.projects.push(project.into());
@@ -375,6 +425,250 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn confirm_project_removal(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .snapshot
+            .projects
+            .get(index)
+            .is_none_or(|project| project.removed)
+        {
+            return;
+        }
+        self.prepare_add_dialog(window);
+        let cancel = cx.focus_handle();
+        cancel.focus(window);
+        self.project_form.removal = Some(Removal {
+            project: index,
+            focus: cx.focus_handle(),
+            cancel,
+            pending: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_project_removal(&mut self, window: &mut Window) -> bool {
+        let Some(removal) = &self.project_form.removal else {
+            return false;
+        };
+        if !removal.pending {
+            self.project_form.removal = None;
+            self.focus_composer(window);
+        }
+        true
+    }
+
+    fn submit_project_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use work_core::api::SessionActivity::{AwaitingApproval, Running};
+        let (Some(removal), Some(node)) = (&self.project_form.removal, &self.node) else {
+            return;
+        };
+        if removal.pending {
+            return;
+        }
+        let project = removal.project;
+        let id = self.snapshot.projects[project].id.clone();
+        let busy = self.creating_session.is_some()
+            || self.session_fork.in_flight()
+            || self
+                .snapshot
+                .sessions
+                .iter()
+                .enumerate()
+                .any(|(index, session)| {
+                    session.project_id == id
+                        && matches!(
+                            self.live_session_activity(index).or(session.activity),
+                            Some(Running | AwaitingApproval)
+                        )
+                });
+        if busy {
+            let message = self.tr(
+                "请等项目中的会话结束后再移除。",
+                "Wait for the project’s conversations to finish before removing it.",
+            );
+            if let Some(removal) = &mut self.project_form.removal {
+                removal.error = Some(message.into());
+            }
+            cx.notify();
+            return;
+        }
+        let work = node.remove_project(id.clone());
+        let removal = self
+            .project_form
+            .removal
+            .as_mut()
+            .expect("confirmed project removal");
+        removal.pending = true;
+        removal.error = None;
+        removal.focus.focus(window);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |shell, cx| {
+                    if matches!(result, Ok(Ok(()))) {
+                        shell.project_form.removal = None;
+                        shell.apply_project_removal(project, &id, cx);
+                        shell.focus_composer(window);
+                    } else {
+                        let message = match result {
+                            Ok(Err(ClientError::Api { status, .. })) if matches!(status.as_u16(), 404 | 405 | 501) => shell.tr("此节点暂不支持移除项目，请升级节点。", "This node doesn’t support removing projects. Update the node.").to_owned(),
+                            Ok(Err(error)) => error.to_string(),
+                            Err(error) => error.to_string(),
+                            Ok(Ok(())) => unreachable!(),
+                        };
+                        if let Some(removal) = &mut shell.project_form.removal {
+                            removal.pending = false;
+                            removal.error = Some(message);
+                            removal.cancel.focus(window);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn apply_project_removal(&mut self, index: usize, id: &str, cx: &mut Context<Self>) {
+        if self
+            .snapshot
+            .projects
+            .get(index)
+            .is_none_or(|project| project.id != id)
+        {
+            return;
+        }
+        self.snapshot.projects[index].removed = true;
+        for session in &mut self.snapshot.sessions {
+            if session.project_id == id {
+                session.project_removed = true;
+                session.activity = None;
+            }
+        }
+        self.session_catalog_revision = self.session_catalog_revision.wrapping_add(1);
+        if self
+            .creation_readback
+            .as_ref()
+            .is_some_and(|(project, _)| *project == index)
+        {
+            self.creation_readback = None;
+            self.creation_error = None;
+        }
+        self.project_menu = None;
+        self.session_menu = None;
+        self.navigation.clear_project_preview();
+        if self.project == Some(index)
+            || self
+                .session
+                .is_some_and(|session| self.snapshot.sessions[session].project_removed)
+        {
+            let node = self.navigation_node_key();
+            let next = self
+                .snapshot
+                .registered_projects()
+                .find(|(_, project)| !self.preferences.navigation.archived(&node, &project.id))
+                .map(|(index, _)| index);
+            self.welcome_project_picker = false;
+            self.set_project(next, cx);
+            self.navigate_session(None, cx);
+        }
+    }
+
+    pub(super) fn project_removal_dialog(&self, cx: &Context<Self>) -> Option<Div> {
+        let removal = self.project_form.removal.as_ref()?;
+        let project = self.snapshot.projects.get(removal.project)?;
+        let palette = self.palette;
+        let enabled = !removal.pending;
+        let cancel = self
+            .dialog_button(
+                "cancel-remove-project",
+                self.tr("取消", "Cancel"),
+                enabled,
+                false,
+            )
+            .track_focus(&removal.cancel)
+            .tab_index(0)
+            .tab_stop(enabled)
+            .when(enabled, |button| {
+                button.on_click(cx.listener(|shell, _, window, cx| {
+                    shell.dismiss_project_removal(window);
+                    cx.notify();
+                }))
+            });
+        let label = if enabled {
+            self.tr("移除项目", "Remove Project")
+        } else {
+            self.tr("正在移除…", "Removing…")
+        };
+        let submit = self
+            .dialog_button("submit-remove-project", label, enabled, false)
+            .text_color(palette.danger)
+            .tab_index(0)
+            .tab_stop(enabled)
+            .when(enabled, |button| {
+                button.on_click(cx.listener(|shell, _, window, cx| {
+                    shell.submit_project_removal(window, cx);
+                }))
+            });
+        let content = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                self.text(project.name.clone(), 14.0, palette.text)
+                    .truncate(),
+            )
+            .child(
+                div().flex().flex_col().gap_1().children(
+                    [
+                        self.tr(
+                            "项目将从此节点注销。",
+                            "This will unregister the project from this node.",
+                        ),
+                        self.tr(
+                            "项目目录和会话历史会保留。",
+                            "The project folder and conversation history will be kept.",
+                        ),
+                        self.tr(
+                            "重新添加同一目录可恢复访问。",
+                            "Add the same folder to restore access.",
+                        ),
+                    ]
+                    .map(|line| self.text(line, 13.0, palette.muted).w_full().flex_none()),
+                ),
+            )
+            .when_some(removal.error.as_ref(), |body, error| {
+                body.child(
+                    self.text(error.clone(), 12.0, palette.danger)
+                        .w_full()
+                        .flex_none(),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel)
+                    .child(submit),
+            );
+        Some(self.add_dialog(
+            "remove-project-dialog",
+            self.tr("移除项目？", "Remove Project?"),
+            &removal.focus,
+            content,
+        ))
     }
 
     pub(super) fn open_project_rename(
@@ -456,42 +750,298 @@ impl Shell {
     }
 
     pub(super) fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_add_dialog(window);
+        self.read_connection_history();
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        self.project_form.node_picker = Some(NodePicker { focus, error: None });
+        cx.notify();
+    }
+
+    pub(super) fn close_project_node_picker(&mut self, window: &mut Window) -> bool {
+        if self.project_form.node_picker.take().is_none() {
+            return false;
+        }
+        self.focus_composer(window);
+        true
+    }
+
+    pub(super) fn open_project_form_on_current_node(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.local_node_unavailable() {
             return;
         }
         if self.project_form.rename.is_some() && !self.project_form.registering {
             self.project_form = Form::default();
         }
+        self.close_project_node_picker(window);
         self.open_project_form(window, cx);
     }
 
-    fn open_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn prepare_add_dialog(&mut self, window: &mut Window) {
         self.close_resource_catalog();
         if self.overlay == Some(Overlay::Navigation) {
             self.dismiss_drawer(window);
         }
+        self.close_sidebar_display();
+        self.dismiss_session_menu(window);
         self.project_menu = None;
         self.close_session_filter_menu();
         self.cancel_comment();
         if let Some(draft) = self.drafts.get_mut(&self.draft_key()) {
             draft.input.finish_composition();
         }
+        self.input_dragging = false;
+    }
+
+    fn open_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_add_dialog(window);
         self.project_form.open = true;
         self.focus_composer(window);
         self.input_layout = None;
         cx.notify();
     }
 
-    pub(super) fn add_project_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let available = !self.local_node_unavailable();
-        self.navigation_tooltip(
-            self.navigation_control(self.icon_button("add-project", "plus", 28.0), available),
+    pub(super) fn sidebar_add_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let node_label = self.tr("添加节点", "Add Node");
+        let project_label = self.tr("添加项目", "Add Project");
+        let can_add_project = self.node.is_some();
+        let shell = cx.entity().downgrade();
+        Button::new("sidebar-add")
+            .icon(IconName::Plus)
+            .tooltip(self.tr("添加节点或项目", "Add Node or Project"))
+            .tab_stop(self.navigation_keyboard_enabled())
+            .small()
+            .ghost()
+            .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu, _, _| {
+                let add_node = shell.clone();
+                let add_project = shell.clone();
+                menu.item(
+                    PopupMenuItem::new(node_label).on_click(move |_, window, cx| {
+                        let add_node = add_node.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ =
+                                add_node.update(cx, |shell, cx| shell.open_add_node(window, cx));
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(project_label)
+                        .disabled(!can_add_project)
+                        .on_click(move |_, window, cx| {
+                            let add_project = add_project.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = add_project
+                                    .update(cx, |shell, cx| shell.open_add_project(window, cx));
+                            });
+                        }),
+                )
+            })
+    }
+
+    pub(super) fn project_node_picker(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        let picker = self.project_form.node_picker.as_ref()?;
+        let palette = self.palette;
+        let windows = other_nodes(window, cx);
+        let this_computer = self.tr("此电脑", "This Computer");
+        let label = if self.node.as_ref().is_some_and(|node| node.is_local()) {
+            this_computer
+        } else {
+            &self.snapshot.node
+        };
+        let row = |id, label: &str| {
+            self.button(id, "")
+                .w_full()
+                .min_h(px(34.0))
+                .justify_start()
+                .gap_2()
+                .tab_index(0)
+                .focus(|row| row.bg(palette.hover))
+                .child(
+                    self.text(label.to_owned(), 13.0, palette.text)
+                        .truncate()
+                        .min_w_0(),
+                )
+        };
+        let available = self.node.is_some() && !self.local_node_unavailable();
+        let current = row(gpui::ElementId::from("project-node-current"), label)
+            .child(
+                self.text(self.tr("当前窗口", "Current Window"), 12.0, palette.muted)
+                    .flex_none(),
+            )
+            .tab_stop(available)
+            .when(!available, |row| row.opacity(0.5).cursor_default())
+            .when(available, |row| {
+                row.on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_project_form_on_current_node(window, cx);
+                }))
+            });
+        let connected = windows.iter().enumerate().filter_map(|(index, node)| {
+            let label = if node.local {
+                this_computer
+            } else {
+                node.address.as_deref()?
+            };
+            let handle = node.window;
+            Some(
+                row(("project-node-open", index).into(), label).on_click(cx.listener(
+                    move |shell, _, window, cx| {
+                        if open_project_in_window(handle, cx) {
+                            shell.close_project_node_picker(window);
+                        } else {
+                            let error = shell.tr(
+                                "无法在该节点打开项目表单，请检查目标窗口。",
+                                "Can't open the project form on this node. Check its window.",
+                            );
+                            if let Some(picker) = &mut shell.project_form.node_picker {
+                                picker.error = Some(error);
+                            }
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+        });
+        let recent = self
+            .node_connection
+            .history
+            .recent
+            .iter()
+            .enumerate()
+            .filter_map(|(index, address)| {
+                if self.is_current_node(address, None)
+                    || windows
+                        .iter()
+                        .any(|node| node.address.as_ref() == Some(address))
+                {
+                    return None;
+                }
+                let target = address.clone();
+                Some(
+                    row(("project-node-recent", index).into(), address)
+                        .child(
+                            self.text(self.tr("最近连接", "Recent"), 12.0, palette.muted)
+                                .flex_none(),
+                        )
+                        .on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.close_project_node_picker(window);
+                            shell.connect_project_node(target.clone(), window, cx);
+                        })),
+                )
+            });
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.text(
+                self.tr("选择项目所在的节点", "Choose the node for this project"),
+                13.0,
+                palette.muted,
+            ))
+            .child(
+                div()
+                    .id("project-node-list")
+                    .max_h(px(240.0))
+                    .overflow_y_scroll()
+                    .child(current)
+                    .children(connected)
+                    .children(recent),
+            )
+            .when_some(picker.error, |body, error| {
+                body.child(self.text(error, 12.0, palette.danger))
+            })
+            .child(
+                div().flex().justify_end().child(
+                    self.dialog_button(
+                        "cancel-project-node-picker",
+                        self.tr("取消", "Cancel"),
+                        true,
+                        false,
+                    )
+                    .tab_index(0)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.close_project_node_picker(window);
+                        cx.notify();
+                    })),
+                ),
+            );
+        Some(self.add_dialog(
+            "project-node-picker",
             self.tr("添加项目", "Add Project"),
-        )
-        .when(available, |button| {
-            button.on_click(cx.listener(|shell, _, window, cx| shell.open_add_project(window, cx)))
-        })
-        .when(!available, |button| button.opacity(0.5).cursor_default())
+            &picker.focus,
+            content,
+        ))
+    }
+
+    pub(super) fn add_dialog(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        focus: &FocusHandle,
+        content: Div,
+    ) -> Div {
+        let palette = self.palette;
+        let scope = focus.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::rgba(0x00000039))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(focus)
+                    .tab_group()
+                    .w_full()
+                    .max_w(px(450.0))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .bg(palette.bg)
+                    .border_1()
+                    .border_color(palette.line)
+                    .rounded(px(12.0))
+                    .shadow_lg()
+                    .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.key == "tab"
+                            && !key.modifiers.platform
+                            && !key.modifiers.control
+                            && !key.modifiers.alt
+                        {
+                            let initial = window.focused(cx);
+                            loop {
+                                if key.modifiers.shift {
+                                    window.focus_prev();
+                                } else {
+                                    window.focus_next();
+                                }
+                                if scope.contains_focused(window, cx)
+                                    || window.focused(cx) == initial
+                                {
+                                    break;
+                                }
+                            }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        self.text(title, 15.0, palette.text)
+                            .font_weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .child(content),
+            )
     }
 
     pub(super) fn render_project_form(&self, cx: &mut Context<Self>) -> Div {

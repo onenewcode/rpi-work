@@ -516,6 +516,10 @@ impl WorkClient {
         Ok(result.project)
     }
 
+    pub async fn remove_project(&self, project_id: &str) -> Result<(), ClientError> {
+        self.delete(&format!("api/v1/projects/{project_id}")).await
+    }
+
     /// Browse relative to the node's projects root; an empty path lists that root.
     pub async fn project_folders(&self, path: &str) -> Result<ProjectFolders, ClientError> {
         let mut url = self.url("api/v1/project-folders")?;
@@ -1259,7 +1263,7 @@ pub struct SessionConnection {
     session_id: String,
     projection: RunProjection,
     stream: EventStream,
-    snapshot_limit: bool,
+    access: SessionAccess,
     message_page_info: MessagePageInfo,
     history_len: usize,
     messages: Vec<Value>,
@@ -1458,6 +1462,12 @@ impl SessionConnection {
         self.pending_resume
     }
 
+    /// Access observed when opening or restoring the current subscription.
+    #[must_use]
+    pub fn subscription_access(&self) -> &SessionAccess {
+        &self.access
+    }
+
     pub async fn next(&mut self) -> Result<Option<SessionEvent>, ClientError> {
         if self.reconnecting {
             let delay = Duration::from_millis(250 * (1u64 << self.reconnect_attempt.min(4)));
@@ -1505,13 +1515,15 @@ impl SessionConnection {
         normalized.data = self.identity.annotate(&wire.data, wire.seq);
         let applied =
             apply_live_message_event(&mut self.messages, &mut self.projection, normalized)?;
-        if matches!(applied, ApplyResult::RebuiltForResync) {
+        if applied == ApplyResult::RebuiltForResync
+            || (applied == ApplyResult::Applied && wire.event_type == "connection_offline")
+        {
             self.reconnecting = true;
         }
         if applied == ApplyResult::Applied && wire.event_type == "agent_settled" {
             self.pending_resume = wire.data["pendingResume"].as_bool() == Some(true);
         }
-        if self.snapshot_limit
+        if self.access.snapshot_limit
             && matches!(wire.event_type.as_str(), "agent_start" | "agent_settled")
         {
             // Native RPC does not emit the user's persisted message as a live
@@ -1565,8 +1577,19 @@ impl SessionConnection {
     }
 
     async fn restore_snapshot(&mut self) -> Result<(), ClientError> {
-        let (snapshot, stream, snapshot_limit) =
-            self.client.snapshot_stream(&self.session_id).await?;
+        let (snapshot, stream, access) = {
+            // A half-open HTTP request can outlive the failed event stream.
+            // Bound each attempt so a stalled read cannot stop reconnecting.
+            let restore = self.client.snapshot_stream(&self.session_id);
+            let deadline = reconnect_sleep(Duration::from_secs(30));
+            futures_util::pin_mut!(restore, deadline);
+            match futures_util::future::select(restore, deadline).await {
+                futures_util::future::Either::Left((result, _)) => result?,
+                futures_util::future::Either::Right(_) => {
+                    return Err(ClientError::RequestTimeout("Session reconnection".into()));
+                }
+            }
+        };
         let pending_dialogs = snapshot_dialogs(&snapshot);
         let (messages, projection) = snapshot_state(&snapshot)?;
         // Publish the new snapshot only once its subscription is ready.
@@ -1581,7 +1604,7 @@ impl SessionConnection {
         self.pending_dialogs = pending_dialogs;
         self.pending_resume = snapshot_pending_resume(&snapshot);
         self.stream = stream;
-        self.snapshot_limit = snapshot_limit;
+        self.access = access;
         Ok(())
     }
 
@@ -2355,6 +2378,64 @@ mod tests {
             normalize_event("agent_start", &json!({})).unwrap(),
             EventKind::Accepted
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn session_offline_event_reconnects_even_when_the_stream_stays_open() {
+        use work_core::{AgentDescriptor, CapabilitySet, TransportIdentity};
+
+        run_native(async {
+            let session_id = "session";
+            let offline = |seq| WireEvent {
+                id: None,
+                seq: Some(seq),
+                event_type: "connection_offline".into(),
+                data: json!({"type": "connection_offline"}),
+            };
+            let stream = futures_util::stream::iter([Ok(offline(1)), Ok(offline(2))])
+                .chain(futures_util::stream::pending());
+            let mut projection = RunProjection::new(session_id);
+            projection.cursor = Some(1);
+            let mut connection = SessionConnection {
+                client: WorkspaceClient::Remote(WorkClient::new("http://127.0.0.1").unwrap()),
+                session_id: session_id.into(),
+                projection,
+                stream: Box::pin(stream),
+                access: SessionAccess {
+                    descriptor: AgentDescriptor {
+                        identity: TransportIdentity::new("fixture", None, "http"),
+                        capabilities: CapabilitySet::default(),
+                    },
+                    supported_commands: Vec::new(),
+                    snapshot_limit: false,
+                    dialog_reply: false,
+                    prompt_content: None,
+                },
+                message_page_info: MessagePageInfo::default(),
+                history_len: 0,
+                messages: Vec::new(),
+                pending_dialogs: Vec::new(),
+                pending_resume: false,
+                reconnect_attempt: 0,
+                reconnecting: false,
+                connection_epoch: 0,
+                identity: MessageIdentity::default(),
+            };
+            assert_eq!(
+                connection.next().await.unwrap().unwrap().applied,
+                ApplyResult::IgnoredStale
+            );
+            assert_eq!(connection.projection().connection, ConnectionState::Online);
+            assert!(!connection.reconnecting);
+
+            assert_eq!(
+                connection.next().await.unwrap().unwrap().applied,
+                ApplyResult::Applied
+            );
+            assert_eq!(connection.projection().connection, ConnectionState::Offline);
+            assert!(connection.reconnecting);
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]

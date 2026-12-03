@@ -13,7 +13,7 @@ impl LocalWorkspace {
     ) -> Result<SessionSlashCommands, WorkspaceError> {
         let lease = self.inner.lifecycle.read().await;
         super::local(self.lock().map(|_| ()))?;
-        if self.inner.agents.contains(id)? {
+        if self.contains_agent_session(id)? {
             return Ok(SessionSlashCommands::default());
         }
         let service = self.session_service(id)?;

@@ -188,7 +188,7 @@ impl Preferences {
             .is_some_and(|ids| ids.contains(project))
     }
 
-    fn archived(&self, node: &str, project: &str) -> bool {
+    pub(super) fn archived(&self, node: &str, project: &str) -> bool {
         self.archived_projects
             .get(node)
             .is_some_and(|ids| ids.contains(project))
@@ -205,6 +205,7 @@ enum ProjectAction {
     CopyPath,
     NodeInfo,
     Archive,
+    Remove,
 }
 
 impl ProjectAction {
@@ -228,6 +229,7 @@ impl ProjectAction {
             Self::CopyPath => ("copy", locale.text("复制项目路径", "Copy Project Path")),
             Self::NodeInfo => ("info", locale.text("节点信息", "Node Info")),
             Self::Archive => ("archive-box", locale.text("归档项目", "Archive Project")),
+            Self::Remove => ("trash", locale.text("移除项目", "Remove Project")),
         }
     }
 }
@@ -365,6 +367,9 @@ impl Shell {
             && !self.workbench_search.open
             && !self.session_context.open
             && !self.project_form.open
+            && self.project_form.removal.is_none()
+            && self.project_form.node_picker.is_none()
+            && !self.node_connection_dialog_open()
             && !self.session_management.open()
             && self.question.is_none()
             && self.comment.is_none()
@@ -434,8 +439,8 @@ impl Shell {
             .when(projects, |heading| {
                 heading.child(self.sidebar_display_button(cx))
             })
-            .when(projects && self.node.is_some(), |heading| {
-                heading.child(self.add_project_button(cx))
+            .when(projects, |heading| {
+                heading.child(self.sidebar_add_button(cx))
             })
     }
 
@@ -551,9 +556,7 @@ impl Shell {
         let navigation = &self.preferences.navigation;
         let mut projects: Vec<_> = self
             .snapshot
-            .projects
-            .iter()
-            .enumerate()
+            .registered_projects()
             .filter(|(_, project)| !navigation.archived(&node, &project.id))
             .collect();
         projects.sort_by_key(|(_, project)| !navigation.pinned(&node, &project.id));
@@ -608,12 +611,13 @@ impl Shell {
                 .into_any_element(),
         )];
         if show_projects {
-            if navigation.layout == Layout::Nodes && !projects.is_empty() {
+            if navigation.layout == Layout::Nodes && (self.node.is_some() || !projects.is_empty()) {
                 let label = self.navigation_node_label();
                 let button = self
                     .navigation_tooltip(
                         self.navigation_control(self.button("project-node", ""), true)
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .justify_start()
                             .gap_1()
                             .pl(tree_inset(1))
@@ -650,7 +654,31 @@ impl Shell {
                         shell.save_device_preferences();
                         cx.notify();
                     }));
-                rows.push(("node-heading".into(), button.into_any_element()));
+                let row =
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(button)
+                        .when(self.node.is_some(), |row| {
+                            let available = !self.local_node_unavailable();
+                            row.child(
+                                self.navigation_tooltip(
+                                    self.navigation_control(
+                                        self.icon_button("node-add-project", "plus", 28.0),
+                                        available,
+                                    )
+                                    .flex_none(),
+                                    self.tr("在此节点添加项目", "Add Project to This Node"),
+                                )
+                                .when(available, |button| {
+                                    button.on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.open_project_form_on_current_node(window, cx);
+                                    }))
+                                })
+                                .when(!available, |button| button.opacity(0.5).cursor_default()),
+                            )
+                        });
+                rows.push(("node-heading".into(), row.into_any_element()));
             }
             if tree_open {
                 let depth = if navigation.layout == Layout::Projects {
@@ -993,9 +1021,7 @@ impl Shell {
         let preview = self.navigation.project_preview.as_ref()?;
         let (index, project) = self
             .snapshot
-            .projects
-            .iter()
-            .enumerate()
+            .registered_projects()
             .find(|(_, project)| project.id == preview.id)?;
         let palette = self.palette;
         let pinned = self
@@ -1149,6 +1175,10 @@ impl Shell {
             (ProjectAction::CopyPath, !project.path.is_empty()),
             (ProjectAction::NodeInfo, self.node.is_some()),
             (ProjectAction::Archive, self.node.is_some()),
+            (
+                ProjectAction::Remove,
+                self.node.is_some() && !self.local_node_unavailable(),
+            ),
         ]
         .into_iter()
         .filter(|&(_, enabled)| enabled)
@@ -1234,6 +1264,11 @@ impl Shell {
                     .enumerate()
                     .map(|(position, &(action, ref focus))| {
                         let (shape, label) = action.appearance(pinned, self.preferences.locale);
+                        let color = if action == ProjectAction::Remove {
+                            palette.danger
+                        } else {
+                            palette.text
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -1250,8 +1285,16 @@ impl Shell {
                                 .justify_start()
                                 .gap_2()
                                 .track_focus(focus)
-                                .child(icon(shape, 14.0, palette.muted))
-                                .child(self.text(label, 13.0, palette.text))
+                                .child(icon(
+                                    shape,
+                                    14.0,
+                                    if action == ProjectAction::Remove {
+                                        color
+                                    } else {
+                                        palette.muted
+                                    },
+                                ))
+                                .child(self.text(label, 13.0, color))
                                 .on_click(cx.listener(
                                     move |shell, _, window, cx| {
                                         shell.run_project_action(index, action, window, cx);
@@ -1319,6 +1362,7 @@ impl Shell {
                 self.set_project_archived(index, true, cx);
                 self.navigation.first.focus(window);
             }
+            ProjectAction::Remove => self.confirm_project_removal(index, window, cx),
         }
         cx.notify();
     }
@@ -1346,9 +1390,7 @@ impl Shell {
         let palette = self.palette;
         let mut projects = self
             .snapshot
-            .projects
-            .iter()
-            .enumerate()
+            .registered_projects()
             .filter(|(_, project)| self.preferences.navigation.archived(&node, &project.id))
             .peekable();
         projects.peek()?;
@@ -1475,7 +1517,7 @@ impl Shell {
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(palette.line)
-                        .children(self.snapshot.projects.iter().enumerate().map(
+                        .children(self.snapshot.registered_projects().map(
                             |(candidate, project)| {
                                 self.button(("welcome-project", candidate), "")
                                     .justify_start()

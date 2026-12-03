@@ -49,6 +49,8 @@ pub struct ProjectItem {
     pub id: String,
     pub name: String,
     pub path: String,
+    // Keep the index stable for drafts, history, and in-flight callbacks.
+    pub(super) removed: bool,
 }
 
 impl From<Project> for ProjectItem {
@@ -57,6 +59,7 @@ impl From<Project> for ProjectItem {
             id: project.id,
             name: project.name,
             path: project.path,
+            removed: false,
         }
     }
 }
@@ -70,6 +73,7 @@ pub struct SessionItem {
     pub archived: bool,
     // Keep the slot stable for drafts, navigation history and in-flight callbacks.
     pub(super) deleted: bool,
+    pub(super) project_removed: bool,
     pub pinned: bool,
     pub activity: Option<SessionActivity>,
     pub(super) catalog_run: CatalogRun,
@@ -90,7 +94,7 @@ pub(super) struct SettlementReplay {
 
 impl SessionItem {
     pub(super) fn visible(&self) -> bool {
-        !self.archived && !self.deleted
+        !self.archived && !self.deleted && !self.project_removed
     }
 }
 
@@ -104,6 +108,7 @@ impl From<SessionSummary> for SessionItem {
             updated_at: session.updated_at,
             archived: session.archived,
             deleted: false,
+            project_removed: false,
             pinned: session.pinned,
             activity: session.activity,
             catalog_run: CatalogRun {
@@ -141,6 +146,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn registered_projects(&self) -> impl Iterator<Item = (usize, &ProjectItem)> {
+        self.projects
+            .iter()
+            .enumerate()
+            .filter(|(_, project)| !project.removed)
+    }
+
     fn connected(
         origin: String,
         node_id: Option<String>,
@@ -179,11 +191,13 @@ impl Snapshot {
                     id: "rpi-work".into(),
                     name: "rpi-work".into(),
                     path: String::new(),
+                    removed: false,
                 },
                 ProjectItem {
                     id: "pi-rust".into(),
                     name: "pi-rust".into(),
                     path: String::new(),
+                    removed: false,
                 },
             ],
             sessions: vec![
@@ -195,6 +209,7 @@ impl Snapshot {
                     updated_at: 1_792_910_000_000,
                     archived: false,
                     deleted: false,
+                    project_removed: false,
                     pinned: false,
                     activity: Some(SessionActivity::Inactive),
                     catalog_run: CatalogRun::default(),
@@ -207,6 +222,7 @@ impl Snapshot {
                     updated_at: 1_792_900_000_000,
                     archived: false,
                     deleted: false,
+                    project_removed: false,
                     pinned: false,
                     activity: Some(SessionActivity::Inactive),
                     catalog_run: CatalogRun::default(),
@@ -219,6 +235,7 @@ impl Snapshot {
                     updated_at: 1_792_890_000_000,
                     archived: false,
                     deleted: false,
+                    project_removed: false,
                     pinned: false,
                     activity: Some(SessionActivity::Inactive),
                     catalog_run: CatalogRun::default(),
@@ -231,6 +248,7 @@ impl Snapshot {
                     updated_at: 1_792_880_000_000,
                     archived: false,
                     deleted: false,
+                    project_removed: false,
                     pinned: false,
                     activity: Some(SessionActivity::Inactive),
                     catalog_run: CatalogRun::default(),
@@ -1059,6 +1077,23 @@ impl Node {
             .spawn(async move { request.run(&client).await })
     }
 
+    pub fn remove_project(&self, id: String) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            let result =
+                work_viewmodel::config_requests::bounded("移除项目", client.remove_project(&id))
+                    .await;
+            if result.is_err()
+                && work_viewmodel::config_requests::bounded("核对项目列表", client.projects())
+                    .await
+                    .is_ok_and(|projects| projects.iter().all(|project| project.id != id))
+            {
+                return Ok(());
+            }
+            result
+        })
+    }
+
     pub fn rename_project(&self, id: String, name: String) -> JoinHandle<Result<Project, String>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
@@ -1369,9 +1404,16 @@ async fn watch_session(
             continue;
         }
         let kind = event.wire.event_type;
-        let refresh = matches!(kind.as_str(), "connection_online" | "agent_settled");
-        if refresh || matches!(kind.as_str(), "connection_reconnecting" | "resync_required") {
-            access = None;
+        let refresh = kind == "agent_settled";
+        match kind.as_str() {
+            "connection_online" => access = Some(connection.subscription_access().clone()),
+            "agent_settled"
+            | "connection_offline"
+            | "connection_reconnecting"
+            | "resync_required" => {
+                access = None;
+            }
+            _ => {}
         }
         let mut frame = SessionFrame::capture(&connection, access.as_ref(), kind);
         if matches!(

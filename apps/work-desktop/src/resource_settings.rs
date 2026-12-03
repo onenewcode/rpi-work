@@ -1,6 +1,6 @@
 //! Browse online resources and inspect the selected project's installed resources.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{Context, Div, FontWeight, ScrollHandle, Task, Window, div, point, prelude::*, px};
 use work_core::api::{NativeCatalog, NativeKind, NativeResource, PortalPackage};
@@ -54,6 +54,7 @@ pub(super) struct Panel {
     destination: Option<destination::Destination>,
     install: install::Activity,
     configuration: configuration::Activity,
+    expanded_configuration_projects: HashSet<ProjectTarget>,
     configuration_form: Option<configuration::Form>,
     project_defaults: Option<configuration::ProjectDefaults>,
     project_default_writes: HashMap<ProjectTarget, Task<()>>,
@@ -123,22 +124,36 @@ impl Shell {
 
     pub(super) fn extension_status(&self, name: &str) -> &'static str {
         if self.node.is_none() {
-            return "连接节点后检查。";
+            return self.tr("连接节点后检查。", "Connect to a node to check.");
         }
         if self.project.is_none() {
-            return "选择项目后检查。";
+            return self.tr("选择项目后检查。", "Select a project to check.");
         }
         if self.resource_settings.pending.is_some() {
-            return "正在检查节点目录…";
+            return self.tr("正在检查节点目录…", "Checking the node catalog…");
         }
         match &self.resource_settings.catalog {
             Some(Ok(catalog)) => match feature_entries::installation(catalog, name) {
-                Installation::Installed => "节点目录已确认安装。",
-                Installation::Unverified => "节点发现了对应的库文件，安装状态待确认。",
-                Installation::Missing => "当前项目和节点全局目录中未找到。",
+                Installation::Installed => {
+                    self.tr("节点目录已确认安装。", "Installed on the current node.")
+                }
+                Installation::Unverified => self.tr(
+                    "节点发现了对应的库文件，安装状态待确认。",
+                    "The node found the library. Its installation status is unverified.",
+                ),
+                Installation::Missing => self.tr(
+                    "当前项目和节点全局目录中未找到。",
+                    "Not found in the project or node’s global catalog.",
+                ),
             },
-            Some(Err(())) => "无法读取节点目录，安装状态未知。",
-            None => "尚未检查节点目录。",
+            Some(Err(())) => self.tr(
+                "无法读取节点目录，安装状态未知。",
+                "Could not read the node catalog. Installation status is unknown.",
+            ),
+            None => self.tr(
+                "尚未检查节点目录。",
+                "The node catalog has not been checked yet.",
+            ),
         }
     }
 
@@ -216,6 +231,9 @@ impl Shell {
             portal_install: std::mem::take(&mut self.resource_settings.portal_install),
             plugins: std::mem::take(&mut self.resource_settings.plugins),
             configuration: std::mem::take(&mut self.resource_settings.configuration),
+            expanded_configuration_projects: std::mem::take(
+                &mut self.resource_settings.expanded_configuration_projects,
+            ),
             project_default_writes: std::mem::take(
                 &mut self.resource_settings.project_default_writes,
             ),

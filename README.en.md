@@ -1,10 +1,12 @@
-# RPI Work
+# WorkrPi
 
-> RPI Work provides a Rust/GPUI desktop workbench and a Flutter mobile client.
+[简体中文](README.md) · **English**
 
-[中文 README](README.md) · [Latest release](https://github.com/pi-rust/rpi-work/releases/latest) · [All releases](https://github.com/pi-rust/rpi-work/releases) · [CI](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [Documentation](#documentation)
+> WorkrPi provides a Rust/GPUI desktop workbench and a Flutter mobile client.
 
-The current release is **RpiWork v0.1.37**, with GPUI desktop packages and a Flutter Android APK.
+[Latest release](https://github.com/pi-rust/rpi-work/releases/latest) · [All releases](https://github.com/pi-rust/rpi-work/releases) · [CI](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [Documentation](#documentation)
+
+The current release is **WorkrPi v0.1.37**, with GPUI desktop packages and a Flutter Android APK.
 
 > This project is released under the [MIT License](LICENSE). Commercial plans, official services, and paid support are still being planned; the MIT grant itself permits commercial use. See the [legal and commercial status](docs/legal/licensing.md) for details.
 
@@ -52,11 +54,13 @@ cargo clippy --manifest-path apps/work-desktop/Cargo.toml --all-targets -- -D wa
 CLI examples:
 
 ```bash
-cargo run --locked -p work-cli -- --help
+cargo run --locked -p work-cli --bin rpi-work -- --help
 cargo run --locked -p work-cli -- projects
 cargo run --locked -p work-cli -- sessions
 cargo run --locked -p work-cli -- watch SESSION_ID
 ```
+
+Use `rpi-work install`, `update`, `remove`, and `list` to manage desktop plugins. Supported sources include GitHub, CDNs, custom directories, and local TAR archives. See [plugin commands and distribution sources](docs/guides/work-plugin-spec.md#命令行安装).
 
 See [`Taskfile.yml`](Taskfile.yml), the [local build guide](docs/guides/ci-builds.md), and [testing and artifacts](docs/guides/testing-artifacts.md) for more development workflows.
 
