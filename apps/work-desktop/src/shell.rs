@@ -194,6 +194,8 @@ fn primary_modifier(modifiers: gpui::Modifiers) -> bool {
 
 const READING_WIDTH: f32 = 720.0;
 const READING_INSET: f32 = 24.0;
+const CONVERSATION_AVATAR_SIZE: f32 = 26.0;
+const CONVERSATION_AVATAR_GAP: f32 = 8.0;
 const PROGRESS_REPLY_GROUP: &str = "progress-reply";
 const COMPACT_NAVIGATION_WIDTH: f32 = 700.0;
 const EXPANDED_NAVIGATION_WIDTH: f32 = 1200.0;
@@ -2891,7 +2893,7 @@ impl Shell {
                 Row::Failure { .. } | Row::Activity { .. } => None,
             };
             let message_width = if avatar.is_some() {
-                (reading_width - 34.0).max(0.0)
+                (reading_width - CONVERSATION_AVATAR_SIZE - CONVERSATION_AVATAR_GAP).max(0.0)
             } else {
                 reading_width
             };
@@ -2994,22 +2996,23 @@ impl Shell {
                     self.activity_group(key, items, waiting_in_group && index + 1 == rows.len(), cx)
                 }
             };
+            // Give wrapped text its final width during height measurement as well as paint.
+            let message = div().flex_none().w(px(message_width)).child(content);
             let content = match avatar {
                 Some(avatar) => div()
                     .flex()
                     .items_start()
-                    .min_w_0()
-                    .gap_2()
+                    .gap(px(CONVERSATION_AVATAR_GAP))
                     .when(matches!(row, Row::User { .. }) && !classic, |row| {
                         row.flex_row_reverse()
                     })
                     .child(avatar.mt_1())
-                    .child(div().flex_1().min_w_0().child(content))
-                    .into_any_element(),
-                None => content,
+                    .child(message),
+                None => message,
             };
             div()
                 .id(SharedString::from(row.key().to_owned()))
+                .flex_none()
                 .min_w_0()
                 .mt(px(row.spacing_before(previous, compact)))
                 .when(
@@ -3131,9 +3134,6 @@ impl Shell {
                         .flex_none()
                         .w(px(reading_width))
                         .mx_auto()
-                        .when(has_messages && !browsing, |column| {
-                            column.min_h(relative(1.0)).justify_end()
-                        })
                         .children(rendered_rows)
                         .when_some(
                             self.load_error.as_ref().filter(|_| !browsing),
