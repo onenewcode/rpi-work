@@ -120,6 +120,7 @@ struct Alias {
 struct State {
     aliases: Vec<Alias>,
     services: HashMap<String, Arc<Service>>,
+    native_commands: HashMap<PathBuf, usize>,
     closed: bool,
 }
 
@@ -128,6 +129,24 @@ impl State {
         self.aliases
             .iter()
             .filter(|alias| alias.removed_project_id.is_none())
+    }
+}
+
+struct NativeCommand<'a> {
+    state: &'a Mutex<State>,
+    root: &'a Path,
+}
+
+impl Drop for NativeCommand<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(count) = state.native_commands.get_mut(self.root)
+        {
+            *count -= 1;
+            if *count == 0 {
+                state.native_commands.remove(self.root);
+            }
+        }
     }
 }
 struct Inner {
@@ -332,6 +351,7 @@ impl LocalWorkspace {
             migrate_registries(&data, &aliases)?;
             let control_root = data.join("rpc").join("control");
             std::fs::create_dir_all(&control_root)?;
+            let control_root = std::fs::canonicalize(control_root)?;
             Ok(Self {
                 inner: Arc::new(Inner {
                     components: work_component_api::host::Host::open(data.join("components"))
@@ -353,6 +373,7 @@ impl LocalWorkspace {
                     state: Mutex::new(State {
                         aliases,
                         services: HashMap::new(),
+                        native_commands: HashMap::new(),
                         closed: false,
                     }),
                     project_cache: Mutex::new(project_cache),
@@ -416,9 +437,21 @@ impl LocalWorkspace {
     }
     fn service_for_root(&self, root: &Path) -> Result<Arc<Service>, LocalError> {
         let project = workspace::Project::new(root)?;
+        self.service_for_project(project)
+    }
+
+    fn service_for_project(&self, project: workspace::Project) -> Result<Arc<Service>, LocalError> {
         let mut state = self.lock()?;
         if let Some(service) = state.services.get(&project.id) {
             return Ok(service.clone());
+        }
+        if project.root != self.inner.control_root
+            && state
+                .aliases
+                .iter()
+                .any(|alias| alias.removed_project_id.as_deref() == Some(project.id.as_str()))
+        {
+            return Err(LocalError::NotFound(format!("project {}", project.id)));
         }
         let registry = self.registry_path(&project.id);
         std::fs::create_dir_all(registry.parent().expect("registry parent"))?;
@@ -492,7 +525,7 @@ impl LocalWorkspace {
                 let registry = Registry::load(self.registry_path(&project.id))
                     .map_err(LocalError::Initialization)?;
                 if registry.get(id).is_some() {
-                    return self.service_for_root(&root);
+                    return self.service_for_project(project);
                 }
             }
             Err(LocalError::NotFound(format!("session {id}")))
@@ -556,6 +589,7 @@ impl LocalWorkspace {
         init_git: bool,
     ) -> Result<Project, WorkspaceError> {
         if let Some(path) = path {
+            let _lease = self.inner.lifecycle.read().await;
             return self.register_project(name, Path::new(path));
         }
         let name = local(alias_name(name))?;
@@ -611,7 +645,10 @@ impl LocalWorkspace {
                 Self::save_project_cache(&self.inner.data, &cache)?;
             }
             let mut aliases = state.aliases.clone();
-            aliases.retain(|previous| previous.path != alias.path);
+            aliases.retain(|previous| {
+                previous.path != alias.path
+                    && previous.removed_project_id.as_deref() != Some(project.id.as_str())
+            });
             aliases.push(alias);
             self.save_aliases(&aliases)?;
             state.aliases = aliases;
@@ -654,6 +691,7 @@ impl LocalWorkspace {
                 )));
             }
         }
+        let _lease = self.inner.lifecycle.read().await;
         let project = self.register_project(name, path)?;
         created.registered = true;
         Ok(project)
@@ -681,18 +719,24 @@ impl LocalWorkspace {
     }
     /// Unregister the project while preserving its directory and session registry.
     pub async fn remove_project(&self, project_id: &str) -> Result<(), WorkspaceError> {
-        let _lease = self.inner.lifecycle.write().await;
+        let lease = self.inner.lifecycle.clone().write_owned().await;
         let root = match self.project_root(project_id) {
             Ok(root) => root,
             Err(LocalError::NotFound(_)) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let service = local(
-            self.lock()
-                .map(|state| state.services.get(project_id).cloned()),
-        )?;
-        if let Some(service) = service
-            && Self::project_sessions(&service)
+        let service = {
+            let state = local(self.lock())?;
+            let service = state.services.get(project_id);
+            if service
+                .is_some_and(|service| state.native_commands.contains_key(&service.config.project))
+            {
+                return Err(active_project_removal());
+            }
+            service.cloned()
+        };
+        if let Some(service) = &service
+            && Self::project_sessions(service)
                 .await?
                 .iter()
                 .any(|session| {
@@ -704,6 +748,7 @@ impl LocalWorkspace {
         {
             return Err(active_project_removal());
         }
+        let mut retired = None;
         self.inner.agents.unregister_project(project_id, || {
             local((|| {
                 let mut state = self.lock()?;
@@ -713,9 +758,29 @@ impl LocalWorkspace {
                 }
                 self.save_aliases(&aliases)?;
                 state.aliases = aliases;
+                // The internal control service also serves node settings if its directory
+                // was registered as a project.
+                if state
+                    .services
+                    .get(project_id)
+                    .is_some_and(|service| service.config.project != self.inner.control_root)
+                {
+                    retired = state.services.remove(project_id);
+                }
                 Ok(())
             })())
-        })
+        })?;
+        if let Some(service) = retired {
+            // Keep retirement alive after request cancellation and serialize reopening
+            // with the old host's final writes to the session registry.
+            tokio::spawn(async move {
+                let _lease = lease;
+                service.shutdown().await;
+            })
+            .await
+            .map_err(|_| LocalError::Initialization("project retirement worker failed".into()))?;
+        }
+        Ok(())
     }
 
     /// Browse an explicit directory; empty selects the configured projects root.
@@ -915,8 +980,12 @@ impl LocalWorkspace {
             .iter()
             .filter(|alias| alias.removed_project_id.is_none())
         {
-            if workspace::Project::new(&alias.path).is_ok() {
-                let service = local(self.service_for_root(&alias.path))?;
+            if let Ok(project) = workspace::Project::new(&alias.path) {
+                let service = match self.service_for_project(project) {
+                    Ok(service) => service,
+                    Err(LocalError::NotFound(_)) => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 sessions.extend(Self::project_sessions(&service).await?);
             }
         }
@@ -1309,6 +1378,17 @@ impl LocalWorkspace {
                 command.kind
             ))));
         }
+        // Shutdown may interrupt an unresponsive request. Project removal instead
+        // rejects commands already admitted to the selected native service.
+        let root = service.config.project.as_path();
+        *local(self.lock())?
+            .native_commands
+            .entry(root.into())
+            .or_default() += 1;
+        let _command = NativeCommand {
+            state: &self.inner.state,
+            root,
+        };
         if ordered {
             let advertised = host.ready()["promptContent"].clone();
             let profile = if rpi_extcore::prompt::PromptProfile::from_ready(&advertised).is_ok() {
@@ -1885,7 +1965,7 @@ mod tests {
         drop(client);
 
         let restarted = fixture.client();
-        assert!(run(restarted.sessions()).unwrap().is_empty());
+        assert_eq!(run(restarted.sessions()).unwrap(), []);
         assert!(matches!(
             run(restarted.snapshot("existing-agent")),
             Err(WorkspaceError::Local(LocalError::NotFound(_)))

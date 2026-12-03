@@ -1488,7 +1488,7 @@ impl SessionConnection {
                 }
             };
         }
-        let wire = match self.stream.next().await {
+        let mut wire = match self.stream.next().await {
             Some(Ok(wire)) => wire,
             result => {
                 self.reconnecting = true;
@@ -1510,6 +1510,10 @@ impl SessionConnection {
                 wire,
                 applied: ApplyResult::IgnoredStale,
             }));
+        }
+        // Native hosts publish their exit before the subscription itself closes.
+        if wire.event_type == "host_closed" {
+            "connection_offline".clone_into(&mut wire.event_type);
         }
         let mut normalized = wire.clone();
         normalized.data = self.identity.annotate(&wire.data, wire.seq);
@@ -2385,13 +2389,13 @@ mod tests {
     fn session_offline_event_reconnects_even_when_the_stream_stays_open() {
         use work_core::{AgentDescriptor, CapabilitySet, TransportIdentity};
 
-        run_native(async {
+        let check = |event_type: &'static str| async move {
             let session_id = "session";
             let offline = |seq| WireEvent {
                 id: None,
                 seq: Some(seq),
-                event_type: "connection_offline".into(),
-                data: json!({"type": "connection_offline"}),
+                event_type: event_type.into(),
+                data: json!({"type": event_type}),
             };
             let stream = futures_util::stream::iter([Ok(offline(1)), Ok(offline(2))])
                 .chain(futures_util::stream::pending());
@@ -2429,13 +2433,14 @@ mod tests {
             assert_eq!(connection.projection().connection, ConnectionState::Online);
             assert!(!connection.reconnecting);
 
-            assert_eq!(
-                connection.next().await.unwrap().unwrap().applied,
-                ApplyResult::Applied
-            );
+            let event = connection.next().await.unwrap().unwrap();
+            assert_eq!(event.applied, ApplyResult::Applied);
+            assert_eq!(event.wire.event_type, "connection_offline");
             assert_eq!(connection.projection().connection, ConnectionState::Offline);
             assert!(connection.reconnecting);
-        });
+        };
+        run_native(check("connection_offline"));
+        run_native(check("host_closed"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

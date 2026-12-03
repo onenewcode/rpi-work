@@ -25,6 +25,14 @@ struct Fixture {
     session: String,
 }
 impl Fixture {
+    async fn with_open_session() -> Self {
+        let fixture = Self::new().await;
+        // Tests of frame limits, cursors and queries start after the native
+        // fixture is ready, so its startup does not use their frame deadline.
+        fixture.owner.open_session(&fixture.session).await.unwrap();
+        fixture
+    }
+
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let owner = Arc::new(
@@ -142,8 +150,10 @@ async fn reserve(ws: &mut Ws, session: &str, id: &str) -> OperationRef {
     )
     .await;
     loop {
-        if let ServerFrame::Reserved { operation, .. } = next(ws).await {
-            return operation;
+        match next(ws).await {
+            ServerFrame::Reserved { operation, .. } => return operation,
+            ServerFrame::Error { error, .. } => panic!("reservation {id} failed: {error:?}"),
+            _ => {}
         }
     }
 }
@@ -167,12 +177,15 @@ async fn subscribe(ws: &mut Ws, session: &str, sub: &str, after: u64, id: &str) 
     )
     .await;
     loop {
-        if let ServerFrame::Subscribed {
-            subscription_id, ..
-        } = next(ws).await
-        {
-            assert_eq!(subscription_id, sub);
-            break;
+        match next(ws).await {
+            ServerFrame::Subscribed {
+                subscription_id, ..
+            } => {
+                assert_eq!(subscription_id, sub);
+                break;
+            }
+            ServerFrame::Error { error, .. } => panic!("subscription {sub} failed: {error:?}"),
+            _ => {}
         }
     }
 }
@@ -576,7 +589,7 @@ async fn multiplexed_sessions_keep_their_own_sequences_and_subscription_identity
 
 #[tokio::test]
 async fn active_subscription_limit_and_tombstones_are_bounded_and_not_rebindable() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let (mut ws, _) = f.connect().await;
     for i in 0..16 {
         subscribe(
@@ -952,7 +965,7 @@ async fn websocket_only_keeps_http_control_plane_and_uses_ws_for_events() {
 
 #[tokio::test]
 async fn cursor_ahead_of_session_log_requires_explicit_resync() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let (mut ws, _) = f.connect().await;
     subscribe(
         &mut ws,
@@ -992,7 +1005,7 @@ async fn cursor_ahead_of_session_log_requires_explicit_resync() {
 
 #[tokio::test]
 async fn readonly_queries_do_not_consume_mutation_reservations_or_allow_writes() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let (mut ws, hello) = f.connect().await;
     assert!(hello.capabilities.command_queries);
     // Exhaust this principal's outstanding reservation quota, then prove that

@@ -206,6 +206,69 @@ async fn removing_a_project_preserves_its_files_and_sessions_across_restart() {
 }
 
 #[tokio::test]
+async fn removing_a_project_stops_its_native_host_before_reregistration() {
+    let root = tempfile::tempdir().unwrap();
+    let local = owner(&root);
+    let project = local.create_project("shared", None, false).await.unwrap();
+    let session =
+        legacy_fixture::seed_legacy(&root.path().join("data"), &project.id, "retire-host");
+    let initial = local
+        .command_data::<Value>(&session, "get_state", Value::Null)
+        .await
+        .unwrap();
+    assert!(initial["fixturePid"].is_u64());
+
+    local.remove_project(&project.id).await.unwrap();
+    local
+        .create_project("shared again", Some(&project.path), false)
+        .await
+        .unwrap();
+    let summary = local.get_session(&session).await.unwrap();
+    assert_eq!(summary.status, "offline");
+    let restored = local
+        .command_data::<Value>(&session, "get_state", Value::Null)
+        .await
+        .unwrap();
+    assert!(restored["fixturePid"].is_u64());
+    assert_ne!(initial["fixturePid"], restored["fixturePid"]);
+    local.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_project_rejects_an_in_flight_native_command() {
+    let root = tempfile::tempdir().unwrap();
+    let local = owner(&root);
+    let project = local.create_project("shared", None, false).await.unwrap();
+    let session = legacy_fixture::seed_legacy(&root.path().join("data"), &project.id, "busy-host");
+    let mut events = local.subscribe(&session, 0).await.unwrap();
+    let release = root.path().join("release-prompt");
+    let prompt = local.command_data::<Value>(
+        &session,
+        "prompt",
+        json!({"message": format!("realtime-auth-gate:{}", release.display())}),
+    );
+    tokio::pin!(prompt);
+    tokio::select! {
+        result = &mut prompt => panic!("prompt completed before removal: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.next().await {
+                if event.unwrap().event_type == "fixture_started" {
+                    return;
+                }
+            }
+            panic!("event stream ended before the fixture started");
+        }) => started.unwrap(),
+    }
+
+    let removal = local.remove_project(&project.id).await;
+    std::fs::write(release, "").unwrap();
+    assert!(removal.is_err());
+    prompt.await.unwrap();
+    assert_eq!(local.projects().await.unwrap(), vec![project]);
+    local.shutdown().await;
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // One authenticated client exercises the complete boundary.
 async fn security_and_port_conflict_do_not_claim_another_node() {
     let root = tempfile::tempdir().unwrap();
