@@ -175,6 +175,16 @@ fn dashboard_grants(window: &Window) {
         .commit_with_archive(bytes)
         .unwrap();
     let record = &store.records()[0];
+    assert_eq!(record.sha256, archive.sha256());
+    assert!(
+        Store::admit_inspector_call(
+            store.revision,
+            &record.manifest.id,
+            &"0".repeat(64),
+            "desktop.usageNodes",
+        )
+        .is_err()
+    );
     let bundle = record.inspector_bundle().unwrap().unwrap();
     let (view, calls) = open_panel(window, bundle.html("token-usage").unwrap());
     let child = mount_panel(window, &view);
@@ -192,6 +202,10 @@ fn dashboard_grants(window: &Window) {
     assert_eq!(query["action"], "query-usage");
     assert_eq!(query["arguments"]["nodeId"], "fixture");
     let capability = &bundle.actions()["query-usage"].capability;
+    {
+        let _admission = admit(store.revision, capability).unwrap();
+        view.reply(&json!({"id": query["id"], "value": {"sessions": []}}));
+    }
     let revoked = Store::revoke_inspector_grants(record).unwrap();
     assert!(admit(store.revision, capability).is_err());
     assert!(admit(revoked.revision, capability).is_err());
