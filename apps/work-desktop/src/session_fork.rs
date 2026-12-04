@@ -120,6 +120,7 @@ impl Shell {
             || self.settings.open
             || self.question.is_some()
             || self.project_form.open
+            || self.project_form.registering()
             || self.comment.is_some()
             || pending.configuring
             || pending.uncertain
@@ -269,6 +270,7 @@ impl Shell {
         } else {
             panel.message.as_deref()?
         };
+        let can_verify = panel.readback.is_some() && !self.project_form.registering();
         Some(
             div()
                 .flex()
@@ -281,13 +283,16 @@ impl Shell {
                         .max_w_full()
                         .whitespace_normal(),
                 )
-                .when(panel.readback.is_some(), |row| {
+                .when(can_verify, |row| {
                     row.child(
                         self.button("verify-fork", "核对新会话")
                             .tab_index(0)
                             .tab_stop(self.navigation_keyboard_enabled() && self.overlay.is_none())
                             .focus(|button| button.bg(self.palette.hover))
                             .on_click(cx.listener(|shell, _, window, cx| {
+                                if shell.project_form.registering() {
+                                    return;
+                                }
                                 shell.focus_composer(window);
                                 if let Some((request, id)) = shell.session_fork.readback.take() {
                                     shell.submit_fork(request, Some(id), cx);

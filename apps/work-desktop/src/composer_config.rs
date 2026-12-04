@@ -456,10 +456,22 @@ impl Shell {
     pub(super) fn config_toolbar(&self, controls: &SessionControls, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let observed = self.composer_config.observed.as_ref();
+        let loading = self.creating_session.is_some()
+            || self.composer_config.observing()
+            || (self.node.is_some()
+                && self.session.is_some()
+                && self.frame.is_none()
+                && self.load_error.is_none());
         let model = observed
             .and_then(|item| item.runtime.model_id.as_deref())
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or(self.tr("模型", "Model"));
+            .unwrap_or_else(|| {
+                if loading {
+                    self.tr("正在加载模型…", "Loading model…")
+                } else {
+                    self.tr("模型", "Model")
+                }
+            });
         let thinking = observed
             .and_then(|item| item.runtime.thinking_level.as_deref())
             .filter(|value| !value.trim().is_empty())

@@ -76,6 +76,10 @@ pub(super) struct Form {
 }
 
 impl Form {
+    pub(super) fn registering(&self) -> bool {
+        self.registering
+    }
+
     fn field(&self, field: Field) -> &Buffer {
         match field {
             Field::Name => &self.name,
@@ -373,6 +377,30 @@ impl Shell {
         cx.notify();
     }
 
+    fn project_registration_blocker(&self) -> Option<&'static str> {
+        if self.project_form.registering()
+            || self.creating_session.is_some()
+            || self.session_fork.in_flight()
+        {
+            Some(self.tr(
+                "正在登记项目或创建会话，请完成后再添加或核对项目。",
+                "Wait for the current project registration or conversation creation before adding or verifying a project.",
+            ))
+        } else if self.creation_readback.is_some() {
+            Some(self.tr(
+                "请先核对已创建的会话，再添加或核对项目。",
+                "Verify the created conversation before adding or verifying a project.",
+            ))
+        } else if matches!(self.creation_error, Some(super::CreationError::Unknown)) {
+            Some(self.tr(
+                "会话创建结果未知，请重新连接并核对会话列表后再添加项目。",
+                "The conversation creation result is unknown. Reconnect and check the conversation list before adding a project.",
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn submit_project_form(&mut self, cx: &mut Context<Self>) {
         let invalid_fields = self.tr("请填写名称（最多 50 字）和已有目录路径（最多 300 字）。", "Enter a name (up to 50 characters) and an existing folder path (up to 300 characters).");
         let form = &self.project_form;
@@ -396,18 +424,22 @@ impl Shell {
             return;
         };
         let target_window = form.target;
-        let work = self
+        let target = self
             .project_target_shell(cx)
             .filter(|target| !target.local_node_unavailable())
-            .and_then(|target| {
-                let node = target.node.as_ref()?;
-                Some((node.register_project(request), target.navigation_revision))
-            });
-        let Some((work, navigation)) = work else {
+            .and_then(|target| target.node.as_ref().map(|node| (target, node)));
+        let Some((target, node)) = target else {
             self.project_form.error = Some(self.unavailable_project_node().into());
             cx.notify();
             return;
         };
+        if let Some(message) = target.project_registration_blocker() {
+            self.project_form.error = Some(message.into());
+            cx.notify();
+            return;
+        }
+        let navigation = target.navigation_revision;
+        let work = node.register_project(request);
         let form = &mut self.project_form;
         form.registering = true;
         form.follow_registration = true;
@@ -429,8 +461,7 @@ impl Shell {
                                         let follow = follow
                                             && target.navigation_revision == navigation
                                             && target.navigation_keyboard_enabled();
-                                        target.apply_project_registration(project, follow, cx);
-                                        if follow {
+                                        if target.apply_project_registration(project, follow, cx) {
                                             window.activate_window();
                                         }
                                     });
@@ -482,7 +513,7 @@ impl Shell {
         project: Project,
         follow: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let index = self
             .snapshot
             .projects
@@ -501,14 +532,17 @@ impl Shell {
         } else {
             self.snapshot.projects.push(project.into());
         }
+        let follow = follow && self.project_registration_blocker().is_none();
         if follow {
             self.reveal_project_navigation(index);
             self.select_project(index, cx);
+            self.create_session(super::SessionCreation::New, cx);
             if self.overlay == Some(Overlay::Navigation) {
                 self.overlay = None;
             }
         }
         cx.notify();
+        follow
     }
 
     pub(super) fn confirm_project_removal(
