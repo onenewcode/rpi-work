@@ -735,7 +735,12 @@ impl Shell {
         self.node.is_some()
             && !self.local_node_unavailable()
             && self.project.is_some()
+            && !self.project_form.registering()
             && self.creating_session.is_none()
+            && self
+                .creation_readback
+                .as_ref()
+                .is_none_or(|(project, _)| self.project == Some(*project))
             && !self.selecting_attachments.contains(&self.draft_key())
             && !self.session_fork.in_flight()
             && !matches!(self.creation_error, Some(CreationError::Unknown))
@@ -1199,12 +1204,7 @@ impl Shell {
     }
 
     fn can_start_welcome_session(&self) -> bool {
-        self.session.is_none()
-            && self.can_create_session()
-            && self
-                .creation_readback
-                .as_ref()
-                .is_none_or(|(project, _)| self.project == Some(*project))
+        self.session.is_none() && self.can_create_session()
     }
 
     fn welcome_can_send(&self) -> bool {

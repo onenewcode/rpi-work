@@ -84,6 +84,10 @@ pub(super) struct Form {
 }
 
 impl Form {
+    pub(super) fn registering(&self) -> bool {
+        self.registering
+    }
+
     fn field(&self, field: Field) -> &Buffer {
         match field {
             Field::Name => &self.name,
@@ -326,6 +330,24 @@ impl Shell {
 
     pub(super) fn submit_project_form(&mut self, cx: &mut Context<Self>) {
         let invalid_fields = self.tr("请填写名称（最多 50 字）和已有目录路径（最多 300 字）。", "Enter a name (up to 50 characters) and an existing folder path (up to 300 characters).");
+        let creation_blocker = if self.creating_session.is_some() || self.session_fork.in_flight() {
+            Some(self.tr(
+                "正在创建会话，请完成后再添加或核对项目。",
+                "A conversation is being created. Wait before adding or verifying a project.",
+            ))
+        } else if self.creation_readback.is_some() {
+            Some(self.tr(
+                "请先核对已创建的会话，再添加或核对项目。",
+                "Verify the created conversation before adding or verifying a project.",
+            ))
+        } else if matches!(self.creation_error, Some(super::CreationError::Unknown)) {
+            Some(self.tr(
+                "会话创建结果未知，请重新连接并核对会话列表后再添加项目。",
+                "The conversation creation result is unknown. Reconnect and check the conversation list before adding a project.",
+            ))
+        } else {
+            None
+        };
         let Some(node) = self.node.as_ref() else {
             return;
         };
@@ -335,6 +357,11 @@ impl Shell {
         }
         if let Some(id) = form.rename.clone() {
             self.submit_project_rename(id, cx);
+            return;
+        }
+        if let Some(message) = creation_blocker {
+            form.error = Some(message.into());
+            cx.notify();
             return;
         }
         let request = if let Some(lookup) = form.unverified.clone() {
@@ -385,6 +412,7 @@ impl Shell {
                         if follow && shell.navigation_revision == navigation {
                             shell.reveal_project_navigation(index);
                             shell.select_project(index, cx);
+                            shell.create_session(super::SessionCreation::New, cx);
                             if shell.overlay == Some(Overlay::Navigation) {
                                 shell.overlay = None;
                             }
