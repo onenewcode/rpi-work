@@ -9,7 +9,6 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,10 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, E_POINTER, HWND},
         System::Com::IStream,
-        UI::WindowsAndMessaging::{KillTimer, SetTimer},
+        UI::{
+            Shell::SHCreateMemStream,
+            WindowsAndMessaging::{KillTimer, SetTimer},
+        },
     },
     core::{BOOL, HSTRING, Interface, PWSTR, Result as ComResult, w},
 };
@@ -33,6 +35,7 @@ const MAX_ARGUMENTS: usize = 16 * 1024;
 const MAX_REQUEST: usize = MAX_ARGUMENTS + 512;
 const MAX_OUTBOUND: usize = 64 * 1024 + 512;
 const MAX_PENDING: usize = 8;
+const ENTRY: &str = "https://work-inspector.invalid/";
 const COMPONENT: &str = "about:srcdoc";
 const OUTER_DOCUMENT: &str = "<!doctype html><meta charset='utf-8'>\
     <meta name='referrer' content='no-referrer'>\
@@ -114,7 +117,6 @@ struct Panel {
     page: ICoreWebView2,
     controller: ICoreWebView2Controller,
     stage: Cell<Stage>,
-    entry: String,
     allow_component_navigation: Cell<bool>,
     bootstrap_timer: Cell<Option<usize>>,
     html: RefCell<Option<String>>,
@@ -163,7 +165,6 @@ impl View {
             page: webview.webview(),
             controller: webview.controller(),
             stage: Cell::new(Stage::Entry),
-            entry: format!("data:text/html;base64,{}", STANDARD.encode(OUTER_DOCUMENT)),
             allow_component_navigation: Cell::new(false),
             bootstrap_timer: Cell::new(None),
             html: RefCell::new(Some(html.to_owned())),
@@ -181,10 +182,9 @@ impl View {
         view.message_token = Some(view.panel.configure(&view.webview).map_err(setup_error)?);
         view.panel.start_bootstrap_timer().map_err(setup_error)?;
         // SAFETY: The controller and WebView2 events live on the creating GPUI STA.
-        // A sandboxed srcdoc in about:blank can crash the ARM64 browser process.
-        // Load a fixed host-owned document and require its exact URL at every step.
-        unsafe { view.panel.page.Navigate(&HSTRING::from(&view.panel.entry)) }
-            .map_err(setup_error)?;
+        // The resource handler serves this host-owned document from memory.
+        // ARM64 WebView2 can crash mounting sandboxed srcdoc in about:blank.
+        unsafe { view.panel.page.Navigate(&HSTRING::from(ENTRY)) }.map_err(setup_error)?;
         Ok(view)
     }
 
@@ -328,7 +328,8 @@ impl Panel {
                 .cast::<ICoreWebView2Settings9>()?
                 .SetIsNonClientRegionSupportEnabled(false)?;
 
-            let denied = webview.environment().CreateWebResourceResponse(
+            let environment = webview.environment();
+            let denied = environment.CreateWebResourceResponse(
                 None::<&IStream>,
                 403,
                 w!("Forbidden"),
@@ -341,18 +342,26 @@ impl Panel {
                     let panel = weak.upgrade();
                     let result = (|| {
                         let args = args.ok_or(E_POINTER)?;
-                        if let Some(panel) = panel
+                        if panel
                             .as_ref()
-                            .filter(|p| matches!(p.stage.get(), Stage::Loading(_)))
+                            .is_some_and(|p| matches!(p.stage.get(), Stage::Loading(_)))
                         {
                             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                             args.ResourceContext(&mut context)?;
                             if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
                                 let request = args.Request()?;
-                                if read_wide(panel.entry.len(), |out| request.Uri(out))?.as_deref()
-                                    == Some(panel.entry.as_str())
+                                if read_wide(ENTRY.len(), |out| request.Uri(out))?.as_deref()
+                                    == Some(ENTRY)
                                 {
-                                    return Ok(());
+                                    let stream = SHCreateMemStream(Some(OUTER_DOCUMENT.as_bytes()))
+                                        .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+                                    let response = environment.CreateWebResourceResponse(
+                                        &stream,
+                                        200,
+                                        w!("OK"),
+                                        w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"),
+                                    )?;
+                                    return args.SetResponse(&response);
                                 }
                             }
                         }
@@ -380,8 +389,8 @@ impl Panel {
                         if let Some(panel) =
                             weak.upgrade().filter(|p| p.stage.get() == Stage::Entry)
                         {
-                            if read_wide(panel.entry.len(), |out| args.Uri(out))?.as_deref()
-                                == Some(panel.entry.as_str())
+                            if read_wide(ENTRY.len(), |out| args.Uri(out))?.as_deref()
+                                == Some(ENTRY)
                             {
                                 let mut id = 0;
                                 args.NavigationId(&mut id)?;
@@ -547,8 +556,7 @@ impl Panel {
             let mut success = BOOL::default();
             args.IsSuccess(&mut success)?;
             if !success.as_bool()
-                || read_wide(self.entry.len(), |out| self.page.Source(out))?.as_deref()
-                    != Some(self.entry.as_str())
+                || read_wide(ENTRY.len(), |out| self.page.Source(out))?.as_deref() != Some(ENTRY)
             {
                 self.fail();
                 return Ok(());
@@ -599,7 +607,7 @@ impl Panel {
         );
         let mount_argument =
             serde_json::to_string(&guarded_html).expect("serialize inspector bootstrap");
-        let entry = serde_json::to_string(&self.entry).expect("serialize inspector document URL");
+        let entry = serde_json::to_string(ENTRY).expect("serialize inspector document URL");
         let script = format!(
             "(() => {{ 'use strict'; if (window !== window.top || location.href !== {entry}) return false; {TOP_SHIM}\n{BRIDGE}\n window.workInspectorPanelMount({mount_argument}); return true; }})()"
         );
@@ -630,11 +638,11 @@ impl Panel {
         // subscribe to the main document and also verify the exact source URI.
         // SAFETY: Callback arguments are valid for these STA calls.
         let message = unsafe {
-            if read_wide(self.entry.len(), |out| args.Source(out))
+            if read_wide(ENTRY.len(), |out| args.Source(out))
                 .ok()
                 .flatten()
                 .as_deref()
-                != Some(self.entry.as_str())
+                != Some(ENTRY)
             {
                 return;
             }
