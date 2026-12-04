@@ -1,16 +1,20 @@
-## RPI Work v0.1.38
+## WorkrPi v0.1.39
 
-- Normalize Windows host executable paths in desktop settings
-- Center the mobile welcome and reuse conversation composer styling
-- Fix native project removal and session reconnection
-- Update WorkrPi branding, project management, and desktop workflows
-- Configure desktop update proxy and CDN
-- Fix overlapping desktop conversation rows
-- Add desktop plugin slots and native dependency resolution
-- Align macOS Dock and bundle icon size with Apple app icon grid
-- Center the mobile welcome composer and group navigation in the sidebar
-- Support the Review Workbench short plugin ID
-- Open the mobile workspace before prompting for a connection
-- Restore nearby nodes and offline history in RpiWork mobile
+### 桌面插件
 
-[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.37...bd9e695c7f0ab404ccd6aff63b6c1274a33c4e95)
+- 在「设置 → 集成 → 资源目录 → 插件」导入插件 TAR，安装前可查看归档摘要和面板权限。已安装插件可以导出原始 TAR，到另一台设备导入时需重新授权。
+- 安装 Token usage 示例插件后，可从未选项目的首页打开仪表盘，按日期和节点查看跨项目、跨会话的 token 用量与记录费用。仪表盘会标明历史记录缺项，并随桌面主题更新。[安装包](https://github.com/pi-rust/rpi-work/blob/v0.1.39/examples/work-plugin-token-usage/token-usage-1.0.1.tar)
+- 插件可以在侧栏图标栏、会话菜单、检查器、输入区和 Markdown 代码块提供内容，也可复用其他插件发布的子槽位。经授权的交互面板可以订阅工作区、会话、聊天、草稿和主题。Windows 支持 WebView2，Linux X11 支持 WebKitGTK。撤销授权后恢复声明式界面。
+
+### 工作协同与移动端
+
+- 桌面可通过本机 rpi-node 托管工作区，在工作协同设置中管理组连接。
+- 移动端先打开工作台，支持附近节点发现、扫码授权和离线历史。修复节点重启或并发刷新时缓存保留旧会话快照的问题。
+
+### 桌面体验与下载
+
+- 从项目登记窗口选择目标节点，并使用键盘切换输入项。改善供应商设置、会话排序和归档状态的刷新。
+- 更新设置可单独编辑代理和 CDN。改善项目移除和会话重连，修复会话列表行重叠，并统一 macOS Dock 图标尺寸。
+- 桌面包、独立 CLI 和 Android ARM64 安装包提供 SHA-256 校验。
+
+[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.37...v0.1.39)
