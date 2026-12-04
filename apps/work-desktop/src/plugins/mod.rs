@@ -295,11 +295,16 @@ mod tests {
             "../../../../examples/work-plugin-ui/plugin.json"
         ))
         .unwrap();
-        let mut extra = manifest.clone();
-        extra["id"] = json!("a-review-workbench");
-        extra["contributions"] = json!([{
-            "type": "ui", "id": "home", "slot": "home.cards", "title": "Review"
-        }]);
+        let extra = json!({
+            "schemaVersion": 2,
+            "id": "a-review-workbench",
+            "version": "1.0.0",
+            "name": "Review",
+            "engines": { "work": ">=0.1.37, <0.2.0" },
+            "contributions": [{
+                "type": "ui", "id": "home", "slot": "home.cards", "title": "Review"
+            }]
+        });
         let registry = |enabled| {
             Store(
                 serde_json::from_value(json!({"records": [

@@ -541,6 +541,8 @@ impl SlotResolver {
 
 fn next_mount_id() -> Result<SlotMountId, SlotResolutionError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    // AtomicU64::try_update is unavailable on the supported Rust 1.85 toolchain.
+    #[allow(deprecated)]
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map(SlotMountId)
         .map_err(|_| SlotResolutionError::MountIdExhausted)

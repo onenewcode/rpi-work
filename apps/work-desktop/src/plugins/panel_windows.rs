@@ -693,7 +693,7 @@ fn enforce(panel: Option<Rc<Panel>>, result: ComResult<()>) -> ComResult<()> {
 }
 
 fn hwnd(window: &Window) -> Option<NonZeroIsize> {
-    match window.window_handle().ok()?.as_raw() {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(host) => Some(host.hwnd),
         _ => None,
     }
