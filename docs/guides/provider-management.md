@@ -24,7 +24,7 @@
 
 1. 首次使用时，在「订阅登录」下点击「安装 rpi-provider」。当前节点从官网获取并验证预编译发布包，再安装到节点全局目录。安装无需选择项目。节点已安装 `rpi-provider` 或旧名 `rpi-providers` 时，页面会显示已安装。
    Antigravity 还需要配置 Google OAuth 客户端，由扩展构建时提供，或由节点进程环境提供 `RPI_ANTIGRAVITY_OAUTH_CLIENT_ID` 和 `RPI_ANTIGRAVITY_OAUTH_CLIENT_SECRET`。
-2. 在桌面「设置 → 供应商管理 → 添加供应商 → 订阅」选择 **ChatGPT / Codex** 或 **Google Antigravity**，点击「打开授权页面」。
+2. 在桌面「设置 → 模型 → 添加供应商 → 订阅」选择 **ChatGPT / Codex** 或 **Google Antigravity**，点击「打开授权页面」。
 3. 在浏览器完成授权后，将回调地址或授权码粘贴到工作台。如果回调跳转到的 localhost 页面无法加载，从浏览器地址栏复制完整地址。
 4. 点击「完成登录」。页面会重新读取节点的凭据状态。新启动的原生宿主可使用已保存的订阅凭据。
 

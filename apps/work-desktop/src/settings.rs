@@ -347,7 +347,7 @@ impl Section {
             Self::General => locale.text("常规", "General"),
             Self::Appearance => locale.text("外观", "Appearance"),
             Self::Notifications => locale.text("通知", "Notifications"),
-            Self::Configuration => locale.text("供应商管理", "Provider Management"),
+            Self::Configuration => locale.text("模型", "Models"),
             Self::Shortcuts => locale.text("键盘快捷键", "Keyboard Shortcuts"),
             Self::Archives => locale.text("已归档的聊天", "Archived Chats"),
             Self::Skills => locale.text("技能", "Skills"),
@@ -374,7 +374,9 @@ impl Section {
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::Notifications => "notification",
-            Self::Configuration => "配置 configuration 供应商 模型 API 密钥 Base URL provider key",
+            Self::Configuration => {
+                "配置 configuration 供应商管理 服务商管理 模型 API 密钥 Base URL provider management key"
+            }
             Self::Shortcuts => "快捷键 shortcut keyboard",
             Self::Archives => "归档 恢复 archive",
             Self::Skills => "skill",
@@ -732,7 +734,7 @@ pub(super) struct Panel {
     target: Option<Field>,
     target_focus: FocusHandle,
     reveal: bool,
-    content_scroll: ScrollHandle,
+    pub(super) content_scroll: ScrollHandle,
     save_status: SaveStatus,
     pub(super) update_network_form: Option<version_controls::NetworkForm>,
     update_network_button: FocusHandle,
@@ -1220,6 +1222,10 @@ impl Shell {
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provider_settings.editing() {
+            self.cancel_provider_edit(window, cx);
+            return;
+        }
         self.reset_node_connection();
         self.reset_node_share();
         self.reset_collaboration_modal();
@@ -1256,6 +1262,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_settings.editing() {
+            self.cancel_provider_edit(window, cx);
+            return;
+        }
         self.plugin_ui.settings = None;
         if self.settings.section != destination.section && !self.close_resource_catalog() {
             self.clear_resource_detail();
@@ -1676,6 +1686,11 @@ impl Shell {
                     || self.focused_update_network_field(window).is_some()
                     || self
                         .provider_settings
+                        .model_search
+                        .as_ref()
+                        .is_some_and(|input| input.focus.is_focused(window))
+                    || self
+                        .provider_settings
                         .focused_definition_field(window)
                         .is_some()
                     || (self.node_connection.open
@@ -1688,6 +1703,8 @@ impl Shell {
                     self.close_node_share(window, cx);
                 } else if self.provider_settings.editing() {
                     self.cancel_provider_edit(window, cx);
+                } else if self.clear_provider_model_search(window, cx) {
+                    // Keep model search independent of the settings navigation search.
                 } else if self.close_collaboration_modal(window, cx)
                     || self.close_rpi_host_modal(window, cx)
                     || self.close_update_network(window, cx)
@@ -1740,6 +1757,7 @@ impl Shell {
                     self.settings.tab(key.modifiers.shift, window, cx);
                     self.reveal_resource_focus(window);
                 }
+                self.provider_settings.reveal_focus.set(true);
                 cx.notify();
             }
             "up" | "down" if !key.modifiers.modified() => {
@@ -2118,7 +2136,7 @@ impl Shell {
                     } else {
                         self.tr("管理当前远程节点使用的模型供应商。", "Manage model providers used by the current remote node.")
                     };
-                    title.mb_6().child(
+                    title.mb_3().child(
                         self.text(description, 13.0, palette.muted)
                             .when(!title_in_header, |text| text.mt_1()),
                     )
@@ -3689,6 +3707,9 @@ mod tests {
             ("海湾蓝", Section::Appearance, Some(Field::Theme)),
             ("REDDIT", Section::Appearance, Some(Field::Theme)),
             ("API KEY", Section::Configuration, None),
+            ("模型", Section::Configuration, None),
+            ("Models", Section::Configuration, None),
+            ("服务商", Section::Configuration, None),
             ("供应商管理", Section::Configuration, None),
             ("Provider Management", Section::Configuration, None),
             ("资源目录", Section::ResourceCatalog, None),

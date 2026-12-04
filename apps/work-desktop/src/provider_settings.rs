@@ -1,5 +1,11 @@
 //! Node-owned provider settings and write-only credentials.
 
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
+
 use gpui::{Context, Div, FocusHandle, FontWeight, Task, Window, div, prelude::*, px};
 use work_core::api::{
     CredentialLocation, ProviderAction, ProviderCatalog, ProviderEntry, ProviderMutation,
@@ -8,6 +14,8 @@ use work_core::api::{
 
 use super::Shell;
 
+#[path = "provider_cards.rs"]
+mod cards;
 #[path = "provider_definition.rs"]
 mod definition;
 #[path = "provider_probe.rs"]
@@ -27,9 +35,15 @@ pub(super) struct Panel {
     definition: Option<definition::Editor>,
     subscription: Option<quick_setup::Dialog>,
     quick_setup: Option<quick_setup::QuickSetup>,
-    expanded_provider: Option<String>,
     extension_install: quick_setup::ExtensionInstall,
     definition_inputs: Option<[super::editor::SearchInput; DefinitionField::COUNT]>,
+    pub(super) model_search: Option<super::editor::SearchInput>,
+    visible_models: BTreeMap<String, usize>,
+    managing: Option<String>,
+    discard_confirmation: bool,
+    focus_regions: RefCell<HashMap<gpui::ElementId, FocusHandle>>,
+    pub(super) reveal_focus: Rc<Cell<bool>>,
+    modal_scroll: gpui::ScrollHandle,
     pub(super) modal_focus: Option<FocusHandle>,
     switching: switching::Switch,
     reload_status: Option<switching::ReloadStatus>,
@@ -102,6 +116,7 @@ impl Panel {
         self.subscription = None;
         self.definition_inputs = None;
         self.modal_focus = None;
+        self.discard_confirmation = false;
         self.switching = switching::Switch::default();
         if matches!(self.notice, Some(Notice::InvalidKey)) {
             self.notice = None;
@@ -128,6 +143,9 @@ impl Shell {
         let Some(node) = &self.node else {
             return;
         };
+        self.provider_settings
+            .model_search
+            .get_or_insert_with(|| super::editor::SearchInput::new(cx));
         let read = node.read_provider_catalog();
         self.provider_settings.catalog = None;
         self.provider_settings.pending = Some(cx.spawn(async move |this, cx| {
@@ -188,6 +206,22 @@ impl Shell {
     }
 
     pub(super) fn cancel_provider_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provider_settings.discard_confirmation {
+            self.provider_settings.discard_confirmation = false;
+            self.focus_provider_modal(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.provider_settings.definition_dirty() {
+            self.provider_settings.discard_confirmation = true;
+            self.focus_provider_modal(window, cx);
+            cx.notify();
+            return;
+        }
+        self.discard_provider_edit(window, cx);
+    }
+
+    fn discard_provider_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.provider_settings.leave();
         self.search.clear();
         self.focus_settings_title(window);
@@ -195,6 +229,9 @@ impl Shell {
     }
 
     pub(super) fn activate_provider_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provider_settings.discard_confirmation {
+            return;
+        }
         if self.provider_settings.subscription.is_some() {
             self.submit_subscription(window, cx);
         } else {
@@ -305,7 +342,9 @@ impl Shell {
     pub(super) fn provider_modal(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
         let panel = &self.provider_settings;
         let focus = panel.modal_focus.as_ref()?;
-        let form = if let Some((id, change)) = &panel.editor {
+        let form = if panel.discard_confirmation {
+            self.provider_discard_form(cx)
+        } else if let Some((id, change)) = &panel.editor {
             self.provider_credential_form(id, *change, cx)
         } else if let Some(dialog) = &panel.subscription {
             self.subscription_form(dialog, cx)
@@ -347,14 +386,18 @@ impl Shell {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .track_scroll(&panel.modal_scroll)
                                 .p_5()
                                 .child(form),
                         )
                         .when_some(
-                            panel
-                                .definition
-                                .as_ref()
-                                .and_then(|editor| self.provider_definition_submit_label(editor)),
+                            (!panel.discard_confirmation)
+                                .then_some(panel)
+                                .and_then(|panel| {
+                                    panel.definition.as_ref().and_then(|editor| {
+                                        self.provider_definition_submit_label(editor)
+                                    })
+                                }),
                             |dialog, label| {
                                 dialog.child(
                                     div()
@@ -364,6 +407,23 @@ impl Shell {
                                         .px_5()
                                         .py_3()
                                         .child(self.provider_definition_footer(label, cx)),
+                                )
+                            },
+                        )
+                        .when_some(
+                            panel
+                                .editor
+                                .as_ref()
+                                .filter(|_| !panel.discard_confirmation),
+                            |dialog, (_, change)| {
+                                dialog.child(
+                                    div()
+                                        .flex_none()
+                                        .border_t_1()
+                                        .border_color(palette.line)
+                                        .px_5()
+                                        .py_3()
+                                        .child(self.provider_credential_footer(*change, cx)),
                                 )
                             },
                         ),
@@ -389,12 +449,8 @@ impl Shell {
                     .gap_2()
                     .mt_2()
                     .child(
-                        self.text(
-                            self.tr("节点模型供应商", "Node Model Providers"),
-                            15.0,
-                            palette.text,
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
+                        self.text(self.tr("模型服务商", "Model Providers"), 15.0, palette.text)
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .when(self.node.is_some(), |heading| {
                         heading.child(
@@ -416,7 +472,7 @@ impl Shell {
             let message = match notice {
                 Notice::Saved {
                     requires_restart: true,
-                } => self.tr("已回读确认保存状态。当前会话可在「切换模型」中重载节点供应商。", "Save confirmed. Use Reload Node Providers under Switch Model to update the current session."),
+                } => self.tr("更改已保存并回读确认。在会话模型选项中重载节点空闲会话宿主后，运行时才会读取新配置；保存不会切换本会话模型。", "Changes saved and confirmed. Reload idle node session hosts in the session model options to read the new settings at runtime. Saving does not switch this session’s model."),
                 Notice::Saved {
                     requires_restart: false,
                 } => self.tr("已回读确认保存状态。", "Save confirmed."),
@@ -450,278 +506,50 @@ impl Shell {
                 palette.muted,
             ))
         });
-        let body =
-            match &panel.catalog {
-                None if self.node.is_none() => body.child(self.text(
+        match &panel.catalog {
+            None if self.node.is_none() => body.child(self.text(
+                self.tr(
+                    "连接节点后可查看供应商。",
+                    "Connect to a node to view its providers.",
+                ),
+                13.0,
+                palette.muted,
+            )),
+            None if pending => body.child(self.text(
+                self.tr("正在读取节点配置…", "Loading node configuration…"),
+                13.0,
+                palette.muted,
+            )),
+            None => body,
+            Some(Err(detail)) => body
+                .child(self.text(
                     self.tr(
-                        "连接节点后可查看供应商。",
-                        "Connect to a node to view its providers.",
+                        "无法读取节点的供应商配置。可刷新重试。",
+                        "Could not load the node’s providers. Refresh to retry.",
+                    ),
+                    13.0,
+                    palette.danger,
+                ))
+                .when_some(detail.as_ref(), |body, detail| {
+                    body.child(self.text(detail.clone(), 13.0, palette.danger))
+                }),
+            Some(Ok(catalog)) => if catalog.providers.is_empty() {
+                body.child(self.text(
+                    self.tr(
+                        "节点尚未报告已保存的服务商。",
+                        "The node reported no saved providers yet.",
                     ),
                     13.0,
                     palette.muted,
-                )),
-                None if pending => body.child(self.text(
-                    self.tr("正在读取节点配置…", "Loading node configuration…"),
-                    13.0,
-                    palette.muted,
-                )),
-                None => body,
-                Some(Err(detail)) => body
-                    .child(self.text(
-                        self.tr(
-                            "无法读取节点的供应商配置。可刷新重试。",
-                            "Could not load the node’s providers. Refresh to retry.",
-                        ),
-                        13.0,
-                        palette.danger,
-                    ))
-                    .when_some(detail.as_ref(), |body, detail| {
-                        body.child(self.text(detail.clone(), 13.0, palette.danger))
-                    }),
-                Some(Ok(catalog)) if catalog.providers.is_empty() => body.child(self.text(
-                    self.tr(
-                        "节点未报告已保存的供应商配置。",
-                        "The node reported no saved provider configurations.",
-                    ),
-                    13.0,
-                    palette.muted,
-                )),
-                Some(Ok(catalog)) => {
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(palette.line)
-                            .children(catalog.providers.iter().enumerate().map(
-                                |(index, provider)| {
-                                    div()
-                                        .when(index > 0, |row| {
-                                            row.border_t_1().border_color(palette.line)
-                                        })
-                                        .child(self.provider_row(provider, width < 560.0, cx))
-                                },
-                            )),
-                    )
-                }
-            };
-        body.when_some(
-            panel
-                .catalog
-                .as_ref()
-                .and_then(|catalog| catalog.as_ref().ok()),
-            |body, catalog| body.child(self.provider_directory(catalog, width, cx)),
-        )
-    }
-
-    fn provider_row(&self, provider: &ProviderEntry, narrow: bool, cx: &mut Context<Self>) -> Div {
-        let palette = self.palette;
-        let name = quick_setup::entry_name(&provider.id, Some(provider));
-        let expanded =
-            self.provider_settings.expanded_provider.as_deref() == Some(provider.id.as_str());
-        let current = self
-            .composer_config
-            .observed
-            .as_ref()
-            .is_some_and(|observed| {
-                observed.runtime.provider.as_deref() == Some(provider.id.as_str())
-            });
-        let credential = match (provider.stored_credential, provider.config_key_present) {
-            (StoredCredential::None, false) => {
-                self.tr("未报告已保存的凭据", "No saved credentials reported")
-            }
-            (StoredCredential::None, true) => {
-                self.tr("定义含凭据配置", "The definition includes credentials")
-            }
-            (StoredCredential::ApiKey, _) => {
-                self.tr("节点已保存 API 密钥", "The node has a saved API key")
-            }
-            (StoredCredential::OAuth, _) => self.tr(
-                "节点已保存 OAuth 凭据",
-                "The node has saved OAuth credentials",
-            ),
-            (StoredCredential::Other, _) => {
-                self.tr("节点已保存凭据", "The node has saved credentials")
-            }
-        };
-        let metadata = provider.definition.as_ref().map(|definition| {
-            let count = definition.models.len();
-            let model_label = if count == 1 {
-                self.tr("个模型", "model")
+                ))
             } else {
-                self.tr("个模型", "models")
-            };
-            let models = format!("{count} {model_label}");
-            reqwest::Url::parse(&definition.base_url)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .map(|host| format!("{host} · {models}"))
-                .unwrap_or(models)
-        });
-        let id = provider.id.clone();
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                self.button(
-                    gpui::SharedString::from(format!("provider-details-{id}")),
-                    "",
-                )
-                .w_full()
-                .h_auto()
-                .min_h(px(52.0))
-                .rounded(px(0.0))
-                .px_3()
-                .py_2()
-                .gap_3()
-                .justify_start()
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .tab_index(0)
-                .focus(move |button| button.border_color(palette.strong_line))
-                .child(self.provider_logo(&provider.id))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.text(name.to_owned(), 14.0, palette.text).truncate())
-                        .when_some(metadata, |label, metadata| {
-                            label.child(self.text(metadata, 12.0, palette.muted).truncate())
-                        })
-                        .when(narrow, |label| {
-                            label.child(self.text(credential, 12.0, palette.muted))
-                        }),
-                )
-                .when(current, |row| {
-                    row.child(
-                        self.text(self.tr("当前使用", "In Use"), 12.0, palette.success)
-                            .flex_none(),
-                    )
+                body.when(panel.model_search.is_some(), |body| {
+                    body.child(self.provider_model_search(cx))
                 })
-                .when(!narrow, |row| {
-                    row.child(self.text(credential, 12.0, palette.muted).flex_none())
-                })
-                .child(div().flex_none().child(crate::icons::icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    14.0,
-                    palette.muted,
-                )))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    let selected = &mut shell.provider_settings.expanded_provider;
-                    *selected = (selected.as_deref() != Some(id.as_str())).then(|| id.clone());
-                    cx.notify();
-                })),
-            )
-            .when(expanded, |row| {
-                row.child(self.provider_details(provider, cx))
-            })
-    }
-
-    fn provider_details(&self, provider: &ProviderEntry, cx: &mut Context<Self>) -> Div {
-        let palette = self.palette;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_3()
-            .py_3()
-            .border_t_1()
-            .border_color(palette.line)
-            .bg(palette.side)
-            .when_some(
-                provider
-                    .definition
-                    .as_ref()
-                    .filter(|definition| !definition.models.is_empty()),
-                |details, definition| {
-                    details
-                        .child(self.text(self.tr("模型", "Models"), 13.0, palette.muted))
-                        .child(div().flex().flex_wrap().gap_2().children(
-                            definition.models.iter().map(|model| {
-                                let name = model.name.trim();
-                                self.text(
-                                    if name.is_empty() { &model.id } else { name }.to_owned(),
-                                    13.0,
-                                    palette.text,
-                                )
-                                .max_w_full()
-                                .truncate()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(5.0))
-                                .bg(palette.hover)
-                            }),
-                        ))
-                },
-            )
-            .when(
-                provider.configured && provider.definition.is_none(),
-                |details| {
-                    details.child(self.text(
-                        self.tr(
-                            "节点未提供可显示的模型定义。",
-                            "The node provided no model definitions to display.",
-                        ),
-                        12.0,
-                        palette.muted,
-                    ))
-                },
-            )
-            .when(
-                self.provider_settings.writable_catalog().is_some(),
-                |details| {
-                    let set_label = if provider.stored_credential == StoredCredential::None {
-                        self.tr("添加 API 密钥", "Add API Key")
-                    } else {
-                        self.tr("替换已保存凭据", "Replace Saved Credentials")
-                    };
-                    details.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(self.provider_definition_actions(provider, cx))
-                            .children(
-                                [
-                                    ("provider-key", set_label, CredentialChange::SetKey),
-                                    (
-                                        "provider-clear-stored",
-                                        self.tr("清除已保存凭据", "Clear Saved Credentials"),
-                                        CredentialChange::Clear(CredentialLocation::Stored),
-                                    ),
-                                    (
-                                        "provider-clear-config",
-                                        self.tr(
-                                            "清除定义内凭据",
-                                            "Clear Credentials from Definition",
-                                        ),
-                                        CredentialChange::Clear(CredentialLocation::Config),
-                                    ),
-                                ]
-                                .into_iter()
-                                .filter(|(_, _, change)| change.available(provider))
-                                .map(|(button, label, change)| {
-                                    let id = provider.id.clone();
-                                    self.provider_button(
-                                        gpui::SharedString::from(format!("{button}-{id}")),
-                                        label,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |shell, _, window, cx| {
-                                            shell.open_credential_editor(&id, change, window, cx)
-                                        },
-                                    ))
-                                }),
-                            ),
-                    )
-                },
-            )
+                .child(self.provider_cards(&catalog.providers, cx))
+            }
+            .child(self.provider_directory(catalog, width, cx)),
+        }
     }
 
     fn provider_button(
@@ -745,23 +573,34 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let (heading, label) = match change {
-            CredentialChange::SetKey => (
-                self.tr("保存 API 密钥", "Save API Key"),
-                self.tr("保存密钥", "Save Key"),
-            ),
-            CredentialChange::Clear(CredentialLocation::Stored) => (
-                self.tr("清除已保存凭据", "Clear Saved Credentials"),
-                self.tr("确认清除", "Confirm Removal"),
-            ),
-            CredentialChange::Clear(CredentialLocation::Config) => (
-                self.tr(
-                    "清除供应商定义内的凭据",
-                    "Clear Credentials from Provider Definition",
-                ),
-                self.tr("确认清除", "Confirm Removal"),
-            ),
+        let heading = match change {
+            CredentialChange::SetKey => {
+                self.tr("更换授权 API Key", "Replace Authorization API Key")
+            }
+            CredentialChange::Clear(CredentialLocation::Stored) => {
+                self.tr("删除授权文件中的凭据", "Delete Authorization Credentials")
+            }
+            CredentialChange::Clear(CredentialLocation::Config) => {
+                self.tr("删除服务商配置中的凭据", "Delete Configuration Credentials")
+            }
         };
+        let entry = self
+            .provider_settings
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.as_ref().ok())
+            .and_then(|catalog| catalog.providers.iter().find(|entry| entry.id == id));
+        let name = entry
+            .and_then(|entry| entry.definition.as_ref())
+            .map(|definition| definition.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| quick_setup::provider_name(id));
+        let current = self.session.is_some()
+            && self
+                .composer_config
+                .observed
+                .as_ref()
+                .is_some_and(|observed| observed.runtime.provider.as_deref() == Some(id));
         div()
             .flex()
             .flex_col()
@@ -770,7 +609,19 @@ impl Shell {
                 self.text(heading, 15.0, palette.text)
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .child(self.text(quick_setup::provider_name(id).to_owned(), 13.0, palette.muted))
+            .child(self.text(format!("{name} · {id}"), 13.0, palette.text))
+            .child(self.text(match change {
+                CredentialChange::SetKey => self.tr("仅更新此节点授权文件中该服务商的 API Key。输入新 Key 后点击应用；取消不会修改已保存的凭据。", "Update this provider’s API key in the node’s authorization file. Enter a new key and apply; cancelling preserves saved credentials."),
+                CredentialChange::Clear(CredentialLocation::Stored) => self.tr("仅删除此服务商在节点授权文件中保存的凭据。服务商配置内的 Key、环境变量和远端订阅授权会保留；此操作无法撤销。", "Delete only this provider’s saved authorization credentials on the node. Configuration keys, environment variables and remote subscription grants remain. This cannot be undone."),
+                CredentialChange::Clear(CredentialLocation::Config) => self.tr("仅删除此服务商配置中保存的凭据，模型和连接设置会保留。单独的授权凭据及环境变量不受影响；此操作无法撤销。", "Delete only the credentials saved in this provider’s configuration. Models, connection settings, separate authorization credentials and environment variables remain. This cannot be undone."),
+            }, 13.0, palette.muted))
+            .when(current, |form| form.child(self.text(
+                self.tr("本会话正在使用此服务商。更改在会话宿主重载后生效；若无其他有效凭据，后续模型调用可能失败。可取消并先切换本会话模型。", "This session uses this provider. Changes take effect after session hosts reload. Without another valid credential, later model calls may fail. Cancel to switch this session’s model first."),
+                13.0, palette.danger,
+            )))
+            .when(matches!(change, CredentialChange::SetKey) && entry.is_some_and(|entry| matches!(entry.stored_credential, StoredCredential::OAuth | StoredCredential::Other)), |form| form.child(self.text(
+                self.tr("应用新 API Key 会替换此服务商已保存的订阅登录或其他授权凭据。", "Applying a new API key replaces this provider’s saved subscription sign-in or other authorization credentials."), 13.0, palette.danger,
+            )))
             .when(matches!(change, CredentialChange::SetKey), |form| {
                 form.child(
                     div()
@@ -794,23 +645,46 @@ impl Shell {
                     ))
                 },
             )
+    }
+
+    fn provider_credential_footer(&self, change: CredentialChange, cx: &mut Context<Self>) -> Div {
+        let deleting = matches!(change, CredentialChange::Clear(_));
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        self.provider_button("cancel-provider-edit", self.tr("取消", "Cancel"))
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.cancel_provider_edit(window, cx)
-                            })),
-                    )
-                    .child(
-                        self.provider_button("submit-provider-credential", label)
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.submit_credential_change(window, cx)
-                            })),
+                self.provider_button("cancel-provider-edit", self.tr("取消", "Cancel"))
+                    .on_click(
+                        cx.listener(|shell, _, window, cx| shell.cancel_provider_edit(window, cx)),
                     ),
             )
+            .child(
+                self.provider_button(
+                    "submit-provider-credential",
+                    if deleting {
+                        self.tr("确认删除凭据", "Delete Credentials")
+                    } else {
+                        self.tr("应用新 API Key", "Apply New API Key")
+                    },
+                )
+                .when(deleting, |button| button.border_color(self.palette.danger))
+                .on_click(
+                    cx.listener(|shell, _, window, cx| shell.submit_credential_change(window, cx)),
+                ),
+            )
+    }
+
+    fn provider_discard_form(&self, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_col().gap_3()
+            .child(self.text(self.tr("放弃未应用的更改？", "Discard Unapplied Changes?"), 16.0, self.palette.text).font_weight(FontWeight::SEMIBOLD))
+            .child(self.text(self.tr("服务商及模型的编辑尚未保存。继续编辑以保留草稿，或放弃本次更改。节点上已保存的配置不会被修改。", "Provider and model edits have not been saved. Continue editing to keep the draft, or discard these changes. Saved node settings remain unchanged."), 13.0, self.palette.muted))
+            .child(div().flex().flex_wrap().justify_end().gap_2()
+                .child(self.provider_button("continue-provider-edit", self.tr("继续编辑", "Continue Editing"))
+                    .on_click(cx.listener(|shell, _, window, cx| shell.cancel_provider_edit(window, cx))))
+                .child(self.provider_button("discard-provider-edit", self.tr("放弃更改", "Discard Changes"))
+                    .border_color(self.palette.danger)
+                    .on_click(cx.listener(|shell, _, window, cx| shell.discard_provider_edit(window, cx)))))
     }
 }

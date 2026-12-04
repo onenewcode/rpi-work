@@ -210,6 +210,7 @@ enum InputField {
     Search,
     ResourceSearch,
     NodeCredential,
+    ProviderSearch,
     ProviderDefinition(DefinitionField),
     TranscriptFind,
     SettingsJson,
@@ -233,6 +234,14 @@ impl InputField {
             Self::Search => &shell.search.focus,
             Self::ResourceSearch => &shell.resource_search.focus,
             Self::NodeCredential => &shell.node_connection.credential.focus,
+            Self::ProviderSearch => {
+                &shell
+                    .provider_settings
+                    .model_search
+                    .as_ref()
+                    .expect("provider search is open")
+                    .focus
+            }
             Self::ProviderDefinition(field) => {
                 &shell.provider_settings.definition_input(field).focus
             }
@@ -287,6 +296,15 @@ impl Shell {
             InputField::UpdateNetwork(field)
         } else if let Some(field) = self.provider_settings.focused_definition_field(window) {
             InputField::ProviderDefinition(field)
+        } else if self.settings.open
+            && !self.provider_settings.editing()
+            && self
+                .provider_settings
+                .model_search
+                .as_ref()
+                .is_some_and(|input| input.focus.is_focused(window))
+        {
+            InputField::ProviderSearch
         } else if self.files.tab == super::project_files::Tab::Git
             && self.git_plugin_available()
             && self.git_plugin.form.is_some()
@@ -314,6 +332,11 @@ impl Shell {
             InputField::Search => Some(&self.search.buffer),
             InputField::ResourceSearch => Some(&self.resource_search.buffer),
             InputField::NodeCredential => Some(&self.node_connection.credential.buffer),
+            InputField::ProviderSearch => self
+                .provider_settings
+                .model_search
+                .as_ref()
+                .map(|input| &input.buffer),
             InputField::ProviderDefinition(field) => {
                 Some(&self.provider_settings.definition_input(field).buffer)
             }
@@ -358,6 +381,14 @@ impl Shell {
             InputField::Search => return &mut self.search.buffer,
             InputField::ResourceSearch => return &mut self.resource_search.buffer,
             InputField::NodeCredential => return &mut self.node_connection.credential.buffer,
+            InputField::ProviderSearch => {
+                return &mut self
+                    .provider_settings
+                    .model_search
+                    .as_mut()
+                    .expect("provider search is open")
+                    .buffer;
+            }
             InputField::ProviderDefinition(field) => {
                 return &mut self.provider_settings.definition_input_mut(field).buffer;
             }
@@ -416,6 +447,10 @@ impl Shell {
         self.text_input(InputField::ProviderDefinition(field), cx)
     }
 
+    pub(super) fn provider_model_search_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.text_input(InputField::ProviderSearch, cx)
+    }
+
     pub(super) fn node_credential_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.text_input(InputField::NodeCredential, cx)
     }
@@ -456,6 +491,7 @@ impl Shell {
                 .tab_stop(self.settings.open || self.node_connection_dialog_open()),
             InputField::ResourceSearch
             | InputField::NodeCredential
+            | InputField::ProviderSearch
             | InputField::ProviderDefinition(_)
             | InputField::TranscriptFind
             | InputField::SettingsJson
@@ -629,6 +665,11 @@ impl Shell {
             InputField::Search => self.search.layout.as_ref(),
             InputField::ResourceSearch => self.resource_search.layout.as_ref(),
             InputField::NodeCredential => self.node_connection.credential.layout.as_ref(),
+            InputField::ProviderSearch => self
+                .provider_settings
+                .model_search
+                .as_ref()
+                .and_then(|input| input.layout.as_ref()),
             InputField::ProviderDefinition(field) => self
                 .provider_settings
                 .definition_input(field)
@@ -653,6 +694,14 @@ impl Shell {
             InputField::Search => &mut self.search.layout,
             InputField::ResourceSearch => &mut self.resource_search.layout,
             InputField::NodeCredential => &mut self.node_connection.credential.layout,
+            InputField::ProviderSearch => {
+                &mut self
+                    .provider_settings
+                    .model_search
+                    .as_mut()
+                    .expect("provider search is open")
+                    .layout
+            }
             InputField::ProviderDefinition(field) => {
                 &mut self.provider_settings.definition_input_mut(field).layout
             }
@@ -751,6 +800,11 @@ impl Shell {
             InputField::ProviderDefinition(_) | InputField::UpdateNetwork(_)
         ) && key == "enter"
         {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if field == InputField::ProviderSearch && key == "enter" {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1009,7 +1063,10 @@ impl EntityInputHandler for Shell {
         let address_revision = self.address_revision(field);
         if matches!(
             field,
-            InputField::TranscriptFind | InputField::ResourceSearch | InputField::NodeCredential
+            InputField::TranscriptFind
+                | InputField::ResourceSearch
+                | InputField::NodeCredential
+                | InputField::ProviderSearch
         ) || matches!(field, InputField::ProviderDefinition(_)) && !self.input_is_masked(field)
             || field == InputField::Search && !self.input_is_masked(field)
         {
@@ -1197,6 +1254,13 @@ impl Element for InputElement {
                     NetworkField::Cdn => "https://cdn.example.com/rpi-work/releases",
                 }
                 .into()
+            } else if self.field == InputField::ProviderSearch {
+                shell
+                    .tr(
+                        "搜索模型 ID 或显示名称",
+                        "Search model IDs or display names",
+                    )
+                    .into()
             } else if let InputField::ProviderDefinition(field) = self.field {
                 if field == DefinitionField::Key {
                     shell.tr(
