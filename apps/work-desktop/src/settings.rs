@@ -520,8 +520,8 @@ impl Field {
                 "Devices on the local network can discover this computer when WorkrPi connections are allowed.",
             ),
             Self::WebEntry => locale.text(
-                "管理 Work 网页入口，并检查独立 rpi-web 扩展。",
-                "Manage the Work web endpoint and check the standalone rpi-web extension.",
+                "通过浏览器访问工作台。",
+                "Access the workbench from a browser.",
             ),
             Self::Layout => locale.text(
                 "在适合长文阅读的布局与经典聊天布局间切换。",
@@ -1062,6 +1062,7 @@ impl Shell {
     }
 
     pub(super) fn read_collaboration_status(&mut self, cx: &mut Context<Self>) {
+        self.check_node_client(cx);
         self.refresh_local_sharing(None, cx);
         self.read_resource_catalog(cx);
     }
@@ -1198,6 +1199,7 @@ impl Shell {
         self.reset_node_connection();
         self.reset_node_share();
         self.reset_collaboration_modal();
+        self.stop_nearby_discovery();
         self.reset_rpi_host_modal();
         if !self.close_resource_catalog() {
             self.reset_resource_catalog();
@@ -1823,7 +1825,13 @@ impl Shell {
             width
         };
         let titlebar_height = if cfg!(target_os = "macos") { 38.0 } else { 0.0 };
-        let content_width = if connection_form { 500.0 } else { 720.0 };
+        let content_width = if connection_form {
+            500.0
+        } else if section == Section::Collaboration {
+            802.0
+        } else {
+            720.0
+        };
         let nav_width = (width * 0.205).clamp(218.0, 320.0);
         let content_inset = if connection_form || compact {
             18.0
@@ -1883,7 +1891,9 @@ impl Shell {
                     None,
                     self.chat_integration_settings(cx).into_any_element(),
                 )],
-                Section::Collaboration => self.collaboration_settings_rows(window, cx),
+                Section::Collaboration => {
+                    self.collaboration_settings_rows(available_content <= 620.0, window, cx)
+                }
                 Section::Archives => vec![SettingsRow(
                     None,
                     self.archive_settings(&self.settings.title_focus, cx)
@@ -2034,6 +2044,13 @@ impl Shell {
                     self.text(title, 28.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
+            })
+            .when(section == Section::Collaboration && !form_open && self.node.as_ref().is_some_and(crate::data::Node::is_local), |heading| {
+                heading.flex().items_center().justify_between().flex_wrap().gap_2()
+                    .when(title_in_header, |heading| heading.justify_end().mb_3())
+                    .child(div().flex().items_center().gap_2()
+                        .child(icon("laptop", 15.0, palette.muted))
+                        .child(self.text(self.tr("当前节点 · 这台电脑", "Current node · This computer"), 12.0, palette.muted)))
             })
             .when(section == Section::About, |title| {
                 title
@@ -2798,6 +2815,7 @@ impl Shell {
 
     fn collaboration_settings_rows(
         &self,
+        narrow: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<SettingsRow> {
@@ -2807,23 +2825,41 @@ impl Shell {
                 self.node_connection_form(cx).into_any_element(),
             )];
         }
-        vec![
-            SettingsRow(
+        let mut rows = Vec::new();
+        if let Some(details) = self.collaboration_node_details(window, cx) {
+            rows.push(SettingsRow(None, details.mb_4().into_any_element()));
+        }
+        if self.node_client_ready() {
+            rows.push(SettingsRow(
                 None,
-                self.collaboration_current_node(window, cx)
+                self.outgoing_connections(narrow, cx)
+                    .mb_5()
                     .into_any_element(),
-            ),
-            SettingsRow(
+            ));
+        } else {
+            // A settings search for LAN discovery should reveal its installation prerequisite.
+            rows.push(SettingsRow(
+                (!self.show_node_host_controls()).then_some(Field::NearbyDiscovery),
+                self.collaboration_install_card(narrow, cx)
+                    .mb_5()
+                    .into_any_element(),
+            ));
+        }
+        if self.show_node_host_controls() {
+            rows.push(SettingsRow(
                 None,
-                self.local_sharing_settings(cx).mt_5().into_any_element(),
-            ),
-            self.settings_row(Field::NearbyDiscovery, self.discovery_settings_control(cx)),
-            self.settings_row(Field::WebEntry, self.web_settings_control(cx)),
-            SettingsRow(
-                None,
-                self.collaboration_clients(cx).mt_5().into_any_element(),
-            ),
-        ]
+                self.local_sharing_settings(cx).into_any_element(),
+            ));
+            rows.push(
+                self.settings_row(Field::NearbyDiscovery, self.discovery_settings_control(cx)),
+            );
+        }
+        rows.push(self.settings_row(Field::WebEntry, self.web_settings_control(cx)));
+        rows.push(SettingsRow(
+            None,
+            self.app_download(cx).mt_5().into_any_element(),
+        ));
+        rows
     }
 
     fn goal_entry_status(&self, cx: &Context<Self>) -> Div {
@@ -3491,6 +3527,7 @@ impl Shell {
                 && field != Field::Context
                 && field != Field::CodeNumbers
                 && field != Field::CollaborationShortcut
+                && field != Field::WebEntry
                 && field != Field::NearbyDiscovery
                 && field != Field::NotifyFinish);
         SettingsRow(

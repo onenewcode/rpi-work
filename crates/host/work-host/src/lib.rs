@@ -9,6 +9,7 @@ pub const DESKTOP_AGENT_LIBRARY_ENV: &str = "RPI_WORK_DESKTOP_AGENT_LIBRARY";
 
 pub mod http;
 mod local_node;
+pub mod node_client;
 pub mod plugins;
 pub mod setup;
 

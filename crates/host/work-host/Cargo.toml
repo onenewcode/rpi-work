@@ -25,6 +25,8 @@ doc = false
 
 [dependencies]
 fs2 = "0.4"
+futures-util = "0.3"
+url = "2"
 work-plugin-api = { path = "../../foundation/work-plugin-api" }
 work-downloads = { path = "../../foundation/work-downloads" }
 work-node-host = { path = "../work-node-host" }
@@ -48,3 +50,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 work-component-api = { path = "../../components/work-component-api" }
+work-node-service = { path = "../../transport/work-node-service" }

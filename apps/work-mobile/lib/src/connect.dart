@@ -422,8 +422,8 @@ class _ConnectScreenState extends State<ConnectScreen>
             Text(
               widget.pairingLabel != null
                   ? context.tr(
-                      '在这台电脑上打开「工作协同 → App 扫码授权」，生成并扫描授权二维码。',
-                      'On this computer, open Work Collaboration → App QR Authorization and scan the generated code.',
+                      '在目标电脑上打开「工作协同 → 扫码授权」，生成并扫描授权二维码。',
+                      'On the computer you want to connect to, open Work Collaboration → QR Authorization and scan the generated code.',
                     )
                   : context.tr(
                       '在电脑的 RPI Work 中打开「工作协同」，查看连接地址、授权二维码或共享密码。',

@@ -21,7 +21,8 @@ use tokio::{
     time::Instant,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    connect_async_tls_with_config,
     tungstenite::{
         Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
     },
@@ -607,17 +608,29 @@ async fn connect(client: &WorkClient) -> Result<(Socket, Hello), ClientError> {
         .max_frame_size(Some(realtime::MAX_MESSAGE_BYTES))
         .write_buffer_size(0)
         .max_write_buffer_size(realtime::MAX_MESSAGE_BYTES + 64 * 1024);
-    let (mut socket, response) = connect_async_with_config(request, Some(config), false)
-        .await
-        .map_err(|error| {
-            let status = match error {
-                tokio_tungstenite::tungstenite::Error::Http(response) => {
-                    Some(response.status().as_u16())
-                }
-                _ => None,
-            };
-            ClientError::WebSocket { status }
-        })?;
+    let connector = client.pinned_tls.clone().map(Connector::Rustls);
+    let connected = if let Some((proxy, token)) = &client.node_proxy {
+        let host = ws_url.host_str().ok_or_else(unavailable)?;
+        let port = ws_url.port_or_known_default().ok_or_else(unavailable)?;
+        let target = (host.trim_start_matches('[').trim_end_matches(']'), port);
+        let tcp =
+            tokio_socks::tcp::Socks5Stream::connect_with_password(*proxy, target, "work", token)
+                .await
+                .map_err(|_| unavailable())?
+                .into_inner();
+        client_async_tls_with_config(request, tcp, Some(config), connector).await
+    } else {
+        connect_async_tls_with_config(request, Some(config), false, connector).await
+    };
+    let (mut socket, response) = connected.map_err(|error| {
+        let status = match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                Some(response.status().as_u16())
+            }
+            _ => None,
+        };
+        ClientError::WebSocket { status }
+    })?;
     if response.status().as_u16() != 101
         || response
             .headers()

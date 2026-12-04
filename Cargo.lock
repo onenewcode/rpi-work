@@ -460,6 +460,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2148,6 +2154,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-socks"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7e2948f60dbe26b35f2c7fb74ac2854c1fddded0fe9d7548fcc674a246f7615"
+dependencies = [
+ "either",
+ "futures-util",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-tungstenite"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2651,12 +2669,14 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "reqwest",
- "rpi-node",
  "rpi-node-core",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-socks",
  "tokio-tungstenite 0.29.0",
  "url",
  "wasm-bindgen",
@@ -2702,6 +2722,7 @@ name = "work-host"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "futures-util",
  "libc",
  "rpi-node",
  "rpi-node-core",
@@ -2710,6 +2731,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "windows-sys 0.61.2",
  "work-client",
  "work-component-api",
@@ -2717,6 +2739,7 @@ dependencies = [
  "work-http-runtime",
  "work-node-host",
  "work-node-runtime",
+ "work-node-service",
  "work-plugin-api",
  "work-update",
 ]

@@ -318,6 +318,7 @@ pub(crate) struct NodeAuthorization {
     pub(crate) ticket: String,
     pub(crate) node_id: String,
     pub(crate) expires_at: u64,
+    pub(crate) certificate_pin: Option<String>,
 }
 
 #[derive(Clone)]
@@ -347,14 +348,16 @@ impl Prompt {
 
 pub struct Node {
     client: WorkspaceClient,
+    _connection: Option<work_host::node_client::Connection>,
     runtime: tokio::runtime::Runtime,
 }
 
 impl Node {
     pub fn connect(origin: &str, password: Option<&str>) -> Result<(Snapshot, Self), String> {
         let runtime = Self::runtime()?;
-        let client =
-            WorkspaceClient::new(origin).map_err(|error| format!("节点地址无效：{error}"))?;
+        let (client, connection) =
+            runtime.block_on(work_host::node_client::connect(origin, None))?;
+        let client = WorkspaceClient::Remote(client);
         let snapshot = runtime.block_on(async {
             let auth = client
                 .auth()
@@ -386,7 +389,14 @@ impl Node {
                 sessions,
             ))
         })?;
-        Ok((snapshot, Self { client, runtime }))
+        Ok((
+            snapshot,
+            Self {
+                client,
+                runtime,
+                _connection: Some(connection),
+            },
+        ))
     }
 
     pub(super) fn local() -> Result<(Snapshot, Self), String> {
@@ -409,7 +419,14 @@ impl Node {
             })
             .map_err(|error| error.to_string())?;
         snapshot.mode = "此电脑".into();
-        Ok((snapshot, Self { client, runtime }))
+        Ok((
+            snapshot,
+            Self {
+                client,
+                runtime,
+                _connection: None,
+            },
+        ))
     }
 
     fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -429,7 +446,12 @@ impl Node {
         use work_viewmodel::connection::{ConnectionOutcome, open, with_timeout};
 
         let runtime = Self::runtime()?;
-        let client = WorkspaceClient::new(&origin).map_err(|_| "节点地址无效。")?;
+        let pin = authorization
+            .as_ref()
+            .and_then(|code| code.certificate_pin.as_deref());
+        let (client, connection) =
+            runtime.block_on(work_host::node_client::connect(&origin, pin))?;
+        let client = WorkspaceClient::Remote(client);
         let using_authorization = authorization.is_some();
         let expected = authorization
             .as_ref()
@@ -437,14 +459,18 @@ impl Node {
             .or(expected);
         let opened = runtime.block_on(async {
             if let Some(code) = authorization {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_secs());
-                if code.expires_at <= now {
+                let expired = || {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(true, |elapsed| code.expires_at <= elapsed.as_secs())
+                };
+                if expired() {
                     return Err("授权已过期，请重新扫码。".into());
                 }
                 let authorized = with_timeout(async {
-                    if client.qr_authorization_node().await?.as_deref() != Some(&code.node_id) {
+                    if client.qr_authorization_node().await?.as_deref() != Some(&code.node_id)
+                        || expired()
+                    {
                         return Ok(false);
                     }
                     client
@@ -479,7 +505,14 @@ impl Node {
                     workspace.projects,
                     workspace.sessions,
                 );
-                Ok(Some((snapshot, Self { client, runtime })))
+                Ok(Some((
+                    snapshot,
+                    Self {
+                        client,
+                        runtime,
+                        _connection: Some(connection),
+                    },
+                )))
             }
         }
     }
@@ -548,13 +581,8 @@ impl Node {
         })
     }
 
-    pub(super) fn discover_nearby() -> Result<Vec<work_client::DiscoveredNode>, String> {
-        Self::runtime()?
-            .block_on(work_viewmodel::config_requests::bounded(
-                "发现附近节点",
-                work_client::discover_nodes(),
-            ))
-            .map_err(|error| error.to_string())
+    pub(super) fn discover_nearby() -> Result<Vec<work_host::node_client::DiscoveredNode>, String> {
+        Self::runtime()?.block_on(work_host::node_client::discover())
     }
 
     pub(super) fn issue_mobile_authorization(

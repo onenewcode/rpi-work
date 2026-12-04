@@ -11,11 +11,9 @@ use gpui::{
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 use work_host::http::MobileAuthorization;
-#[cfg(any(target_os = "macos", test))]
 use work_viewmodel::connection::normalize_address;
 
 use super::Shell;
-#[cfg(any(target_os = "macos", test))]
 use crate::data::NodeAuthorization;
 
 pub(super) struct Share {
@@ -51,19 +49,14 @@ impl Qr {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(super) enum NodeCode {
     Address(String),
     Authorization(String, NodeAuthorization),
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn scan_node_code(path: std::path::PathBuf) -> Result<NodeCode, String> {
     use std::io::Read;
 
-    unsafe extern "C" {
-        fn work_scan_qr(bytes: *const u8, length: usize, text: *mut u8, capacity: usize) -> usize;
-    }
     const MAX_IMAGE: u64 = 20 * 1024 * 1024;
     if !std::fs::metadata(&path).is_ok_and(|info| info.is_file()) {
         return Err("请选择一张图片。".into());
@@ -76,18 +69,52 @@ pub(super) fn scan_node_code(path: std::path::PathBuf) -> Result<NodeCode, Strin
     if image.len() as u64 > MAX_IMAGE {
         return Err("图片不能超过 20 MB。".into());
     }
+    let raw = decode_qr(&image).ok_or("请选择含有一个清晰二维码的图片。")?;
+    parse_node_code(&raw, unix_seconds())
+}
+
+#[cfg(target_os = "macos")]
+fn decode_qr(image: &[u8]) -> Option<String> {
+    unsafe extern "C" {
+        fn work_scan_qr(bytes: *const u8, length: usize, text: *mut u8, capacity: usize) -> usize;
+    }
     let mut text = [0; 8192];
     // Vision reads the image synchronously and copies at most `capacity` bytes.
     let count = unsafe { work_scan_qr(image.as_ptr(), image.len(), text.as_mut_ptr(), text.len()) };
-    let raw = text
-        .get(..count)
-        .filter(|text| !text.is_empty())
-        .and_then(|text| std::str::from_utf8(text).ok())
-        .ok_or("请选择含有一个清晰二维码的图片。")?;
-    parse_node_code(raw, unix_seconds())
+    let raw = std::str::from_utf8(text.get(..count)?).ok()?;
+    (!raw.is_empty()).then(|| raw.to_owned())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(not(target_os = "macos"))]
+use decode_image_qr as decode_qr;
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn decode_image_qr(image: &[u8]) -> Option<String> {
+    use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+
+    let mut reader = ImageReader::new(std::io::Cursor::new(image))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 24_000_000 {
+        return None;
+    }
+    let gray = DynamicImage::from_decoder(decoder).ok()?.into_luma8();
+    let mut scanner = quircs::Quirc::default();
+    let mut codes = scanner
+        .identify(width as usize, height as usize, gray.as_raw())
+        .filter_map(|code| code.ok()?.decode().ok());
+    let code = codes.next()?;
+    if codes.next().is_some() || code.payload.is_empty() || code.payload.len() > 8192 {
+        return None;
+    }
+    String::from_utf8(code.payload).ok()
+}
+
 fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
     let decoded = work_viewmodel::qr::open(raw)?;
     if !decoded.starts_with('{') {
@@ -97,9 +124,6 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
         serde_json::from_str(&decoded).map_err(|_| "无法解析节点二维码。")?;
     let version = value["v"].as_u64();
     let kind = value["type"].as_str();
-    if (version, kind) == (Some(2), Some("rpi-work-node-auth")) {
-        return Err("请使用 WorkrPi App 扫描此授权二维码。".into());
-    }
     let address = normalize_address(
         value["address"].as_str().ok_or("二维码缺少节点地址。")?,
         true,
@@ -107,19 +131,26 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
     let fields = value.as_object().map(|object| object.len());
     match (version, kind, fields) {
         (Some(1), Some("rpi-work-node-address"), Some(3)) => Ok(NodeCode::Address(address)),
-        (Some(1), Some("rpi-work-node-auth"), Some(6)) => {
-            let ticket = value["ticket"]
-                .as_str()
-                .filter(|ticket| {
-                    ticket.len() == 64
-                        && ticket
-                            .bytes()
-                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-                })
-                .ok_or("二维码中的授权凭据无效。")?;
+        (Some(1), Some("rpi-work-node-auth"), Some(6))
+        | (Some(2), Some("rpi-work-node-auth"), Some(7)) => {
+            let certificate_pin = if version == Some(2) {
+                if !address.starts_with("https://") {
+                    return Err("授权二维码需要 HTTPS 节点地址。".into());
+                }
+                Some(
+                    authorization_hex(&value["certSha256"])
+                        .ok_or("二维码中的证书指纹无效。")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let ticket = authorization_hex(&value["ticket"]).ok_or("二维码中的授权凭据无效。")?;
             let node_id = value["nodeId"]
                 .as_str()
-                .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+                .filter(|id| {
+                    id.len() <= 256 && !id.trim().is_empty() && !id.chars().any(char::is_control)
+                })
                 .ok_or("二维码中的节点标识无效。")?;
             let expires_at = value["expiresAt"]
                 .as_u64()
@@ -131,6 +162,7 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
                     ticket: ticket.into(),
                     node_id: node_id.into(),
                     expires_at,
+                    certificate_pin,
                 },
             ))
         }
@@ -138,7 +170,21 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
     }
 }
 
+fn authorization_hex(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 impl Qr {
+    pub(super) fn compact_side(&self) -> Pixels {
+        // Two points per module, including the four-module quiet zone on each side.
+        px(((self.0.size() + 8) * 2).max(100) as f32)
+    }
+
     pub(super) fn element(&self, height: Pixels) -> impl IntoElement {
         let code = self.clone();
         canvas(
@@ -293,8 +339,8 @@ impl Shell {
         let target = self.app_authorization_target();
         let can_issue = target.is_some() && !busy;
         let summary = self.tr(
-            "请使用可信设备上的 WorkrPi App 扫码。授权仅可使用一次，最多有效两分钟。",
-            "Scan with the WorkrPi App on a trusted device. The code can be used once and expires within two minutes.",
+            "用手机 WorkrPi 扫码，或在桌面 WorkrPi 导入二维码图片。授权仅可使用一次，最多有效两分钟。",
+            "Scan in WorkrPi on your phone, or import a QR image in WorkrPi on desktop. The code can be used once and expires within two minutes.",
         );
         let dialog = div()
             .id("node-share-dialog")
@@ -328,12 +374,8 @@ impl Shell {
             .bg(palette.bg)
             .shadow_lg()
             .child(
-                self.text(
-                    self.tr("App 扫码授权", "App QR Authorization"),
-                    17.0,
-                    palette.text,
-                )
-                .font_weight(FontWeight::SEMIBOLD),
+                self.text(self.tr("扫码授权", "QR Authorization"), 17.0, palette.text)
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(self.text(summary, 13.0, palette.muted))
             .when_some(share.ready.as_ref(), |dialog, (address, code)| {
@@ -344,15 +386,15 @@ impl Shell {
             .when(!ready, |dialog| match target {
                 Some((address, _)) => dialog
                     .child(self.text(
-                        self.tr("App HTTPS 地址", "App HTTPS Address"),
+                        self.tr("授权 HTTPS 地址", "Authorization HTTPS Address"),
                         13.0,
                         palette.text,
                     ))
                     .child(self.text(address, 12.0, palette.muted)),
                 None => dialog.child(self.text(
                     self.tr(
-                        "本机 App HTTPS 地址不可用。",
-                        "The local App HTTPS address is unavailable.",
+                        "本机授权 HTTPS 地址不可用。",
+                        "The local authorization HTTPS address is unavailable.",
                     ),
                     13.0,
                     palette.muted,
@@ -444,11 +486,44 @@ mod tests {
         );
         let encoded = work_viewmodel::qr::seal(&payload);
         for raw in [&payload, &encoded] {
+            let Ok(NodeCode::Authorization(scanned, code)) = parse_node_code(raw, 60) else {
+                panic!("expected a v2 authorization QR");
+            };
+            assert_eq!(scanned, address);
             assert_eq!(
-                parse_node_code(raw, 60).err().as_deref(),
-                Some("请使用 WorkrPi App 扫描此授权二维码。")
+                code.certificate_pin.as_deref(),
+                value["certSha256"].as_str()
             );
+            assert_eq!(code.node_id, "node-a");
+            assert_eq!(code.expires_at, 120);
+            assert!(parse_node_code(raw, 120).is_err());
         }
+        let mut invalid = value.clone();
+        invalid["address"] = serde_json::json!("http://work.example.invalid:13032");
+        assert!(parse_node_code(&invalid.to_string(), 60).is_err());
+        invalid["address"] = value["address"].clone();
+        invalid["certSha256"] = serde_json::json!("invalid");
+        assert!(parse_node_code(&invalid.to_string(), 60).is_err());
+
+        let scale = 6;
+        let size = u32::try_from(code.0.size()).unwrap();
+        let pixels = (size + 8) * scale;
+        let image = image::GrayImage::from_fn(pixels, pixels, |x, y| {
+            let dark = code
+                .0
+                .get_module((x / scale) as i32 - 4, (y / scale) as i32 - 4);
+            image::Luma([if dark { 0 } else { 255 }])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert_eq!(
+            super::decode_image_qr(png.get_ref()).as_deref(),
+            Some(payload.as_str())
+        );
+        assert_eq!(
+            super::decode_qr(png.get_ref()).as_deref(),
+            Some(payload.as_str())
+        );
         assert!(authorization_payload(address, "node-a", grant("node-b", 120), 60).is_err());
         assert!(authorization_payload(address, "node-a", grant("node-a", 60), 60).is_err());
         assert!(authorization_payload(address, "node-a", grant("node-a", 180), 60).is_ok());
@@ -476,6 +551,7 @@ mod tests {
             assert_eq!(code.node_id, "node-a");
             assert_eq!(code.expires_at, 120);
             assert_eq!(code.ticket, "a".repeat(64));
+            assert_eq!(code.certificate_pin, None);
             assert!(parse_node_code(raw, 120).is_err());
         }
     }

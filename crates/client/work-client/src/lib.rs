@@ -57,12 +57,12 @@ mod components;
 mod desktop_workspace;
 mod extensions;
 pub use components::download_component;
-#[cfg(not(target_arch = "wasm32"))]
-mod lan_discovery;
 mod message_page;
 mod message_queries;
 mod node_api;
 mod node_probe;
+#[cfg(not(target_arch = "wasm32"))]
+mod pinned_tls;
 mod project_git;
 mod prompt_content;
 mod providers;
@@ -74,8 +74,6 @@ mod session_configuration;
 mod tool_program;
 #[cfg(target_arch = "wasm32")]
 mod wasm_realtime_client;
-#[cfg(not(target_arch = "wasm32"))]
-pub use lan_discovery::{DiscoveredNode, discover_nodes};
 pub use message_page::{MESSAGE_PAGE_SIZE, MessagePage, MessagePageInfo};
 pub use message_queries::{
     MessageSummary, MessageSummaryPage, MessageSummaryQuery, MessageWindowPage, MessageWindowQuery,
@@ -300,6 +298,10 @@ pub struct WorkClient {
     control_capability: Option<reqwest::header::HeaderValue>,
     #[cfg(not(target_arch = "wasm32"))]
     cookie_jar: std::sync::Arc<reqwest::cookie::Jar>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pinned_tls: Option<Arc<rustls::ClientConfig>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    node_proxy: Option<(std::net::SocketAddrV4, String)>,
     realtime_epoch: Arc<AtomicU64>,
     realtime_ids: Arc<AtomicU64>,
     realtime_client_id: Arc<String>,
@@ -356,6 +358,10 @@ impl WorkClient {
             control_capability: None,
             #[cfg(not(target_arch = "wasm32"))]
             cookie_jar,
+            #[cfg(not(target_arch = "wasm32"))]
+            pinned_tls: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            node_proxy: None,
             realtime_epoch: Arc::new(AtomicU64::new(0)),
             realtime_ids: Arc::new(AtomicU64::new(0)),
             realtime_client_id: Arc::new(format!(
@@ -367,6 +373,72 @@ impl WorkClient {
             #[cfg(target_arch = "wasm32")]
             realtime: Arc::new(wasm_realtime_client::Hub::default()),
         })
+    }
+
+    /// Connect to an HTTPS node using the leaf-certificate fingerprint from
+    /// its trusted authorization QR. The pin applies to HTTP and realtime WSS.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_with_certificate_pin(origin: &str, sha256: &str) -> Result<Self, ClientError> {
+        let invalid = || ClientError::ProtocolMismatch("Invalid pinned node endpoint".into());
+        let url = native_session::root_endpoint(origin)
+            .filter(|url| url.scheme() == "https")
+            .ok_or_else(invalid)?;
+        if sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(invalid());
+        }
+        let mut client = Self::new(url.as_str())?;
+        let tls = pinned_tls::config(sha256)
+            .map_err(|_| ClientError::ProtocolMismatch("Pinned TLS unavailable".into()))?;
+        client.http = reqwest::Client::builder()
+            .cookie_provider(client.cookie_jar.clone())
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .use_preconfigured_tls(tls.clone())
+            .build()?;
+        client.pinned_tls = Some(Arc::new(tls));
+        Ok(client)
+    }
+
+    /// Use the installed node extension's authenticated loopback transport.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn via_node_extension(
+        origin: &str,
+        pin: Option<&str>,
+        port: u16,
+        token: String,
+    ) -> Result<Self, ClientError> {
+        let endpoint = native_session::root_endpoint(origin)
+            .ok_or_else(|| ClientError::ProtocolMismatch("Invalid node endpoint".into()))?;
+        let mut client = match pin {
+            Some(pin) => Self::new_with_certificate_pin(endpoint.as_str(), pin)?,
+            None => Self::new(endpoint.as_str())?,
+        };
+        let address = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+        let mut http =
+            Self::node_proxy_http(address, &token)?.cookie_provider(client.cookie_jar.clone());
+        if let Some(tls) = &client.pinned_tls {
+            http = http.https_only(true).use_preconfigured_tls((**tls).clone());
+        }
+        client.http = http.build()?;
+        client.node_proxy = Some((address, token));
+        Ok(client)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn node_proxy_http(
+        address: std::net::SocketAddrV4,
+        token: &str,
+    ) -> Result<reqwest::ClientBuilder, ClientError> {
+        let proxy = reqwest::Proxy::all(format!("socks5h://{address}"))?.basic_auth("work", token);
+        Ok(reqwest::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none()))
     }
 
     pub async fn health(&self) -> Result<Health, ClientError> {

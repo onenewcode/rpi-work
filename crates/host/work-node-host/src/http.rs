@@ -301,6 +301,7 @@ pub(crate) fn start(
     client: &NodeConnection,
     data: &Path,
     options: &LaunchOverrides,
+    collaboration: bool,
 ) -> Vec<HttpServer> {
     let web_port_file = data.join("web-port.json");
     let discovery_preference = data.join("discovery-sharing.json");
@@ -315,7 +316,7 @@ pub(crate) fn start(
         overridden: std::env::var_os("RPI_WORK_WEB_LISTEN_PORT").is_some(),
         ..WebPort::default()
     };
-    let result = prepare(client, data, options, saved_web_port);
+    let result = prepare(client, data, options, saved_web_port, collaboration);
     match result {
         Ok(PreparedSharing {
             servers,
@@ -332,7 +333,9 @@ pub(crate) fn start(
                 .last()
                 .filter(|_| info.web.listening)
                 .map(HttpServer::sharing_control);
-            let discovery = start_discovery(client, &servers, &mut info, discovery_pref);
+            let discovery = collaboration
+                .then(|| start_discovery(client, &servers, &mut info, discovery_pref))
+                .flatten();
             web_port.listening = servers
                 .last()
                 .filter(|_| info.web.listening)
@@ -418,6 +421,7 @@ fn prepare(
     data: &Path,
     options: &LaunchOverrides,
     saved_web_port: Result<Option<u16>, String>,
+    collaboration: bool,
 ) -> Result<PreparedSharing, String> {
     let workspace = client;
     let saved = configuration::load(&data.join("http-component.json"))?;
@@ -458,9 +462,13 @@ fn prepare(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let public_override = match saved_configuration {
-        Some(config) => (!config.public_url.is_empty()).then(|| config.public_url.clone()),
-        None => std::env::var("RPI_WORK_HTTP_PUBLIC_URL").ok(),
+    let public_override = if collaboration {
+        match saved_configuration {
+            Some(config) => (!config.public_url.is_empty()).then(|| config.public_url.clone()),
+            None => std::env::var("RPI_WORK_HTTP_PUBLIC_URL").ok(),
+        }
+    } else {
+        None
     };
     let public_url = match public_override {
         Some(value) => {
@@ -479,9 +487,13 @@ fn prepare(
     };
     let node_id = node_identity(data)?;
     let preference_file = data.join("sharing.json");
-    let (enabled, preference_warning) = match preference::load(&preference_file) {
-        Ok(enabled) => (enabled, String::new()),
-        Err(warning) => (false, warning),
+    let (enabled, preference_warning) = if collaboration {
+        match preference::load(&preference_file) {
+            Ok(enabled) => (enabled, String::new()),
+            Err(warning) => (false, warning),
+        }
+    } else {
+        (false, String::new())
     };
     let selected_assets = options
         .assets
@@ -538,12 +550,14 @@ fn prepare(
         .as_ref()
         .and_then(|s| s.password_digest)
         .filter(|_| options.password.is_none());
-    let remote = if let Some(digest) = password_digest {
-        HttpServer::start_with_password_digest(workspace.clone(), config.clone(), digest)
-    } else {
-        HttpServer::start(workspace.clone(), config.clone())
-    };
-    let legacy_address = if let Ok(server) = &remote
+    let remote = collaboration.then(|| {
+        if let Some(digest) = password_digest {
+            HttpServer::start_with_password_digest(workspace.clone(), config.clone(), digest)
+        } else {
+            HttpServer::start(workspace.clone(), config.clone())
+        }
+    });
+    let legacy_address = if let Some(Ok(server)) = &remote
         && port == 0
     {
         address::suggest_remote(
@@ -555,16 +569,17 @@ fn prepare(
     } else {
         legacy_address
     };
-    let listening = remote.is_ok();
+    let listening = matches!(&remote, Some(Ok(_)));
     let (status, bound_address) = match &remote {
-        Ok(server) => (
+        Some(Ok(server)) => (
             format!(
                 "桌面 HTTP · {} · 与本机 RPC 共用会话和运行任务",
                 server.address()
             ),
             format!("http://{}/", server.address()),
         ),
-        Err(error) => (error.clone(), String::new()),
+        Some(Err(error)) => (error.clone(), String::new()),
+        None => (String::new(), String::new()),
     };
     // Bind Web first so the new default App port cannot displace an existing Web entrance.
     let web_result = match asset_error {
@@ -578,13 +593,15 @@ fn prepare(
             saved_web_port,
         ),
     };
-    let mobile_result = remote
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|main| prepare_mobile(client, data, config, password_digest, main, routed_ip));
-    let mut servers: Vec<_> = remote.into_iter().collect();
+    let mobile_result = remote.as_ref().map(|remote| {
+        remote
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|main| prepare_mobile(client, data, config, password_digest, main, routed_ip))
+    });
+    let mut servers: Vec<_> = remote.and_then(Result::ok).into_iter().collect();
     let (app_url, address_hint, mobile_issuer) = match mobile_result {
-        Ok((server, url, issuer)) => {
+        Some(Ok((server, url, issuer))) => {
             servers.push(server);
             let hint = if url.is_empty() {
                 "未找到可用于 App TLS 的局域网地址，请配置 RPI_WORK_APP_TLS_PUBLIC_URL。"
@@ -593,10 +610,11 @@ fn prepare(
             };
             (url, hint.into(), Ok(issuer))
         }
-        Err(error) => {
+        Some(Err(error)) => {
             let error = format!("App TLS 入口不可用：{error}");
             (String::new(), error.clone(), Err(error))
         }
+        None => (String::new(), String::new(), Err("请先启用本机协同".into())),
     };
     let web = match web_result {
         Ok((server, web)) => {
@@ -615,7 +633,11 @@ fn prepare(
             enabled: listening && enabled,
             status,
             warning: preference_warning,
-            public_url: legacy_address.url,
+            public_url: if collaboration {
+                legacy_address.url
+            } else {
+                String::new()
+            },
             app_url,
             address_hint,
             password,

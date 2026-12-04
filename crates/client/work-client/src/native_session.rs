@@ -1,11 +1,9 @@
 //! Native-only, endpoint-bound cookie snapshots. These are credentials, not auth proof.
 
-use std::sync::Arc;
-
 use reqwest::{Url, cookie::CookieStore};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
-use crate::{ClientError, WorkClient, build_http_client};
+use crate::{ClientError, WorkClient};
 
 const MAX_AGE: u64 = 12 * 60 * 60;
 const MAX_COOKIE_HEADER: usize = 8192;
@@ -69,7 +67,7 @@ impl RememberedSession {
 
 // Check the raw suffix as well: URL parsing otherwise normalizes dot segments,
 // backslashes, whitespace and empty userinfo into innocuous-looking root URLs.
-fn root_endpoint(value: &str) -> Option<Url> {
+pub(super) fn root_endpoint(value: &str) -> Option<Url> {
     if value.len() > 2048
         || value
             .bytes()
@@ -133,9 +131,10 @@ impl WorkClient {
     ///
     /// `now` is Unix seconds. No password, bearer token, cookie attributes, or jar
     /// is persisted. A snapshot does not establish that the service accepts it.
+    /// Pinned connections are excluded because this format contains no TLS pin.
     #[must_use]
     pub fn remembered_session(&self, now: u64) -> Option<RememberedSession> {
-        if self.is_local_control() {
+        if self.is_local_control() || self.pinned_tls.is_some() {
             return None;
         }
         let endpoint = root_endpoint(self.base_url.as_str())?;
@@ -184,7 +183,7 @@ impl WorkClient {
             return Err(invalid());
         }
         let pairs = cookie_pairs(&saved.cookie_header).ok_or_else(invalid)?;
-        let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+        let client = Self::new(endpoint.as_str()).map_err(|_| invalid())?;
         for (name, value) in pairs {
             // Never interpret the entire Cookie header as one Set-Cookie value,
             // and never restore Domain, Path or arbitrary persisted attributes.
@@ -193,25 +192,12 @@ impl WorkClient {
             } else {
                 ""
             };
-            cookie_jar.add_cookie_str(
+            client.cookie_jar.add_cookie_str(
                 &format!("{name}={value}; Path=/; HttpOnly{secure}"),
                 &endpoint,
             );
         }
-        Ok(Self {
-            http: build_http_client(cookie_jar.clone()).map_err(|_| invalid())?,
-            base_url: endpoint,
-            bearer_token: None,
-            control_capability: None,
-            cookie_jar,
-            realtime_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            realtime_ids: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            realtime_client_id: std::sync::Arc::new(format!(
-                "work-client-{}",
-                crate::NEXT_REALTIME_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            )),
-            realtime: std::sync::Arc::new(crate::realtime_client::Hub::default()),
-        })
+        Ok(client)
     }
 }
 
@@ -222,12 +208,33 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::TcpListener,
+        sync::Arc,
         thread,
         time::Duration,
     };
 
     const COOKIE: &str = "rpi_work_desktop_0123456789abcdef";
     const SECOND: &str = "rpi_work_desktop_fedcba9876543210";
+
+    #[test]
+    fn pinned_session_cannot_be_exported_without_its_certificate_pin() {
+        let client =
+            WorkClient::new_with_certificate_pin("https://node.invalid/", &"a".repeat(64)).unwrap();
+        client.cookie_jar.add_cookie_str(
+            &format!("{COOKIE}=fixture-token; Path=/; Secure"),
+            &client.base_url,
+        );
+        assert!(client.remembered_session(100).is_none());
+    }
+
+    #[test]
+    fn pinned_client_requires_a_literal_https_origin() {
+        let pin = "a".repeat(64);
+        assert!(WorkClient::new_with_certificate_pin("https://node.invalid", &pin).is_ok());
+        for invalid in [" https://node.invalid", "https://node.invalid/project/.."] {
+            assert!(WorkClient::new_with_certificate_pin(invalid, &pin).is_err());
+        }
+    }
 
     fn run<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()

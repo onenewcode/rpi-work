@@ -5805,6 +5805,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "quircs"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d71dee9e56835add6f9c26227e6c690b19eda9414f5affc666c3ec833ba140dc"
+dependencies = [
+ "num-derive",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9771,12 +9782,14 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "reqwest",
- "rpi-node",
  "rpi-node-core",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-socks",
  "tokio-tungstenite 0.29.0",
  "url",
  "wasm-bindgen",
@@ -9827,6 +9840,7 @@ dependencies = [
  "libc",
  "markup5ever_rcdom",
  "qrcodegen",
+ "quircs",
  "raw-window-handle",
  "reqwest",
  "rpi-extcore 0.2.16",
@@ -9880,6 +9894,7 @@ name = "work-host"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "futures-util",
  "libc",
  "rpi-node",
  "rpi-node-core",
@@ -9888,6 +9903,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "windows-sys 0.61.2",
  "work-client",
  "work-downloads",

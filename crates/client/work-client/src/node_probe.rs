@@ -38,8 +38,12 @@ impl NodeProbe {
         #[cfg(target_arch = "wasm32")]
         let http = reqwest::Client::builder().build()?;
 
+        Self::probe_http(endpoint, &http).await
+    }
+
+    async fn probe_http(endpoint: Url, http: &reqwest::Client) -> Result<Self, ClientError> {
         let discovery: NodeDiscoveryDocument = get_json(
-            &http,
+            http,
             endpoint.join("/.well-known/rpi-node")?,
             MAX_DISCOVERY_BYTES,
         )
@@ -50,7 +54,7 @@ impl NodeProbe {
         validate_discovery(&endpoint, &discovery)?;
 
         let health_value: Value =
-            get_json(&http, endpoint.join("api/v1/health")?, MAX_HEALTH_BYTES).await?;
+            get_json(http, endpoint.join("api/v1/health")?, MAX_HEALTH_BYTES).await?;
         let node_id = health_value
             .get("nodeId")
             .and_then(Value::as_str)
@@ -63,8 +67,7 @@ impl NodeProbe {
         }
         let health = serde_json::from_value(health_value)?;
 
-        let auth: AuthState =
-            get_json(&http, endpoint.join("api/v1/auth")?, MAX_AUTH_BYTES).await?;
+        let auth: AuthState = get_json(http, endpoint.join("api/v1/auth")?, MAX_AUTH_BYTES).await?;
         Ok(Self {
             endpoint: endpoint.to_string(),
             discovery,
@@ -82,6 +85,15 @@ impl NodeProbe {
 impl WorkClient {
     /// Probe this client's origin with a fresh, unauthenticated transport.
     pub async fn probe(&self) -> Result<NodeProbe, ClientError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((address, token)) = &self.node_proxy {
+            let mut http = Self::node_proxy_http(*address, token)?;
+            if let Some(tls) = &self.pinned_tls {
+                http = http.https_only(true).use_preconfigured_tls((**tls).clone());
+            }
+            let http = http.build()?;
+            return NodeProbe::probe_http(self.base_url.clone(), &http).await;
+        }
         NodeProbe::probe(self.base_url.as_str()).await
     }
 

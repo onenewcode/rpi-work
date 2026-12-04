@@ -157,8 +157,8 @@ fn start_claimed(
         client,
         node_id,
     };
-    if collaboration {
-        guard.http = http::start(&guard.client, &data, &options.http);
+    if collaboration || private.is_some() {
+        guard.http = http::start(&guard.client, &data, &options.http, collaboration);
     }
     if let Some(private) = private {
         guard.http.push(private);

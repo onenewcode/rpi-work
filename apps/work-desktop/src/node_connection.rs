@@ -173,6 +173,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.check_node_client(cx);
         self.reset_node_connection();
         self.node_connection.open = true;
         self.search.clear();
@@ -185,7 +186,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn choose_node_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.node_connection_busy() {
             return;
@@ -350,6 +350,7 @@ impl Shell {
 
     pub(super) fn submit_node_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.node_connection.open
+            || !self.node_client_ready()
             || self.node_connection.pending.is_some()
             || !self.search.buffer.is_committed()
             || !self.node_connection.credential.buffer.is_committed()
@@ -422,6 +423,9 @@ impl Shell {
         }
         let authenticating = credential.is_some();
         let using_authorization = authorization.is_some();
+        let using_pinned_authorization = authorization
+            .as_ref()
+            .is_some_and(|code| code.certificate_pin.is_some());
         let save_credential = if self.node_connection.remember_credential {
             credential.clone()
         } else {
@@ -469,6 +473,9 @@ impl Shell {
                                 (Ok(handle), "已切换到此节点的工作台窗口。")
                             } else {
                                 match crate::open_workbench(snapshot, Some(node), cx) {
+                                    Ok(handle) if using_pinned_authorization => {
+                                        (Ok(handle), "已在新窗口打开节点。")
+                                    }
                                     Ok(handle) => {
                                         let mut history = read_history();
                                         history.remember_with_identity(&address, id.as_deref());
@@ -547,6 +554,34 @@ impl Shell {
         let form = &self.node_connection;
         let busy = form.pending.is_some();
         let has_authorization = form.authorization.is_some();
+        if !self.node_client_ready() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.text(
+                    self.tr(
+                        "连接其他节点需要 rpi-node。",
+                        "Connecting to other nodes requires rpi-node.",
+                    ),
+                    13.0,
+                    palette.muted,
+                ))
+                .child(self.node_client_setup(cx))
+                .child(
+                    div().flex().child(
+                        self.dialog_button(
+                            "cancel-node-connection",
+                            self.tr("取消", "Cancel"),
+                            true,
+                            false,
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.cancel_node_connection(window, cx)
+                        })),
+                    ),
+                );
+        }
         div()
             .flex()
             .flex_col()

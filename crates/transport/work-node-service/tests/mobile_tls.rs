@@ -1,3 +1,6 @@
+#[path = "../../../../tests/support/legacy_fixture.rs"]
+mod legacy_fixture;
+
 use futures_util::StreamExt;
 use reqwest::{Client, Response, StatusCode};
 use rustls::{RootCertStore, pki_types::CertificateDer};
@@ -105,7 +108,7 @@ async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
     let data = root.path().join("data");
     let owner = Arc::new(
         LocalWorkspace::with_session_dir(
-            root.path().join("unused-rpi"),
+            env!("CARGO_BIN_EXE_work-server-rpc-fixture").into(),
             data.clone(),
             Some(root.path().join("transcripts")),
         )
@@ -319,7 +322,73 @@ async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
         panic!("expected realtime hello over TLS");
     };
     assert_eq!(hello.node_id, "mobile-tls-test-node");
+
+    let project = owner
+        .create_project("desktop QR", None, false)
+        .await
+        .unwrap();
+    let session = legacy_fixture::seed_legacy(&data, &project.id, "desktop-qr");
+    owner.open_session(&session).await.unwrap();
+    let grant = mobile.issue_qr_authorization().unwrap();
+    let wrong_pin =
+        work_client::WorkClient::new_with_certificate_pin(&mobile_origin, &"0".repeat(64)).unwrap();
+    assert!(wrong_pin.qr_authorization_node().await.is_err());
+    assert!(
+        wrong_pin
+            .redeem_qr_authorization(&grant.ticket)
+            .await
+            .is_err()
+    );
+    assert!(work_client::WorkClient::new_with_certificate_pin(&main_origin, &pin).is_err());
+
+    let desktop = work_client::WorkClient::new_with_certificate_pin(&mobile_origin, &pin).unwrap();
+    assert_eq!(
+        desktop.qr_authorization_node().await.unwrap().as_deref(),
+        Some(grant.node_id.as_str())
+    );
+    assert!(
+        desktop
+            .redeem_qr_authorization(&grant.ticket)
+            .await
+            .unwrap()
+            .authenticated
+    );
+    assert_eq!(desktop.projects().await.unwrap(), vec![project]);
+    let mut events = timeout(Duration::from_secs(3), desktop.subscribe(&session, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let response = owner
+        .command::<Value>(&session, json!({"type":"prompt","message":"desktop-qr"}))
+        .await
+        .unwrap();
+    assert!(response.success);
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.next().await {
+            if event.unwrap().event_type == "agent_settled" {
+                return;
+            }
+        }
+        panic!("expected a realtime settlement over the pinned desktop connection");
+    })
+    .await
+    .unwrap();
+    let other_device =
+        work_client::WorkClient::new_with_certificate_pin(&mobile_origin, &pin).unwrap();
+    assert!(
+        other_device
+            .redeem_qr_authorization(&grant.ticket)
+            .await
+            .is_err()
+    );
+
     sharing.set_enabled(false);
+    assert!(desktop.projects().await.is_err());
+    timeout(Duration::from_secs(3), async {
+        while events.next().await.is_some() {}
+    })
+    .await
+    .unwrap();
     timeout(Duration::from_secs(3), async {
         while let Some(Ok(message)) = ws.next().await {
             if matches!(message, Message::Close(_)) {
