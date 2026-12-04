@@ -9,6 +9,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
@@ -32,9 +33,8 @@ const MAX_ARGUMENTS: usize = 16 * 1024;
 const MAX_REQUEST: usize = MAX_ARGUMENTS + 512;
 const MAX_OUTBOUND: usize = 64 * 1024 + 512;
 const MAX_PENDING: usize = 8;
-const ENTRY: &str = "about:blank";
 const COMPONENT: &str = "about:srcdoc";
-const OUTER_DOCUMENT: &str = "<meta charset='utf-8'>\
+const OUTER_DOCUMENT: &str = "<!doctype html><meta charset='utf-8'>\
     <meta name='referrer' content='no-referrer'>\
     <meta http-equiv='x-dns-prefetch-control' content='off'>\
     <style>html,body{margin:0;width:100%;height:100%;overflow:hidden}\
@@ -57,7 +57,6 @@ thread_local! {
 
 // Runs only in the trusted main document, after its exact navigation completes.
 const TOP_SHIM: &str = r#"
-    if (window !== window.top || location.href !== 'about:blank') return false;
     const native = window.chrome.webview;
     const send = native.postMessage.bind(native);
     Object.defineProperty(window, 'webkit', { value: Object.freeze({
@@ -115,6 +114,7 @@ struct Panel {
     page: ICoreWebView2,
     controller: ICoreWebView2Controller,
     stage: Cell<Stage>,
+    entry: String,
     allow_component_navigation: Cell<bool>,
     bootstrap_timer: Cell<Option<usize>>,
     html: RefCell<Option<String>>,
@@ -163,6 +163,7 @@ impl View {
             page: webview.webview(),
             controller: webview.controller(),
             stage: Cell::new(Stage::Entry),
+            entry: format!("data:text/html;base64,{}", STANDARD.encode(OUTER_DOCUMENT)),
             allow_component_navigation: Cell::new(false),
             bootstrap_timer: Cell::new(None),
             html: RefCell::new(Some(html.to_owned())),
@@ -180,9 +181,10 @@ impl View {
         view.message_token = Some(view.panel.configure(&view.webview).map_err(setup_error)?);
         view.panel.start_bootstrap_timer().map_err(setup_error)?;
         // SAFETY: The controller and WebView2 events live on the creating GPUI STA.
-        // NavigateToString reports a data: URI. Navigate explicitly so the
-        // initial navigation and every host message have the verified source.
-        unsafe { view.panel.page.Navigate(w!("about:blank")) }.map_err(setup_error)?;
+        // A sandboxed srcdoc in about:blank can crash the ARM64 browser process.
+        // Load a fixed host-owned document and require its exact URL at every step.
+        unsafe { view.panel.page.Navigate(&HSTRING::from(&view.panel.entry)) }
+            .map_err(setup_error)?;
         Ok(view)
     }
 
@@ -361,8 +363,8 @@ impl Panel {
                         if let Some(panel) =
                             weak.upgrade().filter(|p| p.stage.get() == Stage::Entry)
                         {
-                            if read_wide(ENTRY.len(), |out| args.Uri(out))?.as_deref()
-                                == Some(ENTRY)
+                            if read_wide(panel.entry.len(), |out| args.Uri(out))?.as_deref()
+                                == Some(panel.entry.as_str())
                             {
                                 let mut id = 0;
                                 args.NavigationId(&mut id)?;
@@ -528,7 +530,8 @@ impl Panel {
             let mut success = BOOL::default();
             args.IsSuccess(&mut success)?;
             if !success.as_bool()
-                || read_wide(ENTRY.len(), |out| self.page.Source(out))?.as_deref() != Some(ENTRY)
+                || read_wide(self.entry.len(), |out| self.page.Source(out))?.as_deref()
+                    != Some(self.entry.as_str())
             {
                 self.fail();
                 return Ok(());
@@ -579,9 +582,9 @@ impl Panel {
         );
         let mount_argument =
             serde_json::to_string(&guarded_html).expect("serialize inspector bootstrap");
-        let shell = serde_json::to_string(OUTER_DOCUMENT).expect("serialize inspector shell");
+        let entry = serde_json::to_string(&self.entry).expect("serialize inspector document URL");
         let script = format!(
-            "(() => {{ 'use strict'; if (window !== window.top || location.href !== 'about:blank') return false; document.documentElement.innerHTML = {shell}; {TOP_SHIM}\n{BRIDGE}\n window.workInspectorPanelMount({mount_argument}); return true; }})()"
+            "(() => {{ 'use strict'; if (window !== window.top || location.href !== {entry}) return false; {TOP_SHIM}\n{BRIDGE}\n window.workInspectorPanelMount({mount_argument}); return true; }})()"
         );
         self.allow_component_navigation.set(true);
         self.stage.set(Stage::Handshake);
@@ -610,11 +613,11 @@ impl Panel {
         // subscribe to the main document and also verify the exact source URI.
         // SAFETY: Callback arguments are valid for these STA calls.
         let message = unsafe {
-            if read_wide(ENTRY.len(), |out| args.Source(out))
+            if read_wide(self.entry.len(), |out| args.Source(out))
                 .ok()
                 .flatten()
                 .as_deref()
-                != Some(ENTRY)
+                != Some(self.entry.as_str())
             {
                 return;
             }
