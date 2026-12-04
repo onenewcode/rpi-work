@@ -4,6 +4,8 @@
 mod avatars;
 #[path = "settings/file.rs"]
 mod file;
+#[path = "settings/host_path.rs"]
+mod host_path;
 #[path = "settings/theme_files.rs"]
 mod theme_files;
 #[path = "settings/version_controls.rs"]

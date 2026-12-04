@@ -276,7 +276,7 @@ impl Shell {
     }
 
     fn host_path_line(&self, id: &'static str, label: &str, path: &Path) -> Div {
-        let text = format!("{label} · {}", path.display());
+        let text = format!("{label} · {}", super::host_path::display(path));
         div().mt_1().child(
             self.navigation_tooltip(
                 self.text(text.clone(), 13.0, self.palette.muted)
