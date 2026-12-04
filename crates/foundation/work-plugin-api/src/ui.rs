@@ -26,6 +26,20 @@ pub enum UiSlot {
     SettingsMenuItems,
     #[serde(rename = "settings.sections")]
     SettingsSections,
+    #[serde(rename = "nested.components")]
+    NestedComponents,
+    #[serde(rename = "session.row.menu")]
+    SessionRowMenu,
+    #[serde(rename = "session.title.view")]
+    SessionTitleView,
+    #[serde(rename = "inspector.menu")]
+    InspectorMenu,
+    #[serde(rename = "composer.controls")]
+    ComposerControls,
+    #[serde(rename = "markdown.code.block")]
+    MarkdownCodeBlock,
+    #[serde(rename = "markdown.code.after")]
+    MarkdownCodeAfter,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -34,6 +48,7 @@ pub enum UiScope {
     #[default]
     Device,
     Project,
+    SessionMaybe,
     Session,
 }
 
@@ -116,7 +131,7 @@ impl UiScope {
     fn permits_target(self, target: Self) -> bool {
         match target {
             Self::Device => true,
-            Self::Project => self != Self::Device,
+            Self::Project | Self::SessionMaybe => self != Self::Device,
             Self::Session => self == Self::Session,
         }
     }
@@ -168,7 +183,14 @@ pub(super) fn valid_contribution(contribution: &Contribution) -> bool {
         || body.as_deref().is_some_and(|body| !text(body, 2048, true))
         || ((slot.requires_session() || metric.is_some()) && *scope != UiScope::Session)
         || match tool {
-            Some(tool) => *slot != UiSlot::ConversationToolResult || !valid_tool_name(tool),
+            Some(tool) => {
+                !matches!(
+                    slot,
+                    UiSlot::ConversationToolResult
+                        | UiSlot::MarkdownCodeBlock
+                        | UiSlot::MarkdownCodeAfter
+                ) || !valid_tool_name(tool)
+            }
             None => *slot == UiSlot::ConversationToolResult,
         }
         || match action {

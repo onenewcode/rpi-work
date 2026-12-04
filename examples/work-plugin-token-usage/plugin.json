@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "id": "token-usage",
+  "version": "1.0.1",
+  "name": "Token usage",
+  "engines": { "work": ">=0.1.37, <0.2.0" },
+  "contributions": [
+    {
+      "type": "ui",
+      "id": "token-usage-entry",
+      "slot": "sidebar.footer.actions",
+      "title": "Token usage",
+      "scope": "device",
+      "action": { "type": "openPanel", "target": "token-usage" }
+    },
+    {
+      "type": "ui",
+      "id": "token-usage",
+      "slot": "inspector.tabs",
+      "title": "Token usage",
+      "scope": "device",
+      "text": "View recorded token usage by node and date range on a WorkrPi desktop with usage reporting enabled."
+    }
+  ]
+}

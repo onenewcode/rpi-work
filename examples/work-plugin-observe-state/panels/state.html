@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Host state</title>
+<style>
+  body { margin: 16px; color: var(--fg, #202124); background: var(--bg, #fff); font: 13px system-ui, sans-serif; }
+  button { color: inherit; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Host state</h1>
+<button type="button" id="toggle" disabled>Unsubscribe</button>
+<p id="status" role="status">Connecting…</p>
+<pre id="state"></pre>
+<script>
+  const fields = ['session', 'workspace', 'chat', 'input', 'theme'];
+  const projection = Object.create(null);
+  const button = document.getElementById('toggle');
+  const status = document.getElementById('status');
+  const state = document.getElementById('state');
+  let port;
+  let subscribed = true;
+  let sequence = 0;
+  let replies = 0;
+  let errors = [];
+
+  function observe() {
+    button.disabled = true;
+    replies = 0;
+    errors = [];
+    status.textContent = 'Updating…';
+    for (const field of fields) {
+      port.postMessage({ type: 'call', id: `observe-${++sequence}`, action: field,
+        arguments: { subscribe: subscribed } });
+    }
+  }
+
+  function update(field, value) {
+    if (fields.includes(field)) projection[field] = value;
+    state.textContent = JSON.stringify(projection, null, 2);
+  }
+
+  function connect(event) {
+    if (event.source !== parent || event.data?.type !== 'rpi-component-init' ||
+        event.data.protocol !== 1 || event.ports.length !== 1) return;
+    removeEventListener('message', connect);
+    port = event.ports[0];
+    port.onmessage = ({ data }) => {
+      if (data?.type === 'theme') {
+        document.documentElement.style.colorScheme = data.mode;
+        for (const name of ['--fg', '--bg']) document.documentElement.style.setProperty(name, data.values[name]);
+      }
+      if (data?.type === 'hostState') update(data.field, data.value);
+      if (data?.type === 'result') {
+        if (data.error) errors.push(data.error);
+        else update(data.value.field, data.value.value);
+        if (++replies === fields.length) {
+          status.textContent = errors.join(' · ') || (subscribed ? 'Subscribed' : 'Unsubscribed');
+          button.textContent = subscribed ? 'Unsubscribe' : 'Subscribe';
+          button.disabled = false;
+        }
+      }
+    };
+    observe();
+  }
+
+  button.addEventListener('click', () => { subscribed = !subscribed; observe(); });
+  addEventListener('message', connect);
+  parent.postMessage({ type: 'rpi-component-ready', protocol: 1 }, '*');
+</script>
+</body>
+</html>

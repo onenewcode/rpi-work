@@ -3,7 +3,10 @@ use std::{collections::BTreeSet, fs, path::Path};
 use serde_json::{Value, json};
 use work_plugin_api::Archive;
 
-use super::{Format, Manifest, Pending, Record, Store, V1_FILE, V2_FILE, inspector_path, lock};
+use super::{
+    ExportError, Format, Manifest, Pending, Record, Store, V1_FILE, V2_FILE, archive_path,
+    inspector_path, lock,
+};
 
 const HOST: &str = "0.2.0";
 const ID: &str = "example.plugin";
@@ -39,6 +42,7 @@ fn install_manifest(
             sha256: sha256.into(),
             source,
             enabled: true,
+            development: false,
             inspector_grants: BTreeSet::new(),
             inspector_bundle_sha256: None,
         },
@@ -414,4 +418,86 @@ fn inspector_sidecars_are_bound_and_legacy_records_only_load_static_html() {
             .actions()
             .is_empty()
     );
+}
+
+#[test]
+fn exporting_an_installed_plugin_preserves_its_tar_and_requires_original_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path();
+    let bytes =
+        include_bytes!("../../../../../examples/work-plugin-token-usage/token-usage-1.0.1.tar");
+    let archive = Archive::parse(bytes, "0.1.37").unwrap();
+    let grants = BTreeSet::from(["desktop.usageNodes".into(), "desktop.queryUsage".into()]);
+    let install =
+        || Store::install_archive_at(directory, &archive, None, None, grants.clone()).unwrap();
+    let legacy = install().commit().unwrap();
+    let record = &legacy.records()[0];
+    let destination = directory.join("exported.tar");
+    let export = || Store::export_archive_at(directory, record, &destination);
+    let cache = archive_path(directory, &record.sha256).unwrap();
+
+    assert!(matches!(export(), Err(ExportError::MissingArchive)));
+    assert!(install().commit_with_archive(b"different bytes").is_err());
+    assert!(!cache.exists());
+    install().commit_with_archive(bytes).unwrap();
+    export().unwrap();
+    let (exported, original) = Archive::read(&destination, "0.1.37").unwrap();
+    assert_eq!(exported.sha256(), record.sha256);
+    assert_eq!(original, bytes.as_slice());
+    assert!(matches!(export(), Err(ExportError::DestinationExists)));
+    assert_eq!(fs::read(&destination).unwrap(), bytes.as_slice());
+
+    fs::write(&cache, b"altered archive").unwrap();
+    fs::remove_file(&destination).unwrap();
+    assert!(matches!(export(), Err(ExportError::Failed(_))));
+    assert!(!destination.exists());
+    Store::change_at(directory, &record.manifest.id, None, "0.1.37").unwrap();
+    assert!(!cache.exists());
+}
+
+#[test]
+fn development_reload_can_replace_its_digest_without_retaining_grants() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path();
+    let make_archive = |title: &str| {
+        let mut manifest = manifest(2, ID, "1.0.0");
+        manifest.name = title.into();
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(manifest.len() as u64);
+        archive
+            .append_data(&mut header, "plugin.json", manifest.as_slice())
+            .unwrap();
+        archive.into_inner().unwrap()
+    };
+    let source = directory.join("development.tar");
+    let other_source = directory.join("other.tar");
+    let reload = |path| Store::reload_development_archive_at(directory, path, HOST);
+    let first = make_archive("First");
+    let second = make_archive("Second");
+    fs::write(&source, first).unwrap();
+    let initial = reload(&source).unwrap();
+    fs::write(&other_source, &second).unwrap();
+    assert!(reload(&other_source).is_err());
+    let archive = Archive::parse(&second, HOST).unwrap();
+    assert!(Store::install_archive_at(directory, &archive, None, None, BTreeSet::new()).is_err());
+
+    Store::change_at(directory, ID, Some(false), HOST).unwrap();
+    fs::write(&source, second).unwrap();
+    let updated = reload(&source).unwrap();
+    assert!(updated.revision > initial.revision);
+    let record = &updated.records()[0];
+    assert!(record.development && !record.enabled);
+    assert_eq!(record.sha256, archive.sha256());
+    assert!(record.inspector_grants.is_empty());
+
+    fs::remove_file(&other_source).unwrap();
+    assert_eq!(reload(&other_source).unwrap().revision, updated.revision);
+    fs::remove_file(&source).unwrap();
+    let unloaded = reload(&source).unwrap();
+    assert!(unloaded.revision > updated.revision);
+    assert!(unloaded.records().is_empty());
+    assert_eq!(reload(&source).unwrap().revision, unloaded.revision);
 }

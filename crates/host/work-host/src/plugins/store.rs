@@ -2,14 +2,15 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use work_plugin_api::{
-    Archive, Contribution, InspectorBundle, Manifest, canonical_plugin_id, is_digest,
+    Archive, Contribution, InspectorBundle, MAX_ARCHIVE_BYTES, Manifest, canonical_plugin_id,
+    is_digest,
 };
 
 use super::{is_builtin, legacy_catalog_at, open_lock, settings_directory, write_settings};
@@ -43,6 +44,8 @@ pub struct Record {
     pub source: Option<String>,
     pub sha256: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub development: bool,
     /// Capabilities approved for this record's archive SHA-256.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub inspector_grants: BTreeSet<String>,
@@ -139,13 +142,36 @@ fn inspector_path(directory: &Path, sha256: &str) -> Result<PathBuf, String> {
         .join(format!("{sha256}.json")))
 }
 
-fn retire_inspector(directory: &Path, sha256: &str) {
-    if let Ok(path) = inspector_path(directory, sha256)
-        && let Err(error) = fs::remove_file(path)
-        && error.kind() != ErrorKind::NotFound
-    {
-        eprintln!("Desktop inspector cleanup: {error}");
+fn archive_path(directory: &Path, sha256: &str) -> Result<PathBuf, String> {
+    if !is_digest(sha256) {
+        return Err("Invalid plugin archive SHA-256".into());
     }
+    Ok(directory
+        .join("gpui-plugin-tars")
+        .join(format!("{sha256}.tar")))
+}
+
+fn retire_artifacts(directory: &Path, sha256: &str) {
+    for path in [
+        inspector_path(directory, sha256),
+        archive_path(directory, sha256),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Err(error) = fs::remove_file(path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("Desktop plugin cleanup: {error}");
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ExportError {
+    MissingArchive,
+    DestinationExists,
+    Failed(String),
 }
 
 /// Device-wide archive registrations shared by the desktop and CLI.
@@ -265,12 +291,168 @@ impl Store {
         Self::install_archive_at(&settings_directory()?, current, source, previous, grants)
     }
 
+    pub fn export_archive(record: &Record, destination: &Path) -> Result<(), ExportError> {
+        let directory = settings_directory().map_err(ExportError::Failed)?;
+        Self::export_archive_at(&directory, record, destination)
+    }
+
+    fn export_archive_at(
+        directory: &Path,
+        record: &Record,
+        destination: &Path,
+    ) -> Result<(), ExportError> {
+        let bytes = {
+            let _lock = lock(directory).map_err(ExportError::Failed)?;
+            let store = Self::load_at(directory).map_err(ExportError::Failed)?;
+            let current = store
+                .records
+                .iter()
+                .find(|current| current.manifest.id == record.manifest.id);
+            check_previous(current, Some(record)).map_err(ExportError::Failed)?;
+            let source = archive_path(directory, &record.sha256).map_err(ExportError::Failed)?;
+            match fs::symlink_metadata(&source) {
+                Ok(metadata) if metadata.is_file() => (),
+                Ok(_) => {
+                    return Err(ExportError::Failed(
+                        "Expected a regular cached plugin TAR".into(),
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(ExportError::MissingArchive);
+                }
+                Err(error) => return Err(ExportError::Failed(error.to_string())),
+            }
+            let bytes = Archive::read_bytes(&source).map_err(ExportError::Failed)?;
+            if Archive::digest(&bytes) != record.sha256 {
+                return Err(ExportError::Failed(
+                    "Cached plugin TAR SHA-256 does not match its registration".into(),
+                ));
+            }
+            bytes
+        };
+        let parent = destination
+            .parent()
+            .ok_or_else(|| ExportError::Failed("Missing export directory".into()))?;
+        let mut stage = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| ExportError::Failed(error.to_string()))?;
+        stage
+            .write_all(&bytes)
+            .and_then(|()| stage.as_file().sync_all())
+            .map_err(|error| ExportError::Failed(error.to_string()))?;
+        stage.persist_noclobber(destination).map_err(|error| {
+            if error.error.kind() == ErrorKind::AlreadyExists {
+                ExportError::DestinationExists
+            } else {
+                ExportError::Failed(error.to_string())
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Refresh an explicitly selected development archive or unload it when removed.
+    pub fn reload_development_archive(path: &Path, host_version: &str) -> Result<Self, String> {
+        Self::reload_development_archive_at(&settings_directory()?, path, host_version)
+    }
+
+    fn reload_development_archive_at(
+        directory: &Path,
+        path: &Path,
+        host_version: &str,
+    ) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err("Select an absolute development archive path".into());
+        }
+        let source = path
+            .to_str()
+            .ok_or("Development archive path must be UTF-8")?;
+        match fs::metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Self::unload_missing_development_archive(directory, path, source);
+            }
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => {}
+        }
+        let (archive, bytes) = Archive::read(path, host_version)?;
+        if archive.manifest().needs_local_resources()
+            || archive
+                .inspector_bundle()
+                .is_some_and(|bundle| !bundle.actions().is_empty())
+        {
+            return Err(
+                "Development reload requires an archive without native resources or panel grants"
+                    .into(),
+            );
+        }
+        let current = Self::load_at(directory)?;
+        if current.records().iter().any(|record| {
+            record.development
+                && record.source.as_deref() == Some(source)
+                && record.sha256 == archive.sha256()
+        }) && archive_path(directory, archive.sha256())?.is_file()
+        {
+            return Ok(current);
+        }
+        Self::install_archive_with_mode(
+            directory,
+            &archive,
+            Some(source.to_owned()),
+            None,
+            BTreeSet::new(),
+            true,
+        )?
+        .commit_with_archive(&bytes)
+    }
+
+    fn unload_missing_development_archive(
+        directory: &Path,
+        path: &Path,
+        source: &str,
+    ) -> Result<Self, String> {
+        let _lock = lock(directory)?;
+        let mut store = Self::load_at(directory)?;
+        match fs::metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => return Ok(store),
+        }
+        let mut retired = BTreeSet::new();
+        store.records.retain(|record| {
+            if record.development && record.source.as_deref() == Some(source) {
+                retired.insert(record.sha256.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !retired.is_empty() {
+            store.bump_revision()?;
+            store.save_at(directory)?;
+            for digest in retired {
+                if !store.records.iter().any(|record| record.sha256 == digest) {
+                    retire_artifacts(directory, &digest);
+                }
+            }
+        }
+        Ok(store)
+    }
+
     fn install_archive_at(
         directory: &Path,
         current: &Archive,
         source: Option<String>,
         previous: Option<&Record>,
         grants: BTreeSet<String>,
+    ) -> Result<Pending, String> {
+        Self::install_archive_with_mode(directory, current, source, previous, grants, false)
+    }
+
+    fn install_archive_with_mode(
+        directory: &Path,
+        current: &Archive,
+        source: Option<String>,
+        previous: Option<&Record>,
+        grants: BTreeSet<String>,
+        development: bool,
     ) -> Result<Pending, String> {
         let inspector = current.inspector_bundle();
         validate_inspector_grants(inspector, &grants)?;
@@ -279,6 +461,7 @@ impl Store {
             source,
             sha256: current.sha256().into(),
             enabled: true,
+            development,
             inspector_grants: grants,
             inspector_bundle_sha256: inspector.map(|bundle| bundle.sha256().to_owned()),
         };
@@ -308,6 +491,16 @@ impl Store {
             .iter_mut()
             .find(|record| canonical_plugin_id(&record.manifest.id) == id);
         check_previous(installed.as_deref(), previous)?;
+        if let Some(record) = installed.as_ref() {
+            if incoming.development != record.development
+                || (incoming.development && incoming.source != record.source)
+            {
+                return Err(
+                    "Remove the existing plugin before changing its installation source".into(),
+                );
+            }
+        }
+        let sha256 = incoming.sha256.clone();
         let cleanup_new = installed
             .as_ref()
             .is_none_or(|record| record.sha256 != incoming.sha256);
@@ -327,7 +520,7 @@ impl Store {
                 std::cmp::Ordering::Less => {
                     return Err("Cannot downgrade the installed plugin".into());
                 }
-                std::cmp::Ordering::Equal if cleanup_new => {
+                std::cmp::Ordering::Equal if cleanup_new && !incoming.development => {
                     return Err("This plugin version is already registered with a different archive SHA-256".into());
                 }
                 _ => {}
@@ -356,6 +549,7 @@ impl Store {
             store,
             path,
             bytes,
+            sha256,
             inspector: None,
             cleanup_new,
             retired,
@@ -394,7 +588,7 @@ impl Store {
         store.bump_revision()?;
         store.save_at(directory)?;
         if let Some(removed) = removed {
-            retire_inspector(directory, &removed.sha256);
+            retire_artifacts(directory, &removed.sha256);
         }
         Ok(store)
     }
@@ -439,7 +633,7 @@ impl Store {
             .iter()
             .any(|record| record.sha256 == previous.sha256)
         {
-            retire_inspector(directory, &previous.sha256);
+            retire_artifacts(directory, &previous.sha256);
         }
         Ok(store)
     }
@@ -475,6 +669,7 @@ pub struct Pending {
     store: Store,
     path: PathBuf,
     bytes: Vec<u8>,
+    sha256: String,
     inspector: Option<(PathBuf, Vec<u8>)>,
     cleanup_new: bool,
     retired: Option<String>,
@@ -483,24 +678,47 @@ pub struct Pending {
 
 impl Pending {
     pub fn commit(self) -> Result<Store, String> {
-        if let Some((path, bytes)) = &self.inspector {
-            let parent = path.parent().ok_or("Missing component storage directory")?;
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            write_settings(path, bytes)?;
+        self.commit_inner(None)
+    }
+
+    pub fn commit_with_archive(self, archive: &[u8]) -> Result<Store, String> {
+        if archive.len() > MAX_ARCHIVE_BYTES || Archive::digest(archive) != self.sha256 {
+            return Err("Plugin TAR SHA-256 does not match its registration".into());
         }
-        if let Err(error) = write_settings(&self.path, &self.bytes) {
-            if self.cleanup_new
-                && let Some((path, _)) = &self.inspector
-            {
-                let _ = fs::remove_file(path);
+        self.commit_inner(Some(archive))
+    }
+
+    fn commit_inner(self, archive: Option<&[u8]>) -> Result<Store, String> {
+        let directory = self
+            .path
+            .parent()
+            .ok_or("Missing plugin settings directory")?;
+        let result = (|| {
+            if let Some((path, bytes)) = &self.inspector {
+                save_artifact(path, bytes)?;
+            }
+            if let Some(archive) = archive {
+                save_artifact(&archive_path(directory, &self.sha256)?, archive)?;
+            }
+            write_settings(&self.path, &self.bytes)
+        })();
+        if let Err(error) = result {
+            if self.cleanup_new {
+                retire_artifacts(directory, &self.sha256);
             }
             return Err(error);
         }
         if let Some(retired) = &self.retired {
-            retire_inspector(self.path.parent().expect("registry has a parent"), retired);
+            retire_artifacts(directory, retired);
         }
         Ok(self.store)
     }
+}
+
+fn save_artifact(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing plugin artifact directory")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    write_settings(path, bytes)
 }
 
 fn check_previous(installed: Option<&Record>, previous: Option<&Record>) -> Result<(), String> {

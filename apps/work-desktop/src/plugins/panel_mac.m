@@ -53,6 +53,7 @@ static void withPanelRules(void (^completion)(WKContentRuleList *)) {
 @property(nonatomic, strong) WKContentWorld *bridgeWorld;
 @property(nonatomic, strong) WKNavigation *entryNavigation;
 @property(nonatomic, copy) NSString *componentHTML;
+@property(nonatomic, copy) NSString *themeJSON;
 @property(nonatomic) const void *context;
 @property(nonatomic) WorkPanelCall callback;
 @property(nonatomic) BOOL allowEntry;
@@ -198,12 +199,19 @@ static void withPanelRules(void (^completion)(WKContentRuleList *)) {
     NSString *body = message.body;
     if ([body isEqualToString:@"ready"]) {
         self.bridgeReady = YES;
+        [self sendTheme];
         return;
     }
     if (!self.bridgeReady || body.length > maxMessageBytes) return;
     NSData *bytes = [body dataUsingEncoding:NSUTF8StringEncoding];
     if (!bytes.length || bytes.length > maxMessageBytes) return;
     self.callback(self.context, bytes.bytes, bytes.length);
+}
+
+- (void)sendTheme {
+    if (!self.callback || !self.bridgeReady || !self.themeJSON) return;
+    [self.page callAsyncJavaScript:@"globalThis.workInspectorPanelTheme(json);"
+        arguments:@{@"json": self.themeJSON} inFrame:nil inContentWorld:self.bridgeWorld completionHandler:nil];
 }
 
 - (void)restoreFocus {
@@ -221,6 +229,7 @@ static void withPanelRules(void (^completion)(WKContentRuleList *)) {
     self.allowEntry = NO;
     self.allowComponent = NO;
     self.componentHTML = nil;
+    self.themeJSON = nil;
     self.entryNavigation = nil;
     WKWebView *page = self.page;
     [page.configuration.userContentController removeScriptMessageHandlerForName:handlerName contentWorld:self.bridgeWorld];
@@ -277,6 +286,24 @@ void work_panel_reply(void *raw, const uint8_t *json, size_t length) {
     NSString *response = [[NSString alloc] initWithBytes:json length:length encoding:NSUTF8StringEncoding];
     if (!response) return;
     [panel.page callAsyncJavaScript:@"globalThis.workInspectorPanelReply(json);" arguments:@{@"json": response}
+        inFrame:nil inContentWorld:panel.bridgeWorld completionHandler:nil];
+}
+
+void work_panel_theme(void *raw, const uint8_t *json, size_t length) {
+    WorkInspectorPanel *panel = (__bridge WorkInspectorPanel *)raw;
+    if (!panel.callback) return;
+    NSString *theme = [[NSString alloc] initWithBytes:json length:length encoding:NSUTF8StringEncoding];
+    if (!theme || [panel.themeJSON isEqualToString:theme]) return;
+    panel.themeJSON = theme;
+    [panel sendTheme];
+}
+
+void work_panel_event(void *raw, const uint8_t *json, size_t length) {
+    WorkInspectorPanel *panel = (__bridge WorkInspectorPanel *)raw;
+    if (!panel.callback || !panel.bridgeReady) return;
+    NSString *event = [[NSString alloc] initWithBytes:json length:length encoding:NSUTF8StringEncoding];
+    if (!event) return;
+    [panel.page callAsyncJavaScript:@"globalThis.workInspectorPanelEvent(json);" arguments:@{@"json": event}
         inFrame:nil inContentWorld:panel.bridgeWorld completionHandler:nil];
 }
 

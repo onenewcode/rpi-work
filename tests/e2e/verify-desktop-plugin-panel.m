@@ -24,6 +24,10 @@ static void onCall(const void *context, const uint8_t *bytes, size_t length) {
     if (expectTimeout) exit(2);
     NSString *request = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
     if (++calls == 1 && [request isEqualToString:@"{\"id\":\"1\",\"action\":\"ping\",\"arguments\":{}}"]) {
+        const char *dark = "{\"id\":\"codex\",\"mode\":\"dark\",\"values\":{\"--bg\":\"#171717ff\"}}";
+        work_panel_theme((void *)context, (const uint8_t *)dark, strlen(dark));
+        const char *state = "{\"type\":\"hostState\",\"field\":\"session\",\"value\":{\"id\":\"fixture\"}}";
+        work_panel_event((void *)context, (const uint8_t *)state, strlen(state));
         const char *response = "{\"id\":\"1\",\"value\":{\"ok\":true}}";
         work_panel_reply((void *)context, (const uint8_t *)response, strlen(response));
         return;
@@ -33,7 +37,7 @@ static void onCall(const void *context, const uint8_t *bytes, size_t length) {
         if (!panel.superview) exit(5);
         work_panel_destroy((void *)context);
         if (panel.superview) exit(5);
-        NSLog(@"Inspector sandbox, request, reply and teardown passed");
+        NSLog(@"Inspector sandbox, theme updates, host events, request, reply and teardown passed");
         exit(0);
     }
     NSLog(@"Unexpected inspector request %@", request);
@@ -56,14 +60,23 @@ int main(int argc, const char *argv[]) {
             "addEventListener('message', e => {"
             "  if (e.source !== parent || e.data.type !== 'rpi-component-init') return;"
             "  const port = e.ports[0];"
+            "  let light = false, dark = false, state = false, replied = false;"
             "  port.onmessage = ({ data }) => {"
-            "    if (data.value?.ok && isolated && typeof RTCPeerConnection === 'undefined') {"
+            "    if (data.type === 'theme' && data.id === 'codex') {"
+            "      if (!light && data.mode === 'light' && data.values['--bg'] === '#ffffffff') {"
+            "        light = true;"
+            "        port.postMessage({ type: 'call', id: 'start', action: 'ping', arguments: {} });"
+            "      }"
+            "      if (data.mode === 'dark' && data.values['--bg'] === '#171717ff') dark = true;"
+            "    }"
+            "    if (data.type === 'hostState' && data.field === 'session' && data.value.id === 'fixture') state = true;"
+            "    if (data.value?.ok) replied = true;"
+            "    if (light && dark && state && replied && isolated && typeof RTCPeerConnection === 'undefined') {"
             "      port.postMessage({ type: 'call', id: 'confirm', action: 'confirmed', arguments: {} });"
             "    }"
             "  };"
             "  port.postMessage({ type: 'call', id: 'bad id', action: 'ignored', arguments: {} });"
             "  port.postMessage({ type: 'call', id: 'large', action: 'ignored', arguments: '草'.repeat(6000) });"
-            "  port.postMessage({ type: 'call', id: 'start', action: 'ping', arguments: {} });"
             "});"
             "parent.postMessage({ type: 'rpi-component-ready', protocol: 1 }, '*');</script>";
         if (expectTimeout) html = @"<p>Component without a handshake</p>";
@@ -73,6 +86,8 @@ int main(int argc, const char *argv[]) {
         void *panel = work_panel_create(host, document.bytes, document.length, bridge.bytes, bridge.length, NULL, onCall);
         if (!panel) return 3;
         ((__bridge WorkInspectorPanel *)panel).context = panel;
+        const char *light = "{\"id\":\"codex\",\"mode\":\"light\",\"values\":{\"--bg\":\"#ffffffff\"}}";
+        work_panel_theme(panel, (const uint8_t *)light, strlen(light));
         work_panel_mount(panel, host, 0, 0, 640, 480);
         [window orderFront:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{

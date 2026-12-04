@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use work_component_api::Action as InspectorAction;
 use work_component_api::{Bundle, Manifest as ComponentManifest};
 
-use crate::{Contribution, Manifest, UiScope, UiSlot};
+use crate::archive::portable_path;
+use crate::{Contribution, Manifest, UiSlot};
+
+mod client;
 
 pub(super) const COMPONENT_MANIFEST: &str = "panels/component.json";
 const MAX_HTML_BYTES: usize = 64 * 1024;
 
-pub struct InspectorBundle(Bundle);
+pub struct InspectorBundle(Bundle, BTreeSet<String>);
 
 impl InspectorBundle {
     pub const MAX_STORED_BYTES: usize = work_component_api::MAX_BUNDLE;
@@ -39,8 +42,12 @@ impl InspectorBundle {
                 .map_err(|_| format!("Component entry must be UTF-8: {path}"))?;
             files.insert(entry.to_owned(), html.to_owned());
         }
+        let paths = read(client::MANIFEST)
+            .map(|description| client::compile(description, &mut files, &read))
+            .transpose()?
+            .unwrap_or_default();
         let bundle = Bundle::new_desktop_inspector(component, files)?;
-        Self::bind(bundle, manifest)
+        Self::bind(bundle, manifest, paths)
     }
 
     pub fn from_stored(bytes: &[u8], manifest: &Manifest) -> Result<Self, String> {
@@ -49,7 +56,7 @@ impl InspectorBundle {
         }
         let bundle: Bundle = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         bundle.validate_desktop_inspector()?;
-        Self::bind(bundle, manifest)
+        Self::bind(bundle, manifest, BTreeSet::new())
     }
 
     pub fn to_stored(&self) -> Result<Vec<u8>, String> {
@@ -74,8 +81,16 @@ impl InspectorBundle {
         self.0.files.get(&panel.entry).map(String::as_str)
     }
 
+    pub fn is_interactive(&self, contribution: &str) -> bool {
+        !self.actions().is_empty() || self.html(contribution).is_some_and(client::has_module)
+    }
+
     pub(super) fn paths(&self) -> impl Iterator<Item = String> + '_ {
-        self.0.files.keys().map(|entry| format!("panels/{entry}"))
+        self.0
+            .files
+            .keys()
+            .map(|entry| format!("panels/{entry}"))
+            .chain(self.1.iter().cloned())
     }
 
     fn entries(component: &ComponentManifest) -> BTreeSet<&str> {
@@ -86,7 +101,7 @@ impl InspectorBundle {
             .collect()
     }
 
-    fn bind(bundle: Bundle, manifest: &Manifest) -> Result<Self, String> {
+    fn bind(bundle: Bundle, manifest: &Manifest, paths: BTreeSet<String>) -> Result<Self, String> {
         let component = &bundle.manifest;
         if manifest.schema_version != 2
             || component.id != manifest.id
@@ -104,15 +119,9 @@ impl InspectorBundle {
         }) {
             return Err("Each component panel must match an inspector.tabs contribution ID".into());
         }
-        if !component.actions.is_empty() && manifest.contributions.iter().any(|item| {
-            matches!(item, Contribution::Ui { id, slot: UiSlot::InspectorTabs, scope: UiScope::Device, .. }
-                if component.panels.iter().any(|panel| panel.id == *id))
-        }) {
-            return Err("Interactive inspector panels require project or session scope".into());
-        }
         if Self::entries(component).len() != bundle.files.len()
             || bundle.files.iter().any(|(entry, html)| {
-                !super::archive::portable_path(&format!("panels/{entry}"))
+                !portable_path(&format!("panels/{entry}"))
                     || html.trim().is_empty()
                     || html.len() > MAX_HTML_BYTES
             })
@@ -121,6 +130,6 @@ impl InspectorBundle {
                 "Component entries must be referenced portable HTML files of at most 64 KiB".into(),
             );
         }
-        Ok(Self(bundle))
+        Ok(Self(bundle, paths))
     }
 }

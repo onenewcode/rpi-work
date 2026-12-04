@@ -21,6 +21,12 @@ pub struct Archive {
 
 impl Archive {
     pub fn read(path: &Path, host_version: &str) -> Result<(Self, Vec<u8>), String> {
+        let bytes = Self::read_bytes(path)?;
+        let archive = Self::parse(&bytes, host_version)?;
+        Ok((archive, bytes))
+    }
+
+    pub fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
         let metadata = path.metadata().map_err(|error| error.to_string())?;
         if !metadata.is_file() || metadata.len() > MAX_ARCHIVE_BYTES as u64 {
             return Err("Select a regular tar file of at most 32 MiB".into());
@@ -32,8 +38,14 @@ impl Archive {
                     .read_to_end(&mut bytes)
             })
             .map_err(|error| error.to_string())?;
-        let archive = Self::parse(&bytes, host_version)?;
-        Ok((archive, bytes))
+        if bytes.len() > MAX_ARCHIVE_BYTES {
+            return Err("Select a regular tar file of at most 32 MiB".into());
+        }
+        Ok(bytes)
+    }
+
+    pub fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     pub fn parse(bytes: &[u8], host_version: &str) -> Result<Self, String> {
@@ -138,7 +150,7 @@ impl Archive {
             .transpose()?;
         let archive = Self {
             manifest,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: Self::digest(bytes),
             files,
             inspector,
         };

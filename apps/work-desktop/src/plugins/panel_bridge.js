@@ -101,6 +101,14 @@
         document.body.append(frame);
     };
 
+    globalThis.workInspectorPanelTheme = json => {
+        if (port) port.postMessage({ type: 'theme', ...JSON.parse(json) });
+    };
+
+    globalThis.workInspectorPanelEvent = json => {
+        if (port) port.postMessage(JSON.parse(json));
+    };
+
     globalThis.workInspectorPanelReply = json => {
         const response = JSON.parse(json);
         const id = pending.get(response.id);

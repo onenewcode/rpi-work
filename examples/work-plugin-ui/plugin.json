@@ -4,6 +4,17 @@
   "version": "1.0.0",
   "name": "Review Workbench UI",
   "engines": { "work": ">=0.1.37, <0.2.0" },
+  "onboarding": {
+    "text": "Choose where the review meter and reply cards appear in this workbench.",
+    "settings": "review-settings"
+  },
+  "slots": {
+    "declarations": [{ "id": "review-details", "component": "review-panel", "mode": "list" }],
+    "contributions": [
+      { "id": "inline-details", "target": { "owner": "review-workbench-ui", "slot": "review-details" }, "component": "review-notes", "priority": 10 },
+      { "id": "code-details", "target": { "owner": "workrpi.host", "slot": "markdown-code-after" }, "key": "rust", "component": "review-notes", "priority": 10 }
+    ]
+  },
   "contributions": [
     {
       "type": "ui",
@@ -80,6 +91,36 @@
       "title": "Review context",
       "metric": "contextPercent",
       "when": { "section": "review-settings", "field": "show-review-meter", "equals": true }
+    },
+    {
+      "type": "ui", "id": "session-row-review", "slot": "session.row.menu",
+      "scope": "session", "title": "Open review checklist",
+      "action": { "type": "openPanel", "target": "review-panel" }
+    },
+    {
+      "type": "ui", "id": "view-review", "slot": "session.title.view",
+      "scope": "sessionMaybe", "title": "Review checklist",
+      "action": { "type": "openPanel", "target": "review-panel" }
+    },
+    {
+      "type": "ui", "id": "panel-settings", "slot": "inspector.menu",
+      "title": "Review preferences",
+      "action": { "type": "openSettings", "target": "review-settings" }
+    },
+    {
+      "type": "ui", "id": "composer-review", "slot": "composer.controls",
+      "scope": "sessionMaybe", "title": "Draft test request",
+      "action": { "type": "insertDraft", "text": "Verify the highest-risk behavior with a focused test." }
+    },
+    {
+      "type": "ui", "id": "markdown-check", "slot": "markdown.code.after",
+      "scope": "session", "tool": "rust", "title": "Check the Rust example",
+      "action": { "type": "openPanel", "target": "review-panel" }
+    },
+    {
+      "type": "ui", "id": "review-notes", "slot": "nested.components",
+      "scope": "project", "title": "Review notes", "text": "Check behavior against the tests.",
+      "action": { "type": "insertDraft", "text": "Check this example against the tests." }
     },
     {
       "type": "ui",

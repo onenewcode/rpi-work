@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token usage</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: Canvas;
+    --card: Canvas;
+    --fg: CanvasText;
+    --muted: GrayText;
+    --line: ButtonBorder;
+    --accent: LinkText;
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.5 system-ui, sans-serif;
+  }
+  body { margin: 0; padding: 18px; }
+  h1 { font-size: 21px; margin: 0 0 14px; }
+  form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+  label { display: grid; gap: 4px; color: var(--muted); }
+  input, select, button {
+    box-sizing: border-box; min-height: 33px; max-width: 100%; padding: 4px 8px;
+    color: var(--fg); background: var(--card); border: 1px solid var(--line);
+    border-radius: 6px; font: inherit;
+  }
+  select { max-width: min(250px, 80vw); }
+  button { cursor: pointer; font-weight: 600; }
+  button:disabled { cursor: default; opacity: .55; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  p { margin: 13px 0; color: var(--muted); }
+  .table-wrap { overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 9px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { background: var(--card); white-space: nowrap; font-weight: 600; }
+  td { max-width: 220px; overflow-wrap: anywhere; }
+  .number { text-align: right; white-space: nowrap; }
+  .session { font-family: ui-monospace, monospace; font-size: 11px; }
+</style>
+</head>
+<body>
+<h1>Token usage</h1>
+<form id="filters">
+  <label>Node <select id="node" required disabled></select></label>
+  <label>From <input id="from" type="date" required></label>
+  <label>Through <input id="through" type="date" required></label>
+  <button id="query" disabled>Query usage</button>
+</form>
+<p id="status" role="status">Connecting to WorkrPi…</p>
+<div id="result" class="table-wrap" hidden>
+  <table aria-label="Recorded usage by session and model">
+    <thead><tr>
+      <th scope="col">Session</th><th scope="col">Provider / model</th>
+      <th scope="col" class="number">Requests</th><th scope="col" class="number">Input</th>
+      <th scope="col" class="number">Output</th><th scope="col" class="number">Cache read</th>
+      <th scope="col" class="number">Cache write</th><th scope="col" class="number">Total tokens</th>
+      <th scope="col" class="number">Recorded cost</th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+<p id="coverage" hidden>Unavailable fields appear as —. Dates use your local time zone.</p>
+</body>
+</html>

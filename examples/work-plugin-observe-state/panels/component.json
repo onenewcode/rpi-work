@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "example.observe-state",
+  "version": "1.1.0",
+  "title": "Host State Example",
+  "description": "Show the current window's authorized host projections.",
+  "panels": [
+    { "id": "state", "title": "Host state", "slot": "inspector.tabs", "entry": "state.html", "protocol": 1 },
+    { "id": "state-optional", "title": "Optional session state", "slot": "inspector.tabs", "entry": "state.html", "protocol": 1 }
+  ],
+  "actions": {
+    "session": { "capability": "desktop.observeSession" },
+    "workspace": { "capability": "desktop.observeWorkspace" },
+    "chat": { "capability": "desktop.observeChat" },
+    "input": { "capability": "desktop.observeInput" },
+    "theme": { "capability": "desktop.observeTheme" }
+  }
+}

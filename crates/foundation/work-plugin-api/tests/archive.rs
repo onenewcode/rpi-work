@@ -86,6 +86,12 @@ fn desktop_ui_example_is_an_installable_archive_with_every_outlet() {
             UiSlot::ComposerFooterItems,
             UiSlot::SettingsMenuItems,
             UiSlot::SettingsSections,
+            UiSlot::SessionRowMenu,
+            UiSlot::SessionTitleView,
+            UiSlot::InspectorMenu,
+            UiSlot::ComposerControls,
+            UiSlot::MarkdownCodeAfter,
+            UiSlot::NestedComponents,
         ])
     );
 }
@@ -223,7 +229,14 @@ fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries(
         html,
         false,
     );
-    assert!(Archive::parse(&bytes, host).is_err());
+    let global = Archive::parse(&bytes, host).unwrap();
+    assert!(
+        global
+            .inspector_bundle()
+            .unwrap()
+            .actions()
+            .contains_key("draft")
+    );
 
     for (field, value) in [
         ("id", serde_json::json!("another-plugin")),
@@ -259,4 +272,67 @@ fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries(
     assert!(Archive::parse(&build(plugin, component, &[0xff], false), host).is_err());
     assert!(Archive::parse(&build(plugin, component, &vec![b'a'; 65_537], false), host).is_err());
     assert!(Archive::parse(&build(plugin, component, html, true), host).is_err());
+}
+
+#[test]
+fn token_dashboard_contains_a_bounded_sandbox_module_and_packaged_asset() {
+    use work_plugin_api::InspectorBundle;
+
+    let bytes =
+        include_bytes!("../../../../examples/work-plugin-token-usage/token-usage-1.0.1.tar");
+    let archive = Archive::parse(bytes, "0.1.37").unwrap();
+    let bundle = archive.inspector_bundle().unwrap();
+    assert!(bundle.is_interactive("token-usage"));
+    assert!(
+        bundle
+            .actions()
+            .values()
+            .any(|action| action.capability == "desktop.queryUsage")
+    );
+    let html = bundle.html("token-usage").unwrap();
+    assert!(html.contains("module.type = 'module'"));
+    assert!(html.contains("No recorded usage was returned"));
+    assert_eq!(html.matches("<script").count(), 1);
+    let stored =
+        InspectorBundle::from_stored(&bundle.to_stored().unwrap(), archive.manifest()).unwrap();
+    assert_eq!(stored.sha256(), bundle.sha256());
+    assert_eq!(stored.html("token-usage"), Some(html));
+}
+
+#[test]
+fn client_module_rejects_unclaimed_resources_and_escapes_html_delimiters() {
+    let plugin = include_bytes!("../../../../examples/work-plugin-token-usage/plugin.json");
+    let component =
+        include_bytes!("../../../../examples/work-plugin-token-usage/panels/component.json");
+    let build = |manifest: &[u8]| {
+        let mut tar = tar::Builder::new(Vec::new());
+        add(&mut tar, "plugin.json", plugin);
+        add(&mut tar, "panels/component.json", component);
+        add(&mut tar, "panels/usage.html", b"<h1>Usage</h1>");
+        add(&mut tar, "panels/client.json", manifest);
+        add(
+            &mut tar,
+            "panels/client/usage.mjs",
+            b"console.log('</script><script>');",
+        );
+        add(&mut tar, "panels/client/message.txt", b"</script>");
+        tar.into_inner().unwrap()
+    };
+    let bytes = build(br#"{"usage.html":{"module":"client/usage.mjs","assets":{"message":"client/message.txt"}}}"#);
+    let archive = Archive::parse(&bytes, "0.1.37").unwrap();
+    let html = archive
+        .inspector_bundle()
+        .unwrap()
+        .html("token-usage")
+        .unwrap();
+    assert_eq!(html.matches("</script>").count(), 1);
+    assert_eq!(html.matches("<script").count(), 1);
+    for manifest in [
+        br#"{"usage.html":{"module":"client/usage.mjs"}}"#.as_slice(),
+        br#"{"missing.html":{"module":"client/usage.mjs"}}"#,
+        br#"{"usage.html":{"module":"client/../usage.mjs"}}"#,
+        br#"{"usage.html":{"module":"client/usage.mjs","assets":{"message":"client/absent.txt"}}}"#,
+    ] {
+        assert!(Archive::parse(&build(manifest), "0.1.37").is_err());
+    }
 }

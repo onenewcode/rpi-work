@@ -3,9 +3,10 @@
 use std::{ops::Range, time::Duration};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, IntoElement,
-    RenderOnce, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task, TextAlign,
-    TextRun, TextStyle, UnderlineStyle, Window, combine_highlights, div, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle,
+    IntoElement, RenderOnce, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task,
+    TextAlign, TextRun, TextStyle, UnderlineStyle, Window, combine_highlights, div, prelude::*, px,
+    relative,
 };
 use work_viewmodel::conversation::markdown::{CodeToken, Element as Tag, MarkdownView, Node};
 
@@ -28,12 +29,34 @@ impl Shell {
         key: &str,
         view: &MarkdownView,
         progress: bool,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        self.render_markdown(
+        let code_outlet = |language: &str, index, code| {
+            let instance = format!("{key}/{index}/{language}");
+            let input = super::desktop_plugins::Input {
+                instance: Some(&instance),
+                tool: Some(language),
+                ..Default::default()
+            };
+            let mut elements = self.plugin_items_with_default(
+                work_plugin_api::UiSlot::MarkdownCodeBlock,
+                input,
+                vec![code],
+                cx,
+            );
+            elements.extend(self.plugin_items(
+                work_plugin_api::UiSlot::MarkdownCodeAfter,
+                input,
+                cx,
+            ));
+            elements
+        };
+        self.render_markdown_with_code(
             key,
             view,
             progress,
             self.navigation_keyboard_enabled() && self.overlay.is_none(),
+            Some(&code_outlet),
         )
     }
 
@@ -44,6 +67,18 @@ impl Shell {
         progress: bool,
         keyboard: bool,
     ) -> impl IntoElement {
+        self.render_markdown_with_code(key, view, progress, keyboard, None)
+    }
+
+    fn render_markdown_with_code(
+        &self,
+        key: &str,
+        view: &MarkdownView,
+        progress: bool,
+        keyboard: bool,
+        code_outlet: Option<&CodeOutlet<'_>>,
+    ) -> gpui::Stateful<Div> {
+        let index = std::cell::Cell::new(0);
         let font_size = self.preferences.font_size();
         let selection = SelectableRegion::new(self.palette.info.opacity(0.24), |fragments| {
             let render = Markdown {
@@ -55,6 +90,8 @@ impl Shell {
                 keyboard_focus: self.reading_keyboard_focus,
                 spacing: if self.preferences.compact { 10.0 } else { 15.0 },
                 fragments,
+                code_outlet,
+                code_index: &index,
             };
             render
                 .blocks(&view.nodes, render.spacing)
@@ -164,7 +201,9 @@ impl Shell {
     }
 }
 
-struct Markdown {
+type CodeOutlet<'a> = dyn Fn(&str, usize, AnyElement) -> Vec<AnyElement> + 'a;
+
+struct Markdown<'a> {
     palette: Palette,
     font_size: f32,
     code_size: f32,
@@ -173,9 +212,11 @@ struct Markdown {
     keyboard_focus: bool,
     spacing: f32,
     fragments: SelectionFragments,
+    code_outlet: Option<&'a CodeOutlet<'a>>,
+    code_index: &'a std::cell::Cell<usize>,
 }
 
-impl Markdown {
+impl Markdown<'_> {
     fn blocks(&self, nodes: &[Node], gap: f32) -> Div {
         let mut column = div().flex().flex_col().min_w_0();
         if let Some(card) =
@@ -220,7 +261,14 @@ impl Markdown {
                 language,
                 tokens,
             } => {
-                return Some(self.code(code, language, tokens).into_any_element());
+                let index = self.code_index.get();
+                self.code_index.set(index + 1);
+                let code = self.code(code, language, tokens).into_any_element();
+                let content = match self.code_outlet {
+                    Some(outlet) => outlet(language, index, code),
+                    None => vec![code],
+                };
+                return Some(div().min_w_0().children(content).into_any_element());
             }
             Node::Element {
                 tag,

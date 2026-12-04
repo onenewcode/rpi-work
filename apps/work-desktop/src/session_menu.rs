@@ -80,8 +80,8 @@ impl Action {
 }
 
 pub(super) struct Menu {
-    index: usize,
-    session_id: String,
+    pub(super) index: usize,
+    pub(super) session_id: String,
     nested: bool,
     anchor: Point<Pixels>,
     trigger: FocusHandle,
@@ -308,7 +308,15 @@ impl Shell {
                                     }),
                             )
                     }),
-            );
+            )
+            .children(self.plugin_items(
+                work_plugin_api::UiSlot::SessionRowMenu,
+                super::desktop_plugins::Input {
+                    instance: Some(&session.id),
+                    ..Default::default()
+                },
+                cx,
+            ));
         Some(
             anchored()
                 .position(menu.anchor)

@@ -23,7 +23,7 @@ cargo run --locked --manifest-path apps/work-desktop/Cargo.toml
 
 桌面验证 `rpi` 后即可打开本机项目和会话。要让其他设备访问本机，在「设置 → 工作协同」点击「启用本机协同」。桌面复用已安装且兼容的官方 `rpi-node`，需要安装或更新时由所选运行时执行 `rpi install rpi-node`。检查通过后可重启 WorkrPi，让 `rpi-node` 托管同一个 Work 工作区。托管失败时仍可打开本机工作区，错误显示在「工作协同」中。共享、Web 访问和 App 授权沿用各自的设置。
 
-手动安装桌面版时下载 `WorkrPi.zip`，解压后打开与系统和架构匹配的目录。macOS 打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。
+手动安装桌面版时下载 `WorkrPi.zip`，解压后打开与系统和架构匹配的目录。macOS 打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。Linux 的中文界面依赖系统字体。如果汉字显示成方框，请安装中文字体，例如 Debian 或 Ubuntu 的 `fonts-noto-cjk`，再重启 WorkrPi。
 
 正式桌面包在工作台就绪后及每 6 小时检查稳定版。从 GitHub 取得的清单通过 Ed25519 验签后，应用按当前平台和架构下载更新包，并验证 SHA-256。下载完成后可在「设置 → 关于 → 应用更新」点「重启并安装」。同一位置可以关闭自动检查和下载，或手动检查。macOS 需先解压应用包再启动。当前安装目录需要可写。
 

@@ -1,0 +1,8 @@
+{
+  "usage.html": {
+    "module": "client/usage.mjs",
+    "assets": {
+      "labels": "client/labels.json"
+    }
+  }
+}

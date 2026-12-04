@@ -142,7 +142,7 @@ fn hide(state: &mut State) {
     }
 }
 
-fn create(window: &Window, url: &str, bounds: Rect) -> Result<WebView, String> {
+fn create(window: &mut Window, url: &str, bounds: Rect) -> Result<WebView, String> {
     let builder = WebViewBuilder::new()
         .with_bounds(bounds)
         .with_incognito(true)
@@ -151,27 +151,46 @@ fn create(window: &Window, url: &str, bounds: Rect) -> Result<WebView, String> {
         .with_navigation_handler(|url| safe_href(&url).is_some())
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false);
-    #[cfg(target_os = "windows")]
-    let native = builder.build_as_child(window);
-    #[cfg(target_os = "linux")]
-    let native = {
-        let parent = X11Parent {
-            _window: window,
-            xid: workbench_xid(window.is_window_active())
-                .map_err(|error| error.to_string())?
-                .into(),
-        };
-        if !gtk::is_initialized_main_thread() {
-            gtk::gdk::set_allowed_backends("x11");
-            gtk::init().map_err(|error| error.to_string())?;
-        }
-        builder.build_as_child(&parent)
+    let view = build_embedded_child(window, builder)?;
+    view.set_bounds(bounds).map_err(|error| error.to_string())?;
+    Ok(view)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn build_embedded_child(
+    window: &mut Window,
+    builder: WebViewBuilder<'_>,
+) -> Result<WebView, String> {
+    if !can_embed() {
+        return Err("Embedded WebKit requires an X11 window".into());
+    }
+    // GPUI 0.2.2's public X11 HasWindowHandle panics. Identify this GPUI window
+    // through a temporary title, independent of focus and window manager state.
+    let marker = format!(
+        "{} {:?}",
+        crate::PRODUCT_NAME,
+        Window::window_handle(window).window_id()
+    );
+    window.set_window_title(&marker);
+    let xid = workbench_xid(&marker);
+    window.set_window_title(crate::PRODUCT_NAME);
+    let parent = X11Parent {
+        _window: window,
+        xid: xid.map_err(|error| error.to_string())?.into(),
     };
-    native
-        .and_then(|view| {
-            view.set_bounds(bounds)?;
-            Ok(view)
-        })
+    if !gtk::is_initialized_main_thread() {
+        gtk::gdk::set_allowed_backends("x11");
+        gtk::init().map_err(|error| error.to_string())?;
+    }
+    builder
+        .build_as_child(&parent)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn build_embedded_child(window: &Window, builder: WebViewBuilder<'_>) -> Result<WebView, String> {
+    builder
+        .build_as_child(window)
         .map_err(|error| error.to_string())
 }
 
@@ -203,11 +222,8 @@ impl HasWindowHandle for X11Parent<'_> {
     }
 }
 
-// GPUI 0.2.2 exposes an XCB handle to its renderer only. Its public X11
-// HasWindowHandle implementation panics. Identify the active workbench by the
-// EWMH window manager properties and the application title set by GPUI.
 #[cfg(target_os = "linux")]
-fn workbench_xid(is_active: bool) -> Result<u32, Box<dyn std::error::Error>> {
+fn workbench_xid(marker: &str) -> Result<u32, Box<dyn std::error::Error>> {
     use x11rb::{
         connection::Connection,
         protocol::xproto::{AtomEnum, ConnectionExt},
@@ -219,50 +235,42 @@ fn workbench_xid(is_active: bool) -> Result<u32, Box<dyn std::error::Error>> {
         .reply()?
         .atom;
     let pid = connection.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
-    if clients == 0 || pid == 0 {
-        return Err("X11 window manager has no client list".into());
+    if pid == 0 {
+        return Err("X11 window ownership is unavailable".into());
     }
-    let windows = connection
-        .get_property(false, root, clients, AtomEnum::WINDOW, 0, 4096)?
-        .reply()?;
-    let active = if is_active {
-        let atom = connection
-            .intern_atom(true, b"_NET_ACTIVE_WINDOW")?
-            .reply()?
-            .atom;
-        if atom == 0 {
-            None
-        } else {
-            connection
-                .get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)?
-                .reply()?
-                .value32()
-                .and_then(|mut values| values.next())
-                .filter(|xid| *xid != 0)
-        }
+    let mut windows = if clients == 0 {
+        Vec::new()
     } else {
-        None
+        connection
+            .get_property(false, root, clients, AtomEnum::WINDOW, 0, 4096)?
+            .reply()?
+            .value32()
+            .into_iter()
+            .flatten()
+            .collect()
     };
-    let mut matches = Vec::new();
-    for xid in windows.value32().into_iter().flatten() {
-        let owner = connection
-            .get_property(false, xid, pid, AtomEnum::CARDINAL, 0, 1)?
-            .reply();
-        if owner.ok().and_then(|reply| reply.value32()?.next()) != Some(std::process::id()) {
-            continue;
-        }
+    windows.extend(connection.query_tree(root)?.reply()?.children);
+    if windows.len() > 8192 {
+        return Err("X11 root window has too many children".into());
+    }
+    windows.sort_unstable();
+    windows.dedup();
+    let mut matched = None;
+    for xid in windows {
         let title = connection
             .get_property(false, xid, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
             .reply();
-        if title.is_ok_and(|title| title.value == crate::PRODUCT_NAME.as_bytes()) {
-            if active == Some(xid) {
-                return Ok(xid);
-            }
-            matches.push(xid);
+        if !title.is_ok_and(|title| title.value == marker.as_bytes()) {
+            continue;
+        }
+        let owner = connection
+            .get_property(false, xid, pid, AtomEnum::CARDINAL, 0, 1)?
+            .reply();
+        if owner.ok().and_then(|reply| reply.value32()?.next()) == Some(std::process::id())
+            && matched.replace(xid).is_some()
+        {
+            return Err("Ambiguous WorkrPi X11 window".into());
         }
     }
-    match (active, matches.as_slice()) {
-        (None, [xid]) => Ok(*xid),
-        _ => Err("Could not identify the WorkrPi X11 window".into()),
-    }
+    matched.ok_or_else(|| "Could not identify the WorkrPi X11 window".into())
 }

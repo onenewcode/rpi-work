@@ -269,13 +269,13 @@ impl Installer {
             }
             let client = work_host::client().ok_or("Local owner is unavailable")?;
             client
-                .install_local_plugin_resources(bytes, HOST_VERSION)
+                .install_local_plugin_resources(bytes.clone(), HOST_VERSION)
                 .await
                 .map_err(|error| error.to_string())?
         } else {
             Vec::new()
         };
-        pending.commit().map_err(|error| {
+        pending.commit_with_archive(&bytes).map_err(|error| {
             format!("Could not save the plugin registration: {error}. Retry with the same archive.")
         })?;
         let action = if previous.is_some() {

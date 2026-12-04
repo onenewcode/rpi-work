@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "token-usage",
+  "version": "1.0.1",
+  "title": "Token usage",
+  "description": "View recorded token usage by node and date range.",
+  "panels": [
+    {
+      "id": "token-usage",
+      "title": "Token usage",
+      "slot": "inspector.tabs",
+      "entry": "usage.html",
+      "protocol": 1
+    }
+  ],
+  "actions": {
+    "list-nodes": { "capability": "desktop.usageNodes" },
+    "query-usage": { "capability": "desktop.queryUsage" }
+  }
+}

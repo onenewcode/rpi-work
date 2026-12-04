@@ -35,6 +35,8 @@ mod mac {
         ) -> *mut c_void;
         fn work_panel_mount(view: *mut c_void, host: *mut c_void, x: f64, y: f64, w: f64, h: f64);
         fn work_panel_reply(view: *mut c_void, json: *const u8, len: usize);
+        fn work_panel_theme(view: *mut c_void, json: *const u8, len: usize);
+        fn work_panel_event(view: *mut c_void, json: *const u8, len: usize);
         fn work_panel_destroy(view: *mut c_void);
     }
 
@@ -179,6 +181,18 @@ mod mac {
             };
         }
 
+        pub(crate) fn set_theme(&self, theme: &Value) {
+            let json = theme.to_string();
+            // SAFETY: Native copies the UTF-8 bytes while the main-thread view is live.
+            unsafe { work_panel_theme(self.native.as_ptr(), json.as_ptr(), json.len()) };
+        }
+
+        pub(crate) fn event(&self, event: &Value) {
+            let json = event.to_string();
+            // SAFETY: Native copies the UTF-8 bytes on the owning AppKit thread.
+            unsafe { work_panel_event(self.native.as_ptr(), json.as_ptr(), json.len()) };
+        }
+
         /// Reply with the `id` passed to `on_call` and either `value` or a string `error`.
         /// IDs are per view and may differ from the IDs in the component's port messages.
         pub(crate) fn reply(&self, response: &Value) {
@@ -207,10 +221,16 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub(crate) use mac::View;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) use super::panel_linux::View;
+
+#[cfg(target_os = "windows")]
+pub(crate) use super::panel_windows::View;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) struct View;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl View {
     pub(crate) fn new(
         _window: &gpui::Window,
@@ -221,6 +241,10 @@ impl View {
     }
 
     pub(crate) fn mount(&self, _window: &gpui::Window, _bounds: gpui::Bounds<gpui::Pixels>) {}
+
+    pub(crate) fn set_theme(&self, _theme: &serde_json::Value) {}
+
+    pub(crate) fn event(&self, _event: &serde_json::Value) {}
 
     pub(crate) fn reply(&self, _response: &serde_json::Value) {}
 }

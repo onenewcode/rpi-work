@@ -134,7 +134,13 @@ impl Bundle {
             return Err("Desktop inspector bundles cannot declare a runtime".into());
         }
         if let Some(action) = self.manifest.actions.values().find(|action| {
-            action.capability.starts_with("desktop.") && action.capability != "desktop.insertDraft"
+            action.capability.starts_with("desktop.")
+                && !matches!(
+                    action.capability.as_str(),
+                    "desktop.insertDraft" | "desktop.usageNodes" | "desktop.queryUsage"
+                        | "desktop.observeSession" | "desktop.observeWorkspace"
+                        | "desktop.observeChat" | "desktop.observeInput" | "desktop.observeTheme"
+                )
         }) {
             return Err(format!(
                 "Unsupported desktop capability: {}",

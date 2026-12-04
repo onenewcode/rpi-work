@@ -9817,12 +9817,14 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "embed-resource",
+ "gdkx11",
  "gpui",
  "gpui-component",
  "gpui-component-assets",
  "gtk",
  "html5ever 0.27.0",
  "image",
+ "javascriptcore-rs",
  "keyring",
  "libc",
  "markup5ever_rcdom",
@@ -9849,6 +9851,9 @@ dependencies = [
  "tree-sitter-tags",
  "tree-sitter-typescript",
  "unicode-segmentation",
+ "webkit2gtk",
+ "webview2-com",
+ "windows 0.61.3",
  "work-client",
  "work-core",
  "work-host",
@@ -10010,6 +10015,7 @@ dependencies = [
 name = "work-plugin-api"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "semver",
  "serde",
  "serde_json",

@@ -666,6 +666,7 @@ async fn perform(
             )
             .await?
         }
+        ("POST", ["usage", "query"]) => json!(w.usage_query(typed_body(&body)?).await?),
         ("GET", ["sessions"]) => json!({"sessions":w.sessions().await?}),
         ("POST", ["sessions"]) => {
             json!({"sessionId":w.create_session_with_backend(optional(&body,"projectId"),optional(&body,"backend").unwrap_or("rpi")).await?})
@@ -728,7 +729,10 @@ async fn perform(
                 | ["projects", _, "git", "diff" | "status"]
                 | ["providers", "available" | "install-extension"]
         ) | (_, ["sessions", _, "configuration" | "access" | "dialogs"])
-            | ("POST", ["providers", "subscription", _])
+            | (
+                "POST",
+                ["providers", "subscription", _] | ["usage", "query"]
+            )
     ) {
         response
             .headers_mut()
