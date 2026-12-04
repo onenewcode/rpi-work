@@ -89,6 +89,10 @@ impl Shell {
                 };
                 self.plugin_card(manifest)
                     .child(self.text(label, 13.0, palette.muted))
+                    .children(record.inspector_grants.iter().map(|grant| {
+                        let label = self.tr("面板授权", "Panel grant");
+                        self.text(format!("{label} · {grant}"), 12.0, palette.muted)
+                    }))
                     .when(enabled && compatible, |card| card.children(manifest.contributions.iter().filter_map(|item| {
                         let Contribution::SettingsPanel { title, fields, .. } = item else { return None; };
                         Some(div().flex().flex_col().gap_2().p_3().bg(palette.subtle).rounded(px(6.0))
@@ -102,6 +106,11 @@ impl Shell {
                         Some(self.plugin_contribution_controls(&manifest.id, id, title, *order, cx))
                     })))
                     .child(div().flex().flex_wrap().gap_2()
+                        .when(!record.inspector_grants.is_empty(), |row| {
+                            let record = record.clone();
+                            row.child(self.plugin_button(gpui::SharedString::from(format!("plugin-revoke-{}", manifest.id)), self.tr("撤销面板授权", "Revoke Panel Grants"), !busy)
+                                .on_click(cx.listener(move |shell, _, _, cx| shell.revoke_plugin_panel_grants(record.clone(), cx))))
+                        })
                         .child(self.plugin_button(gpui::SharedString::from(format!("plugin-toggle-{}", manifest.id)), if enabled { self.tr("停用", "Disable") } else { self.tr("启用", "Enable") }, !busy && (enabled || compatible))
                             .on_click(cx.listener(move |shell, _, _, cx| shell.change_plugin(id.clone(), Some(!enabled), cx))))
                         .child(self.plugin_button(gpui::SharedString::from(format!("plugin-remove-{}", manifest.id)), self.tr("移除工作台插件", "Remove Workbench Plugin"), !busy)
@@ -269,13 +278,33 @@ impl Shell {
                 .dependencies
                 .iter()
                 .any(|dependency| dependency.kind == NativeKind::Extension);
+        let confirm = if archive
+            .inspector_bundle()
+            .is_some_and(|panel| !panel.actions().is_empty())
+        {
+            self.tr("信任、授权并安装", "Trust, Grant and Install")
+        } else {
+            self.tr("信任并安装", "Trust and Install")
+        };
         self.plugin_card(manifest)
             .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
-            .when(archive.inspector_bundle().is_some(), |card| card.child(self.text(self.tr("含只读富面板，使用桌面原生排版。", "Includes a read-only rich panel rendered by the desktop."), 13.0, self.palette.muted)))
+            .when_some(archive.inspector_bundle(), |card, panel| {
+                if panel.actions().is_empty() {
+                    return card.child(self.text(self.tr("含只读富面板，使用桌面原生排版。", "Includes a read-only rich panel rendered by the desktop."), 13.0, self.palette.muted));
+                }
+                card.child(self.text(self.tr(
+                    "安装即授权此归档在打开面板时调用以下能力。节点能力使用当前面板所属节点的连接权限。",
+                    "Installing grants this archive access to the capabilities below while its panel is open. Node capabilities use the panel's current node connection.",
+                ), 13.0, self.palette.danger))
+                    .children(panel.actions().iter().map(|(id, action)| {
+                        let local = if action.local_only { self.tr(" · 仅本机节点", " · Local node only") } else { "" };
+                        self.text(format!("{id} → {}{local}", action.capability), 13.0, self.palette.text)
+                    }))
+            })
             .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
             .when(!available, |card| card.child(self.text(self.tr("需要已启动的本机 rpi 节点才能安装或核验全局资源。", "Start the local rpi node to install or verify global resources."), 13.0, self.palette.danger)))
             .child(div().flex().flex_wrap().gap_2()
-                .child(self.plugin_button("confirm-plugin-tar", self.tr("信任并安装", "Trust and Install"), !busy && available)
+                .child(self.plugin_button("confirm-plugin-tar", confirm, !busy && available)
                     .on_click(cx.listener(|shell, _, _, cx| shell.install_plugin(cx))))
                 .child(self.plugin_button("cancel-plugin-preview", self.tr("取消", "Cancel"), !busy)
                     .on_click(cx.listener(|shell, _, _, cx| {
@@ -347,7 +376,13 @@ impl Shell {
         let installed_resource = self.tr("已安装", "Installed");
         let reused_resource = self.tr("已复用", "Reused");
         self.run_plugin_write(true, cx, move || {
-            let pending = work_host::plugins::Store::install(&preview.archive, None, None)?;
+            let grants = preview.archive.inspector_bundle().into_iter()
+                .flat_map(|bundle| bundle.actions().values())
+                .map(|action| action.capability.clone())
+                .collect();
+            let pending = work_host::plugins::Store::install_with_inspector_grants(
+                &preview.archive, None, None, grants,
+            )?;
             let mut notice = vec![installed.to_owned()];
             if let Some(client) = client {
                 notice.extend(Node::install_plugin_resources(client, preview.bytes.clone(), HOST_VERSION)?.into_iter().map(|resource| {
@@ -358,6 +393,24 @@ impl Shell {
             }
             let store = pending.commit().map_err(|error| format!("Could not save the workbench registration: {error}. Import the same archive to retry."))?;
             Ok((Store(store), notice))
+        });
+    }
+
+    fn revoke_plugin_panel_grants(
+        &mut self,
+        record: work_host::plugins::Record,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resource_settings.plugins.pending.is_some() {
+            return;
+        }
+        let notice = self.tr(
+            "已撤销面板授权。重新导入归档可再次授权。",
+            "Panel grants revoked. Import the archive to grant access again.",
+        );
+        self.run_plugin_write(false, cx, move || {
+            work_host::plugins::Store::revoke_inspector_grants(&record)
+                .map(|store| (Store(store), vec![notice.to_owned()]))
         });
     }
 

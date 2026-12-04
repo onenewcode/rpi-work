@@ -165,9 +165,12 @@ fn prepare_workbench(
             updates::Updates::start(shell.automatic_updates(), cx);
         }
         cx.observe_window_activation(window, |shell, window, cx| {
+            cx.notify();
             if window.is_window_active() {
                 shell.collaboration_activated(cx);
                 shell.refresh_plugin_registrations(cx);
+            } else {
+                shell.suspend_plugin_inspector();
             }
         })
         .detach();

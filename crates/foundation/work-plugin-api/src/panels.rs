@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use work_component_api::Action as InspectorAction;
 use work_component_api::{Bundle, Manifest as ComponentManifest};
 
-use crate::{Contribution, Manifest, UiSlot};
+use crate::{Contribution, Manifest, UiScope, UiSlot};
 
 pub(super) const COMPONENT_MANIFEST: &str = "panels/component.json";
 const MAX_HTML_BYTES: usize = 64 * 1024;
@@ -55,6 +56,14 @@ impl InspectorBundle {
         serde_json::to_vec(&self.0).map_err(|error| error.to_string())
     }
 
+    pub fn sha256(&self) -> &str {
+        &self.0.sha256
+    }
+
+    pub fn actions(&self) -> &BTreeMap<String, InspectorAction> {
+        &self.0.manifest.actions
+    }
+
     pub fn html(&self, contribution: &str) -> Option<&str> {
         let panel = self
             .0
@@ -94,6 +103,12 @@ impl InspectorBundle {
             })
         }) {
             return Err("Each component panel must match an inspector.tabs contribution ID".into());
+        }
+        if !component.actions.is_empty() && manifest.contributions.iter().any(|item| {
+            matches!(item, Contribution::Ui { id, slot: UiSlot::InspectorTabs, scope: UiScope::Device, .. }
+                if component.panels.iter().any(|panel| panel.id == *id))
+        }) {
+            return Err("Interactive inspector panels require project or session scope".into());
         }
         if Self::entries(component).len() != bundle.files.len()
             || bundle.files.iter().any(|(entry, html)| {

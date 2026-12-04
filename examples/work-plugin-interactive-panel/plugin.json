@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "id": "review-workbench-interactive",
+  "version": "1.0.0",
+  "name": "Review Workbench Actions",
+  "engines": { "work": ">=0.1.37, <0.2.0" },
+  "contributions": [
+    {
+      "type": "ui",
+      "id": "review-actions-entry",
+      "slot": "home.cards",
+      "title": "Review actions",
+      "scope": "project",
+      "action": { "type": "openPanel", "target": "review-actions" }
+    },
+    {
+      "type": "ui",
+      "id": "review-actions",
+      "slot": "inspector.tabs",
+      "title": "Review actions",
+      "scope": "project",
+      "text": "Review the change against scope, behavior, and test evidence."
+    }
+  ]
+}

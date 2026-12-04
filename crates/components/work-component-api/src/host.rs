@@ -214,6 +214,13 @@ impl Host {
                 .lock()
                 .map_err(|_| "Component host unavailable")?;
             let r = r.get(id).ok_or("Component unavailable")?;
+            if call
+                .expected_sha256
+                .as_ref()
+                .is_some_and(|expected| *expected != r.bundle.sha256)
+            {
+                return Err("Component changed; resolve its capability again".into());
+            }
             let a = r
                 .bundle
                 .manifest

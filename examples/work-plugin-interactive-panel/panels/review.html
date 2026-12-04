@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Review actions</title>
+  <style>
+    body { font: 14px system-ui; margin: 0; padding: 16px; line-height: 1.5; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    button { font: inherit; padding: 6px 10px; margin: 0 6px 6px 0; }
+    ul { padding-left: 20px; }
+    output { display: block; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <h1>Review actions</h1>
+  <ul>
+    <li>Compare the change with the requested scope.</li>
+    <li>Check behavior and compatibility.</li>
+    <li>Record the evidence from tests.</li>
+  </ul>
+  <button id="insert" type="button" disabled>Insert checklist into draft</button>
+  <button id="status" type="button" disabled>Read node sharing status</button>
+  <output id="result" role="status"></output>
+  <script>
+    const insert = document.getElementById('insert');
+    const status = document.getElementById('status');
+    const result = document.getElementById('result');
+    let port;
+    let sequence = 0;
+    const pending = new Map();
+
+    function connect(event) {
+      if (event.source !== parent || event.data?.type !== 'rpi-component-init' ||
+          event.data.protocol !== 1 || event.ports.length !== 1) return;
+      window.removeEventListener('message', connect);
+      port = event.ports[0];
+      port.onmessage = ({ data }) => {
+        if (data?.type !== 'result') return;
+        const request = pending.get(data.id);
+        if (!request) return;
+        pending.delete(data.id);
+        request.button.disabled = false;
+        result.textContent = data.error || request.format(data.value);
+      };
+      insert.disabled = status.disabled = false;
+    }
+
+    function call(button, action, args, format) {
+      if (!port) return;
+      const id = String(++sequence);
+      pending.set(id, { button, format });
+      button.disabled = true;
+      result.textContent = 'Working…';
+      port.postMessage({ type: 'call', id, action, arguments: args });
+    }
+
+    insert.onclick = () => call(insert, 'insert-checklist', {
+      text: 'Review checklist\n- Compare changes with scope\n- Check behavior and compatibility\n- Record test evidence'
+    }, () => 'Checklist added to the draft.');
+    status.onclick = () => call(status, 'read-node-status', {}, value =>
+      value.enabled ? 'Node sharing is enabled.' : 'Node sharing is disabled.');
+
+    window.addEventListener('message', connect);
+    parent.postMessage({ type: 'rpi-component-ready', protocol: 1 }, '*');
+  </script>
+</body>
+</html>

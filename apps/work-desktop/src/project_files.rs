@@ -459,7 +459,7 @@ impl Shell {
     }
 
     pub(super) fn show_project_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.plugin_ui.inspector = None;
+        self.plugin_ui.close_inspector();
         if self.files.tab != tab {
             self.files.tab = tab;
             self.reset_project_files(cx);

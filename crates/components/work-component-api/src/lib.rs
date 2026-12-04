@@ -130,8 +130,16 @@ impl Bundle {
     }
 
     pub fn validate_desktop_inspector(&self) -> Result<(), String> {
-        if self.manifest.runtime.is_some() || !self.manifest.actions.is_empty() {
-            return Err("Desktop inspector bundles cannot declare a runtime or actions".into());
+        if self.manifest.runtime.is_some() {
+            return Err("Desktop inspector bundles cannot declare a runtime".into());
+        }
+        if let Some(action) = self.manifest.actions.values().find(|action| {
+            action.capability.starts_with("desktop.") && action.capability != "desktop.insertDraft"
+        }) {
+            return Err(format!(
+                "Unsupported desktop capability: {}",
+                action.capability
+            ));
         }
         self.validate_for_slot("inspector.tabs")
     }
@@ -216,6 +224,12 @@ pub struct InstallRequest {
 pub struct Call {
     pub action: String,
     pub arguments: serde_json::Value,
+    #[serde(
+        rename = "expectedSha256",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_sha256: Option<String>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;

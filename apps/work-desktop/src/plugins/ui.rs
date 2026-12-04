@@ -1,4 +1,5 @@
 //! GPUI outlets and host actions for registered desktop plugins.
+mod interactive;
 use std::{cell::OnceCell, sync::Arc};
 
 use gpui::{
@@ -48,12 +49,29 @@ pub(in crate::shell) struct State {
 struct InspectorDocument {
     surface: Surface,
     revision: u64,
+    navigation: u64,
     request: Arc<()>,
-    result: Option<Result<Option<MarkdownView>, String>>,
+    result: Option<Result<Option<Document>, String>>,
     _load: Task<()>,
 }
 
+enum Document {
+    Static(MarkdownView),
+    Interactive(Box<interactive::Panel>),
+}
+
 impl State {
+    pub(in crate::shell) fn close_inspector(&mut self) {
+        self.inspector = None;
+        self.inspector_document = None;
+    }
+
+    pub(in crate::shell) fn suspend_inspector(&mut self) {
+        if let Some(document) = &mut self.inspector_document {
+            document.sync_mount(false);
+        }
+    }
+
     pub(in crate::shell) fn close_message_menu(&mut self) -> bool {
         self.menu.take().is_some()
     }
@@ -441,19 +459,9 @@ impl Shell {
                 }
             }
             Some(UiAction::InsertDraft { text }) => {
-                if self.project.is_none() || self.composer_is_marked() {
+                if !self.append_plugin_draft(&text, cx) {
                     return;
                 }
-                let key = self.draft_key();
-                let input = &mut self.drafts.entry(key).or_default().input;
-                let end = input.text.len();
-                let prefix = if end == 0 || input.text.ends_with('\n') {
-                    ""
-                } else {
-                    "\n"
-                };
-                input.replace_completion(end..end, &format!("{prefix}{text}"));
-                self.persist_drafts(cx.background_executor());
                 self.dismiss_drawer(window);
                 self.focus_composer(window);
             }
@@ -468,6 +476,23 @@ impl Shell {
             None => {}
         }
         cx.notify();
+    }
+
+    fn append_plugin_draft(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.project.is_none() || self.composer_is_marked() {
+            return false;
+        }
+        let key = self.draft_key();
+        let input = &mut self.drafts.entry(key).or_default().input;
+        let end = input.text.len();
+        let prefix = if end == 0 || input.text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        input.replace_completion(end..end, &format!("{prefix}{text}"));
+        self.persist_drafts(cx.background_executor());
+        true
     }
 
     fn resolve_plugin_target(
@@ -501,7 +526,7 @@ impl Shell {
             self.plugin_surface(surface, UiSlot::InspectorTabs)
                 .is_none()
         }) {
-            self.plugin_ui.inspector = None;
+            self.plugin_ui.close_inspector();
         }
         if self.plugin_ui.settings.as_ref().is_some_and(|surface| {
             self.plugin_surface(surface, UiSlot::SettingsSections)
@@ -521,11 +546,19 @@ impl Shell {
         }
     }
 
+    pub(crate) fn suspend_plugin_inspector(&mut self) {
+        self.plugin_ui.suspend_inspector();
+    }
+
     pub(in crate::shell) fn sync_plugin_inspector(
         &mut self,
         visible: bool,
+        active: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(document) = &mut self.plugin_ui.inspector_document {
+            document.sync_mount(active);
+        }
         let target = self
             .plugin_ui
             .inspector
@@ -546,11 +579,16 @@ impl Shell {
             return;
         };
         let revision = self.desktop_plugins.archives.revision;
+        let navigation = self.navigation_revision;
         if self
             .plugin_ui
             .inspector_document
             .as_ref()
-            .is_some_and(|document| document.surface == *surface && document.revision == revision)
+            .is_some_and(|document| {
+                document.surface == *surface
+                    && document.revision == revision
+                    && document.navigation == navigation
+            })
         {
             return;
         }
@@ -560,9 +598,23 @@ impl Shell {
         let request = Arc::new(());
         let response = Arc::clone(&request);
         let work = cx.background_executor().spawn(async move {
-            Ok(record
-                .inspector_html(&contribution)?
-                .and_then(|source| static_html::present_inspector(&source)))
+            let Some(bundle) = record.inspector_bundle()? else {
+                return Ok(None);
+            };
+            let Some(html) = bundle.html(&contribution) else {
+                return Ok(None);
+            };
+            if bundle.actions().is_empty() {
+                Ok(static_html::present_inspector(html).map(interactive::Loaded::Static))
+            } else if cfg!(target_os = "macos") {
+                Ok(Some(interactive::Loaded::Interactive {
+                    html: html.to_owned(),
+                    actions: bundle.actions().clone(),
+                    sha256: record.sha256,
+                }))
+            } else {
+                Ok(None)
+            }
         });
         let load = cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -570,7 +622,7 @@ impl Shell {
                 if let Some(document) = &mut shell.plugin_ui.inspector_document
                     && Arc::ptr_eq(&document.request, &response)
                 {
-                    document.result = Some(result);
+                    document.result = Some(result.map(|loaded| loaded.map(Document::from)));
                     cx.notify();
                 }
             });
@@ -578,14 +630,26 @@ impl Shell {
         self.plugin_ui.inspector_document = Some(InspectorDocument {
             surface,
             revision,
+            navigation,
             request,
             result: None,
             _load: load,
         });
     }
 
-    pub(in crate::shell) fn plugin_inspector(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn plugin_inspector(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let surface = self.plugin_ui.inspector.as_ref()?;
+        if self.plugin_panel_visible(window)
+            && let Some(document) = &self.plugin_ui.inspector_document
+            && let Some(Ok(Some(Document::Interactive(panel)))) = &document.result
+            && panel.error.is_none()
+        {
+            return Some(self.interactive_plugin_panel(document, cx));
+        }
         self.plugin_page_body(surface, UiSlot::InspectorTabs, cx)
             .map(|view| {
                 div()
@@ -602,7 +666,7 @@ impl Shell {
     fn plugin_inspector_document(
         &self,
         surface: &Surface,
-    ) -> Option<&Result<Option<MarkdownView>, String>> {
+    ) -> Option<&Result<Option<Document>, String>> {
         let document = self.plugin_ui.inspector_document.as_ref()?;
         (document.surface == *surface)
             .then_some(document.result.as_ref())
@@ -729,7 +793,7 @@ impl Shell {
             None
         };
         let rich = match document {
-            Some(Ok(Some(view))) => Some(view),
+            Some(Ok(Some(Document::Static(view)))) => Some(view),
             _ => None,
         };
         let mut page = div()
@@ -753,6 +817,13 @@ impl Shell {
                         .map(|text| self.text(text.clone(), 13.0, palette.muted)),
                 )
             })
+            .when_some(
+                document.and_then(|result| match result {
+                    Ok(Some(Document::Interactive(panel))) => panel.error.as_deref(),
+                    _ => None,
+                }),
+                |page, error| page.child(self.text(error.to_owned(), 12.0, palette.danger)),
+            )
             .when(matches!(document, Some(Err(_))), |page| {
                 page.child(self.text(
                     self.tr(

@@ -1,5 +1,6 @@
 //! Device-wide archive plugin registrations. Native resources have their own owner.
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -42,6 +43,11 @@ pub struct Record {
     pub source: Option<String>,
     pub sha256: String,
     pub enabled: bool,
+    /// Capabilities approved for this record's archive SHA-256.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inspector_grants: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspector_bundle_sha256: Option<String>,
 }
 
 impl Record {
@@ -54,6 +60,17 @@ impl Record {
         directory: &Path,
         contribution: &str,
     ) -> Result<Option<String>, String> {
+        Ok(self
+            .inspector_bundle_at(directory)?
+            .and_then(|bundle| bundle.html(contribution).map(str::to_owned)))
+    }
+
+    /// Loads the inspector for this snapshot. Action dispatch must use the current registry.
+    pub fn inspector_bundle(&self) -> Result<Option<InspectorBundle>, String> {
+        self.inspector_bundle_at(&settings_directory()?)
+    }
+
+    fn inspector_bundle_at(&self, directory: &Path) -> Result<Option<InspectorBundle>, String> {
         if !self.enabled || self.manifest.schema_version != 2 {
             return Ok(None);
         }
@@ -74,8 +91,43 @@ impl Record {
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
         let bundle = InspectorBundle::from_stored(&bytes, &self.manifest)?;
-        Ok(bundle.html(contribution).map(str::to_owned))
+        match &self.inspector_bundle_sha256 {
+            Some(expected) if expected != bundle.sha256() => {
+                return Err("Desktop inspector bundle SHA-256 does not match the registry".into());
+            }
+            None if !bundle.actions().is_empty() => {
+                return Err(
+                    "An inspector with actions requires a registered bundle SHA-256".into(),
+                );
+            }
+            _ => {}
+        }
+        if !bundle.actions().is_empty() && self.inspector_grants.is_empty() {
+            return Ok(None);
+        }
+        validate_inspector_grants(Some(&bundle), &self.inspector_grants)?;
+        Ok(Some(bundle))
     }
+}
+
+fn validate_inspector_grants(
+    inspector: Option<&InspectorBundle>,
+    grants: &BTreeSet<String>,
+) -> Result<(), String> {
+    let requested: BTreeSet<_> = inspector
+        .into_iter()
+        .flat_map(|bundle| bundle.actions().values())
+        .map(|action| action.capability.as_str())
+        .collect();
+    let granted: BTreeSet<_> = grants.iter().map(String::as_str).collect();
+    if requested != granted {
+        let missing: Vec<_> = requested.difference(&granted).copied().collect();
+        let unexpected: Vec<_> = granted.difference(&requested).copied().collect();
+        return Err(format!(
+            "Inspector grants must match the requested capabilities exactly (missing: {missing:?}, unexpected: {unexpected:?})"
+        ));
+    }
+    Ok(())
 }
 
 fn inspector_path(directory: &Path, sha256: &str) -> Result<PathBuf, String> {
@@ -161,12 +213,56 @@ impl Store {
         &self.records
     }
 
+    /// Admit an action against the current registry. Hold the guard until local
+    /// dispatch starts so a concurrent registry writer cannot revoke in between.
+    pub fn admit_inspector_call(
+        revision: u64,
+        plugin: &str,
+        sha256: &str,
+        capability: &str,
+    ) -> Result<InspectorAdmission, String> {
+        Self::admit_inspector_call_at(&settings_directory()?, revision, plugin, sha256, capability)
+    }
+
+    fn admit_inspector_call_at(
+        directory: &Path,
+        revision: u64,
+        plugin: &str,
+        sha256: &str,
+        capability: &str,
+    ) -> Result<InspectorAdmission, String> {
+        let file = open_lock(&directory.join("gpui-plugin-archives.lock"))?;
+        FileExt::try_lock_shared(&file)
+            .map_err(|error| format!("Plugin registry is busy or unavailable: {error}"))?;
+        let store = Self::load_at(directory)?;
+        if store.revision != revision
+            || !store.records.iter().any(|record| {
+                record.enabled
+                    && record.manifest.id == plugin
+                    && record.sha256 == sha256
+                    && record.inspector_grants.contains(capability)
+            })
+        {
+            return Err("Inspector capability grant changed".into());
+        }
+        Ok(InspectorAdmission { _lock: file })
+    }
+
     pub fn install(
         current: &Archive,
         source: Option<String>,
         previous: Option<&Record>,
     ) -> Result<Pending, String> {
-        Self::install_archive_at(&settings_directory()?, current, source, previous)
+        Self::install_with_inspector_grants(current, source, previous, BTreeSet::new())
+    }
+
+    pub fn install_with_inspector_grants(
+        current: &Archive,
+        source: Option<String>,
+        previous: Option<&Record>,
+        grants: BTreeSet<String>,
+    ) -> Result<Pending, String> {
+        Self::install_archive_at(&settings_directory()?, current, source, previous, grants)
     }
 
     fn install_archive_at(
@@ -174,15 +270,20 @@ impl Store {
         current: &Archive,
         source: Option<String>,
         previous: Option<&Record>,
+        grants: BTreeSet<String>,
     ) -> Result<Pending, String> {
-        let mut pending = Self::install_at(
-            directory,
-            current.manifest(),
-            current.sha256(),
+        let inspector = current.inspector_bundle();
+        validate_inspector_grants(inspector, &grants)?;
+        let record = Record {
+            manifest: current.manifest().clone(),
             source,
-            previous,
-        )?;
-        if let Some(inspector) = current.inspector_bundle() {
+            sha256: current.sha256().into(),
+            enabled: true,
+            inspector_grants: grants,
+            inspector_bundle_sha256: inspector.map(|bundle| bundle.sha256().to_owned()),
+        };
+        let mut pending = Self::install_at(directory, record, previous)?;
+        if let Some(inspector) = inspector {
             pending.inspector = Some((
                 inspector_path(directory, current.sha256())?,
                 inspector.to_stored()?,
@@ -193,58 +294,59 @@ impl Store {
 
     fn install_at(
         directory: &Path,
-        manifest: &Manifest,
-        sha256: &str,
-        source: Option<String>,
+        mut incoming: Record,
         previous: Option<&Record>,
     ) -> Result<Pending, String> {
         let lock = lock(directory)?;
         let mut store = Self::load_at(directory)?;
+        let manifest = &incoming.manifest;
         check_commands(&store, manifest, directory)?;
         let id = canonical_plugin_id(&manifest.id);
+        let schema_version = manifest.schema_version;
         let installed = store
             .records
             .iter_mut()
             .find(|record| canonical_plugin_id(&record.manifest.id) == id);
         check_previous(installed.as_deref(), previous)?;
-        let old_sha256 = installed.as_ref().map(|record| record.sha256.clone());
+        let cleanup_new = installed
+            .as_ref()
+            .is_none_or(|record| record.sha256 != incoming.sha256);
+        let retired = installed
+            .as_ref()
+            .filter(|record| record.sha256 != incoming.sha256)
+            .map(|record| record.sha256.clone());
         if let Some(record) = installed {
             if manifest.id != record.manifest.id && manifest.id != id {
                 return Err(format!("This plugin is already registered as {id}"));
             }
-            let incoming =
+            let incoming_version =
                 semver::Version::parse(&manifest.version).map_err(|error| error.to_string())?;
-            let installed = semver::Version::parse(&record.manifest.version)
+            let installed_version = semver::Version::parse(&record.manifest.version)
                 .map_err(|error| error.to_string())?;
-            match incoming.cmp_precedence(&installed) {
+            match incoming_version.cmp_precedence(&installed_version) {
                 std::cmp::Ordering::Less => {
                     return Err("Cannot downgrade the installed plugin".into());
                 }
-                std::cmp::Ordering::Equal if record.sha256 != sha256 => {
+                std::cmp::Ordering::Equal if cleanup_new => {
                     return Err("This plugin version is already registered with a different archive SHA-256".into());
                 }
                 _ => {}
             }
-            record.manifest = manifest.clone();
-            record.sha256 = sha256.into();
-            if source.is_some() {
-                record.source = source;
+            incoming.enabled = record.enabled;
+            if incoming.source.is_none() {
+                incoming.source = record.source.take();
             }
+            *record = incoming;
         } else {
             if store.records.len() >= MAX_PLUGINS {
                 return Err("The device plugin registry is full".into());
             }
-            store.records.push(Record {
-                manifest: manifest.clone(),
-                source,
-                sha256: sha256.into(),
-                enabled: true,
-            });
+            store.records.push(incoming);
         }
         store
             .records
             .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
-        if manifest.schema_version >= 2 {
+        if schema_version >= 2 {
             store.format = Format::V2;
         }
         store.bump_revision()?;
@@ -255,8 +357,8 @@ impl Store {
             path,
             bytes,
             inspector: None,
-            cleanup_new: old_sha256.as_deref() != Some(sha256),
-            retired: old_sha256.filter(|digest| digest != sha256),
+            cleanup_new,
+            retired,
             _lock: lock,
         })
     }
@@ -297,23 +399,31 @@ impl Store {
         Ok(store)
     }
 
+    pub fn revoke_inspector_grants(previous: &Record) -> Result<Self, String> {
+        Self::edit_record_at(&settings_directory()?, previous, |records, index| {
+            records[index].inspector_grants.clear();
+        })
+    }
+
     pub fn remove(previous: &Record) -> Result<(), String> {
         Self::edit_record_at(&settings_directory()?, previous, |records, index| {
             records.remove(index);
         })
+        .map(|_| ())
     }
 
     pub fn set_source(previous: &Record, source: String) -> Result<(), String> {
         Self::edit_record_at(&settings_directory()?, previous, |records, index| {
             records[index].source = Some(source);
         })
+        .map(|_| ())
     }
 
     fn edit_record_at(
         directory: &Path,
         previous: &Record,
         edit: impl FnOnce(&mut Vec<Record>, usize),
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         let _lock = lock(directory)?;
         let mut store = Self::load_at(directory)?;
         let index = store
@@ -331,7 +441,7 @@ impl Store {
         {
             retire_inspector(directory, &previous.sha256);
         }
-        Ok(())
+        Ok(store)
     }
 
     fn bump_revision(&mut self) -> Result<(), String> {
@@ -353,6 +463,11 @@ impl Store {
     fn save_at(&self, directory: &Path) -> Result<(), String> {
         write_settings(&self.format.path(directory), &self.serialized()?)
     }
+}
+
+#[must_use = "hold the admission through dispatch"]
+pub struct InspectorAdmission {
+    _lock: File,
 }
 
 #[must_use = "commit the registration after installing its native resources"]

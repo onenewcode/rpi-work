@@ -1,6 +1,7 @@
 fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     println!("cargo:rerun-if-changed=src/browser_mac.m");
+    println!("cargo:rerun-if-changed=src/plugins/panel_mac.m");
     println!("cargo:rerun-if-changed=src/macos.m");
     println!("cargo:rerun-if-changed=src/qr_mac.m");
     let target = std::env::var("CARGO_CFG_TARGET_OS");
@@ -33,7 +34,12 @@ fn main() {
     if target.as_deref() == Ok("macos") {
         let mut compiler = cc::Build::new();
         compiler
-            .files(["src/browser_mac.m", "src/macos.m", "src/qr_mac.m"])
+            .files([
+                "src/browser_mac.m",
+                "src/macos.m",
+                "src/plugins/panel_mac.m",
+                "src/qr_mac.m",
+            ])
             .flag("-fobjc-arc");
         if std::env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none() {
             compiler.flag("-mmacosx-version-min=11.0");
