@@ -65,6 +65,10 @@ flowchart LR
 隔离 frame、主题令牌和 MessageChannel 动作桥不授予父页面 DOM 或凭据访问。
 组件不能把本机限定的能力改成远程可用。设备页保留连接和二维码授权等通用能力。
 
+桌面 TAR 插件也使用 Component Bundle 的面板身份、文档和摘要校验。安装器核对每个 `inspector.tabs` 面板与同一插件的贡献并绑定归档授权。GPUI 为只读面板提供原生排版。交互面板在 macOS 通过独立 WebView 内的隔离 iframe 按需挂载，动作经专用端口进入桌面。桌面执行草稿动作，节点能力经当前绑定的 `WorkspaceClient` 转发给已安装且获准的节点组件。[桌面插件规范](../guides/work-plugin-spec.md#交互式面板)
+
+从 DeepSeek Harness 复用的设计思路是由宿主声明挂载位置，插件注册贡献，贡献的运行实例随挂载位置和作用域销毁。桌面的挂载位置仍使用现有 v2 `ui` 贡献，能力审批使用 TAR 摘要。[DeepSeek Harness 槽位声明和生命周期](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/docs/subsystems/slots.zh.md#声明与生命周期)
+
 ## 远程访问专用面板
 
 Work 的 `work-http-component` 提供共享开关、监听 IP/端口、分享地址和新节点

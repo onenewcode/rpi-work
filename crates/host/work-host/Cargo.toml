@@ -49,5 +49,6 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
+tar = { version = "0.4", default-features = false }
 work-component-api = { path = "../../components/work-component-api" }
 work-node-service = { path = "../../transport/work-node-service" }

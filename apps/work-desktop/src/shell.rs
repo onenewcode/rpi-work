@@ -73,6 +73,8 @@ mod session_storage;
 mod settings;
 #[path = "startup.rs"]
 pub(crate) mod startup;
+#[path = "static_html.rs"]
+mod static_html;
 #[path = "text_selection.rs"]
 mod text_selection;
 #[path = "tool_timing.rs"]
@@ -671,6 +673,7 @@ impl Shell {
             self.project = project;
             self.auto_hide_empty_changes = true;
             self.reset_resource_catalog();
+            self.plugin_ui.suspend_scoped_inspector(true);
             self.navigation_revision += 1;
             self.reset_project_files(cx);
         }
@@ -891,6 +894,7 @@ impl Shell {
             self.composer_config.close_menu();
             self.welcome_project_picker = false;
             self.files.cancel_review_check();
+            self.plugin_ui.suspend_scoped_inspector(false);
             self.navigation_revision += 1;
             if let Some(draft) = self.drafts.get_mut(&self.draft_key()) {
                 draft.input.finish_composition();
@@ -2187,6 +2191,7 @@ impl Shell {
                 return true;
             }
             self.overview_open = false;
+            self.plugin_ui.suspend_inspector();
             self.focus_composer(window);
         }
         visible
@@ -2236,10 +2241,11 @@ impl Shell {
 
     fn desktop_inspector_open(&self) -> bool {
         self.overview_open
-            && !(self.auto_hide_empty_changes
-                && self.session.is_none()
-                && self.files.tab == project_files::Tab::Changes
-                && (self.project.is_none() || self.files.changes_empty() == Some(true)))
+            && (self.plugin_ui.inspector.is_some()
+                || !(self.auto_hide_empty_changes
+                    && self.session.is_none()
+                    && self.files.tab == project_files::Tab::Changes
+                    && (self.project.is_none() || self.files.changes_empty() == Some(true))))
     }
 
     fn reveal_inspector(&mut self, window: &mut Window) {
@@ -2475,7 +2481,8 @@ impl Shell {
                     )
                     .when(self.node.is_some() && self.session.is_some(), |header| {
                         header.child(div().occlude().child(self.session_actions_button(cx)))
-                    }),
+                    })
+                    .children(self.plugin_view_menu(cx)),
             )
             .child({
                 let immersive = self.immersive;
@@ -2609,6 +2616,7 @@ impl Shell {
         width: f32,
         height: f32,
         overlay: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
@@ -2697,6 +2705,7 @@ impl Shell {
                                     )),
                                 )
                             })
+                            .children(self.plugin_inspector_menu(cx))
                             .child(
                                 self.navigation_tooltip(
                                     self.icon_button("close-overview", "x", 26.0),
@@ -2711,6 +2720,7 @@ impl Shell {
                                             this.dismiss_drawer(window);
                                         } else {
                                             this.overview_open = false;
+                                            this.plugin_ui.suspend_inspector();
                                             this.auto_hide_empty_changes = false;
                                             this.focus_composer(window);
                                         }
@@ -2726,7 +2736,7 @@ impl Shell {
                         .map(|row| row.px_3()),
                 )
             })
-            .child(if let Some(plugin) = self.plugin_inspector(cx) {
+            .child(if let Some(plugin) = self.plugin_inspector(window, cx) {
                 plugin
             } else if let Some(id) = self.files.tab.browser_id() {
                 self.browser_contents(id, cx)
@@ -3038,7 +3048,7 @@ impl Shell {
                     div()
                         .when(progress, |row| row.group(PROGRESS_REPLY_GROUP))
                         .when(!view.nodes.is_empty(), |row| {
-                            row.child(self.rich_answer(key, view, progress))
+                            row.child(self.rich_answer(key, view, progress, cx))
                         })
                         .when(!attachments.is_empty(), |row| {
                             row.child(self.attachment_cards(history, attachments, message_width))
@@ -4339,6 +4349,11 @@ impl Shell {
                                             .child(self.composer_add_button(cx))
                                             .child(self.config_toolbar(&controls, cx))
                                             .children(self.plugin_group(
+                                                "plugin-composer-controls",
+                                                UiSlot::ComposerControls,
+                                                cx,
+                                            ))
+                                            .children(self.plugin_group(
                                                 "plugin-composer-actions",
                                                 UiSlot::ComposerActions,
                                                 cx,
@@ -4471,6 +4486,7 @@ impl Render for Shell {
             }
         }
         self.reconcile_plugin_surfaces();
+        self.desktop_plugins.begin_frame();
         self.apply_appearance(window.appearance(), false);
         self.sync_source_editor(window, cx);
         self.sync_file_preview(cx);
@@ -4512,7 +4528,7 @@ impl Render for Shell {
                 (remaining - MIN_DOCKED_CHAT_WIDTH).max(MIN_INSPECTOR_WIDTH),
             );
         let docked = self.desktop_inspector_open() && !drawer && !self.immersive;
-        let full = docked && self.inspector_full;
+        let full = docked && self.inspector_full && !self.plugin_ui.pinned;
         let transcript_visible = self.transcript_search_visible(full);
         self.sync_transcript_search(
             transcript_visible && !self.user_history.browsing(),
@@ -4534,6 +4550,7 @@ impl Render for Shell {
         }
         let inspector_drawer = drawer && self.overlay == Some(Overlay::Inspector);
         let inspector_visible = docked || inspector_drawer;
+        self.sync_plugin_inspector(inspector_visible, self.plugin_panel_visible(window), cx);
         self.browser.hide_inactive(
             self.files
                 .tab
@@ -4550,7 +4567,7 @@ impl Render for Shell {
             reading_width.min(READING_WIDTH)
         };
         let palette = self.palette;
-        div()
+        let workbench = div()
             .id("workbench")
             .when(
                 (full || self.empty_workbench()) && self.navigation_keyboard_enabled(),
@@ -4558,6 +4575,8 @@ impl Render for Shell {
             )
             .relative()
             .capture_any_mouse_down(cx.listener(|shell, _, _, cx| {
+                #[cfg(target_os = "linux")]
+                shell.focus_workbench_from_plugin_panel();
                 if std::mem::take(&mut shell.reading_keyboard_focus) {
                     cx.notify();
                 }
@@ -4681,6 +4700,7 @@ impl Render for Shell {
                                     if full { remaining } else { dock_width },
                                     height,
                                     false,
+                                    window,
                                     cx,
                                 ))
                                 .when(!full, |dock| dock.child(self.inspector_divider(cx))),
@@ -4725,6 +4745,7 @@ impl Render for Shell {
                                             (width - 20.0).min(default_inspector_width),
                                             height,
                                             true,
+                                            window,
                                             cx,
                                         )),
                                 )
@@ -4838,7 +4859,9 @@ impl Render for Shell {
                     )
                     .with_priority(120),
                 )
-            })
+            });
+        self.desktop_plugins.end_frame();
+        workbench
     }
 }
 

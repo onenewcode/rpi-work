@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "id": "review-workbench-panel",
+  "version": "1.0.0",
+  "name": "Review Workbench Panel",
+  "engines": { "work": ">=0.1.37, <0.2.0" },
+  "contributions": [
+    {
+      "type": "ui",
+      "id": "review-entry",
+      "slot": "home.cards",
+      "title": "Review checklist",
+      "scope": "project",
+      "action": { "type": "openPanel", "target": "review-guide" }
+    },
+    {
+      "type": "ui",
+      "id": "review-guide",
+      "slot": "inspector.tabs",
+      "title": "Review guide",
+      "scope": "project",
+      "text": "Check the change against scope, behavior, and test evidence."
+    }
+  ]
+}

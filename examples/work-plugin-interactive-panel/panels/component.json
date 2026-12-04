@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "review-workbench-interactive",
+  "version": "1.0.0",
+  "title": "Review Workbench Actions",
+  "description": "Insert a review checklist and read the current node sharing status.",
+  "panels": [
+    { "id": "review-actions", "title": "Review actions", "slot": "inspector.tabs", "entry": "review.html", "protocol": 1 }
+  ],
+  "actions": {
+    "insert-checklist": { "capability": "desktop.insertDraft" },
+    "read-node-status": { "capability": "node.sharing.read" }
+  }
+}

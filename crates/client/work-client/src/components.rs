@@ -55,6 +55,26 @@ impl WorkspaceClient {
         capability: &str,
         arguments: Value,
     ) -> Result<Value, ClientError> {
+        self.resolve_component_capability(capability, arguments, false)
+            .await
+    }
+
+    /// Pin the selected provider to the catalog entry used for authorization.
+    pub async fn component_capability_bound(
+        &self,
+        capability: &str,
+        arguments: Value,
+    ) -> Result<Value, ClientError> {
+        self.resolve_component_capability(capability, arguments, true)
+            .await
+    }
+
+    async fn resolve_component_capability(
+        &self,
+        capability: &str,
+        arguments: Value,
+        pin_bundle: bool,
+    ) -> Result<Value, ClientError> {
         let mut catalog = self.component_catalog().await?;
         catalog.sort_by_key(|component| component.source != "bundled");
         for component in catalog {
@@ -73,6 +93,7 @@ impl WorkspaceClient {
                         Call {
                             action: action.clone(),
                             arguments,
+                            expected_sha256: pin_bundle.then_some(component.sha256),
                         },
                     )
                     .await;

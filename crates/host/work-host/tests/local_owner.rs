@@ -57,6 +57,7 @@ async fn desktop_owns_the_workspace_without_a_node_extension() {
                     "rpi-http",
                     Call {
                         action: "set-enabled".into(),
+                        expected_sha256: None,
                         arguments: json!({"enabled":false}),
                     },
                 )
@@ -78,6 +79,7 @@ async fn desktop_owns_the_workspace_without_a_node_extension() {
                     "rpi-http",
                     Call {
                         action: "set-enabled".into(),
+                        expected_sha256: None,
                         arguments: json!({"enabled":true}),
                     },
                 )

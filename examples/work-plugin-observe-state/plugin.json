@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 2,
+  "id": "example.observe-state",
+  "version": "1.1.0",
+  "name": "Host State Example",
+  "engines": { "work": ">=0.1.37, <0.2.0" },
+  "contributions": [
+    {
+      "type": "ui", "id": "state-entry", "slot": "sidebar.footer.actions",
+      "title": "Host state", "scope": "device",
+      "action": { "type": "openPanel", "target": "state" }
+    },
+    {
+      "type": "ui", "id": "state", "slot": "inspector.tabs",
+      "title": "Host state", "scope": "device",
+      "text": "Shows the current window's authorized host projections in an interactive panel."
+    },
+    {
+      "type": "ui", "id": "state-optional", "slot": "inspector.tabs",
+      "title": "Optional session state", "scope": "sessionMaybe",
+      "text": "Shows authorized host projections with an optional session binding."
+    }
+  ]
+}

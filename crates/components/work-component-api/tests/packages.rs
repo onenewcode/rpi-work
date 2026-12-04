@@ -38,6 +38,7 @@ fn bundle(id: &str) -> Bundle {
 fn call() -> Call {
     Call {
         action: "run".into(),
+        expected_sha256: None,
         arguments: json!({}),
     }
 }
@@ -109,6 +110,29 @@ fn corrupt_or_ungranted_packages_never_execute() {
     // Host policy is authoritative even if a package claims remote-safe actions.
     assert!(host.call("granted", call(), false).is_err());
     assert_eq!(count.load(Ordering::SeqCst), 0);
-    assert_eq!(host.call("granted", call(), true).unwrap(), json!("ok"));
+    let mut request = call();
+    request.expected_sha256 = Some("0".repeat(64));
+    assert!(host.call("granted", request.clone(), true).is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    request.expected_sha256 = Some(bundle("granted").sha256);
+    assert_eq!(host.call("granted", request, true).unwrap(), json!("ok"));
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn desktop_inspector_bundle_cannot_be_installed_as_a_node_component() {
+    let original = bundle("desktop-only");
+    let mut manifest = original.manifest;
+    manifest.panels[0].slot = "inspector.tabs".into();
+    let bundle = Bundle::new_desktop_inspector(manifest, original.files).unwrap();
+    bundle.validate_desktop_inspector().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::open(root.path().into()).unwrap();
+    assert!(host
+        .install(InstallRequest {
+            bundle,
+            grants: BTreeSet::new(),
+        })
+        .is_err());
+    assert!(host.catalog().unwrap().is_empty());
 }

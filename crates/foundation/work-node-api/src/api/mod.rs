@@ -22,6 +22,7 @@ pub use project_git::{GitCommit, GitCommitDraft, ProjectGit, ProjectGitAction};
 mod resources;
 mod slash;
 mod types;
+pub mod usage;
 pub use resources::*;
 pub use slash::*;
 

@@ -1,4 +1,9 @@
 //! Device-local GPUI plugin registrations.
+#[cfg(target_os = "linux")]
+mod panel_linux;
+mod panel_native;
+#[cfg(target_os = "windows")]
+mod panel_windows;
 mod ui;
 use std::{
     collections::{HashMap, HashSet},
@@ -10,7 +15,7 @@ use ui::{Entry, Key};
 use work_host::plugins::{
     LegacyCatalog, Plugin, Preferences, Prompt, Store as Registry, is_builtin, legacy_catalog,
 };
-use work_plugin_api::{Contribution, UiField, UiSlot};
+use work_plugin_api::{Contribution, UiField, UiSlot, slots::SlotComponentId};
 
 pub(super) const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,6 +40,8 @@ pub(super) struct Catalog {
     pub(super) archives: Store,
     pub(super) preferences: Preferences,
     outlets: HashMap<UiSlot, Vec<(usize, usize)>>,
+    nested: ui::NestedState,
+    has_host_slots: bool,
 }
 
 impl Catalog {
@@ -172,6 +179,75 @@ impl Catalog {
                 )
             });
         }
+        use work_plugin_api::slots::{HOST_SLOT_OWNER, SlotDeclaration, SlotManifest, SlotMode};
+        let mut registrations = HashMap::new();
+        self.has_host_slots = records.iter().any(|record| {
+            record.enabled
+                && record.manifest.slots.contributions.iter().any(|item| {
+                    work_plugin_api::canonical_plugin_id(&item.target.owner) == HOST_SLOT_OWNER
+                })
+        });
+        if self.has_host_slots {
+            let slots = ui::HOST_OUTLETS
+                .iter()
+                .map(|&(_, name)| SlotDeclaration {
+                    id: name.into(),
+                    component: name.into(),
+                    mode: SlotMode::List,
+                })
+                .collect();
+            registrations.insert(
+                HOST_SLOT_OWNER.to_owned(),
+                (
+                    String::new(),
+                    SlotManifest {
+                        declarations: slots,
+                        contributions: Vec::new(),
+                    },
+                ),
+            );
+        }
+        for (index, record) in records.iter().enumerate() {
+            if record.enabled
+                && !record.manifest.slots.is_empty()
+                && record.manifest.validate(HOST_VERSION).is_ok()
+            {
+                let mut slots = record.manifest.slots.clone();
+                slots.contributions.retain(|placement| {
+                    self.outlets
+                        .get(&UiSlot::NestedComponents)
+                        .into_iter()
+                        .flatten()
+                        .any(|(owner, item)| {
+                            *owner == index
+                                && matches!(
+                                    &record.manifest.contributions[*item],
+                                    Contribution::Ui { id, .. } if *id == placement.component
+                                )
+                        })
+                });
+                registrations.insert(record.manifest.id.clone(), (record.sha256.clone(), slots));
+            }
+        }
+        self.nested.register(registrations);
+    }
+
+    pub(in crate::shell) fn begin_frame(&mut self) {
+        self.nested.begin_frame();
+    }
+
+    pub(in crate::shell) fn end_frame(&mut self) {
+        self.nested.end_frame();
+    }
+
+    fn nested_slots<'a>(&'a self, component: &'a SlotComponentId) -> impl Iterator<Item = &'a str> {
+        self.archives
+            .records()
+            .iter()
+            .filter(|record| record.enabled && record.manifest.id == component.plugin)
+            .flat_map(|record| &record.manifest.slots.declarations)
+            .filter(|slot| slot.component == component.component)
+            .map(|slot| slot.id.as_str())
     }
 
     fn entries(&self, slot: UiSlot) -> impl Iterator<Item = Entry<'_>> {

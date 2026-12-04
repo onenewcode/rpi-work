@@ -526,6 +526,51 @@ impl Node {
         })
     }
 
+    pub(super) fn plugin_capability(
+        &self,
+        capability: String,
+        arguments: serde_json::Value,
+    ) -> JoinHandle<Result<serde_json::Value, String>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "Invoke inspector capability",
+                client.component_capability_bound(&capability, arguments),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(super) fn plugin_usage_query(
+        &self,
+        client: WorkspaceClient,
+        query: work_core::api::usage::UsageQuery,
+    ) -> JoinHandle<Result<Value, String>> {
+        self.runtime.spawn(async move {
+            let mut report = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                client.usage_query(query),
+            )
+            .await
+            .map_err(|_| "The usage query timed out".to_owned())?
+            .map_err(|_| "Usage reporting is unavailable on this node".to_owned())?;
+            let mut bytes = 0;
+            for (index, row) in report.sessions.iter().enumerate() {
+                bytes += serde_json::to_vec(row)
+                    .map_err(|error| error.to_string())?
+                    .len()
+                    + 1;
+                if bytes > 60 * 1024 {
+                    report.sessions.truncate(index);
+                    report.truncated = true;
+                    break;
+                }
+            }
+            serde_json::to_value(report).map_err(|error| error.to_string())
+        })
+    }
+
     pub(super) fn local_sharing(
         &self,
         change: Option<(&'static str, bool)>,

@@ -103,16 +103,59 @@ pub struct Bundle {
 }
 impl Bundle {
     pub fn new(manifest: Manifest, files: BTreeMap<String, String>) -> Result<Self, String> {
-        let sha256 = digest(&manifest, &files)?;
-        let b = Self {
+        let bundle = Self::with_digest(manifest, files)?;
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    pub fn new_desktop_inspector(
+        manifest: Manifest,
+        files: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let bundle = Self::with_digest(manifest, files)?;
+        bundle.validate_desktop_inspector()?;
+        Ok(bundle)
+    }
+
+    fn with_digest(manifest: Manifest, files: BTreeMap<String, String>) -> Result<Self, String> {
+        Ok(Self {
+            sha256: digest(&manifest, &files)?,
             manifest,
             files,
-            sha256,
-        };
-        b.validate()?;
-        Ok(b)
+        })
     }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_slot("settings")
+    }
+
+    pub fn validate_desktop_inspector(&self) -> Result<(), String> {
+        if self.manifest.runtime.is_some() {
+            return Err("Desktop inspector bundles cannot declare a runtime".into());
+        }
+        if let Some(action) = self.manifest.actions.values().find(|action| {
+            action.capability.starts_with("desktop.")
+                && !matches!(
+                    action.capability.as_str(),
+                    "desktop.insertDraft"
+                        | "desktop.usageNodes"
+                        | "desktop.queryUsage"
+                        | "desktop.observeSession"
+                        | "desktop.observeWorkspace"
+                        | "desktop.observeChat"
+                        | "desktop.observeInput"
+                        | "desktop.observeTheme"
+                )
+        }) {
+            return Err(format!(
+                "Unsupported desktop capability: {}",
+                action.capability
+            ));
+        }
+        self.validate_for_slot("inspector.tabs")
+    }
+
+    fn validate_for_slot(&self, slot: &str) -> Result<(), String> {
         let m = &self.manifest;
         if let Some(runtime) = &m.runtime {
             runtime.validate()?;
@@ -147,7 +190,7 @@ impl Bundle {
                 || !ids.insert(&p.id)
                 || p.title.is_empty()
                 || p.title.len() > 160
-                || p.slot != "settings"
+                || p.slot != slot
                 || p.protocol != UI_PROTOCOL
                 || !self.files.contains_key(&p.entry)
             {
@@ -192,6 +235,12 @@ pub struct InstallRequest {
 pub struct Call {
     pub action: String,
     pub arguments: serde_json::Value,
+    #[serde(
+        rename = "expectedSha256",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_sha256: Option<String>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;

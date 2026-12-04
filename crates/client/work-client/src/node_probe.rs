@@ -92,7 +92,7 @@ impl WorkClient {
                 http = http.https_only(true).use_preconfigured_tls((**tls).clone());
             }
             let http = http.build()?;
-            return NodeProbe::probe_http(self.base_url.clone(), &http).await;
+            return NodeProbe::probe_http(self.base_url.as_ref().clone(), &http).await;
         }
         NodeProbe::probe(self.base_url.as_str()).await
     }

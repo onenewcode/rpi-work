@@ -1,8 +1,11 @@
 //! Versioned archive contract shared by the desktop preview and node installer.
 mod archive;
+mod panels;
+pub mod slots;
 mod ui;
 
 pub use archive::{Archive, MAX_ARCHIVE_BYTES};
+pub use panels::{InspectorAction, InspectorBundle};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub use ui::{UiAction, UiCondition, UiField, UiMetric, UiScope, UiSlot};
@@ -33,6 +36,17 @@ pub struct Manifest {
     pub dependencies: Vec<Dependency>,
     #[serde(default)]
     pub contributions: Vec<Contribution>,
+    #[serde(default, skip_serializing_if = "slots::SlotManifest::is_empty")]
+    pub slots: slots::SlotManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<Onboarding>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Onboarding {
+    pub text: String,
+    pub settings: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,6 +200,7 @@ impl Manifest {
         }
         let max_contributions = if self.schema_version == 1 { 8 } else { 32 };
         if !is_plugin_id(&self.id)
+            || canonical_plugin_id(&self.id) == slots::HOST_SLOT_OWNER
             || semver::Version::parse(&self.version).is_err()
             || !text(&self.name, 120, false)
             || self.resources.len() > 16
@@ -246,6 +261,36 @@ impl Manifest {
             if !valid || !identifier(id, 64, false) || !ids.insert(id) {
                 return Err(format!("Invalid or duplicate contribution {id}"));
             }
+        }
+        self.slots.validate(&self.id)?;
+        if self.schema_version == 1 && !self.slots.is_empty() {
+            return Err("Plugin-owned slots require schema v2".into());
+        }
+        for item in &self.slots.declarations {
+            if !self
+                .contributions
+                .iter()
+                .any(|view| matches!(view, Contribution::Ui { id, .. } if *id == item.component))
+            {
+                return Err(format!("Unknown slot owner component {}", item.component));
+            }
+        }
+        for item in &self.slots.contributions {
+            if !self.contributions.iter().any(|view| {
+                matches!(view, Contribution::Ui { id, slot: UiSlot::NestedComponents, .. }
+                    if *id == item.component)
+            }) {
+                return Err(format!("Unknown nested component {}", item.component));
+            }
+        }
+        if self.onboarding.as_ref().is_some_and(|onboarding|
+            self.schema_version != 2
+                || !text(&onboarding.text, 2048, true)
+                || !self.contributions.iter().any(|view| matches!(view,
+                    Contribution::Ui { id, slot: UiSlot::SettingsSections, scope: UiScope::Device, .. }
+                    if *id == onboarding.settings)))
+        {
+            return Err("Onboarding requires text and a device settings section".into());
         }
         ui::validate_targets(&self.contributions)
     }

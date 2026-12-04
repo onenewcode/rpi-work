@@ -499,9 +499,9 @@ impl Shell {
         let online = self.portal_open();
         let kinds = self.resource_segments(
             [
-                (ResourceTab::Packages, "Package"),
-                (ResourceTab::Extensions, "扩展"),
-                (ResourceTab::Skills, "Skills"),
+                (ResourceTab::Packages, self.tr("包", "Package")),
+                (ResourceTab::Extensions, self.tr("扩展", "Extensions")),
+                (ResourceTab::Skills, self.tr("技能", "Skills")),
                 (ResourceTab::Plugins, self.tr("插件", "Plugins")),
             ]
             .map(|(entry, label)| {
@@ -518,16 +518,18 @@ impl Shell {
             return div().flex().mb_2().child(kinds);
         }
         let sources = self.resource_segments(
-            [("online", "官网目录", true), ("installed", "已安装", false)].map(
-                |(id, label, show_online)| {
-                    self.resource_segment(id, label, online == show_online)
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            if shell.portal_open() != show_online {
-                                shell.switch_portal_tab(show_online, window, cx);
-                            }
-                        }))
-                },
-            ),
+            [
+                ("online", self.tr("官网目录", "Online Catalog"), true),
+                ("installed", self.tr("已安装", "Installed"), false),
+            ]
+            .map(|(id, label, show_online)| {
+                self.resource_segment(id, label, online == show_online)
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if shell.portal_open() != show_online {
+                            shell.switch_portal_tab(show_online, window, cx);
+                        }
+                    }))
+            }),
         );
         let search = div()
             .flex()
@@ -546,7 +548,7 @@ impl Shell {
             .child(icon("search", 14.0, palette.muted))
             .child(self.resource_search_input(cx))
             .child(
-                self.button("search-resources", "搜索")
+                self.button("search-resources", self.tr("搜索", "Search"))
                     .h(px(26.0))
                     .tab_index(0)
                     .focus(|button| button.bg(palette.hover))

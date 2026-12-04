@@ -1,4 +1,4 @@
-use std::env::VarError;
+use std::{collections::BTreeSet, env::VarError};
 use url::Url;
 
 use crate::plugins;
@@ -18,15 +18,16 @@ accepted as argv values. Authentication/cookies exist only for this invocation;
 auth does NOT save login for later commands. Prefer HTTPS for remote passwords.
 
 Local plugin commands:
-  rpi-work install ID|FILE.tar [--source github|cdn|URL]
-  rpi-work update [ID|--all] [--source github|cdn|URL]
+  rpi-work install ID|FILE.tar [--source github|cdn|URL] [--grant-panel CAPABILITY]
+  rpi-work update [ID|--all] [--source github|cdn|URL] [--grant-panel CAPABILITY]
   rpi-work remove ID
   rpi-work list
   rpi-work search [TERM] [--source github|cdn|URL]
 Catalogs default to GitHub. RPI_WORK_PLUGIN_INDEX_URL overrides that default;
 RPI_WORK_PLUGIN_CDN_INDEX_URL configures the CDN catalog. Updates use the saved
 source unless --source is supplied. Installing trusts the selected source.
-Removing a plugin retains its globally installed rpi resources.
+Repeat --grant-panel for each requested capability when installing or updating
+an individual interactive plugin. Removing a plugin retains its globally installed rpi resources.
 
 HTTP commands (JSON stdout; errors stderr/nonzero):
   health                         Health probe (also checks auth)
@@ -159,6 +160,7 @@ pub(crate) fn parse_environment(
     let mut password_stdin = false;
     let mut shutdown_stdin = false;
     let mut plugin_source = None;
+    let mut panel_grants = BTreeSet::new();
     let mut positional = Vec::new();
     let mut literal = false;
     let mut args = arguments.into_iter();
@@ -201,6 +203,22 @@ pub(crate) fn parse_environment(
                         .ok_or("--source requires github, cdn, or a plugin index URL")?,
                 );
             }
+            "--grant-panel" => {
+                let value = args
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty()
+                            && value.len() <= 96
+                            && !value.starts_with('-')
+                            && value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                    })
+                    .ok_or("--grant-panel requires a capability name")?;
+                if !panel_grants.insert(value) {
+                    return Err("duplicate --grant-panel capability".into());
+                }
+            }
             // Legacy native options are validated against their command below.
             "--allow" | "--all" => positional.push(arg),
             _ if arg.starts_with('-') => {
@@ -212,6 +230,12 @@ pub(crate) fn parse_environment(
         }
     }
     let name = positional.first().map_or("help", String::as_str);
+    if !panel_grants.is_empty()
+        && !(name == "install"
+            || (name == "update" && positional.len() == 2 && positional[1] != "--all"))
+    {
+        return Err("--grant-panel applies to one plugin installation or update".into());
+    }
     if name == "help" && positional.len() <= 1 {
         return Ok(Cli {
             transport: Transport::Http,
@@ -232,6 +256,7 @@ pub(crate) fn parse_environment(
                 name,
                 &positional[1..],
                 plugin_source,
+                panel_grants,
             )?),
         });
     }
@@ -487,6 +512,44 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn panel_grants_apply_to_one_install_or_update() {
+        let cli = parsed(
+            &[
+                "install",
+                "review.tar",
+                "--grant-panel",
+                "desktop.insertDraft",
+                "--grant-panel",
+                "node.sharing.read",
+            ],
+            None,
+        )
+        .unwrap();
+        let Action::Plugins(plugins::Command::Install(_, _, grants)) = cli.action else {
+            panic!("expected plugin install");
+        };
+        assert_eq!(
+            grants.into_iter().collect::<Vec<_>>(),
+            ["desktop.insertDraft", "node.sharing.read"]
+        );
+        for arguments in [
+            &["update", "--all", "--grant-panel", "desktop.insertDraft"][..],
+            &["list", "--grant-panel", "desktop.insertDraft"][..],
+            &["install", "plugin.tar", "--grant-panel", "--help"][..],
+            &[
+                "update",
+                "plugin",
+                "--grant-panel",
+                "node.read",
+                "--grant-panel",
+                "node.read",
+            ][..],
+        ] {
+            assert!(parsed(arguments, None).is_err());
+        }
+    }
+
     // Construct the error directly so these tests exercise NotUnicode on every
     // platform, independent of how that platform encodes process environments.
     fn non_unicode() -> Result<String, VarError> {

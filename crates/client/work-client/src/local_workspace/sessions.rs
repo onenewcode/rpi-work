@@ -6,6 +6,13 @@ use serde::Deserialize;
 use serde_json::Value;
 
 impl LocalWorkspace {
+    pub async fn usage_query(
+        &self,
+        request: work_core::api::usage::UsageQuery,
+    ) -> Result<work_core::api::usage::UsageReport, ClientError> {
+        self.owner.usage_query(request).await.map_err(Into::into)
+    }
+
     pub async fn sessions(&self) -> Result<Vec<SessionSummary>, ClientError> {
         self.owner.sessions().await.map_err(Into::into)
     }

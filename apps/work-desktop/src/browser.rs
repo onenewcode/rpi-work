@@ -12,6 +12,8 @@ use mac::Surface;
 mod system;
 #[cfg(not(target_os = "macos"))]
 use system::Surface;
+#[cfg(target_os = "linux")]
+pub(in crate::shell) use system::build_embedded_child;
 
 #[derive(Default)]
 pub(super) struct Tabs {
@@ -94,10 +96,6 @@ impl Shell {
                                 {
                                     let (_, surface) = shell.browser.items.remove(index);
                                     window.defer(cx, move |_, _| drop(surface));
-                                    #[cfg(target_os = "linux")]
-                                    if shell.browser.items.is_empty() {
-                                        shell.browser.gtk_events = None;
-                                    }
                                     if shell.files.tab == tab {
                                         let next = shell
                                             .browser
@@ -218,22 +216,7 @@ impl Shell {
             }
             surface.navigate(url);
             #[cfg(target_os = "linux")]
-            if self.browser.gtk_events.is_none() {
-                let timer = cx.background_executor().clone();
-                self.browser.gtk_events = Some(cx.spawn(async move |_, _| {
-                    loop {
-                        timer.timer(std::time::Duration::from_millis(16)).await;
-                        if gtk::is_initialized_main_thread() {
-                            for _ in 0..32 {
-                                if !gtk::events_pending() {
-                                    break;
-                                }
-                                gtk::main_iteration_do(false);
-                            }
-                        }
-                    }
-                }));
-            }
+            self.ensure_gtk_events(cx);
         } else {
             surface.hide();
             surface.set_notice(Some(
@@ -245,6 +228,27 @@ impl Shell {
             ));
         }
         cx.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::shell) fn ensure_gtk_events(&mut self, cx: &mut Context<Self>) {
+        if self.browser.gtk_events.is_some() {
+            return;
+        }
+        let timer = cx.background_executor().clone();
+        self.browser.gtk_events = Some(cx.spawn(async move |_, _| {
+            loop {
+                timer.timer(std::time::Duration::from_millis(16)).await;
+                if gtk::is_initialized_main_thread() {
+                    for _ in 0..32 {
+                        if !gtk::events_pending() {
+                            break;
+                        }
+                        gtk::main_iteration_do(false);
+                    }
+                }
+            }
+        }));
     }
 
     pub(super) fn browser_surface_available(&self) -> bool {

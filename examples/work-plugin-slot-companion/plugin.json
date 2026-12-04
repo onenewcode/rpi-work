@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "id": "example.slot-companion",
+  "version": "1.0.0",
+  "name": "Review Slot Companion",
+  "engines": { "work": ">=0.1.37, <0.2.0" },
+  "slots": {
+    "contributions": [
+      {
+        "id": "review-checks", "component": "checks",
+        "target": { "owner": "review-workbench-ui", "slot": "review-details" }
+      },
+      {
+        "id": "rust-wrap", "component": "annotated-code", "key": "rust", "operation": "wrap", "priority": 10,
+        "target": { "owner": "workrpi.host", "slot": "markdown-code-block" }
+      },
+      {
+        "id": "rust-replace", "component": "compact-code", "key": "rust", "operation": "replace", "priority": 20,
+        "target": { "owner": "workrpi.host", "slot": "markdown-code-block" }
+      }
+    ]
+  },
+  "contributions": [
+    { "type": "ui", "id": "checks", "slot": "nested.components", "title": "Companion review checks",
+      "text": "Check the public interface and any edge cases.", "scope": "project" },
+    { "type": "ui", "id": "annotated-code", "slot": "nested.components", "title": "Rust review", "scope": "session" },
+    { "type": "ui", "id": "compact-code", "slot": "nested.components", "title": "Rust source hidden by review preferences", "scope": "session",
+      "when": { "section": "companion-settings", "field": "hide-rust-source", "equals": true } },
+    { "type": "ui", "id": "companion-settings", "slot": "settings.sections", "title": "Review companion preferences",
+      "fields": [{ "type": "toggle", "id": "hide-rust-source", "label": "Hide Rust source", "default": false }] }
+  ]
+}

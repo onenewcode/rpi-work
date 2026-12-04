@@ -121,8 +121,12 @@ impl AssetSource for Icons {
             "archive-box" => {
                 r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v12h16V8M10 12h4"/>"#
             }
-            "nearby-radar" => r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5" opacity=".45"/><path d="m12 12 6.4-6.4"/><circle cx="12" cy="12" r="1" fill="black"/>"#,
-            "qr-image" => r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h4m-7 4h3m4-2v2"/>"#,
+            "nearby-radar" => {
+                r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5" opacity=".45"/><path d="m12 12 6.4-6.4"/><circle cx="12" cy="12" r="1" fill="black"/>"#
+            }
+            "qr-image" => {
+                r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h4m-7 4h3m4-2v2"/>"#
+            }
             "keyboard" => {
                 r#"<rect width="20" height="14" x="2" y="5" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/>"#
             }

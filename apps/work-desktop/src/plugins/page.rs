@@ -1,9 +1,9 @@
 //! Review a portable plugin before registering its UI and global resources.
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{Context, Div, PathPromptOptions, Stateful, Task, div, prelude::*, px};
-use work_host::plugins::Preferences;
-use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, kind_name};
+use work_host::plugins::{ExportError, Preferences, Record};
+use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, UiSlot, kind_name};
 
 use super::Shell;
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Page {
+    development_status: Option<Result<(), String>>,
     pending: Option<Task<()>>,
     preview: Option<Arc<Preview>>,
     notice: Option<Result<Vec<String>, String>>,
@@ -52,6 +53,59 @@ impl Shell {
         .detach();
     }
 
+    pub(crate) fn watch_plugin_development_archive(&self, cx: &mut Context<Self>) {
+        let Some(path) = std::env::var_os("RPI_WORK_PLUGIN_DEV_ARCHIVE").map(PathBuf::from) else {
+            return;
+        };
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let mut previous = None;
+            loop {
+                let path = path.clone();
+                let last = previous;
+                let update = background
+                    .spawn(async move {
+                        let stamp = std::fs::metadata(&path)
+                            .and_then(|meta| Ok((meta.modified()?, meta.len())))
+                            .ok();
+                        if last == Some(stamp) {
+                            return None;
+                        }
+                        Some((
+                            stamp,
+                            work_host::plugins::Store::reload_development_archive(
+                                &path,
+                                HOST_VERSION,
+                            ),
+                        ))
+                    })
+                    .await;
+                if let Some((stamp, result)) = update {
+                    previous = Some(stamp);
+                    let observed = this.update(cx, |shell, cx| {
+                        shell.resource_settings.plugins.development_status =
+                            Some(result.map(|store| {
+                                if cx
+                                    .try_global::<Store>()
+                                    .is_none_or(|current| current.revision < store.revision)
+                                {
+                                    cx.set_global(Store(store));
+                                }
+                            }));
+                        cx.notify();
+                    });
+                    if observed.is_err() {
+                        break;
+                    }
+                } else if this.upgrade().is_none() {
+                    break;
+                }
+                background.timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn plugin_page(&self, cx: &mut Context<Self>) -> Div {
         let page = &self.resource_settings.plugins;
         let catalog = &self.desktop_plugins;
@@ -68,6 +122,10 @@ impl Shell {
                 Ok(lines) => body.children(lines.iter().map(|line| self.text(line.clone(), 13.0, palette.muted))),
                 Err(error) => body.child(self.text(error.clone(), 13.0, palette.danger)),
             })
+            .children(page.development_status.as_ref().map(|status| match status {
+                Ok(()) => self.text(self.tr("开发归档热重载已开启。", "Development archive reload is active."), 13.0, palette.muted),
+                Err(error) => self.text(error.clone(), 13.0, palette.danger),
+            }))
             .children(catalog.problems().map(|error| self.text(error.clone(), 13.0, palette.danger)))
             .children(self.plugin_preference_error().map(|error| self.text(error.to_owned(), 13.0, palette.danger)))
             .child(self.text(self.tr("此设备的插件", "Plugins on This Device"), 15.0, palette.text))
@@ -89,6 +147,35 @@ impl Shell {
                 };
                 self.plugin_card(manifest)
                     .child(self.text(label, 13.0, palette.muted))
+                    .when(record.development, |card| card.child(self.text(self.tr("开发归档", "Development archive"), 12.0, palette.muted)))
+                    .when(enabled && compatible, |card| {
+                        let onboarding = manifest.onboarding.as_ref().filter(|_| {
+                            !catalog.preferences.is_hidden(&manifest.id, "@onboarding")
+                        });
+                        card.when_some(onboarding, |card, onboarding| {
+                            let id = manifest.id.clone();
+                            let target = onboarding.settings.clone();
+                            let dismiss_id = id.clone();
+                            card.child(div().flex().flex_col().gap_2().p_3().bg(palette.subtle)
+                                .child(self.text(onboarding.text.clone(), 13.0, palette.text))
+                                .child(div().flex().gap_2()
+                                    .child(self.plugin_button(gpui::SharedString::from(format!("setup-plugin-{id}")), self.tr("配置插件", "Configure Plugin"), !busy)
+                                        .on_click(cx.listener(move |shell, _, window, cx| {
+                                            if let Some(surface) = shell.resolve_plugin_target(id.clone(), target.clone(), UiSlot::SettingsSections) {
+                                                shell.open_plugin_settings(surface, window, cx);
+                                            }
+                                        })))
+                                    .child(self.plugin_button(gpui::SharedString::from(format!("dismiss-plugin-{dismiss_id}")), self.tr("关闭引导", "Dismiss Setup"), !busy)
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            let id = dismiss_id.clone();
+                                            shell.save_plugin_preference(move || Preferences::set_hidden(&id, "@onboarding", true), cx);
+                                        })))))
+                        })
+                    })
+                    .children(record.inspector_grants.iter().map(|grant| {
+                        let label = self.tr("面板授权", "Panel grant");
+                        self.text(format!("{label} · {grant}"), 12.0, palette.muted)
+                    }))
                     .when(enabled && compatible, |card| card.children(manifest.contributions.iter().filter_map(|item| {
                         let Contribution::SettingsPanel { title, fields, .. } = item else { return None; };
                         Some(div().flex().flex_col().gap_2().p_3().bg(palette.subtle).rounded(px(6.0))
@@ -102,6 +189,16 @@ impl Shell {
                         Some(self.plugin_contribution_controls(&manifest.id, id, title, *order, cx))
                     })))
                     .child(div().flex().flex_wrap().gap_2()
+                        .child({
+                            let record = record.clone();
+                            self.plugin_button(gpui::SharedString::from(format!("plugin-export-{}", manifest.id)), self.tr("导出 TAR", "Export TAR"), !busy)
+                                .on_click(cx.listener(move |shell, _, _, cx| shell.export_plugin(record.clone(), cx)))
+                        })
+                        .when(!record.inspector_grants.is_empty(), |row| {
+                            let record = record.clone();
+                            row.child(self.plugin_button(gpui::SharedString::from(format!("plugin-revoke-{}", manifest.id)), self.tr("撤销面板授权", "Revoke Panel Grants"), !busy)
+                                .on_click(cx.listener(move |shell, _, _, cx| shell.revoke_plugin_panel_grants(record.clone(), cx))))
+                        })
                         .child(self.plugin_button(gpui::SharedString::from(format!("plugin-toggle-{}", manifest.id)), if enabled { self.tr("停用", "Disable") } else { self.tr("启用", "Enable") }, !busy && (enabled || compatible))
                             .on_click(cx.listener(move |shell, _, _, cx| shell.change_plugin(id.clone(), Some(!enabled), cx))))
                         .child(self.plugin_button(gpui::SharedString::from(format!("plugin-remove-{}", manifest.id)), self.tr("移除工作台插件", "Remove Workbench Plugin"), !busy)
@@ -269,12 +366,33 @@ impl Shell {
                 .dependencies
                 .iter()
                 .any(|dependency| dependency.kind == NativeKind::Extension);
+        let confirm = if archive
+            .inspector_bundle()
+            .is_some_and(|panel| !panel.actions().is_empty())
+        {
+            self.tr("信任、授权并安装", "Trust, Grant and Install")
+        } else {
+            self.tr("信任并安装", "Trust and Install")
+        };
         self.plugin_card(manifest)
             .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
+            .when_some(archive.inspector_bundle(), |card, panel| {
+                if panel.actions().is_empty() {
+                    return card.child(self.text(self.tr("含只读富面板，使用桌面原生排版。", "Includes a read-only rich panel rendered by the desktop."), 13.0, self.palette.muted));
+                }
+                card.child(self.text(self.tr(
+                    "安装即授权此归档在打开面板时调用以下能力。节点能力使用当前面板所属节点的连接权限。",
+                    "Installing grants this archive access to the capabilities below while its panel is open. Node capabilities use the panel's current node connection.",
+                ), 13.0, self.palette.danger))
+                    .children(panel.actions().iter().map(|(id, action)| {
+                        let local = if action.local_only { self.tr(" · 仅本机节点", " · Local node only") } else { "" };
+                        self.text(format!("{id} → {}{local}", action.capability), 13.0, self.palette.text)
+                    }))
+            })
             .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
             .when(!available, |card| card.child(self.text(self.tr("需要已启动的本机 rpi 节点才能安装或核验全局资源。", "Start the local rpi node to install or verify global resources."), 13.0, self.palette.danger)))
             .child(div().flex().flex_wrap().gap_2()
-                .child(self.plugin_button("confirm-plugin-tar", self.tr("信任并安装", "Trust and Install"), !busy && available)
+                .child(self.plugin_button("confirm-plugin-tar", confirm, !busy && available)
                     .on_click(cx.listener(|shell, _, _, cx| shell.install_plugin(cx))))
                 .child(self.plugin_button("cancel-plugin-preview", self.tr("取消", "Cancel"), !busy)
                     .on_click(cx.listener(|shell, _, _, cx| {
@@ -329,6 +447,58 @@ impl Shell {
         cx.notify();
     }
 
+    fn export_plugin(&mut self, record: Record, cx: &mut Context<Self>) {
+        let page = &mut self.resource_settings.plugins;
+        if page.pending.is_some() {
+            return;
+        }
+        page.notice = None;
+        let filename = format!("{}-{}.tar", record.manifest.id, record.manifest.version);
+        let directory = std::env::current_dir().unwrap_or_default();
+        let picker = cx.prompt_for_new_path(&directory, Some(&filename));
+        let pick_error = self.tr(
+            "无法选择插件保存位置。",
+            "Could not choose a location for the plugin.",
+        );
+        let missing = self.tr(
+            "找不到原始归档。请重新导入原始 TAR 后再导出。",
+            "The original archive is unavailable. Import the original TAR again to enable export.",
+        );
+        let exists = self.tr(
+            "文件已存在，请选择新的文件名。",
+            "The file already exists. Choose a new filename.",
+        );
+        let success = self.tr("插件 TAR 已导出。", "Plugin TAR exported.");
+        let background = cx.background_executor().clone();
+        self.resource_settings.plugins.pending = Some(cx.spawn(async move |this, cx| {
+            let notice =
+                match picker.await {
+                    Ok(Ok(Some(path))) => Some(
+                        match background
+                            .spawn(async move {
+                                work_host::plugins::Store::export_archive(&record, &path)
+                            })
+                            .await
+                        {
+                            Ok(()) => Ok(vec![success.to_owned()]),
+                            Err(ExportError::MissingArchive) => Err(missing.to_owned()),
+                            Err(ExportError::DestinationExists) => Err(exists.to_owned()),
+                            Err(ExportError::Failed(error)) => Err(error),
+                        },
+                    ),
+                    Ok(Ok(None)) => None,
+                    _ => Some(Err(pick_error.to_owned())),
+                };
+            let _ = this.update(cx, |shell, cx| {
+                let page = &mut shell.resource_settings.plugins;
+                page.pending = None;
+                page.notice = notice;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn install_plugin(&mut self, cx: &mut Context<Self>) {
         let page = &self.resource_settings.plugins;
         let Some(preview) = page.preview.clone().filter(|_| page.pending.is_none()) else {
@@ -346,7 +516,13 @@ impl Shell {
         let installed_resource = self.tr("已安装", "Installed");
         let reused_resource = self.tr("已复用", "Reused");
         self.run_plugin_write(true, cx, move || {
-            let pending = work_host::plugins::Store::install(&preview.archive, None, None)?;
+            let grants = preview.archive.inspector_bundle().into_iter()
+                .flat_map(|bundle| bundle.actions().values())
+                .map(|action| action.capability.clone())
+                .collect();
+            let pending = work_host::plugins::Store::install_with_inspector_grants(
+                &preview.archive, None, None, grants,
+            )?;
             let mut notice = vec![installed.to_owned()];
             if let Some(client) = client {
                 notice.extend(Node::install_plugin_resources(client, preview.bytes.clone(), HOST_VERSION)?.into_iter().map(|resource| {
@@ -355,8 +531,26 @@ impl Shell {
                     format!("{kind} {} · {action} · SHA-256 {}", resource.name, resource.sha256)
                 }));
             }
-            let store = pending.commit().map_err(|error| format!("Could not save the workbench registration: {error}. Import the same archive to retry."))?;
+            let store = pending.commit_with_archive(&preview.bytes).map_err(|error| format!("Could not save the workbench registration: {error}. Import the same archive to retry."))?;
             Ok((Store(store), notice))
+        });
+    }
+
+    fn revoke_plugin_panel_grants(
+        &mut self,
+        record: work_host::plugins::Record,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resource_settings.plugins.pending.is_some() {
+            return;
+        }
+        let notice = self.tr(
+            "已撤销面板授权。重新导入归档可再次授权。",
+            "Panel grants revoked. Import the archive to grant access again.",
+        );
+        self.run_plugin_write(false, cx, move || {
+            work_host::plugins::Store::revoke_inspector_grants(&record)
+                .map(|store| (Store(store), vec![notice.to_owned()]))
         });
     }
 

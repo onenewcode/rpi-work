@@ -45,6 +45,7 @@ mod project_git;
 mod providers;
 mod resources;
 mod slash;
+mod usage;
 use migration::{load_aliases, migrate_registries};
 
 #[derive(Debug, thiserror::Error)]
@@ -166,6 +167,7 @@ struct Inner {
     agents: Arc<agents::Manager>,
     authoring: tokio::sync::Mutex<()>,
     resource_workers: Arc<tokio::sync::Semaphore>,
+    usage_query: tokio::sync::Mutex<()>,
     packages: tokio::sync::Mutex<()>,
     portal_install: tokio::sync::Mutex<()>,
     providers: providers::Store,
@@ -359,6 +361,7 @@ impl LocalWorkspace {
                     agents: Arc::new(agents::Manager::new(&data)?),
                     authoring: tokio::sync::Mutex::new(()),
                     resource_workers: Arc::new(tokio::sync::Semaphore::new(4)),
+                    usage_query: tokio::sync::Mutex::new(()),
                     packages: tokio::sync::Mutex::new(()),
                     portal_install: tokio::sync::Mutex::new(()),
                     providers: providers::Store::new()?,

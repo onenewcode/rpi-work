@@ -39,6 +39,10 @@ use work_core::{ConnectionState, OutputMode, SettlementOutcome};
 /// Per-user configuration shared by native `RpiWork` clients on this device.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn native_config_directory() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("RPI_WORK_CONFIG_DIR") {
+        let path = std::path::PathBuf::from(path);
+        return path.is_absolute().then_some(path);
+    }
     #[cfg(target_os = "windows")]
     let root = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -292,7 +296,7 @@ fn reported_active_tools(state: &Value) -> Result<Vec<String>, ClientError> {
 #[derive(Clone)]
 pub struct WorkClient {
     http: reqwest::Client,
-    base_url: Url,
+    base_url: Arc<Url>,
     bearer_token: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     control_capability: Option<reqwest::header::HeaderValue>,
@@ -352,7 +356,7 @@ impl WorkClient {
             http: build_http_client(cookie_jar.clone())?,
             #[cfg(target_arch = "wasm32")]
             http: build_http_client()?,
-            base_url,
+            base_url: Arc::new(base_url),
             bearer_token,
             #[cfg(not(target_arch = "wasm32"))]
             control_capability: None,
@@ -803,6 +807,14 @@ impl WorkClient {
         }
         Ok(diff)
     }
+    pub async fn usage_query(
+        &self,
+        request: work_core::api::usage::UsageQuery,
+    ) -> Result<work_core::api::usage::UsageReport, ClientError> {
+        self.post("api/v1/usage/query", serde_json::json!(request))
+            .await
+    }
+
     pub async fn sessions(&self) -> Result<Vec<SessionSummary>, ClientError> {
         #[derive(Deserialize)]
         struct Response {

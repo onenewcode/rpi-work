@@ -86,6 +86,12 @@ fn desktop_ui_example_is_an_installable_archive_with_every_outlet() {
             UiSlot::ComposerFooterItems,
             UiSlot::SettingsMenuItems,
             UiSlot::SettingsSections,
+            UiSlot::SessionRowMenu,
+            UiSlot::SessionTitleView,
+            UiSlot::InspectorMenu,
+            UiSlot::ComposerControls,
+            UiSlot::MarkdownCodeAfter,
+            UiSlot::NestedComponents,
         ])
     );
 }
@@ -145,4 +151,188 @@ fn rejects_links_unclaimed_files_case_collisions_traversal_and_concatenation() {
     let mut valid = tar(|_| {});
     valid.extend(tar(|_| {}));
     assert!(Archive::parse(&valid, HOST).is_err());
+}
+
+#[test]
+fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries() {
+    let plugin = include_bytes!("../../../../examples/work-plugin-rich-panel/plugin.json");
+    let component =
+        include_bytes!("../../../../examples/work-plugin-rich-panel/panels/component.json");
+    let html = include_bytes!("../../../../examples/work-plugin-rich-panel/panels/guide.html");
+    let build = |plugin: &[u8], component: &[u8], html: &[u8], extra: bool| {
+        let mut builder = tar::Builder::new(Vec::new());
+        add(&mut builder, "plugin.json", plugin);
+        add(&mut builder, "panels/component.json", component);
+        add(&mut builder, "panels/guide.html", html);
+        if extra {
+            add(&mut builder, "panels/extra.html", b"unused");
+        }
+        builder.into_inner().unwrap()
+    };
+    let host = "0.1.37";
+    let bytes = build(plugin, component, html, false);
+    let archive = Archive::parse(&bytes, host).unwrap();
+    assert!(archive.manifest().resources.is_empty());
+    assert_eq!(
+        archive
+            .inspector_bundle()
+            .unwrap()
+            .html("review-guide")
+            .unwrap()
+            .as_bytes(),
+        html
+    );
+    let inspector = archive.inspector_bundle().unwrap();
+    assert!(inspector.actions().is_empty());
+    let stored = inspector.to_stored().unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    changed["files"]["guide.html"] = serde_json::json!("<h2>Tampered</h2>");
+    assert!(
+        work_plugin_api::InspectorBundle::from_stored(
+            &serde_json::to_vec(&changed).unwrap(),
+            archive.manifest()
+        )
+        .is_err()
+    );
+
+    let mut with_actions: serde_json::Value = serde_json::from_slice(component).unwrap();
+    with_actions["actions"] = serde_json::json!({
+        "draft": {"capability": "desktop.insertDraft"},
+        "read": {"capability": "node.read", "localOnly": true}
+    });
+    let bytes = build(
+        plugin,
+        &serde_json::to_vec(&with_actions).unwrap(),
+        html,
+        false,
+    );
+    let archive = Archive::parse(&bytes, host).unwrap();
+    let inspector = archive.inspector_bundle().unwrap();
+    let draft: &work_plugin_api::InspectorAction = &inspector.actions()["draft"];
+    assert_eq!(draft.capability, "desktop.insertDraft");
+    assert!(!draft.local_only);
+    assert_eq!(inspector.actions()["read"].capability, "node.read");
+    assert!(inspector.actions()["read"].local_only);
+    let reloaded = work_plugin_api::InspectorBundle::from_stored(
+        &inspector.to_stored().unwrap(),
+        archive.manifest(),
+    )
+    .unwrap();
+    assert_eq!(reloaded.actions(), inspector.actions());
+    assert_eq!(reloaded.sha256(), inspector.sha256());
+
+    let mut device_plugin: serde_json::Value = serde_json::from_slice(plugin).unwrap();
+    device_plugin["contributions"][1]["scope"] = serde_json::json!("device");
+    let bytes = build(
+        &serde_json::to_vec(&device_plugin).unwrap(),
+        &serde_json::to_vec(&with_actions).unwrap(),
+        html,
+        false,
+    );
+    let global = Archive::parse(&bytes, host).unwrap();
+    assert!(
+        global
+            .inspector_bundle()
+            .unwrap()
+            .actions()
+            .contains_key("draft")
+    );
+
+    for (field, value) in [
+        ("id", serde_json::json!("another-plugin")),
+        ("version", serde_json::json!("2.0.0")),
+        (
+            "runtime",
+            serde_json::json!({"entryFlag": "run", "artifacts": {}}),
+        ),
+        (
+            "actions",
+            serde_json::json!({"call": {"capability":"desktop.unknown"}}),
+        ),
+    ] {
+        let mut invalid: serde_json::Value = serde_json::from_slice(component).unwrap();
+        invalid[field] = value;
+        let bytes = build(plugin, &serde_json::to_vec(&invalid).unwrap(), html, false);
+        assert!(Archive::parse(&bytes, host).is_err(), "accepted {field}");
+    }
+    for (field, value) in [
+        ("id", serde_json::json!("missing-tab")),
+        ("slot", serde_json::json!("settings")),
+        ("protocol", serde_json::json!(2)),
+        ("entry", serde_json::json!("other.html")),
+    ] {
+        let mut invalid: serde_json::Value = serde_json::from_slice(component).unwrap();
+        invalid["panels"][0][field] = value;
+        let bytes = build(plugin, &serde_json::to_vec(&invalid).unwrap(), html, false);
+        assert!(
+            Archive::parse(&bytes, host).is_err(),
+            "accepted panel {field}"
+        );
+    }
+    assert!(Archive::parse(&build(plugin, component, &[0xff], false), host).is_err());
+    assert!(Archive::parse(&build(plugin, component, &vec![b'a'; 65_537], false), host).is_err());
+    assert!(Archive::parse(&build(plugin, component, html, true), host).is_err());
+}
+
+#[test]
+fn token_dashboard_contains_a_bounded_sandbox_module_and_packaged_asset() {
+    use work_plugin_api::InspectorBundle;
+
+    let bytes =
+        include_bytes!("../../../../examples/work-plugin-token-usage/token-usage-1.0.1.tar");
+    let archive = Archive::parse(bytes, "0.1.37").unwrap();
+    let bundle = archive.inspector_bundle().unwrap();
+    assert!(bundle.is_interactive("token-usage"));
+    assert!(
+        bundle
+            .actions()
+            .values()
+            .any(|action| action.capability == "desktop.queryUsage")
+    );
+    let html = bundle.html("token-usage").unwrap();
+    assert!(html.contains("module.type = 'module'"));
+    assert!(html.contains("No recorded usage was returned"));
+    assert_eq!(html.matches("<script").count(), 1);
+    let stored =
+        InspectorBundle::from_stored(&bundle.to_stored().unwrap(), archive.manifest()).unwrap();
+    assert_eq!(stored.sha256(), bundle.sha256());
+    assert_eq!(stored.html("token-usage"), Some(html));
+}
+
+#[test]
+fn client_module_rejects_unclaimed_resources_and_escapes_html_delimiters() {
+    let plugin = include_bytes!("../../../../examples/work-plugin-token-usage/plugin.json");
+    let component =
+        include_bytes!("../../../../examples/work-plugin-token-usage/panels/component.json");
+    let build = |manifest: &[u8]| {
+        let mut tar = tar::Builder::new(Vec::new());
+        add(&mut tar, "plugin.json", plugin);
+        add(&mut tar, "panels/component.json", component);
+        add(&mut tar, "panels/usage.html", b"<h1>Usage</h1>");
+        add(&mut tar, "panels/client.json", manifest);
+        add(
+            &mut tar,
+            "panels/client/usage.mjs",
+            b"console.log('</script><script>');",
+        );
+        add(&mut tar, "panels/client/message.txt", b"</script>");
+        tar.into_inner().unwrap()
+    };
+    let bytes = build(br#"{"usage.html":{"module":"client/usage.mjs","assets":{"message":"client/message.txt"}}}"#);
+    let archive = Archive::parse(&bytes, "0.1.37").unwrap();
+    let html = archive
+        .inspector_bundle()
+        .unwrap()
+        .html("token-usage")
+        .unwrap();
+    assert_eq!(html.matches("</script>").count(), 1);
+    assert_eq!(html.matches("<script").count(), 1);
+    for manifest in [
+        br#"{"usage.html":{"module":"client/usage.mjs"}}"#.as_slice(),
+        br#"{"missing.html":{"module":"client/usage.mjs"}}"#,
+        br#"{"usage.html":{"module":"client/../usage.mjs"}}"#,
+        br#"{"usage.html":{"module":"client/usage.mjs","assets":{"message":"client/absent.txt"}}}"#,
+    ] {
+        assert!(Archive::parse(&build(manifest), "0.1.37").is_err());
+    }
 }

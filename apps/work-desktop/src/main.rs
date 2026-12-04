@@ -161,13 +161,17 @@ fn prepare_workbench(
         cx.observe_global::<updates::Updates>(|_, cx| cx.notify())
             .detach();
         shell.sync_update_network(cx);
+        shell.watch_plugin_development_archive(cx);
         if ready {
             updates::Updates::start(shell.automatic_updates(), cx);
         }
         cx.observe_window_activation(window, |shell, window, cx| {
+            cx.notify();
             if window.is_window_active() {
                 shell.collaboration_activated(cx);
                 shell.refresh_plugin_registrations(cx);
+            } else if !shell.plugin_panel_window_active(window) {
+                shell.suspend_plugin_inspector();
             }
         })
         .detach();

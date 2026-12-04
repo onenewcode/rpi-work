@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     path::Path,
 };
 
@@ -16,8 +16,8 @@ use catalog::Catalog;
 const HOST_VERSION: &str = env!("RPI_WORK_DESKTOP_VERSION");
 
 pub(crate) enum Command {
-    Install(String, Option<String>),
-    Update(Option<String>, Option<String>),
+    Install(String, Option<String>, BTreeSet<String>),
+    Update(Option<String>, Option<String>, BTreeSet<String>),
     Remove(String),
     List,
     Search(Option<String>, Option<String>),
@@ -28,17 +28,20 @@ impl Command {
         name: &str,
         args: &[String],
         source: Option<String>,
+        grants: BTreeSet<String>,
     ) -> Result<Self, String> {
         match (name, args) {
             ("install", [input]) if !input.trim().is_empty() && !input.starts_with('-') => {
                 if source.is_some() && local_archive(input) {
                     return Err("--source applies to a plugin ID, not a local TAR".into());
                 }
-                Ok(Self::Install(input.clone(), source))
+                Ok(Self::Install(input.clone(), source, grants))
             }
-            ("update", []) => Ok(Self::Update(None, source)),
-            ("update", [id]) if id == "--all" => Ok(Self::Update(None, source)),
-            ("update", [id]) if is_plugin_id(id) => Ok(Self::Update(Some(id.clone()), source)),
+            ("update", []) => Ok(Self::Update(None, source, grants)),
+            ("update", [id]) if id == "--all" => Ok(Self::Update(None, source, grants)),
+            ("update", [id]) if is_plugin_id(id) => {
+                Ok(Self::Update(Some(id.clone()), source, grants))
+            }
             ("remove", [id]) if source.is_none() && is_plugin_id(id) => {
                 Ok(Self::Remove(id.clone()))
             }
@@ -56,13 +59,16 @@ impl Command {
 
 pub(crate) async fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::Install(input, _) if local_archive(&input) => {
+        Command::Install(input, _, grants) if local_archive(&input) => {
             let (archive, bytes) = Archive::read(Path::new(&input), HOST_VERSION)?;
-            let mut installer = Installer::default();
+            let mut installer = Installer {
+                grants,
+                ..Installer::default()
+            };
             let result = installer.install(archive, bytes, None, None).await;
             installer.finish(result)
         }
-        Command::Install(id, selected) => {
+        Command::Install(id, selected, grants) => {
             if !is_plugin_id(&id) {
                 return Err("Expected a plugin ID or a local TAR path".into());
             }
@@ -71,13 +77,18 @@ pub(crate) async fn run(command: Command) -> Result<(), String> {
             let catalog = Catalog::fetch(&client, &url).await?;
             let entry = lookup(&catalog.plugins, &id, |entry| &entry.id)?;
             let (archive, bytes) = catalog.archive(&client, &url, entry).await?;
-            let mut installer = Installer::default();
+            let mut installer = Installer {
+                grants,
+                ..Installer::default()
+            };
             let result = installer
                 .install(archive, bytes, Some(url.to_string()), None)
                 .await;
             installer.finish(result)
         }
-        Command::Update(id, source) => update(id.as_deref(), source.as_deref()).await,
+        Command::Update(id, source, grants) => {
+            update(id.as_deref(), source.as_deref(), grants).await
+        }
         Command::Remove(id) => {
             let store = Store::load()?;
             let record = lookup(store.records(), &id, |record| &record.manifest.id)?;
@@ -153,7 +164,11 @@ fn lookup<'a, T>(items: &'a [T], selector: &str, id: impl Fn(&T) -> &str) -> Res
     Err(format!("Plugin {selector} was not found"))
 }
 
-async fn update(id: Option<&str>, selected: Option<&str>) -> Result<(), String> {
+async fn update(
+    id: Option<&str>,
+    selected: Option<&str>,
+    grants: BTreeSet<String>,
+) -> Result<(), String> {
     let store = Store::load()?;
     let records = match id {
         Some(id) => {
@@ -163,7 +178,10 @@ async fn update(id: Option<&str>, selected: Option<&str>) -> Result<(), String> 
     };
     let client = catalog::http()?;
     let mut catalogs = HashMap::new();
-    let mut installer = Installer::default();
+    let mut installer = Installer {
+        grants,
+        ..Installer::default()
+    };
     let mut failures = 0;
     for record in records {
         if id.is_none() && selected.is_none() && record.source.is_none() {
@@ -212,14 +230,14 @@ async fn update_one(
         Ordering::Equal if entry.sha256 != record.sha256 => {
             Err("The source published a different archive SHA-256 for the installed version".into())
         }
-        Ordering::Equal => {
+        Ordering::Equal if installer.grants.is_empty() => {
             if record.source.as_deref() != Some(url.as_str()) {
                 Store::set_source(record, url.to_string())?;
             }
             println!("{} {} is up to date", entry.id, entry.version);
             Ok(())
         }
-        Ordering::Greater => {
+        Ordering::Equal | Ordering::Greater => {
             let (archive, bytes) = catalog.archive(client, &url, entry).await?;
             installer
                 .install(archive, bytes, Some(url.to_string()), Some(record))
@@ -231,6 +249,7 @@ async fn update_one(
 #[derive(Default)]
 struct Installer {
     owner: Option<work_host::LocalGuard>,
+    grants: BTreeSet<String>,
 }
 
 impl Installer {
@@ -241,7 +260,8 @@ impl Installer {
         source: Option<String>,
         previous: Option<&Record>,
     ) -> Result<(), String> {
-        let pending = Store::install(&archive, source, previous)?;
+        let pending =
+            Store::install_with_inspector_grants(&archive, source, previous, self.grants.clone())?;
         let manifest = archive.manifest();
         let resources = if manifest.needs_local_resources() {
             if self.owner.is_none() {
@@ -249,13 +269,13 @@ impl Installer {
             }
             let client = work_host::client().ok_or("Local owner is unavailable")?;
             client
-                .install_local_plugin_resources(bytes, HOST_VERSION)
+                .install_local_plugin_resources(bytes.clone(), HOST_VERSION)
                 .await
                 .map_err(|error| error.to_string())?
         } else {
             Vec::new()
         };
-        pending.commit().map_err(|error| {
+        pending.commit_with_archive(&bytes).map_err(|error| {
             format!("Could not save the plugin registration: {error}. Retry with the same archive.")
         })?;
         let action = if previous.is_some() {

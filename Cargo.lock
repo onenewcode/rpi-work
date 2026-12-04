@@ -2729,6 +2729,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "url",
@@ -2864,11 +2865,13 @@ dependencies = [
 name = "work-plugin-api"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "tar",
+ "work-component-api",
  "work-node-api",
 ]
 

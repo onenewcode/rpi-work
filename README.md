@@ -2,15 +2,19 @@
 
 **简体中文** · [English](README.en.md)
 
-> WorkrPi 提供 Rust/GPUI 桌面工作台和 Flutter 移动端。
+> WorkrPi 是基于 Rust/GPUI 的桌面工作台，配有 Flutter 移动端。
 
 [下载最新版](https://github.com/pi-rust/rpi-work/releases/latest) · [全部版本](https://github.com/pi-rust/rpi-work/releases) · [构建状态](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [文档](#文档)
 
-当前正式版为 **WorkrPi v0.1.37**，提供 GPUI 桌面安装包和 Flutter Android APK。
-
 > 本项目采用 [MIT License](LICENSE)。个人商业计划、官方服务和商业支持方案仍在规划中；MIT 授权本身允许商业使用，完整说明见[法律与商业状态](docs/legal/licensing.md)。
 
-## 启动 GPUI
+## 发布包
+
+WorkrPi 桌面版统一打包为 `WorkrPi.zip`。解压后，进入与系统和处理器架构匹配的目录。macOS 打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。
+
+Android ARM64 版以独立的 `rpi-work-android-arm64.apk` 发布。
+
+## 从源码启动 WorkrPi 桌面版
 
 在仓库根目录运行：
 
@@ -24,7 +28,7 @@ task desktop
 cargo run --manifest-path apps/work-desktop/Cargo.toml
 ```
 
-默认打开标注「示例 · 未连接」的布局样例。连接已启动的 Work 节点以读取真实项目、会话和消息：
+默认打开标注「示例 · 未连接」的布局样例。连接已启动的节点以读取真实项目、会话和消息：
 
 ```bash
 task desktop -- --connect http://127.0.0.1:13031
