@@ -673,6 +673,7 @@ impl Shell {
             self.project = project;
             self.auto_hide_empty_changes = true;
             self.reset_resource_catalog();
+            self.plugin_ui.suspend_inspector();
             self.navigation_revision += 1;
             self.reset_project_files(cx);
         }
@@ -893,6 +894,7 @@ impl Shell {
             self.composer_config.close_menu();
             self.welcome_project_picker = false;
             self.files.cancel_review_check();
+            self.plugin_ui.suspend_inspector();
             self.navigation_revision += 1;
             if let Some(draft) = self.drafts.get_mut(&self.draft_key()) {
                 draft.input.finish_composition();
@@ -2189,6 +2191,7 @@ impl Shell {
                 return true;
             }
             self.overview_open = false;
+            self.plugin_ui.suspend_inspector();
             self.focus_composer(window);
         }
         visible
@@ -2611,6 +2614,7 @@ impl Shell {
         width: f32,
         height: f32,
         overlay: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
@@ -2713,6 +2717,7 @@ impl Shell {
                                             this.dismiss_drawer(window);
                                         } else {
                                             this.overview_open = false;
+                                            this.plugin_ui.suspend_inspector();
                                             this.auto_hide_empty_changes = false;
                                             this.focus_composer(window);
                                         }
@@ -2728,7 +2733,7 @@ impl Shell {
                         .map(|row| row.px_3()),
                 )
             })
-            .child(if let Some(plugin) = self.plugin_inspector(cx) {
+            .child(if let Some(plugin) = self.plugin_inspector(window, cx) {
                 plugin
             } else if let Some(id) = self.files.tab.browser_id() {
                 self.browser_contents(id, cx)
@@ -4536,7 +4541,7 @@ impl Render for Shell {
         }
         let inspector_drawer = drawer && self.overlay == Some(Overlay::Inspector);
         let inspector_visible = docked || inspector_drawer;
-        self.sync_plugin_inspector(inspector_visible, cx);
+        self.sync_plugin_inspector(inspector_visible, self.plugin_panel_visible(window), cx);
         self.browser.hide_inactive(
             self.files
                 .tab
@@ -4684,6 +4689,7 @@ impl Render for Shell {
                                     if full { remaining } else { dock_width },
                                     height,
                                     false,
+                                    window,
                                     cx,
                                 ))
                                 .when(!full, |dock| dock.child(self.inspector_divider(cx))),
@@ -4728,6 +4734,7 @@ impl Render for Shell {
                                             (width - 20.0).min(default_inspector_width),
                                             height,
                                             true,
+                                            window,
                                             cx,
                                         )),
                                 )

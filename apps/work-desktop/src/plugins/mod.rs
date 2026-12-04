@@ -1,4 +1,5 @@
 //! Device-local GPUI plugin registrations.
+mod panel_native;
 mod ui;
 use std::{
     collections::{HashMap, HashSet},

@@ -176,7 +176,9 @@ fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries(
             .as_bytes(),
         html
     );
-    let stored = archive.inspector_bundle().unwrap().to_stored().unwrap();
+    let inspector = archive.inspector_bundle().unwrap();
+    assert!(inspector.actions().is_empty());
+    let stored = inspector.to_stored().unwrap();
     let mut changed: serde_json::Value = serde_json::from_slice(&stored).unwrap();
     changed["files"]["guide.html"] = serde_json::json!("<h2>Tampered</h2>");
     assert!(
@@ -187,6 +189,42 @@ fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries(
         .is_err()
     );
 
+    let mut with_actions: serde_json::Value = serde_json::from_slice(component).unwrap();
+    with_actions["actions"] = serde_json::json!({
+        "draft": {"capability": "desktop.insertDraft"},
+        "read": {"capability": "node.read", "localOnly": true}
+    });
+    let bytes = build(
+        plugin,
+        &serde_json::to_vec(&with_actions).unwrap(),
+        html,
+        false,
+    );
+    let archive = Archive::parse(&bytes, host).unwrap();
+    let inspector = archive.inspector_bundle().unwrap();
+    let draft: &work_plugin_api::InspectorAction = &inspector.actions()["draft"];
+    assert_eq!(draft.capability, "desktop.insertDraft");
+    assert!(!draft.local_only);
+    assert_eq!(inspector.actions()["read"].capability, "node.read");
+    assert!(inspector.actions()["read"].local_only);
+    let reloaded = work_plugin_api::InspectorBundle::from_stored(
+        &inspector.to_stored().unwrap(),
+        archive.manifest(),
+    )
+    .unwrap();
+    assert_eq!(reloaded.actions(), inspector.actions());
+    assert_eq!(reloaded.sha256(), inspector.sha256());
+
+    let mut device_plugin: serde_json::Value = serde_json::from_slice(plugin).unwrap();
+    device_plugin["contributions"][1]["scope"] = serde_json::json!("device");
+    let bytes = build(
+        &serde_json::to_vec(&device_plugin).unwrap(),
+        &serde_json::to_vec(&with_actions).unwrap(),
+        html,
+        false,
+    );
+    assert!(Archive::parse(&bytes, host).is_err());
+
     for (field, value) in [
         ("id", serde_json::json!("another-plugin")),
         ("version", serde_json::json!("2.0.0")),
@@ -196,7 +234,7 @@ fn desktop_inspector_bundle_is_bound_to_the_archive_and_only_claims_its_entries(
         ),
         (
             "actions",
-            serde_json::json!({"call": {"capability":"node.read"}}),
+            serde_json::json!({"call": {"capability":"desktop.unknown"}}),
         ),
     ] {
         let mut invalid: serde_json::Value = serde_json::from_slice(component).unwrap();

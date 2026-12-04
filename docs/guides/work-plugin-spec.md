@@ -166,7 +166,7 @@ COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-ui.tar \
 
 ## 右侧富面板
 
-v2 插件可在 TAR 内附上 `panels/component.json` 和它引用的 UTF-8 HTML。组件清单沿用 Component Bundle schema 1，`id` 和 `version` 须与 `plugin.json` 一致，版本采用三段数字格式（如 `1.0.0`）。每个面板使用 `slot: "inspector.tabs"` 和 `protocol: 1`，`id` 对应同插件的页签贡献，`entry` 相对于 `panels/`。最多 16 个面板，每个 HTML 入口最多 64 KiB。`actions` 填写 `{}`。桌面安装器拒绝声明 `runtime` 或能力动作的面板包。
+v2 插件可在 TAR 内附上 `panels/component.json` 和它引用的 UTF-8 HTML。组件清单沿用 Component Bundle schema 1，`id` 和 `version` 须与 `plugin.json` 一致，版本采用三段数字格式（如 `1.0.0`）。每个面板使用 `slot: "inspector.tabs"` 和 `protocol: 1`，`id` 对应同插件的页签贡献，`entry` 相对于 `panels/`。最多 16 个面板，每个 HTML 入口最多 64 KiB。`actions: {}` 表示只读面板。桌面组件清单禁止声明 `runtime`。
 
 ```sh
 COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-panel.tar \
@@ -175,3 +175,40 @@ rpi-work install ./review-workbench-panel.tar
 ```
 
 选择项目后，从首页的评审卡片或右侧页签打开面板。桌面按需把 HTML 投影为原生标题、列表、表格、代码及格式化文字。链接和图片只显示文字，脚本、样式和表单不参与渲染。页签继承贡献的作用域、可见性和排序。文档缺失、读取失败或没有可见内容时，显示贡献里的 `text`。同一归档的更新和移除会随注册变更替换或释放面板内容。[富面板示例](../../examples/work-plugin-rich-panel/panels/component.json)
+
+### 交互式面板
+
+在 `panels/component.json` 的 `actions` 中把动作 ID 映射到能力。一个 Bundle 的所有页签共享这组声明。交互式页签须使用 `project` 或 `session` 作用域。
+
+| 能力 | 调用参数与效果 |
+| --- | --- |
+| `desktop.insertDraft` | `{ "text": "…" }`，向当前编辑中的草稿追加最多 4096 字节的文本，返回 `{ "inserted": true }`。用户可编辑草稿并自行发送。 |
+| 节点能力，例如 `node.sharing.read` | 使用能力定义的 JSON 参数。宿主通过当前节点已有的组件目录选择启用且获准提供该能力的组件，沿用节点认证与本机限制，并核对调用时的组件摘要。节点须支持带摘要的组件调用。 |
+
+`desktop.` 命名空间由桌面宿主保留。`localOnly: true` 要求当前面板绑定本机节点。桌面按当前导航计算节点、项目和会话，组件请求只携带动作 ID 和参数。作用域由对应的 `inspector.tabs` 贡献声明。
+
+导入时，确认按钮会为当前 TAR 的 SHA-256 授权预览列出的全部能力。安装新摘要时重新确认。CLI 对每个能力传入一次 `--grant-panel`，批量更新只处理无需重新授权的插件。
+
+```sh
+COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-interactive.tar \
+  -C examples/work-plugin-interactive-panel plugin.json panels
+rpi-work install ./review-workbench-interactive.tar \
+  --grant-panel desktop.insertDraft --grant-panel node.sharing.read
+```
+
+在 macOS 选择项目，从首页卡片或右侧的 **Review actions** 页签打开示例。面板的两个按钮分别写入草稿和读取当前节点共享状态。[可安装示例](../../examples/work-plugin-interactive-panel/panels/review.html)
+
+面板文档在隔离 iframe 中运行。只使用归档内 HTML 的内联脚本、内联样式和 `data:` 图片。页面向 `parent` 发送 `{ type: "rpi-component-ready", protocol: 1 }`，从 `rpi-component-init` 消息的 `ports[0]` 取得专用端口。向端口发送 `{ type: "call", id, action, arguments }`，等待 `{ type: "result", id, value }` 或 `{ type: "result", id, error }`。请求 ID 最长 64 字节，字符为 ASCII 字母、数字、下划线和连字符。最多 8 个待处理请求，每次参数最多 16 KiB，节点结果最多 64 KiB。面板脚本应处理错误，使用 `textContent` 显示用户或节点返回的字符串。
+
+关闭页签、窗口失焦、切换导航或停用插件会撤销当前面板桥。更换归档或移除插件会使旧授权失效。插件设置的「撤销面板授权」会保留插件贡献并切换到纯文本。再次导入归档可重新授权。已经由节点接收的动作可完成，关闭面板会丢弃返回值。交互渲染不可用或载入失败时显示贡献的 `text`，包括当前 Windows 和 Linux 桌面构建。
+
+macOS 可运行原生桥回归，检查沙箱隔离、端口握手、动作往返、超时和释放。
+
+```sh
+scratch=$(mktemp -d "${TMPDIR%/}/work-plugin-panel.XXXXXX")
+xcrun clang -fobjc-arc -I apps/work-desktop/src/plugins \
+  tests/e2e/verify-desktop-plugin-panel.m -framework AppKit -framework WebKit \
+  -o "$scratch/verify"
+"$scratch/verify" apps/work-desktop/src/plugins/panel_bridge.js
+"$scratch/verify" apps/work-desktop/src/plugins/panel_bridge.js --no-handshake
+```

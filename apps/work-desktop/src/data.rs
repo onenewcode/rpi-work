@@ -493,6 +493,22 @@ impl Node {
         })
     }
 
+    pub(super) fn plugin_capability(
+        &self,
+        capability: String,
+        arguments: serde_json::Value,
+    ) -> JoinHandle<Result<serde_json::Value, String>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "Invoke inspector capability",
+                client.component_capability_bound(&capability, arguments),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+    }
+
     pub(super) fn local_sharing(
         &self,
         change: Option<(&'static str, bool)>,

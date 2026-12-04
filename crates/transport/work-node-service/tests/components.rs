@@ -129,11 +129,25 @@ async fn components_share_the_owner_and_do_not_start_an_agent() {
             );
             let call = || Call {
                 action: "identity".into(),
+                expected_sha256: None,
                 arguments: serde_json::json!({}),
             };
             assert_eq!(
                 local.component_call("custom-panel", call()).await.unwrap(),
                 remote.component_call("custom-panel", call()).await.unwrap()
+            );
+            let mut stale = call();
+            stale.expected_sha256 = Some("0".repeat(64));
+            assert!(remote.component_call("custom-panel", stale).await.is_err());
+            assert_eq!(
+                local
+                    .component_capability_bound("owner.identity", serde_json::json!({}))
+                    .await
+                    .unwrap(),
+                WorkspaceClient::Remote(remote.clone())
+                    .component_capability_bound("owner.identity", serde_json::json!({}))
+                    .await
+                    .unwrap()
             );
             assert_eq!(
                 remote
@@ -169,6 +183,7 @@ async fn components_share_the_owner_and_do_not_start_an_agent() {
                     "rpi-http",
                     Call {
                         action: "status".into(),
+                        expected_sha256: None,
                         arguments: serde_json::json!({}),
                     },
                 )
@@ -214,6 +229,7 @@ async fn components_share_the_owner_and_do_not_start_an_agent() {
             assert!(sharing["webPort"]["configured"].is_null());
             let set = |enabled| Call {
                 action: "set-enabled".into(),
+                expected_sha256: None,
                 arguments: serde_json::json!({"enabled":enabled}),
             };
             assert!(remote.component_call("rpi-http", set(false)).await.is_err());
