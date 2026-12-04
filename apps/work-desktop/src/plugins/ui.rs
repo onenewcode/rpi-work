@@ -499,9 +499,7 @@ impl Shell {
                         _ => None,
                     };
                     let active = target.is_some_and(|(surface, target)| {
-                        surface.key.plugin == key.plugin
-                            && surface.key.contribution == *target
-                            && surface.binding == binding
+                        surface.key.plugin == key.plugin && surface.key.contribution == *target
                     });
                     let button = self
                         .button_frame(id)
