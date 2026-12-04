@@ -24,6 +24,13 @@ use shell::Shell;
 const PRODUCT_NAME: &str = "WorkrPi";
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
+        // GPUI 0.2's topmost DirectComposition target covers native inspector
+        // child windows. Its HWND swap chain supports these WebView2 controls.
+        // SAFETY: This is the entry point, before starting any other threads.
+        unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
+    }
     let first = std::env::args_os().nth(1);
     let service = first.as_deref() == Some(std::ffi::OsStr::new(work_host::SERVICE_FLAG));
     if service || first.as_deref() == Some(std::ffi::OsStr::new(work_host::LOCAL_SERVICE_FLAG)) {
