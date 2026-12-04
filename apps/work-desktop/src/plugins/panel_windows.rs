@@ -338,15 +338,32 @@ impl Panel {
             let weak = Rc::downgrade(self);
             self.page.add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                    let result = args
-                        .ok_or(E_POINTER.into())
-                        .and_then(|args| args.SetResponse(&denied));
-                    enforce(weak.upgrade(), result)
+                    let panel = weak.upgrade();
+                    let result = (|| {
+                        let args = args.ok_or(E_POINTER)?;
+                        if let Some(panel) = panel
+                            .as_ref()
+                            .filter(|p| matches!(p.stage.get(), Stage::Loading(_)))
+                        {
+                            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                            args.ResourceContext(&mut context)?;
+                            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                                let request = args.Request()?;
+                                if read_wide(panel.entry.len(), |out| request.Uri(out))?.as_deref()
+                                    == Some(panel.entry.as_str())
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        args.SetResponse(&denied)
+                    })();
+                    enforce(panel, result)
                 })),
                 &mut token,
             )?;
             // The legacy filter misses some iframe and worker traffic. Require the
-            // source-aware interface and deny every request, including worker requests.
+            // source-aware interface to deny requests from the component, including workers.
             self.page
                 .cast::<ICoreWebView2_22>()?
                 .AddWebResourceRequestedFilterWithRequestSourceKinds(
