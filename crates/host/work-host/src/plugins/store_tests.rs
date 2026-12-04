@@ -330,6 +330,10 @@ fn inspector_grants_require_explicit_approval_for_each_archive_digest() {
             .get("read")
             .is_none()
     );
+    check_inspector_grant_revocation(directory, &installed, &reduced);
+}
+
+fn check_inspector_grant_revocation(directory: &Path, installed: &Store, archive: &Archive) {
     let revoked = Store::edit_record_at(directory, &installed.records()[0], |records, index| {
         records[index].inspector_grants.clear();
     })
@@ -338,8 +342,10 @@ fn inspector_grants_require_explicit_approval_for_each_archive_digest() {
     assert!(revoked.enabled);
     assert!(revoked.inspector_grants.is_empty());
     assert!(revoked.inspector_bundle_at(directory).unwrap().is_none());
-    let granted_again = install(
-        &reduced,
+    let granted_again = Store::install_archive_at(
+        directory,
+        archive,
+        None,
         Some(revoked),
         BTreeSet::from(["desktop.insertDraft".into()]),
     )
@@ -352,7 +358,7 @@ fn inspector_grants_require_explicit_approval_for_each_archive_digest() {
             .unwrap()
             .is_some()
     );
-    Store::change_at(directory, id, None, "0.1.37").unwrap();
+    Store::change_at(directory, &archive.manifest().id, None, "0.1.37").unwrap();
     assert!(Store::load_at(directory).unwrap().records().is_empty());
     assert!(
         installed.records()[0]

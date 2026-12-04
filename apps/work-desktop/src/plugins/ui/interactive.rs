@@ -196,14 +196,17 @@ impl Shell {
     }
 
     pub(crate) fn plugin_panel_window_active(&self, window: &Window) -> bool {
-        if window.is_window_active() {
-            return true;
-        }
         #[cfg(target_os = "linux")]
-        if let Some(view) = self.active_linux_panel() {
-            return view.has_native_focus();
+        {
+            window.is_window_active()
+                || self
+                    .active_linux_panel()
+                    .is_some_and(View::has_native_focus)
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            window.is_window_active()
+        }
     }
 
     #[cfg(target_os = "linux")]

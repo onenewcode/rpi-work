@@ -97,6 +97,17 @@ pub(crate) struct Cli {
     pub(crate) action: Action,
 }
 
+impl Cli {
+    fn local(action: Action) -> Self {
+        Self {
+            transport: Transport::Http,
+            endpoint: DEFAULT_URL.into(),
+            password_stdin: false,
+            action,
+        }
+    }
+}
+
 // Validate the raw origin as well: Url normalizes /a/.. and empty userinfo.
 // Never include the supplied URL (which might contain credentials) in errors.
 pub(crate) fn endpoint(value: &str) -> Result<String, String> {
@@ -151,6 +162,19 @@ fn environment_value(
     }
 }
 
+fn parse_panel_grant(value: Option<String>) -> Result<String, String> {
+    value
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 96
+                && !value.starts_with('-')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        })
+        .ok_or_else(|| "--grant-panel requires a capability name".into())
+}
+
 pub(crate) fn parse_environment(
     arguments: Vec<String>,
     transport_env: Result<String, VarError>,
@@ -171,14 +195,7 @@ pub(crate) fn parse_environment(
         }
         match arg.as_str() {
             "--" => literal = true,
-            "--help" | "-h" => {
-                return Ok(Cli {
-                    transport: Transport::Http,
-                    endpoint: DEFAULT_URL.into(),
-                    password_stdin: false,
-                    action: Action::Help,
-                });
-            }
+            "--help" | "-h" => return Ok(Cli::local(Action::Help)),
             "--url" | "--node" => {
                 if target.is_some() {
                     return Err("specify --url or --node only once".into());
@@ -204,18 +221,7 @@ pub(crate) fn parse_environment(
                 );
             }
             "--grant-panel" => {
-                let value = args
-                    .next()
-                    .filter(|value| {
-                        !value.is_empty()
-                            && value.len() <= 96
-                            && !value.starts_with('-')
-                            && value
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-                    })
-                    .ok_or("--grant-panel requires a capability name")?;
-                if !panel_grants.insert(value) {
+                if !panel_grants.insert(parse_panel_grant(args.next())?) {
                     return Err("duplicate --grant-panel capability".into());
                 }
             }
@@ -230,35 +236,20 @@ pub(crate) fn parse_environment(
         }
     }
     let name = positional.first().map_or("help", String::as_str);
-    if !panel_grants.is_empty()
-        && !(name == "install"
-            || (name == "update" && positional.len() == 2 && positional[1] != "--all"))
-    {
+    let accepts_panel_grants = name == "install"
+        || (name == "update" && positional.len() == 2 && positional[1] != "--all");
+    if !panel_grants.is_empty() && !accepts_panel_grants {
         return Err("--grant-panel applies to one plugin installation or update".into());
     }
     if name == "help" && positional.len() <= 1 {
-        return Ok(Cli {
-            transport: Transport::Http,
-            endpoint: DEFAULT_URL.into(),
-            password_stdin: false,
-            action: Action::Help,
-        });
+        return Ok(Cli::local(Action::Help));
     }
     if matches!(name, "install" | "remove" | "update" | "list" | "search") {
         if target.is_some() || password_stdin || shutdown_stdin {
             return Err("Plugin commands operate on this device and accept no node or authentication options".into());
         }
-        return Ok(Cli {
-            transport: Transport::Http,
-            endpoint: DEFAULT_URL.into(),
-            password_stdin: false,
-            action: Action::Plugins(plugins::Command::parse(
-                name,
-                &positional[1..],
-                plugin_source,
-                panel_grants,
-            )?),
-        });
+        let command = plugins::Command::parse(name, &positional[1..], plugin_source, panel_grants)?;
+        return Ok(Cli::local(Action::Plugins(command)));
     }
     if plugin_source.is_some() {
         return Err("--source is only valid with plugin install, update, or search".into());
@@ -267,12 +258,7 @@ pub(crate) fn parse_environment(
         if positional.len() != 1 || target.is_some() || password_stdin {
             return Err("usage: work-cli serve [--shutdown-stdin]".into());
         }
-        return Ok(Cli {
-            transport: Transport::Http,
-            endpoint: DEFAULT_URL.into(),
-            password_stdin: false,
-            action: Action::Serve(shutdown_stdin),
-        });
+        return Ok(Cli::local(Action::Serve(shutdown_stdin)));
     }
     if shutdown_stdin {
         return Err("--shutdown-stdin is only valid with serve".into());

@@ -219,8 +219,6 @@ struct Totals {
 
 impl Totals {
     fn record(&mut self, usage: &Value) -> bool {
-        let first = self.requests == 0;
-        self.requests += 1;
         fn tokens(total: &mut Option<u64>, value: &Value, first: bool) -> bool {
             let value = value.as_u64();
             *total = if first {
@@ -230,6 +228,9 @@ impl Totals {
             };
             total.is_some()
         }
+
+        let first = self.requests == 0;
+        self.requests += 1;
         let input = tokens(&mut self.input, &usage["input"], first);
         let output = tokens(&mut self.output, &usage["output"], first);
         let read = tokens(&mut self.cache_read, &usage["cacheRead"], first);

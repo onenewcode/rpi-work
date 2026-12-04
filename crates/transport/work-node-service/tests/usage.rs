@@ -5,7 +5,7 @@ mod legacy_fixture;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 use work_client::WorkClient;
-use work_core::api::usage::UsageQuery;
+use work_core::api::usage::{UsageQuery, UsageReport};
 use work_node_runtime::workspace::LocalWorkspace;
 use work_node_service::{HttpServer, ServerConfig};
 
@@ -33,7 +33,10 @@ async fn usage_requires_authentication_and_validates_the_range() {
                 .unwrap();
             assert_eq!(unauthenticated.status(), 401);
             client.login("usage-fixture").await.unwrap();
-            assert_eq!(client.usage_query(query).await.unwrap(), Default::default());
+            assert_eq!(
+                client.usage_query(query).await.unwrap(),
+                UsageReport::default()
+            );
             assert!(
                 client
                     .usage_query(UsageQuery {

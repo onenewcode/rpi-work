@@ -1,0 +1,43 @@
+<p>Inspector WebView2 smoke test</p>
+<script>
+'use strict';
+
+window.addEventListener('message', event => {
+    if (event.source !== parent || event.data?.type !== 'rpi-component-init' ||
+        event.data.protocol !== 1 || !event.ports[0]) return;
+
+    const port = event.ports[0];
+    const call = (id, action, args) => port.postMessage({type: 'call', id, action, arguments: args});
+    const themes = [];
+    let result;
+    let hostState;
+    let reported = false;
+    port.onmessage = ({data}) => {
+        if (data.type === 'theme') {
+            themes.push(data);
+            if (themes.length === 1) call('observe-workspace', 'workspace.observe', {subscribe: true});
+        }
+        if (data.type === 'result' && data.id === 'observe-workspace') result = data;
+        if (data.type === 'hostState') hostState = data;
+        if (!reported && themes.length === 2 && result && hostState) {
+            reported = true;
+            call('smoke-report', 'smoke.report', {
+                themes,
+                result,
+                hostState,
+                frame: {
+                    url: location.href,
+                    origin: window.origin,
+                    embedded: window !== top,
+                    worker: typeof window.Worker,
+                    geolocation: typeof navigator.geolocation,
+                    topBridge: typeof window.workInspectorPanelMount,
+                },
+            });
+        }
+    };
+    port.start();
+}, {once: true});
+
+parent.postMessage({type: 'rpi-component-ready', protocol: 1}, '*');
+</script>

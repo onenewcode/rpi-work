@@ -335,7 +335,7 @@ fn scopes_cycles_and_invalidates_changed_outlet_subtrees() {
     let cycle = contribution_id("host", "loop");
     assert_eq!(
         resolver.resolve(child, "detail", None).unwrap().cycles,
-        [cycle.clone()]
+        std::slice::from_ref(&cycle)
     );
     assert_eq!(
         resolver.mount_child(child, "detail", None, &cycle),
