@@ -8,6 +8,8 @@ pub enum UiSlot {
     HomeCards,
     #[serde(rename = "sidebar.entries")]
     SidebarEntries,
+    #[serde(rename = "sidebar.rail.actions")]
+    SidebarRailActions,
     #[serde(rename = "sidebar.footer.actions")]
     SidebarFooterActions,
     #[serde(rename = "conversation.message.actions")]
@@ -50,6 +52,12 @@ pub enum UiScope {
     Project,
     SessionMaybe,
     Session,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiIcon {
+    Clock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -119,6 +127,7 @@ impl UiSlot {
         matches!(
             self,
             Self::SidebarEntries
+                | Self::SidebarRailActions
                 | Self::SidebarFooterActions
                 | Self::ConversationMessageActions
                 | Self::ComposerActions
@@ -142,7 +151,7 @@ impl UiAction {
         if matches!(slot, UiSlot::InspectorTabs | UiSlot::SettingsSections) {
             return false;
         }
-        if slot == UiSlot::SettingsMenuItems {
+        if matches!(slot, UiSlot::SidebarRailActions | UiSlot::SettingsMenuItems) {
             return self.target().is_some();
         }
         match self {
@@ -171,6 +180,7 @@ pub(super) fn valid_contribution(contribution: &Contribution) -> bool {
         text: body,
         metric,
         tool,
+        icon,
         action,
         fields,
         ..
@@ -182,6 +192,8 @@ pub(super) fn valid_contribution(contribution: &Contribution) -> bool {
     if !text(title, 120, false)
         || body.as_deref().is_some_and(|body| !text(body, 2048, true))
         || ((slot.requires_session() || metric.is_some()) && *scope != UiScope::Session)
+        || (icon.is_some() != (*slot == UiSlot::SidebarRailActions))
+        || (*slot == UiSlot::SidebarRailActions && (body.is_some() || metric.is_some()))
         || match tool {
             Some(tool) => {
                 !matches!(

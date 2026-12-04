@@ -150,6 +150,7 @@ COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-ui.tar \
 | --- | --- | --- |
 | `home.cards` | 首页和项目欢迎页卡片 | `device` 或 `project` 常用 |
 | `sidebar.entries` | 侧栏导航入口 | 需要 `action` |
+| `sidebar.rail.actions` | 窗口最左侧图标栏 | 需要 `icon: "clock"` 和 `openPanel` 或 `openSettings`，`title` 用作提示 |
 | `sidebar.footer.actions` | 侧栏底部动作 | 需要 `action` |
 | `conversation.message.actions` | 消息插件菜单项 | `session`，需要 `action` |
 | `conversation.turn.after` | 回合尾部卡片 | `session` |

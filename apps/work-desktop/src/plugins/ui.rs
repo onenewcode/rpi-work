@@ -13,7 +13,7 @@ use gpui::{
 use serde_json::Value;
 use work_host::plugins::Preferences;
 use work_plugin_api::{
-    Contribution, UiAction, UiField, UiMetric, UiScope, UiSlot,
+    Contribution, UiAction, UiField, UiIcon, UiMetric, UiScope, UiSlot,
     slots::{HOST_SLOT_OWNER, SlotComponentId, SlotManifest, SlotMountId, SlotResolver},
 };
 use work_viewmodel::{
@@ -390,6 +390,7 @@ impl Shell {
                 text,
                 metric,
                 tool,
+                icon,
                 action,
                 ..
             } = entry.view
@@ -429,6 +430,7 @@ impl Shell {
             let compact = matches!(
                 slot,
                 UiSlot::SidebarEntries
+                    | UiSlot::SidebarRailActions
                     | UiSlot::SidebarFooterActions
                     | UiSlot::ComposerActions
                     | UiSlot::ComposerFooterItems
@@ -445,7 +447,6 @@ impl Shell {
             let caption = text
                 .as_ref()
                 .map(|text| self.text(text.clone(), 12.0, palette.muted));
-            let content = self.text(label, if compact { 12.0 } else { 14.0 }, palette.text);
             let selected = slot == UiSlot::InspectorTabs
                 && self
                     .plugin_ui
@@ -487,14 +488,42 @@ impl Shell {
                 )
             };
             let element = if clickable {
-                self.button_frame(id)
-                    .justify_start()
-                    .min_w_0()
-                    .tab_index(0)
-                    .tab_stop(self.plugin_keyboard_enabled(slot))
-                    .focus(move |button| button.border_color(palette_line))
-                    .when(selected, |button| button.bg(palette.hover))
-                    .child(content)
+                let button = if let Some(UiIcon::Clock) = icon {
+                    let target = match action {
+                        Some(UiAction::OpenPanel { target }) => {
+                            self.plugin_ui.inspector.as_ref().zip(Some(target))
+                        }
+                        Some(UiAction::OpenSettings { target }) => {
+                            self.plugin_ui.settings.as_ref().zip(Some(target))
+                        }
+                        _ => None,
+                    };
+                    let active = target.is_some_and(|(surface, target)| {
+                        surface.key.plugin == key.plugin
+                            && surface.key.contribution == *target
+                            && surface.binding == binding
+                    });
+                    let button = self
+                        .button_frame(id)
+                        .size(px(34.0))
+                        .hover(move |button| button.bg(palette.hover))
+                        .when(active, |button| button.bg(palette.hover))
+                        .child(super::super::icon("clock", 16.0, palette.muted));
+                    self.navigation_tooltip(
+                        self.navigation_control(button, self.plugin_keyboard_enabled(slot)),
+                        label,
+                    )
+                } else {
+                    self.button_frame(id)
+                        .justify_start()
+                        .min_w_0()
+                        .tab_index(0)
+                        .tab_stop(self.plugin_keyboard_enabled(slot))
+                        .focus(move |button| button.border_color(palette_line))
+                        .when(selected, |button| button.bg(palette.hover))
+                        .child(self.text(label, if compact { 12.0 } else { 14.0 }, palette.text))
+                };
+                button
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         let surface = Surface {
                             key: key.clone(),
@@ -504,7 +533,8 @@ impl Shell {
                     }))
                     .into_any_element()
             } else {
-                content.into_any_element()
+                self.text(label, if compact { 12.0 } else { 14.0 }, palette.text)
+                    .into_any_element()
             };
             Some(
                 div()
@@ -777,6 +807,12 @@ impl Shell {
             UiSlot::ComposerActions | UiSlot::ComposerFooterItems => {
                 group.items_center().max_w(px(240.0)).overflow_x_scroll()
             }
+            UiSlot::SidebarRailActions => group
+                .flex_col()
+                .items_center()
+                .gap(px(5.0))
+                .max_h(px(112.0))
+                .overflow_y_scroll(),
             UiSlot::HomeCards => group
                 .flex_col()
                 .w_full()
@@ -793,7 +829,7 @@ impl Shell {
             UiSlot::SettingsMenuItems => self.settings_plugin_open(),
             UiSlot::SessionRowMenu => self.session_menu.is_some(),
             UiSlot::InspectorTabs => self.project_keyboard_enabled(),
-            UiSlot::SidebarEntries | UiSlot::SidebarFooterActions => {
+            UiSlot::SidebarEntries | UiSlot::SidebarRailActions | UiSlot::SidebarFooterActions => {
                 self.navigation_keyboard_enabled() && self.overlay != Some(Overlay::Inspector)
             }
             _ => self.navigation_keyboard_enabled() && self.overlay.is_none(),

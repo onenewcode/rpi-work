@@ -8,7 +8,7 @@ pub use archive::{Archive, MAX_ARCHIVE_BYTES};
 pub use panels::{InspectorAction, InspectorBundle};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-pub use ui::{UiAction, UiCondition, UiField, UiMetric, UiScope, UiSlot};
+pub use ui::{UiAction, UiCondition, UiField, UiIcon, UiMetric, UiScope, UiSlot};
 pub use work_node_api::api::NativeKind;
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -113,6 +113,8 @@ pub enum Contribution {
         text: Option<String>,
         metric: Option<UiMetric>,
         tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<UiIcon>,
         action: Option<UiAction>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         when: Option<UiCondition>,

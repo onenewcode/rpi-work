@@ -2360,6 +2360,7 @@ impl Shell {
                     )
                 },
             )
+            .children(self.plugin_group("plugin-rail-actions", UiSlot::SidebarRailActions, cx))
             .child(div().flex_1())
             .child(
                 rail_button("settings", "settings", self.tr("设置", "Settings"), false)

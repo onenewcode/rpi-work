@@ -29,6 +29,7 @@ fn v2_wire_names_and_defaults() {
     for (slot, key) in [
         (UiSlot::HomeCards, "home.cards"),
         (UiSlot::SidebarEntries, "sidebar.entries"),
+        (UiSlot::SidebarRailActions, "sidebar.rail.actions"),
         (UiSlot::SidebarFooterActions, "sidebar.footer.actions"),
         (
             UiSlot::ConversationMessageActions,
@@ -97,6 +98,53 @@ fn v2_wire_names_and_defaults() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn rail_icon_opens_a_panel_in_its_scope() {
+    let panel = ui("jobs", "inspector.tabs", json!({"scope": "project"}));
+    let mut rail = ui(
+        "jobs-entry",
+        "sidebar.rail.actions",
+        json!({"scope": "project", "icon": "clock", "action": {"type": "openPanel", "target": "jobs"}}),
+    );
+    let archive = manifest(2, vec![rail.clone(), panel.clone()]);
+    archive.validate(HOST).unwrap();
+    assert_eq!(
+        serde_json::to_value(&archive.contributions[0]).unwrap()["icon"],
+        "clock"
+    );
+
+    let mut unsupported = rail.clone();
+    unsupported["icon"] = json!("unknown");
+    assert!(serde_json::from_value::<Contribution>(unsupported).is_err());
+
+    let mut wrong_scope = rail.clone();
+    wrong_scope["scope"] = json!("device");
+    assert!(
+        manifest(2, vec![wrong_scope, panel.clone()])
+            .validate(HOST)
+            .is_err()
+    );
+
+    let mut unsupported_action = rail.clone();
+    unsupported_action["action"] = json!({"type": "copyText", "text": "jobs"});
+    assert!(
+        manifest(2, vec![unsupported_action])
+            .validate(HOST)
+            .is_err()
+    );
+
+    let mut text_entry = rail.clone();
+    text_entry["slot"] = json!("sidebar.entries");
+    assert!(
+        manifest(2, vec![text_entry, panel.clone()])
+            .validate(HOST)
+            .is_err()
+    );
+
+    rail.as_object_mut().unwrap().remove("icon");
+    assert!(manifest(2, vec![rail, panel]).validate(HOST).is_err());
 }
 
 #[test]
