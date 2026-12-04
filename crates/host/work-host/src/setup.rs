@@ -760,7 +760,7 @@ pub async fn prepare_node_client(path: &Path) -> Result<(), String> {
 
 async fn install_node(path: &Path) -> Result<(), String> {
     let mut command = Command::new(path);
-    command.args(["install", "rpi-node"]);
+    command.args(["install", "rpi-node", "--github", "pi-rust/rpi-extension"]);
     if let Some(cdn) = work_downloads::optional_url("RPI_CDN_BASE_URL")? {
         command.args(["--cdn", cdn.as_str()]);
     }
