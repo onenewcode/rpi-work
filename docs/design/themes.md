@@ -1,6 +1,6 @@
 # 工作台主题系统 · v0.7
 
-> 设计参考：本页混合原型探索与局部实现更新，不是当前功能清单。实际使用以[交互指南](../guides/codex-interactions.md)、[扩展边界](../architecture/extensions.md)和[主题规格](../guides/theme-design.md)为准；原型场景与历史验证不能替代正式实现或本次验收。
+> 此页记录 Dioxus 客户端和浏览器原型的主题设计。源码路径、主题导入功能和测试命令对应当时的 checkout。当前客户端主题规格和验证入口见 [主题视觉规格](../guides/theme-design.md)。
 
 > 截图与运行报告为本地产物，不随Git分发；文中路径用于定位本地文件。保留规则与复验入口见 [测试产物说明](../guides/testing-artifacts.md)。
 

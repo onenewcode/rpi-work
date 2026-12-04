@@ -712,6 +712,7 @@ impl Manager {
         let mut cleanup = PreparationGuard {
             client: Some(client.clone()),
             task: task.abort_handle(),
+            runtime: tokio::runtime::Handle::current(),
         };
         let result = restore_session(&client, &record, id, new).await;
         let external = match result {
@@ -1271,14 +1272,16 @@ impl Drop for CreationGuard {
 struct PreparationGuard {
     client: Option<AcpClient>,
     task: tokio::task::AbortHandle,
+    runtime: tokio::runtime::Handle,
 }
 impl Drop for PreparationGuard {
     fn drop(&mut self) {
         if let Some(client) = self.client.take() {
             self.task.abort();
-            tokio::spawn(async move {
+            // LocalSet teardown can drop the preparation outside an entered runtime.
+            drop(self.runtime.spawn(async move {
                 let _ = client.stop().await;
-            });
+            }));
         }
     }
 }

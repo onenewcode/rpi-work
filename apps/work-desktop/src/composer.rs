@@ -10,6 +10,7 @@ use gpui::{
     WrappedLine, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use work_update::native::gpui::NetworkField;
 use work_viewmodel::conversation::code_tokens;
 
 const JSON_GUTTER: f32 = 52.0;
@@ -212,6 +213,7 @@ enum InputField {
     ProviderDefinition(DefinitionField),
     TranscriptFind,
     SettingsJson,
+    UpdateNetwork(NetworkField),
     GitBranch,
     GitMessage,
 }
@@ -219,6 +221,10 @@ enum InputField {
 impl InputField {
     fn single_line(self) -> bool {
         !matches!(self, Self::Composer | Self::SettingsJson | Self::GitMessage)
+    }
+
+    fn scrolls_horizontally(self) -> bool {
+        matches!(self, Self::ProviderDefinition(_) | Self::UpdateNetwork(_))
     }
 
     fn focus(self, shell: &Shell) -> &gpui::FocusHandle {
@@ -232,6 +238,15 @@ impl InputField {
             }
             Self::TranscriptFind => &shell.transcript_search.input.focus,
             Self::SettingsJson => &shell.settings.json_focus,
+            Self::UpdateNetwork(field) => {
+                &shell
+                    .settings
+                    .update_network_form
+                    .as_ref()
+                    .expect("update network form is open")
+                    .input(field)
+                    .focus
+            }
             Self::GitBranch | Self::GitMessage => &shell.git_plugin.input.focus,
         }
     }
@@ -244,6 +259,13 @@ impl Shell {
 
     pub(super) fn focused_input_is_marked(&self, window: &Window) -> bool {
         self.input_is_marked(self.focused_input_field(window))
+    }
+
+    pub(super) fn focused_update_network_field(&self, window: &Window) -> Option<NetworkField> {
+        let form = self.settings.update_network_form.as_ref()?;
+        [NetworkField::Proxy, NetworkField::Cdn]
+            .into_iter()
+            .find(|field| form.input(*field).focus.is_focused(window))
     }
 
     fn input_is_marked(&self, field: InputField) -> bool {
@@ -261,7 +283,9 @@ impl Shell {
 
     fn focused_input_field(&self, window: &Window) -> InputField {
         let find = &self.transcript_search;
-        if let Some(field) = self.provider_settings.focused_definition_field(window) {
+        if let Some(field) = self.focused_update_network_field(window) {
+            InputField::UpdateNetwork(field)
+        } else if let Some(field) = self.provider_settings.focused_definition_field(window) {
             InputField::ProviderDefinition(field)
         } else if self.files.tab == super::project_files::Tab::Git
             && self.git_plugin_available()
@@ -295,6 +319,14 @@ impl Shell {
             }
             InputField::TranscriptFind => Some(&self.transcript_search.input.buffer),
             InputField::SettingsJson => Some(&self.settings.json_input),
+            InputField::UpdateNetwork(field) => Some(
+                &self
+                    .settings
+                    .update_network_form
+                    .as_ref()?
+                    .input(field)
+                    .buffer,
+            ),
             InputField::GitBranch | InputField::GitMessage => Some(&self.git_plugin.input.buffer),
         }
     }
@@ -331,6 +363,15 @@ impl Shell {
             }
             InputField::TranscriptFind => return &mut self.transcript_search.input.buffer,
             InputField::SettingsJson => return &mut self.settings.json_input,
+            InputField::UpdateNetwork(field) => {
+                return &mut self
+                    .settings
+                    .update_network_form
+                    .as_mut()
+                    .expect("update network form is open")
+                    .input_mut(field)
+                    .buffer;
+            }
             InputField::GitBranch | InputField::GitMessage => {
                 return &mut self.git_plugin.input.buffer;
             }
@@ -387,6 +428,14 @@ impl Shell {
         self.text_input(InputField::SettingsJson, cx)
     }
 
+    pub(super) fn update_network_input(
+        &self,
+        field: NetworkField,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.text_input(InputField::UpdateNetwork(field), cx)
+    }
+
     fn git_input_field(&self) -> InputField {
         if self.git_plugin.form == Some(super::git_plugin::Form::Branch) {
             InputField::GitBranch
@@ -399,7 +448,7 @@ impl Shell {
         self.text_input(self.git_input_field(), cx)
     }
 
-    fn text_input(&self, field: InputField, cx: &mut Context<Self>) -> impl IntoElement {
+    fn text_input(&self, field: InputField, cx: &Context<Self>) -> impl IntoElement {
         let focus = match field {
             InputField::Search => field
                 .focus(self)
@@ -410,6 +459,7 @@ impl Shell {
             | InputField::ProviderDefinition(_)
             | InputField::TranscriptFind
             | InputField::SettingsJson
+            | InputField::UpdateNetwork(_)
             | InputField::GitBranch
             | InputField::GitMessage => field.focus(self).clone().tab_stop(true),
             InputField::Composer if self.runtime_dialog_open() => self.focus.clone().tab_stop(true),
@@ -586,6 +636,13 @@ impl Shell {
                 .as_ref(),
             InputField::TranscriptFind => self.transcript_search.input.layout.as_ref(),
             InputField::SettingsJson => self.settings.json_layout.as_ref(),
+            InputField::UpdateNetwork(field) => self
+                .settings
+                .update_network_form
+                .as_ref()?
+                .input(field)
+                .layout
+                .as_ref(),
             InputField::GitBranch | InputField::GitMessage => self.git_plugin.input.layout.as_ref(),
         }
     }
@@ -601,6 +658,15 @@ impl Shell {
             }
             InputField::TranscriptFind => &mut self.transcript_search.input.layout,
             InputField::SettingsJson => &mut self.settings.json_layout,
+            InputField::UpdateNetwork(field) => {
+                &mut self
+                    .settings
+                    .update_network_form
+                    .as_mut()
+                    .expect("update network form is open")
+                    .input_mut(field)
+                    .layout
+            }
             InputField::GitBranch | InputField::GitMessage => &mut self.git_plugin.input.layout,
         }
     }
@@ -680,7 +746,11 @@ impl Shell {
         if self.input_is_marked(field) {
             return;
         }
-        if matches!(field, InputField::ProviderDefinition(_)) && key == "enter" {
+        if matches!(
+            field,
+            InputField::ProviderDefinition(_) | InputField::UpdateNetwork(_)
+        ) && key == "enter"
+        {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -747,14 +817,9 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        if field == InputField::Composer && self.project_form.open && matches!(key, "tab" | "enter")
-        {
+        if field == InputField::Composer && self.project_form.open && key == "enter" {
             if !event.is_held {
-                if key == "tab" {
-                    self.next_project_field(cx);
-                } else {
-                    self.submit_project_form(cx);
-                }
+                self.submit_project_form(cx);
             }
             cx.stop_propagation();
             return;
@@ -1126,6 +1191,12 @@ impl Element for InputElement {
                 shell.tr("输入 JSON", "Enter JSON").into()
             } else if self.field == InputField::TranscriptFind {
                 shell.tr("在当前会话中查找", "Find in conversation").into()
+            } else if let InputField::UpdateNetwork(field) = self.field {
+                match field {
+                    NetworkField::Proxy => "http://127.0.0.1:7890",
+                    NetworkField::Cdn => "https://cdn.example.com/rpi-work/releases",
+                }
+                .into()
             } else if let InputField::ProviderDefinition(field) = self.field {
                 if field == DefinitionField::Key {
                     shell.tr(
@@ -1319,13 +1390,13 @@ impl Element for InputElement {
             bounds.origin.x += inset;
             bounds.size.width -= inset;
         }
-        let provider = matches!(self.field, InputField::ProviderDefinition(_));
+        let horizontal_scroll = self.field.scrolls_horizontally();
         let lines = shape(
             window,
             text.clone(),
             *font_size,
             runs,
-            (!provider).then_some(bounds.size.width),
+            (!horizontal_scroll).then_some(bounds.size.width),
         );
         let height = text_height(&lines, line_height);
         let mut layout = Layout {
@@ -1340,7 +1411,7 @@ impl Element for InputElement {
             head: buffer.head,
         };
         let previous = shell.input_layout(self.field);
-        let max_horizontal_scroll = if provider {
+        let max_horizontal_scroll = if horizontal_scroll {
             (layout.lines.first().map_or(px(0.0), |line| line.width()) + px(1.0)
                 - bounds.size.width)
                 .max(px(0.0))
@@ -1360,7 +1431,7 @@ impl Element for InputElement {
             let above = (caret.y - bounds.top()).min(px(0.0));
             let below = (caret.y + line_height - bounds.bottom()).max(px(0.0));
             layout.scroll = (layout.scroll + above + below).clamp(px(0.0), layout.max_scroll());
-            if provider {
+            if horizontal_scroll {
                 let left = (caret.x - bounds.left()).min(px(0.0));
                 let right = (caret.x + px(1.0) - bounds.right()).max(px(0.0));
                 layout.horizontal_scroll =

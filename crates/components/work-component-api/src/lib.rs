@@ -2,7 +2,10 @@
 //! Clients mount custom documents; node-owned capabilities implement actions.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
 pub const MAX_BUNDLE: usize = 2 * 1024 * 1024;
 pub const UI_PROTOCOL: u32 = 1;
 pub const UI_BRIDGE: &str = include_str!("../ui-host/bridge.js");
@@ -175,7 +178,7 @@ impl Bundle {
             || m.actions.len() > 32
             || self.files.is_empty()
             || self.files.len() > 32
-            || serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > MAX_BUNDLE
+            || serde_json::to_writer(BundleBudget(MAX_BUNDLE), self).is_err()
         {
             return Err("Invalid component identity/schema/size".into());
         }
@@ -209,11 +212,27 @@ impl Bundle {
         Ok(())
     }
 }
+
+struct BundleBudget(usize);
+
+impl Write for BundleBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("Component bundle exceeds the size limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn digest(m: &Manifest, files: &BTreeMap<String, String>) -> Result<String, String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(m, files)).map_err(|e| e.to_string())?)
-    ))
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(m, files)).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -8,8 +8,8 @@
 - `work-client`：客户端连接、认证、传输适配和消息投影。`WorkspaceClient` 统一本地门面与远程访问；本地可以进程内调用，不强制绕行 HTTP。保留的 `AgentClient` / `prepare_agent_session` 是兼容入口，不得作为新 UI 业务入口。
 - `work-node-runtime`：实际唯一 workspace owner、RPC/ACP、会话绑定、原生资源和源码服务。不得新建第二份 owner 或把桌面本机改成回环 HTTP。
 - `work-node-service`：同 owner 的 HTTP/WebSocket adapter，`work-http-runtime` 提供认证/共享辅助；集成测试和 examples 与 service 同 crate。不另建 owner 或第二套执行状态。
-- `work-node-host` 实现无 GUI 单 owner 初始化、组件注册、HTTP 配置、数据锁及协作退出；`work-host` 组合应用门面和本机 client。GUI 与 `work-cli serve` / `work-ui --headless` 共用，不另建会话库或执行系统。显式远程桌面是纯客户端，不能在连接失败后抢锁创建 owner。CLI 新业务走 typed 节点方法，直接 Agent 模式仅保留为显式兼容诊断。
-- `work-ui/features/*`：领域交互与宿主控制的渲染；跨功能协调放在 `app/`，可测试的状态判断优先抽为纯函数。
+- `work-node-host` 实现无 GUI 单 owner 初始化、组件注册、HTTP 配置、数据锁及协作退出；`work-host` 组合应用门面和本机 client。GPUI 与 `rpi-work serve` 共用，不另建会话库或执行系统。显式远程桌面是纯客户端，不能在连接失败后抢锁创建 owner。CLI 新业务走 typed 节点方法，直接 Agent 模式仅保留为显式兼容诊断。
+- `apps/work-desktop/src/` 和 `apps/work-mobile/lib/` 分别维护 GPUI 与 Flutter 界面。可复用的协议契约和 Rust 展示逻辑放在共享 crate，可测试的状态判断优先使用纯函数。
 - 正式应用不得依赖 `design/prototype/`、测试 fixture、邻接仓库或仅本机存在的开发资源。测试 harness 不进入正式安装包。
 - 不为尚无真实协议的功能创建通用 Plugin Trait、独立服务或动态加载器；先确认上游契约，再增加最小适配。
 
@@ -22,7 +22,7 @@
 - **UI 只走 typed 应用入口**：会话打开、状态/队列、配置、发送/恢复/停止、权限回答及统计均通过 `WorkspaceClient` / typed `NodeApi` 端口。禁止 UI 保存原生 Agent 句柄、按 Native/HTTP 分流业务、直接启动子进程，或以通用 JSON/raw command dispatcher 绕过应用服务。内部兼容 raw 通路不是新业务 API。
 - **能力来自绑定会话观察**：执行面用 `SessionAccess` 的精确命令、`snapshot_limit`、`dialog_reply`；配置面用 `SessionConfiguration` 的精确命令/协商选项。节点全局 capability、本地句柄存在、协议大类和 `for_agent(None)` 等乐观默认均不能代替观察。失败、未知、旧服务 404/401 时禁用相应动作并明确提供恢复路径，不能回退本机或推定“全部支持”。观察不是授权，也不是 installed/loaded/active/executable 的资源证明。
 - **端口和 executor 边界不扩大**：应用 future / 事件端口保持 object-safe 且不强制 `Send`；遵守现有 current-thread / LocalSet。底层 runtime 流自己的 `Send` 约束不意味着所有业务 future 必须多线程化。新增端口默认 `Unsupported` 不等于每个实现都已具备能力。
-- **协议与依赖不另起炉灶**：优先复用 extcore/RPC/ACP；当前 `rpi-extcore` 使用 manifest `=0.2.11` 与 Git revision `1e3c9551a054fe3bb6f2ef905429268bc4a7e5bd`，升级须单独核对 lockfile 和原生契约，不能替换成 crates.io 同版本。没有已确认工作流与上游契约，不增加 crate、第二套调度器或通用插件执行框架。
+- **协议与依赖不另起炉灶**：优先复用 extcore/RPC/ACP；`rpi-extcore` 的版本和 Git revision 以桌面与节点的 Cargo manifest 和锁文件为准。升级时核对锁文件与原生契约。没有已确认工作流与上游契约，不增加 crate、第二套调度器或通用插件执行框架。
 
 ## 1.2 会话一致性、权限与生命周期
 
@@ -32,16 +32,13 @@
 - ACP permission 回复由节点验证当前 binding、generation、terminal 状态及 outstanding request，再使用原权限转换映射选项。不得接受客户端 raw JSON-RPC responseId/result 来绕过绑定，不扩大 ACP raw 白名单；历史 journal 请求不能重新变成可回复权限。
 - 保留订阅/快照顺序：本地 subscribe-before-snapshot 并过滤已覆盖序号，远端按 snapshot cursor 订阅；是否限量必须依据会话观察。保持 ACP journal/replay、消息身份/投影及 resync/gap 语义，不按消息正文全局去重。
 - 桌面窗口/导航的生命周期不等于节点执行生命周期。不得因 UI 离页停止 owner，或更改既有关闭顺序、锁、子进程回收与后台托管策略。任务取消/deadline 不得被描述为服务端执行已取消。
-- 附件当前 typed prompt 入口为纯文本；有附件时保留明确的“仅发送文本”确认、草稿/附件及作用域保护，不能静默丢弃后宣称上传成功。隐藏 composer 产品开关不因架构整理而启用。
+- 发送附件时依据 `SessionAccess` 中的有序内容块和图片能力。能力未知或发送失败时保留草稿及附件。
 
-## 1.3 跨平台单一 UI：新增与修改的硬约束
+## 1.3 客户端界面与共享契约
 
-- **Desktop、Web、Android 共用同一套页面、组件、展示状态与交互契约**。响应式布局只调整排列、尺寸和可用空间；不得因为 `target_os`、`target_arch`、UA 或屏幕宽度，复制一份业务页面、另写连接表单/消息界面，或引入不同的默认落地页与业务导航。
-- **平台分支止于能力适配层**：Cookie/Keystore、相机权限、系统文件选择、键盘/安全区、剪贴板、安装更新及本机 Node 托管等，可以有不同实现；向共享 UI 提供明确状态、能力和回调，不让页面按平台拼装另一套操作流程。控制器可以适配认证协议和生命周期，但不能各自维护一份完整页面组合。
-- **安全策略不是平台皮肤**：托管 Web 的初始宿主认证目标固定；这不禁止认证后的 Web 像桌面一样主动连接其他节点。节点切换须单独取得目标授权，不转发原宿主密码、Cookie或QR票据，不以关闭同源、精确 Host/Origin、共享 fail closed、二维码一次性/身份核对或原生凭据加密来实现。差异用明确的部署策略/能力表达，并提供说明、禁用或恢复路径；不能为追求相同按钮而扩大授权、泄露凭据，或把平台名称当作能力证明。
-- 连接入口和移动连接设置统一使用 `connection_panel::ConnectionScreen`；认证后的重连/退出通过 `entry::ConnectionSessionControl` 接入。不得在 Android/Web 控制器中重新组合 tabs/form/scanner 或按平台选择设置页行为。静态 standalone 与固定初始宿主认证是部署策略，不另建视觉实现，也不能据此隐藏 hosted Web 的主动节点切换入口。
-- 新增平台差异必须在变更中说明必要性、所属适配器/策略及回归证据。同一 presentation 须使用相同输入和操作脚本覆盖 native/Web 能力配置，另测 fixed-host 等安全策略，并验证 320/390px、明暗主题、44px 点击区、键盘操作和无横向溢出。
-- **共享源码不等于视觉已验收**：单测、浏览器适配配置、Android 编译/APK 核验、模拟器与真机分别记录。声明两端视觉一致前，须以相同版本、CSS 视口、主题、密度、内容和状态做成对核验；不能以源码 grep、共用 CSS 或 Web 截图代替 Android 设备结果。
+- GPUI 桌面和 Flutter Android/iOS 分别维护适合各自平台的页面、输入控件及适配器。节点身份、认证、会话状态、回执与权限应遵循相同的协议契约。
+- 连接另一个节点须单独取得目标授权。原连接的密码、Cookie 和扫码票据只用于其授权范围。保持 Host/Origin、一次性授权校验和系统凭据存储边界。
+- 界面变更应按目标平台验证布局、输入法、焦点和能力缺失时的反馈。分别记录组件测试、编译、安装包与设备验证的结果。
 
 ## 2. Agent 与 UI 扩展必须独立
 
@@ -115,7 +112,7 @@ Agent 会话配置仅在以下条件**同时成立**时可修改：
 - ACP 权限原始选项映射、过期/跨会话请求拒绝、快照恢复 pending dialogs、cursor/replay/generation 与关闭后行为；
 - 正式 UI 的同地址重连、旧 scope 迟到结果、ACK/settlement 乱序、配置回读与超时待核对、入队 accepted 未确认及草稿保留；
 - 仅隔离 fixtures，不读取用户真实会话/凭据或启动已安装 Agent。编译、模拟器/浏览器 fixture、APK 构建签名、安装升级和真机行为分别记录，不能互相代替；
-- Android 使用 [共用 NDK 工具链脚本](ci-builds.md#本机复现)后实际检查 client **和 mobile UI**；core/node 通过不能冒充 client 已通过。缺 compiler、磁盘不足或依赖缺失必须报告为阻塞，不通过删除 TLS/依赖、跳过失败或切成桌面 target 掩盖。
+- Android 运行 Flutter 分析、测试和需要的 APK 构建检查。环境缺失时记录受影响的验证层次。
 
 扩展相关变更至少覆盖：
 
@@ -131,27 +128,7 @@ Agent 会话配置仅在以下条件**同时成立**时可修改：
 
 真实原生扩展验收还须运行 [隔离 Demo](extension-demo.md)，区分模型 fixture 与真实工具事件，记录宿主/SDK 版本、动态库 hash、成功的工具终态及 `agent_settled` outcome。计数完成不能代替 Agent 成功结算。清理须覆盖启动、执行失败及正常退出，卸载后用新宿主确认工具消失；不能依赖强杀或修改全局插件目录。开发适配器、token 和本机测试入口不能进入正式客户端 capability 或被描述为通用 live UI 协议。
 
-基础验证命令：
-
-```shell
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo check -p work-ui --target wasm32-unknown-unknown --locked
-node tools/review/check-structure.cjs
-```
-
-WASM 检查需先安装相应 Rust target。UI 改动还应重建模块，不能用旧 WASM 冒充本次源码的验证结果：
-
-```powershell
-pwsh -File tools/review/build-module-review.ps1 -Feature all
-# 另一个终端启动测试服务，测试完关闭本次启动的进程。
-node tools/review/ui-review-server.mjs
-node tests/modules/verify-extensions-module.cjs
-node tests/modules/verify-resources-module.cjs
-```
-
-独立 harness 使用 `tests/harness/ui-modules/Cargo.lock`，增加依赖时一并校验。真实模型调用和宿主 smoke 属于显式可选验证；不得把 ignored、未运行、模块 fixture 通过描述成真实节点安装/执行已通过。
+从 [测试入口](../../tests/README.md) 运行对应的 Rust 工作区、独立 GPUI workspace 或 Flutter 测试。需要实机的摄像头、安装、输入法和安全区场景应单独验证。模型调用及真实宿主 smoke 使用隔离环境并记录实际执行范围。
 
 ## 8. 文档与交付
 

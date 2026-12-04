@@ -1,6 +1,6 @@
 # GPUI 桌面原型
 
-> 状态：原型验证中（`apps/work-desktop`，独立 workspace）。目标不是替换现有 Dioxus 客户端，而是验证「共享 view model + 第二个原生渲染器」这条路是否成立，并量化剩余工作量。
+> 此页记录 GPUI 原型立项时的范围和验收。现行桌面客户端的启动与构建见 [GPUI 桌面端](../../apps/work-desktop/README.md)。
 
 ## 1. 目标与非目标
 

@@ -132,6 +132,7 @@ pub(super) struct Preferences {
     pub(super) code_numbers: bool,
     pub(super) show_context: bool,
     automatic_updates: bool,
+    show_update_notices: bool,
     update_network: NetworkSettings,
     pub(super) detached_review: bool,
     pub(super) notify_finish: bool,
@@ -154,6 +155,7 @@ impl Default for Preferences {
             code_numbers: true,
             show_context: true,
             automatic_updates: true,
+            show_update_notices: true,
             update_network: NetworkSettings::default(),
             detached_review: false,
             notify_finish: false,
@@ -199,6 +201,9 @@ impl Preferences {
             automatic_updates: value["automaticUpdates"]
                 .as_bool()
                 .unwrap_or(default.automatic_updates),
+            show_update_notices: value["showUpdateNotices"]
+                .as_bool()
+                .unwrap_or(default.show_update_notices),
             update_network: file::read_update_network(value.get("updateNetwork"))
                 .unwrap_or_default(),
             detached_review: value["detachedReview"]
@@ -224,6 +229,7 @@ impl Preferences {
             "codeNumbers": self.code_numbers,
             "showContext": self.show_context,
             "automaticUpdates": self.automatic_updates,
+            "showUpdateNotices": self.show_update_notices,
             "updateNetwork": {
                 "proxy": self.update_network.proxy().unwrap_or_default(),
                 "cdn": self.update_network.cdn().unwrap_or_default(),
@@ -416,12 +422,14 @@ enum Field {
     ToolActivity,
     CodeNumbers,
     NotifyFinish,
+    UpdateNotices,
     SettingsFile,
     AppUpdate,
+    HostUpdate,
 }
 
 impl Field {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::Language,
         Self::Context,
         Self::ProjectGrouping,
@@ -438,8 +446,10 @@ impl Field {
         Self::ToolActivity,
         Self::CodeNumbers,
         Self::NotifyFinish,
+        Self::UpdateNotices,
         Self::SettingsFile,
         Self::AppUpdate,
+        Self::HostUpdate,
     ];
 
     fn label(self, locale: Locale) -> &'static str {
@@ -462,17 +472,19 @@ impl Field {
             Self::ToolActivity => locale.text("工具活动展示", "Tool activity"),
             Self::CodeNumbers => locale.text("代码行号", "Code line numbers"),
             Self::NotifyFinish => locale.text("任务结果与审批提醒", "Task and approval alerts"),
+            Self::UpdateNotices => locale.text("显示更新提示", "Show update notices"),
             Self::SettingsFile => locale.text("设置文件", "Settings file"),
             Self::AppUpdate => locale.text("应用更新", "App updates"),
+            Self::HostUpdate => locale.text("宿主更新", "Host updates"),
         }
     }
 
     fn section(self) -> Section {
         match self {
             Self::Language | Self::Context | Self::ProjectGrouping => Section::General,
-            Self::AppUpdate => Section::About,
+            Self::AppUpdate | Self::HostUpdate => Section::About,
             Self::SettingsFile => Section::Advanced,
-            Self::NotifyFinish => Section::Notifications,
+            Self::NotifyFinish | Self::UpdateNotices => Section::Notifications,
             Self::NearbyDiscovery | Self::WebEntry => Section::Collaboration,
             Self::Color
             | Self::Theme
@@ -546,6 +558,10 @@ impl Field {
                 "在工作台内显示任务完成、失败或停止的提示。",
                 "Show workbench alerts when a task completes, fails, or stops.",
             ),
+            Self::UpdateNotices => locale.text(
+                "有应用或 rpi 宿主更新时，在侧栏的 WorkrPi 名称旁显示提示。",
+                "Show an arrow beside WorkrPi in the sidebar when the app or rpi host has an update.",
+            ),
             Self::SettingsFile => locale.text(
                 "在工作台内编辑本机设置，保存后立即生效。",
                 "Edit local settings in the workbench. Changes apply when saved.",
@@ -553,6 +569,10 @@ impl Field {
             Self::AppUpdate => locale.text(
                 "后台检查并下载稳定版更新，重启前由你确认。",
                 "Check for and download stable updates. Confirm before restarting.",
+            ),
+            Self::HostUpdate => locale.text(
+                "检查本机 rpi 宿主的更新。安装的版本在下次启动时启用。",
+                "Check for local rpi host updates. The installed version takes effect on the next launch.",
             ),
         }
     }
@@ -575,12 +595,14 @@ impl Field {
             Self::ToolActivity => "思考 工具调用 分组摘要 全部展开 tool activity",
             Self::CodeNumbers => "代码块 line numbers",
             Self::NotifyFinish => "通知 提醒 完成 失败 停止 notification",
+            Self::UpdateNotices => "更新提醒 桌面更新通知 update alert notification",
             Self::SettingsFile => {
                 "自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json"
             }
             Self::AppUpdate => {
                 "自动更新 更新日志 代理设置和 CDN 加速 检查 下载 安装 重启 版本 update version changelog proxy and cdn settings"
             }
+            Self::HostUpdate => "rpi 宿主 路径 rpi host runtime path",
         }
     }
 
@@ -602,8 +624,10 @@ impl Field {
             Self::ToolActivity => ("settings-tool-activity", 0usize).into(),
             Self::CodeNumbers => "settings-code-numbers".into(),
             Self::NotifyFinish => "settings-notify-finish".into(),
+            Self::UpdateNotices => "settings-show-update-notices".into(),
             Self::SettingsFile => "settings-edit-json".into(),
             Self::AppUpdate => "settings-changelog".into(),
+            Self::HostUpdate => "settings-install-host-update".into(),
         }
     }
 }
@@ -710,7 +734,7 @@ pub(super) struct Panel {
     reveal: bool,
     content_scroll: ScrollHandle,
     save_status: SaveStatus,
-    update_network_form: Option<version_controls::NetworkForm>,
+    pub(super) update_network_form: Option<version_controls::NetworkForm>,
     update_network_button: FocusHandle,
     file: SettingsFile,
     _file_watcher: Option<Task<()>>,
@@ -1649,6 +1673,7 @@ impl Shell {
                 if (self.settings.json_focus.is_focused(window)
                     || self.search.focus.is_focused(window)
                     || self.resource_search.focus.is_focused(window)
+                    || self.focused_update_network_field(window).is_some()
                     || self
                         .provider_settings
                         .focused_definition_field(window)
@@ -1665,12 +1690,9 @@ impl Shell {
                     self.cancel_provider_edit(window, cx);
                 } else if self.close_collaboration_modal(window, cx)
                     || self.close_rpi_host_modal(window, cx)
+                    || self.close_update_network(window, cx)
                 {
                     // Focus is restored by the modal close handler.
-                } else if self.settings.section == Section::About
-                    && self.close_update_network(window, cx)
-                {
-                    // Focus returns to the update network button.
                 } else if self.settings_form_open() {
                     self.dismiss_settings_form(window, cx);
                 } else if matches!(
@@ -1700,6 +1722,7 @@ impl Shell {
                         .as_ref()
                         .or_else(|| self.collaboration_modal_focus())
                         .or_else(|| self.rpi_host_modal_focus())
+                        .or_else(|| self.update_network_modal_focus())
                 };
                 if let Some(scope) = modal_focus {
                     let initial = window.focused(cx);
@@ -1829,6 +1852,8 @@ impl Shell {
             500.0
         } else if section == Section::Collaboration {
             802.0
+        } else if section == Section::Configuration {
+            1080.0
         } else {
             720.0
         };
@@ -1865,7 +1890,7 @@ impl Shell {
                 Section::Shortcuts => self.shortcut_settings(),
                 Section::Configuration => vec![SettingsRow(
                     None,
-                    self.provider_settings(cx).into_any_element(),
+                    self.provider_settings(catalog_width, cx).into_any_element(),
                 )],
                 Section::Advanced => vec![self.settings_file_row(cx)],
                 Section::Skills => vec![SettingsRow(
@@ -1901,7 +1926,10 @@ impl Shell {
                 )],
                 Section::About => vec![
                     self.update_setting(available_content < 720.0, cx),
-                    SettingsRow(None, self.host_update_settings(cx).into_any_element()),
+                    SettingsRow(
+                        Some(Field::HostUpdate),
+                        self.host_update_settings(cx).into_any_element(),
+                    ),
                     SettingsRow(None, self.about_settings().into_any_element()),
                 ],
             }
@@ -2224,6 +2252,7 @@ impl Shell {
             .children(self.provider_modal(height, cx))
             .children(self.collaboration_modal(height, cx))
             .children(self.rpi_host_modal(height, cx))
+            .children(self.update_network_modal(height, window, cx))
     }
 
     pub(super) fn settings_modal(
@@ -2466,9 +2495,14 @@ impl Shell {
                     .into(),
                 None,
             ),
-            UpdateStatus::Available(release) => {
-                (format!("可更新至 v{}。", release.manifest.version), None)
-            }
+            UpdateStatus::Available(release) => (
+                format!(
+                    "{} v{}",
+                    self.tr("可更新至", "Update available"),
+                    release.manifest.version,
+                ),
+                Some(InstallFeedback::UpdateAvailable),
+            ),
             UpdateStatus::Downloading { version, percent } => (
                 UpdateStatus::download_message(version, *percent),
                 Some(InstallFeedback::Working),
@@ -2478,7 +2512,16 @@ impl Shell {
                     format!("安装失败：{problem}"),
                     Some(InstallFeedback::Failed),
                 ),
-                None => (format!("v{version} 已下载并通过校验，可重启安装。"), None),
+                None => (
+                    format!(
+                        "v{version} {}",
+                        self.tr(
+                            "已下载并通过校验，可重启安装。",
+                            "is verified and ready to install."
+                        ),
+                    ),
+                    Some(InstallFeedback::UpdateAvailable),
+                ),
             },
             UpdateStatus::Installing => (
                 self.tr("正在准备安装并重启…", "Preparing to install and restart…")
@@ -2638,99 +2681,65 @@ impl Shell {
                             ),
                     )
                 })
-                .children(self.update_network_form(cx))
                 .into_any_element(),
         )
     }
 
-    pub(super) fn update_notice(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if self.settings.open || !self.navigation_keyboard_enabled() {
+    pub(super) fn sidebar_update_button(&self, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if !self.preferences.show_update_notices || !self.navigation_keyboard_enabled() {
             return None;
         }
         let update = cx.global::<Updates>();
-        let mut field = Some(Field::AppUpdate);
-        let (label, feedback) = match &update.status {
-            UpdateStatus::Downloading { version, percent } => (
-                UpdateStatus::download_message(version, *percent),
-                InstallFeedback::Working,
+        let app = matches!(
+            update.status,
+            UpdateStatus::Available(_)
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Installing
+                | UpdateStatus::Ready { .. }
+                | UpdateStatus::Installed
+        ) || (matches!(update.status, UpdateStatus::Failed(_))
+            && std::env::var_os(work_update::native::gpui::RESULT_ENV).is_some());
+        let host = matches!(
+            update.host_status,
+            HostStatus::Available(_)
+                | HostStatus::Installing(_)
+                | HostStatus::Staged(_)
+                | HostStatus::Failed { retry: Some(_), .. }
+        );
+        let (field, label) = match (app, host) {
+            (true, true) => (
+                Field::AppUpdate,
+                self.tr("查看应用和宿主更新", "View app and host updates"),
             ),
-            UpdateStatus::Installing => (
-                self.tr("正在准备安装并重启…", "Preparing to install and restart…")
-                    .into(),
-                InstallFeedback::Working,
+            (true, false) => (
+                Field::AppUpdate,
+                self.tr("查看应用更新", "View app updates"),
             ),
-            UpdateStatus::Ready { .. } if update.install_problem.is_some() => (
-                self.tr(
-                    "应用更新失败 · 查看详情",
-                    "App update failed · View details",
-                )
-                .into(),
-                InstallFeedback::Failed,
+            (false, true) => (
+                Field::HostUpdate,
+                self.tr("查看宿主更新", "View host updates"),
             ),
-            UpdateStatus::Ready { version, .. } => (
-                format!("v{version} 已下载 · 查看更新"),
-                InstallFeedback::Success,
-            ),
-            UpdateStatus::Installed => (
-                format!("更新安装成功 · v{VERSION}"),
-                InstallFeedback::Success,
-            ),
-            UpdateStatus::Failed(_)
-                if std::env::var_os(work_update::native::gpui::RESULT_ENV).is_some() =>
-            {
-                (
-                    self.tr(
-                        "应用更新失败 · 查看详情",
-                        "App update failed · View details",
-                    )
-                    .into(),
-                    InstallFeedback::Failed,
-                )
-            }
-            _ => {
-                field = None;
-                match &update.host_status {
-                    HostStatus::Installing(version) => (
-                        format!(
-                            "{} v{version}",
-                            self.tr("正在更新宿主", "Updating rpi Host")
-                        ),
-                        InstallFeedback::Working,
-                    ),
-                    HostStatus::Staged(host) => (
-                        format!(
-                            "rpi v{} · {}",
-                            host.version,
-                            self.tr("下次启动生效", "Ready for the next launch")
-                        ),
-                        InstallFeedback::Success,
-                    ),
-                    HostStatus::Failed { retry: Some(_), .. } => (
-                        self.tr(
-                            "宿主更新失败 · 查看详情",
-                            "Host update failed · View details",
-                        )
-                        .into(),
-                        InstallFeedback::Failed,
-                    ),
-                    _ => return None,
-                }
-            }
+            (false, false) => return None,
         };
         Some(
-            self.setting_choice("workbench-update", "", false)
-                .child(self.install_feedback("workbench-update-status", label, feedback))
-                .on_click(cx.listener(move |shell, _, window, cx| {
-                    shell.open_settings(window, cx);
-                    shell.select_settings_destination(
-                        Destination {
-                            section: Section::About,
-                            field,
-                        },
-                        window,
-                        cx,
-                    );
-                })),
+            self.navigation_tooltip(
+                self.navigation_control(self.button("workbench-update", ""), true)
+                    .size(px(18.0))
+                    .px_0()
+                    .child(crate::icons::icon("arrow-up", 12.0, self.palette.success))
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.open_settings(window, cx);
+                        shell.select_settings_destination(
+                            Destination {
+                                section: Section::About,
+                                field: Some(field),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+                label,
+            ),
         )
     }
 
@@ -3506,6 +3515,18 @@ impl Shell {
                         }
                         shell.save_preferences(window, cx);
                     })),
+            ),
+            self.settings_row(
+                Field::UpdateNotices,
+                self.setting_switch(
+                    "settings-show-update-notices",
+                    self.preferences.show_update_notices,
+                )
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.preferences.show_update_notices = !shell.preferences.show_update_notices;
+                    shell.save_device_preferences();
+                    cx.notify();
+                })),
             ),
         ]
     }

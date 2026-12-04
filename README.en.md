@@ -25,10 +25,10 @@ task desktop
 `task`, `task dev`, and `task dev:desktop` open the same native window. You can also launch directly with Cargo:
 
 ```bash
-cargo run --manifest-path apps/work-desktop/Cargo.toml
+cargo run --locked --manifest-path apps/work-desktop/Cargo.toml
 ```
 
-The initial window contains a labeled, disconnected layout sample. To read projects, sessions, and messages from a running node:
+The desktop app checks for `rpi` and opens the local workspace by default. Run `task desktop -- --sample` to open the layout sample. Use `--connect` to connect to a running node:
 
 ```bash
 task desktop -- --connect http://127.0.0.1:13031

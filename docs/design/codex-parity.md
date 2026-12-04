@@ -1,5 +1,7 @@
 # 与 openai/codex 的对齐范围
 
+> 此页记录 Dioxus 和早期 GPUI 原型阶段的对照。现行客户端入口见 [项目结构与开发入口](../guides/project-structure.md)。
+
 > 触发问题：能否"功能完整对齐" [`openai/codex`](https://github.com/openai/codex)。
 > 结论：**不能按字面对齐，需要拆成三条线**；否则会去复刻一个 TUI 的键盘宏，而把真正的产品能力落在后面。
 

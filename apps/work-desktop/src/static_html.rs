@@ -136,7 +136,11 @@ fn nodes(handle: &Handle, depth: usize, remaining: &mut usize, allow_links: bool
                     Node::Element {
                         tag: kind,
                         children: children(remaining),
-                        start: None,
+                        start: (kind == Element::Ol).then(|| {
+                            attr("start")
+                                .and_then(|value| value.trim().parse().ok())
+                                .unwrap_or(1)
+                        }),
                     }
                 }
             };
@@ -207,6 +211,30 @@ mod tests {
     #[test]
     fn inspector_uses_fallback_when_projection_has_no_visible_content() {
         assert!(present_inspector(" \n<section><script>Hidden</script></section>").is_none());
+    }
+
+    #[test]
+    fn ordered_lists_keep_default_and_explicit_start_numbers() {
+        let source =
+            "<ol><li>First</li></ol><ol start=\"4\"><li>Fourth</li></ol><ul><li>Bullet</li></ul>";
+        for view in [present(source), present_inspector(source).unwrap()] {
+            let lists: Vec<_> = view
+                .nodes
+                .iter()
+                .filter_map(|node| match node {
+                    Node::Element { tag, start, .. } => Some((*tag, *start)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                lists,
+                [
+                    (Element::Ol, Some(1)),
+                    (Element::Ol, Some(4)),
+                    (Element::Ul, None),
+                ]
+            );
+        }
     }
 
     #[test]

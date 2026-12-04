@@ -232,7 +232,7 @@ Remove-Item Env:WORK_UI_URL
 - 390px：`artifacts/mermaid-mobile-390.png`。
 - 320px：`artifacts/mermaid-mobile-320.png`。
 
-上述五张截图与报告已确认存在；目录中遗留的 `mermaid-failure.png` 不是这次成功报告的验收截图。**Android / iOS 原生手机实机及原生 WebView 渲染尚未验证**，浏览器窄屏不能替代实机、软键盘或剪贴板权限验收；也未逐一验证所有 Mermaid 图类型或全部主题。用户用法与完整限制见[交互指南](../guides/codex-interactions.md#mermaid-图表)。
+上述五张截图与报告已确认存在；目录中遗留的 `mermaid-failure.png` 不是这次成功报告的验收截图。**Android / iOS 原生手机实机及原生 WebView 渲染尚未验证**，浏览器窄屏不能替代实机、软键盘或剪贴板权限验收；也未逐一验证所有 Mermaid 图类型或全部主题。用户用法与完整限制见[历史 Web 交互指南](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/codex-interactions.md#mermaid-图表)。
 
 ## 侧栏 loading 与主发送按钮回归
 

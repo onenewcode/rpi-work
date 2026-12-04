@@ -1,6 +1,6 @@
 # Agent 常见能力与运行信息 · 交互设计 v0.2
 
-> 设计参考：本页混合原型探索与局部实现更新，不是当前功能清单。实际使用以[交互指南](../guides/codex-interactions.md)、[扩展边界](../architecture/extensions.md)和[主题规格](../guides/theme-design.md)为准；原型场景与历史验证不能替代正式实现或本次验收。
+> 此页记录工作台原型和 Dioxus 客户端在当时的实现。文中的「当前实现」沿用历史版本表述。现行功能和入口见 [交互指南](../guides/codex-interactions.md)、[扩展边界](../architecture/extensions.md)和[主题规格](../guides/theme-design.md)。
 
 日期：2026-10-23。接续第一版工作台。本文 v0.2 的历史交付是**可操作的 HTML 原型与框架约定**，其中工具、统计、压缩、队列交付和连接测试均为模拟；下方明确标出的「当前实现」说明覆盖相应原型描述，不把历史示例当作正式客户端能力。
 

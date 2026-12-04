@@ -44,6 +44,8 @@ class WorkNode {
   Future<void>? _restoreCredential;
   Future<void>? _reconnecting;
   bool _prefetching = false;
+  WorkspaceCatalog? _pendingPrefetch;
+  final _snapshotReads = <String, Object>{};
 
   bool get keepsHistory => _recent != null;
   bool needsAuthorization = false;
@@ -349,18 +351,35 @@ class WorkNode {
     decode: (value) => SessionAccess._fromJson(_object(value)),
   );
 
-  Future<SessionSnapshot> snapshot(String id, {int? limit}) => _request(
-    'GET',
-    _session(id, 'snapshot'),
-    query: limit == null ? null : {'limit': '$limit'},
-    decode: (value) {
-      final data = _object(value);
-      final snapshot = SessionSnapshot._fromJson(data);
-      if (snapshot.sessionId != id) throw const FormatException();
-      _saveSnapshot(snapshot, data);
-      return snapshot;
-    },
-  );
+  Future<SessionSnapshot> snapshot(String id, {int? limit}) =>
+      _snapshot(id, limit: limit);
+
+  Future<SessionSnapshot> _snapshot(
+    String id, {
+    int? limit,
+    int? catalogUpdatedAt,
+  }) async {
+    final read = Object();
+    _snapshotReads[id] = read;
+    try {
+      return await _request(
+        'GET',
+        _session(id, 'snapshot'),
+        query: limit == null ? null : {'limit': '$limit'},
+        decode: (value) {
+          final data = _object(value);
+          final snapshot = SessionSnapshot._fromJson(data);
+          if (snapshot.sessionId != id) throw const FormatException();
+          if (!_closed && identical(_snapshotReads[id], read)) {
+            _saveSnapshot(snapshot, data, catalogUpdatedAt);
+          }
+          return snapshot;
+        },
+      );
+    } finally {
+      if (identical(_snapshotReads[id], read)) _snapshotReads.remove(id);
+    }
+  }
 
   Stream<WireEvent> events(
     String id, {
@@ -485,6 +504,7 @@ class WorkNode {
   void close() {
     if (_closed) return;
     _closed = true;
+    _pendingPrefetch = null;
     _cookie = null;
     _cookieExpiresAt = null;
     for (final socket in _sockets) {

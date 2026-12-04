@@ -18,13 +18,13 @@
 
 ### 桌面快速配置
 
-「快速配置」合并当前节点的 `rpi-provider` `/providers` 清单和模型目录。`/providers` 从扩展 0.1.15 开始提供，覆盖扩展支持的供应商，包括尚未登录的选项。模型目录补充内置和自定义供应商。
+桌面「供应商管理」页的「添加供应商」区按订阅和 API 密钥分组。它合并当前节点的 `rpi-provider` `/providers` 清单和模型目录。`/providers` 从扩展 0.1.15 开始提供，覆盖扩展支持的供应商，包括尚未登录的选项。模型目录补充内置和自定义供应商。
 
 ### 桌面订阅登录
 
 1. 首次使用时，在「订阅登录」下点击「安装 rpi-provider」。当前节点从官网获取并验证预编译发布包，再安装到节点全局目录。安装无需选择项目。节点已安装 `rpi-provider` 或旧名 `rpi-providers` 时，页面会显示已安装。
    Antigravity 还需要配置 Google OAuth 客户端，由扩展构建时提供，或由节点进程环境提供 `RPI_ANTIGRAVITY_OAUTH_CLIENT_ID` 和 `RPI_ANTIGRAVITY_OAUTH_CLIENT_SECRET`。
-2. 在「设置 → 供应商 → 订阅登录」选择 **ChatGPT / Codex** 或 **Google Antigravity**，点击「打开授权页面」。
+2. 在桌面「设置 → 供应商管理 → 添加供应商 → 订阅」选择 **ChatGPT / Codex** 或 **Google Antigravity**，点击「打开授权页面」。
 3. 在浏览器完成授权后，将回调地址或授权码粘贴到工作台。如果回调跳转到的 localhost 页面无法加载，从浏览器地址栏复制完整地址。
 4. 点击「完成登录」。页面会重新读取节点的凭据状态。新启动的原生宿主可使用已保存的订阅凭据。
 
@@ -32,7 +32,7 @@
 
 ### 自定义兼容接口
 
-1. 点击「添加供应商」，填写唯一 ID、协议和 HTTP(S) Base URL。
+1. 在桌面「添加供应商」区点击「自定义供应商」，填写唯一 ID、协议和 HTTP(S) Base URL。
 2. 填写需要覆盖或新增的模型及 token 元数据，点击「仅保存定义」。
 3. 等待「已权威回读」；然后在该记录中点击「保存独立密钥」。
 4. 如已有宿主，等待其空闲后显式释放；后续宿主读取新配置。
@@ -93,9 +93,9 @@
 - `POST /api/v1/providers/release-idle-hosts`：空对象请求，释放既有空闲资源。
 - `POST /api/v1/providers/install-extension`：收到明确授权后，在节点全局目录安装官网发布的 `rpi-provider`。
 - `POST /api/v1/providers/subscription/{start,exchange,cancel}`：启动节点原生 OAuth、提交回调和取消尚未完成的授权。
-- core：`crates/foundation/work-core/src/api/providers.rs`。
+- 节点契约见 [work-node-api 的 providers 模块](../../crates/foundation/work-node-api/src/api/providers.rs)。
 - 唯一 owner：`crates/node/work-node-runtime/src/workspace/providers.rs`。
 - typed 门面：`crates/client/work-client/src/providers.rs`。
-- 共享页面：`apps/work-ui/src/features/settings/providers.rs`。
+- 桌面设置入口见 [provider_settings.rs](../../apps/work-desktop/src/provider_settings.rs)。
 
 验证范围、命令和平台限制见 [Provider 验证记录](../../artifacts/providers/README.md)。

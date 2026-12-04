@@ -8,10 +8,7 @@ use std::time::Duration;
 use gpui::{Context, Div, FocusHandle, Task, Window, div, prelude::*, px};
 use work_viewmodel::connection::{NodeHistory, native_path, normalize_address, persist_native};
 
-use super::{
-    Shell, collaboration::find_open_node, editor::SearchInput,
-    project_management::open_project_in_window,
-};
+use super::{Shell, collaboration::find_open_node, editor::SearchInput};
 use crate::{
     data::{Node, NodeAuthorization},
     icons::icon,
@@ -462,10 +459,19 @@ impl Shell {
                     match result {
                         Ok(Some((snapshot, node))) => {
                             let id = snapshot.node_id.clone();
+                            let add_project = shell
+                                .node_connection
+                                .dialog
+                                .as_ref()
+                                .is_some_and(|dialog| dialog.add_project);
                             if shell.is_current_node(&address, id.as_deref()) {
                                 shell.cancel_node_connection(window, cx);
-                                shell.node_connection.notice =
-                                    Some(notice("此节点已在当前窗口打开。"));
+                                if add_project {
+                                    shell.select_project_node(None, window, cx);
+                                } else {
+                                    shell.node_connection.notice =
+                                        Some(notice("此节点已在当前窗口打开。"));
+                                }
                                 return;
                             }
                             let existing = find_open_node(&address, id.as_deref(), window, cx);
@@ -493,20 +499,11 @@ impl Shell {
                                     Err(error) => (Err(error), "无法打开新工作台窗口。"),
                                 }
                             };
-                            let add_project = shell
-                                .node_connection
-                                .dialog
-                                .as_ref()
-                                .is_some_and(|dialog| dialog.add_project);
                             match target {
                                 Ok(handle) if add_project => {
-                                    if open_project_in_window(handle, cx) {
-                                        shell.cancel_node_connection(window, cx);
-                                    } else {
-                                        shell.node_connection.notice = Some(notice(
-                                            "无法在该节点打开项目表单，请检查目标窗口。",
-                                        ));
-                                    }
+                                    shell.cancel_node_connection(window, cx);
+                                    window.activate_window();
+                                    shell.select_project_node(Some(handle), window, cx);
                                 }
                                 Ok(handle) => {
                                     let _ =

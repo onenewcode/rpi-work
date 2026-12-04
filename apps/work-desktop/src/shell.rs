@@ -123,6 +123,7 @@ use crate::theme::Palette;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InstallFeedback {
     Working,
+    UpdateAvailable,
     Success,
     Failed,
     Unconfirmed,
@@ -1457,6 +1458,7 @@ impl Shell {
         let palette = self.palette;
         let (shape, color) = match feedback {
             InstallFeedback::Working => ("spinner", palette.info),
+            InstallFeedback::UpdateAvailable => ("arrow-up", palette.success),
             InstallFeedback::Success => ("check", palette.success),
             InstallFeedback::Failed => ("x", palette.danger),
             InstallFeedback::Unconfirmed => ("info", palette.warning),
@@ -1623,8 +1625,16 @@ impl Shell {
                             .gap(px(7.0))
                             .child(img("branding/rpi-256.png").size(px(24.0)).flex_none())
                             .child(
-                                self.text("rpi", 16.0, palette.text)
-                                    .font_weight(FontWeight::SEMIBOLD),
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .child(
+                                        self.text(crate::PRODUCT_NAME, 16.0, palette.text)
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .children(self.sidebar_update_button(cx).map(|button| {
+                                        button.absolute().left(relative(1.0)).bottom(px(-5.0))
+                                    })),
                             ),
                     )
                     .child(
@@ -2466,7 +2476,7 @@ impl Shell {
                 div()
                     .absolute()
                     .left(px((width * 0.22).max(title_left)))
-                    .right(px((width * 0.22).max(112.0)))
+                    .right(px((width * 0.22).max(200.0)))
                     .top_0()
                     .bottom_0()
                     .flex()
@@ -2566,6 +2576,12 @@ impl Shell {
                             ),
                         )
                     })
+                    .child(
+                        self.text(crate::PRODUCT_NAME, 12.0, palette.muted)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_none()
+                            .ml_1(),
+                    )
             })
     }
 
@@ -4615,7 +4631,7 @@ impl Render for Shell {
                         && !shell.focused_input_is_marked(window)
                         && (shell.dismiss_node_connection_dialog(window, cx)
                             || shell.dismiss_project_removal(window)
-                            || shell.close_project_node_picker(window)
+                            || shell.close_project_node_list(window)
                             || shell.dismiss_focused_history(window, cx)
                             || shell.close_transcript_search(window, cx)
                             || (shell.plugin_ui.close_message_menu() && {
@@ -4648,9 +4664,6 @@ impl Render for Shell {
             .size(relative(1.0))
             .bg(palette.bg)
             .child(self.header(width, inspector_visible, cx))
-            .when_some(self.update_notice(cx), |body, notice| {
-                body.child(div().flex().justify_end().px_3().py_1().child(notice))
-            })
             .child(
                 div()
                     .id("workbench-body")
@@ -4799,14 +4812,16 @@ impl Render for Shell {
             .when_some(self.comment.as_ref(), |body, comment| {
                 body.child(gpui::deferred(self.comment_dialog(comment, cx)).with_priority(100))
             })
-            .when(self.project_form.open, |body| {
-                body.child(gpui::deferred(self.render_project_form(cx)).with_priority(100))
-            })
+            .when(
+                self.project_form.open && !self.node_connection_dialog_open(),
+                |body| {
+                    body.child(
+                        gpui::deferred(self.render_project_form(window, cx)).with_priority(100),
+                    )
+                },
+            )
             .when_some(self.project_removal_dialog(cx), |body, dialog| {
                 body.child(gpui::deferred(dialog).with_priority(100))
-            })
-            .when_some(self.project_node_picker(window, cx), |body, picker| {
-                body.child(gpui::deferred(picker).with_priority(100))
             })
             .when_some(self.node_connection_dialog(cx), |body, dialog| {
                 body.child(gpui::deferred(dialog).with_priority(110))

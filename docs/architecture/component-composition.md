@@ -37,9 +37,9 @@ flowchart LR
 | `crates/components/work-component-api` | 组件包 Bundle/清单/面板/能力契约、校验与隔离 MessageChannel 桥 |
 | `crates/components/work-http-component` | 远程访问专用面板（共享开关、监听 IP/端口、分享地址、新节点密码）与动作映射 |
 
-面板布局、状态呈现和请求校验都在组件 crate 内；`apps/work-ui` 只提供通用
-组件目录、安装/卸载、能力授权和按需挂载，不按组件 ID 判断 HTTP 是否存在，
-也不在 UI 里再写一份 HTTP 表单。
+内置组件的面板文档和动作映射在组件 crate 中。GPUI 的「设置 → 工作协同」
+通过宿主接口提供共享、连接与扫码授权。节点组件目录、安装和能力调用由
+`work-node-service` 提供；当前 GPUI 和 Flutter 界面没有通用组件包安装页。
 
 ## 组件包协议
 
@@ -56,11 +56,8 @@ flowchart LR
 “装了 UI 包”而变成可用。面板获取返回 JSON 文档，实际执行只发生在客户端
 隔离 frame 内。摘要证明内容一致性，不证明发布者身份。
 
-设置 → 节点组件可以读取目录，按需打开专用面板，通过 HTTPS 下载或粘贴包、
-检查身份与请求能力、显式授权后安装，并卸载用户安装包。组件页只安装界面包与
-能力授权，不安装或加载节点宿主；它不会显示“节点运行时”来源、下次启动选择或
-恢复默认运行时的操作。包清单里即使带有原生条目，也不构成 Work 在此页下载或
-执行原生代码的承诺。
+旧 Web 客户端曾提供目录、面板与组件包安装界面。现行节点协议的安装接口处理
+界面包与能力授权；原生执行环境由节点宿主管理。
 
 隔离 frame、主题令牌和 MessageChannel 动作桥不授予父页面 DOM 或凭据访问。
 组件不能把本机限定的能力改成远程可用。设备页保留连接和二维码授权等通用能力。
@@ -82,13 +79,11 @@ Work 本机入口直接访问 `LocalWorkspace`；公开 HTTP 适配同一 owner�
 
 ## 验证
 
-结构检查与浏览器检查（不跑重型 cargo）：
+运行结构检查和节点的组件集成测试：
 
 ```powershell
 node tools/review/check-structure.cjs
-node --test tests/structure/check-structure.test.cjs tests/structure/unified-ui.test.cjs tests/structure/remembered-connection.test.cjs
-node tests/e2e/verify-component-panels.cjs
-node tests/e2e/verify-components-workspace.cjs
+cargo test --locked -p work-node-service --test components
 ```
 
 组件与 HTTP 的 Rust 集成测试以 `work-node-service/tests` 为准；本页不再要求构建或加载
@@ -97,10 +92,9 @@ node tests/e2e/verify-components-workspace.cjs
 
 ## 分发状态
 
-桌面归档只包含 `work-ui`、`work-cli` 和说明文件，不包含 rpi HTTP 扩展；CI
-不再强制导出或校验 HTTP 组件制品。签名 Work 自更新协议保留，`publish-release.py`
-只发布 Work 的 `update.json`、签名和平台归档。rpi HTTP 扩展独立发布；
-不能用 Work 组件页、归档或本地验证代替扩展的 ABI/平台验收。
+桌面归档由 GPUI 发布流程生成，签名更新入口为 `gpui-update.json` 和对应签名。
+rpi HTTP 扩展独立发布并验收 ABI 和平台支持。当前平台产物见
+[构建与平台产物](../guides/ci-builds.md)。
 
 本文说明源码边界，不维护某次交付的发布状态；迁移经过见
 [历史记录](../archive/node-extension-migration.md)。

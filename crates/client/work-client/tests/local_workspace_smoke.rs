@@ -61,7 +61,7 @@ async fn verify_suspend_and_branches(facade: &WorkspaceClient, id: &str, control
     let restored = facade.open_session(id).await.unwrap();
     assert_eq!(restored.session_id, id);
     assert_eq!(restored.title.as_deref(), Some("Persistent title"));
-    assert!(restored.pinned && restored.archived);
+    assert!(restored.pinned && !restored.archived);
     facade.tools(id).await.unwrap();
     assert_eq!(facade.control_session().await.unwrap(), control);
     assert_eq!(facade.sessions().await.unwrap().len(), 1);
@@ -76,6 +76,20 @@ async fn verify_suspend_and_branches(facade: &WorkspaceClient, id: &str, control
     facade.delete_session(&fork.session_id).await.unwrap();
     facade.delete_session(&cloned.session_id).await.unwrap();
     assert_eq!(facade.sessions().await.unwrap().len(), 1);
+}
+
+async fn verify_and_restore_archived_session(client: &LocalWorkspace, id: &str, project_id: &str) {
+    let summary = client.get_session(id).await.unwrap();
+    assert_eq!(summary.session_id, id);
+    assert_eq!(summary.title.as_deref(), Some("Persistent title"));
+    assert_eq!(summary.project_id.as_deref(), Some(project_id));
+    assert!(summary.pinned && summary.archived);
+    assert!(client.open_session(id).await.is_err());
+    client
+        .session_preferences(id, Some(false), None)
+        .await
+        .unwrap();
+    assert_eq!(client.open_session(id).await.unwrap().session_id, id);
 }
 
 /// No prompt, model request, HTTP server, global session directory, or user project.
@@ -121,9 +135,7 @@ async fn actual_rpi_local_workspace_restart_without_http_or_model() {
                 .session_preferences(&id, Some(true), Some(true))
                 .await
                 .unwrap();
-            let summary = client.get_session(&id).await.unwrap();
-            assert_eq!(summary.project_id.as_deref(), Some(project.id.as_str()));
-            assert!(summary.pinned && summary.archived);
+            verify_and_restore_archived_session(&client, &id, &project.id).await;
             let state: serde_json::Value = client
                 .command_data(&id, "get_state", serde_json::Value::Null)
                 .await
@@ -144,17 +156,17 @@ async fn actual_rpi_local_workspace_restart_without_http_or_model() {
                 "control context must remain hidden"
             );
             verify_suspend_and_branches(&facade, &id, &control).await;
+            client
+                .session_preferences(&id, Some(true), None)
+                .await
+                .unwrap();
             client.shutdown().await;
             assert!(
                 client.open_session(&id).await.is_err(),
                 "closed facade must not spawn again"
             );
             let restarted = smoke.start(executable);
-            let summary = restarted.open_session(&id).await.unwrap();
-            assert_eq!(summary.session_id, id);
-            assert_eq!(summary.title.as_deref(), Some("Persistent title"));
-            assert_eq!(summary.project_id.as_deref(), Some(project.id.as_str()));
-            assert!(summary.pinned && summary.archived);
+            verify_and_restore_archived_session(&restarted, &id, &project.id).await;
             restarted.runtime_state(&id).await.unwrap();
             restarted.tools(&id).await.unwrap();
             restarted.file(&project.id, "hello.txt").await.unwrap();

@@ -58,31 +58,10 @@
 
 ## 验证与复现
 
-```powershell
-cargo test -p work-node-runtime --lib workspace::packages --locked --offline
-cargo test -p work-node-service --test package_distribution --locked --offline
-cargo test -p work-ui --bin work-ui features::resources::packages --locked --offline
-node --test tests/structure/curated-packages.test.cjs
-cargo build -p work-cli -p work-node-service --bin work-cli --bin work-server-rpc-fixture --locked --offline
-& tools/dev/build-ui-web.ps1 -DebugBuild -OutputRoot target/curated-package-build
-node tests/e2e/verify-curated-packages.cjs
-```
-
-浏览器脚本校验正式 WASM 的 source hashes，启动随机回环端口、临时 home / data 的真实无头 owner，仅使用仓库 synthetic RPC fixture，不调用真实模型。覆盖目录 / 筛选 / 预览、真实 JSON 下载及摘要、节点获取回读、安装信任与范围、Unsupported 安装不伪成功、刷新 / 重载 / 项目切换、实际明暗主题与 1440 / 390 / 320 布局。报告和截图生成在 `artifacts/curated-packages/`；失败历史报告不代表最新结果。
-
-Linux 额外验证使用现有 WSL 与私有离线 Cargo 缓存副本，不下载依赖、不改共享缓存或原 workspace / lock：
-
 ```sh
-MSYS_NO_PATHCONV=1 wsl.exe --distribution Ubuntu24 --exec \
-  python3 /mnt/d/Projects/rpi-work/tests/support/unix-package-distribution.py
+cargo test --locked -p work-node-runtime --lib workspace::packages
+cargo test --locked -p work-node-service --test package_distribution
+cargo test --locked --manifest-path apps/work-desktop/Cargo.toml
 ```
 
-指定真实 rpi 可验证项目安装、全局安装、同版本合并计数、移除项目安装后保留全局记录和跨项目继承。浏览器脚本使用随机回环端口以及临时 home / data，并在退出后清理测试目录。
-
-```powershell
-$env:WORK_PACKAGE_RPC = (Get-Command rpi).Source
-$env:WORK_PACKAGE_EXPECT_INSTALL = '1'
-node tests/e2e/verify-curated-packages.cjs
-```
-
-本轮真实安装验证使用 rpi 0.24.0，期间未创建模型会话。当前会话应用、新建资源会话、项目默认组合与失败恢复通过正式 WASM 和隔离的 typed API fixture 验证。真实模型执行按[原生资源指南](native-resource-authoring.md#reproduction-and-evidence)另行验收。Windows 原生窗口和 Android 真机下载仍需设备验收，`work-ui` WASM 严格 Clippy 本轮已通过。
+可使用 [Unix 包分发验证](../../tests/support/unix-package-distribution.py) 和 [原生资源验证](native-resource-authoring.md#reproduction-and-evidence) 补充隔离安装与原生执行证据。旧浏览器方案的命令和报告见 [历史版本](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/curated-packages.md)。

@@ -1,9 +1,9 @@
 """Isolated headless/CLI acceptance: synthetic RPC only, random loopback ports.
 
-Build: cargo build -p work-cli -p work-ui -p work-node-service --bin work-cli
-       --bin work-ui --bin work-server-rpc-fixture --locked
+Build: cargo build --locked -p work-cli -p work-node-service --bin rpi-work
+       --bin work-server-rpc-fixture
 Run: python tests/e2e/verify-headless-node.py
-Optional: WORK_HEADLESS_CLI, WORK_HEADLESS_UI, WORK_HEADLESS_RPC, WORK_HEADLESS_REPORT.
+Optional: WORK_HEADLESS_CLI, WORK_HEADLESS_RPC, WORK_HEADLESS_REPORT.
 Never reads real node data, credentials or installed agents. No real model/tools.
 """
 import ctypes
@@ -26,8 +26,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 SUFFIX = '.exe' if os.name == 'nt' else ''
-CLI = Path(os.environ.get('WORK_HEADLESS_CLI', ROOT / f'target/debug/work-cli{SUFFIX}')).resolve()
-UI = Path(os.environ.get('WORK_HEADLESS_UI', ROOT / f'target/debug/work-ui{SUFFIX}')).resolve()
+CLI = Path(os.environ.get('WORK_HEADLESS_CLI', ROOT / f'target/debug/rpi-work{SUFFIX}')).resolve()
 RPC = Path(os.environ.get('WORK_HEADLESS_RPC', ROOT / f'target/debug/work-server-rpc-fixture{SUFFIX}')).resolve()
 REPORT = Path(os.environ.get('WORK_HEADLESS_REPORT', ROOT / 'artifacts/headless-node/e2e.json'))
 checks, owners = [], []
@@ -38,7 +37,7 @@ def passed(name):
     print('PASS', name, flush=True)
 
 
-def environment(root):
+def environment(root, sharing=False):
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(('RPI_WORK_', 'RPI_HTTP_')) or key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'):
@@ -49,6 +48,10 @@ def environment(root):
                RPI_CODING_AGENT_DIR=str(home / 'agent'), NO_PROXY='127.0.0.1,localhost',
                RPI_WORK_DATA_DIR=str(root / 'data'), RPI_WORK_RPI_BIN=str(RPC),
                RPI_WORK_HTTP_BIND='127.0.0.1', RPI_WORK_HTTP_PORT='0', RPI_WORK_HTTP_PASSWORD=secrets.token_hex(24))
+    if sharing:
+        data = Path(env['RPI_WORK_DATA_DIR'])
+        data.mkdir()
+        (data / 'sharing.json').write_text('{"allow_sharing":true}', encoding='utf-8')
     return env
 
 
@@ -68,9 +71,9 @@ def value(args, env, **kwargs):
 
 
 class Owner:
-    def __init__(self, env, ui=False):
+    def __init__(self, env):
         self.env, self.errors = env.copy(), []
-        args = [str(UI), '--headless', '--shutdown-stdin'] if ui else [str(CLI), 'serve', '--shutdown-stdin']
+        args = [str(CLI), 'serve', '--shutdown-stdin']
         self.process = subprocess.Popen(args, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, encoding='utf-8')
         owners.append(self)
@@ -87,7 +90,7 @@ class Owner:
         line = lines.get(timeout=25)
         assert line and line.endswith('\n'), 'owner exited without complete LF readiness: ' + ''.join(self.errors)
         self.info = json.loads(line)
-        required = {'ready', 'address', 'nodeId', 'sharingEnabled', 'webHosted'}
+        required = {'ready', 'address', 'nodeId', 'sharingEnabled', 'webHosted', 'webEnabled', 'webUrl'}
         assert required <= set(self.info) <= required | {'warning'}
         if 'warning' in self.info:
             assert self.info['sharingEnabled'] is False and isinstance(self.info['warning'], str)
@@ -196,7 +199,7 @@ def drain_fd(fd):
         chunks.append(chunk)
 
 
-def backpressure(root, timeout_case, desktop=False):
+def backpressure(root, timeout_case):
     env = environment(root)
     data = Path(env['RPI_WORK_DATA_DIR'])
     data.mkdir()
@@ -210,7 +213,7 @@ def backpressure(root, timeout_case, desktop=False):
     try:
         error_read, error_write, error_size = filled_pipe()
         stderr = error_write
-        args = ([str(UI), '--headless'] if desktop else [str(CLI), 'serve'])
+        args = [str(CLI), 'serve']
         args += [] if timeout_case else ['--shutdown-stdin']
         started = time.monotonic()
         p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL if timeout_case else subprocess.PIPE,
@@ -245,13 +248,12 @@ def backpressure(root, timeout_case, desktop=False):
                 os.close(fd)
     reopened = Owner(env)
     reopened.stop()
-    label = 'desktop headless' if desktop else 'CLI serve'
-    passed(f'{label}: full stdout/stderr times out and exits nonzero; stdin EOF ignored, no late ready, lock reusable' if timeout_case
+    passed('full stdout/stderr times out and exits nonzero; stdin EOF ignored, no late ready, lock reusable' if timeout_case
            else 'full stdout/stderr cannot block supervised EOF shutdown; no late ready and owner lock reusable')
 
 
 def main(root):
-    for binary in (CLI, UI, RPC):
+    for binary in (CLI, RPC):
         assert binary.is_file(), f'build required: {binary.name}'
     env = environment(root / 'node-a')
     no_password = env.copy()
@@ -261,11 +263,11 @@ def main(root):
     passed('missing explicit headless password fails before creating node data')
     backpressure(root / 'backpressure-eof', False)
     backpressure(root / 'backpressure-deadline', True)
-    backpressure(root / 'desktop-backpressure-deadline', True, desktop=True)
 
+    env = environment(root / 'node-a', sharing=True)
     a = Owner(env)
     original_id = a.info['nodeId']
-    assert a.info['sharingEnabled'] and not a.info['webHosted']
+    assert a.info['sharingEnabled'] and not a.info['webHosted'] and not a.info['webEnabled']
     anon = a.client_env.copy()
     anon.pop('RPI_WORK_PASSWORD')
     assert value(['auth'], anon) == {'required': True, 'authenticated': False}
@@ -279,14 +281,12 @@ def main(root):
 
     duplicate = invoke(['serve', '--shutdown-stdin'], env, expected=1, input='')
     assert not duplicate.stdout and '宿主' in duplicate.stderr
-    duplicate_ui = subprocess.run([str(UI), '--headless', '--shutdown-stdin'], env=env, input='', text=True, encoding='utf-8', capture_output=True, timeout=25)
-    assert duplicate_ui.returncode != 0 and not duplicate_ui.stdout
     project_dir = root / 'isolated-project'
     project_dir.mkdir()
     project = value(['project-create', 'Headless isolated project', str(project_dir)], a.client_env)
     assert project['id']
     assert find(value(['projects'], a.client_env), 'id') == project['id']
-    passed('CLI and desktop headless share one data lock; original owner survives duplicate starts')
+    passed('a duplicate start cannot acquire the data lock; the original owner stays available')
 
     for method in ('GET', 'OPTIONS'):
         status, headers, _ = a.request('api/v1/projects', method=method, origin='https://foreign.invalid')
@@ -305,7 +305,7 @@ def main(root):
     assert value(['health'], a.client_env)
     passed('occupied listener is never adopted; fatal HTTP startup releases its own data lock')
 
-    b = Owner(environment(root / 'node-b'))
+    b = Owner(environment(root / 'node-b', sharing=True))
     assert b.info['nodeId'] != original_id
     foreign = b.client_env.copy()
     foreign['RPI_WORK_PASSWORD'] = env['RPI_WORK_HTTP_PASSWORD']
@@ -347,13 +347,13 @@ def main(root):
     while running(child_pid) and time.monotonic() < deadline:
         time.sleep(.05)
     assert not running(child_pid)
-    a = Owner(env, ui=True)
+    a = Owner(env)
     assert a.info['nodeId'] == original_id
     sessions = value(['sessions'], a.client_env)
     assert any(row.get('title') == 'Shared headless fixture title' for row in sessions)
     assert find(value(['projects'], a.client_env), 'id') == project['id']
     a.stop()
-    passed('cooperative shutdown reaps active child before lock reuse; desktop --headless reopens identical data and identity')
+    passed('cooperative shutdown reaps the active child before lock reuse; restart reopens identical data and identity')
 
     preference = Path(env['RPI_WORK_DATA_DIR']) / 'sharing.json'
     for saved in ('{"allow_sharing":false}', '{invalid saved preference'):
@@ -388,5 +388,5 @@ if __name__ == '__main__':
         print('FAIL', failure, file=sys.stderr)
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text(json.dumps({'success': success, 'checks': checks, 'count': len(checks), 'failure': failure,
-                                 'syntheticOnly': True, 'binaries': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (CLI, UI, RPC) if p.is_file()}}, indent=2) + '\n', encoding='utf-8')
+                                 'syntheticOnly': True, 'binaries': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (CLI, RPC) if p.is_file()}}, indent=2) + '\n', encoding='utf-8')
     sys.exit(0 if success else 1)

@@ -103,7 +103,7 @@ pub struct NetworkSettings {
     cdn: Option<Url>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkField {
     Proxy,
     Cdn,

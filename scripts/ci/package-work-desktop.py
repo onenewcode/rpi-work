@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import tarfile
+from tempfile import TemporaryDirectory
 import zipfile
 
 
@@ -60,11 +61,11 @@ def add_zip(path, platform, bundle):
 
 
 def add_linux(path, platform, bundle):
-    with tarfile.open(path, "r:gz") as source:
-        entries = source.getmembers()
-        if len(entries) != 1 or entries[0].name != "WorkrPi" or not entries[0].isfile() or not entries[0].mode & 0o111:
-            raise ValueError(f"Expected only the executable WorkrPi in {path}")
-        entry = entries[0]
+    expected = f"Expected only the executable WorkrPi in {path}"
+    with tarfile.open(path, "r|gz") as source:
+        entry = source.next()
+        if entry is None or entry.name != "WorkrPi" or not entry.isfile() or not entry.mode & 0o111:
+            raise ValueError(expected)
         info = zipfile.ZipInfo(f"{platform}/WorkrPi")
         info.create_system = 3  # Unix, so unzip restores the executable mode.
         info.compress_type = zipfile.ZIP_DEFLATED
@@ -72,25 +73,32 @@ def add_linux(path, platform, bundle):
         info.file_size = entry.size
         with source.extractfile(entry) as content, bundle.open(info, "w") as output:
             shutil.copyfileobj(content, output)
+        if source.next() is not None:
+            raise ValueError(expected)
 
 
 def package(artifacts, output):
     output.mkdir(parents=True, exist_ok=True)
     destination = output / "WorkrPi.zip"
-    with zipfile.ZipFile(destination, "w") as bundle:
-        for platform in PLATFORMS:
-            directory = artifacts / f"WorkrPi-{platform}"
-            if platform.startswith("linux-"):
-                path = directory / "WorkrPi.tar.gz"
-                verify_checksum(path)
-                add_linux(path, platform, bundle)
-            else:
-                path = directory / "WorkrPi.zip"
-                verify_checksum(path)
-                add_zip(path, platform, bundle)
-    if destination.stat().st_size >= 2 * 1024**3:
-        raise ValueError(f"{destination} exceeds the GitHub release asset size limit")
-    destination.with_suffix(".zip.sha256").write_text(f"{digest(destination)}  WorkrPi.zip\n", encoding="ascii")
+    with TemporaryDirectory(prefix=".workrpi-package-", dir=output) as stage:
+        archive = Path(stage) / destination.name
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for platform in PLATFORMS:
+                directory = artifacts / f"WorkrPi-{platform}"
+                if platform.startswith("linux-"):
+                    path = directory / "WorkrPi.tar.gz"
+                    verify_checksum(path)
+                    add_linux(path, platform, bundle)
+                else:
+                    path = directory / "WorkrPi.zip"
+                    verify_checksum(path)
+                    add_zip(path, platform, bundle)
+        if archive.stat().st_size >= 2 * 1024**3:
+            raise ValueError(f"{destination} exceeds the GitHub release asset size limit")
+        checksum = archive.with_suffix(".zip.sha256")
+        checksum.write_text(f"{digest(archive)}  {destination.name}\n", encoding="ascii")
+        archive.replace(destination)
+        checksum.replace(destination.with_suffix(".zip.sha256"))
 
 
 if __name__ == "__main__":

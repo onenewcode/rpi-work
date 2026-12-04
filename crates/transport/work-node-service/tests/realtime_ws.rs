@@ -17,6 +17,10 @@ use work_node_runtime::workspace::LocalWorkspace;
 use work_node_service::{HttpServer, ServerConfig};
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
+// The frame assertions verify protocol order and contents, with time for the
+// loopback server and native fixtures to run under the parallel test harness.
+const FIXTURE_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Fixture {
     server: HttpServer,
     owner: Arc<LocalWorkspace>,
@@ -119,7 +123,7 @@ impl Fixture {
     }
 }
 async fn next(ws: &mut Ws) -> ServerFrame {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(FIXTURE_FRAME_TIMEOUT, async {
         loop {
             match ws.next().await.unwrap().unwrap() {
                 Message::Text(text) => return ServerFrame::decode_text(text.as_str()).unwrap(),
@@ -130,7 +134,7 @@ async fn next(ws: &mut Ws) -> ServerFrame {
         }
     })
     .await
-    .unwrap()
+    .expect("timed out waiting for a WebSocket application frame")
 }
 async fn send(ws: &mut Ws, frame: ClientFrame) {
     ws.send(Message::Text(frame.encode_text().unwrap().into()))
@@ -271,7 +275,7 @@ async fn handshake_discovery_origin_cookie_protocol_and_query_are_checked() {
 
 #[tokio::test]
 async fn ws_execution_and_http_status_share_receipts_without_second_native_write() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let (mut ws, _) = f.connect().await;
     let reference = reserve(&mut ws, &f.session, "reserve-1").await;
     let payload = json!({"type":"set_thinking_level","level":"medium"});
@@ -526,7 +530,7 @@ async fn reused_request_ids_binary_and_invalid_envelopes_close_without_execution
 
 #[tokio::test]
 async fn multiplexed_sessions_keep_their_own_sequences_and_subscription_identity() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let project = f
         .owner
         .create_project("second isolated project", None, false)
@@ -537,6 +541,7 @@ async fn multiplexed_sessions_keep_their_own_sequences_and_subscription_identity
         &project.id,
         "ws-second-fixture",
     );
+    f.owner.open_session(&second).await.unwrap();
     let (mut ws, _) = f.connect().await;
     subscribe(&mut ws, &f.session, "first", 0, "subscribe-first").await;
     subscribe(&mut ws, &second, "second", 0, "subscribe-second").await;
@@ -686,7 +691,7 @@ async fn node_connection_quota_rejects_excess_and_releases_closed_slots() {
 
 #[tokio::test]
 async fn slow_ws_peer_is_disconnected_without_blocking_owner_or_other_transports() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let (mut slow, _) = f.connect().await;
     let MaybeTlsStream::Plain(tcp) = slow.get_ref() else {
         panic!("fixture must use loopback plain TCP")
@@ -832,7 +837,7 @@ async fn ws_status_rejects_another_login_principal_and_oversized_execute() {
 
 #[tokio::test]
 async fn work_client_can_explicitly_use_ws_events_with_http_auth_cookie_jar() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_open_session().await;
     let client = WorkClient::new(&format!("http://{}", f.server.address())).unwrap();
     client.login("isolated-ws-fixture").await.unwrap();
     let mut events = client.subscribe(&f.session, 0).await.unwrap();
@@ -845,20 +850,16 @@ async fn work_client_can_explicitly_use_ws_events_with_http_auth_cookie_jar() {
         .await
         .unwrap();
     assert!(response.success);
-    let mut settled = false;
-    for _ in 0..32 {
-        let Some(event) = tokio::time::timeout(Duration::from_secs(2), events.next())
-            .await
-            .unwrap()
-        else {
-            break;
-        };
-        let event = event.unwrap();
-        if event.event_type == "agent_settled" {
-            settled = true;
-            break;
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.next().await {
+            if event.unwrap().event_type == "agent_settled" {
+                return true;
+            }
         }
-    }
+        false
+    })
+    .await
+    .expect("timed out waiting for the WebSocket settlement");
     assert!(
         settled,
         "the existing WorkClient projection source must receive WS WireEvents"
@@ -889,17 +890,17 @@ async fn work_client_websocket_only_routes_mutation_through_receipt_executor() {
 
 #[tokio::test]
 async fn websocket_execute_disconnect_returns_receipt_reference_without_retry() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::with_open_session().await;
     let client = WorkClient::new(&format!("http://{}", f.server.address())).unwrap();
     client.login("isolated-ws-fixture").await.unwrap();
     let release = f.root.path().join("release-client-unknown");
     let session = f.session.clone();
     let command_release = release.clone();
+    let mut owner_events = f.owner.subscribe(&f.session, 0).await.unwrap();
     let command = tokio::spawn(async move {
         client.command::<Value>(&session, json!({"type":"prompt","message":format!("realtime-auth-gate:{}", command_release.display())})).await
     });
-    let mut owner_events = f.owner.subscribe(&f.session, 0).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(FIXTURE_FRAME_TIMEOUT, async {
         loop {
             if owner_events.next().await.unwrap().unwrap().event_type == "fixture_started" {
                 break;

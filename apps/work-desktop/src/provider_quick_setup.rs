@@ -4,9 +4,9 @@ use std::time::Duration;
 use gpui::{Context, Div, FontWeight, Task, Window, div, prelude::*, px};
 use work_client::WorkspaceClient;
 use work_core::api::{
-    ProviderCatalog, ProviderExtensionInstall, ProviderExtensionStatus, StoredCredential,
-    SubscriptionCancel, SubscriptionChallenge, SubscriptionExchange, SubscriptionProvider,
-    SubscriptionStart,
+    ProviderCatalog, ProviderEntry, ProviderExtensionInstall, ProviderExtensionStatus,
+    StoredCredential, SubscriptionCancel, SubscriptionChallenge, SubscriptionExchange,
+    SubscriptionProvider, SubscriptionStart,
 };
 
 use super::{CredentialChange, Notice, Shell};
@@ -46,6 +46,14 @@ pub(super) fn provider_name(id: &str) -> &str {
             None => id,
         },
     }
+}
+
+pub(super) fn entry_name<'a>(id: &'a str, entry: Option<&'a ProviderEntry>) -> &'a str {
+    entry
+        .and_then(|entry| entry.definition.as_ref())
+        .map(|definition| definition.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| provider_name(id))
 }
 
 pub(super) enum QuickSetup {
@@ -113,20 +121,7 @@ fn install_subscription(panel: &super::Panel) -> Option<SubscriptionProvider> {
 }
 
 impl Shell {
-    pub(super) fn open_provider_quick_setup(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.provider_settings.editing() || self.provider_settings.writable_catalog().is_none() {
-            return;
-        }
-        self.search.clear();
-        self.focus_provider_modal(window, cx);
-        self.load_quick_providers(cx);
-    }
-
-    fn load_quick_providers(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_quick_providers(&mut self, cx: &mut Context<Self>) {
         let Some(node) = &self.node else { return };
         let client = node.resource_client();
         let read = node.provider_request_runtime().spawn(async move {
@@ -181,25 +176,44 @@ impl Shell {
             .child(crate::icons::icon(path, 22.0, color))
     }
 
-    pub(super) fn provider_quick_setup(&self, setup: &QuickSetup, cx: &mut Context<Self>) -> Div {
+    pub(super) fn provider_directory(
+        &self,
+        catalog: &ProviderCatalog,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let palette = self.palette;
-        let body = div().flex().flex_col().gap_4().child(
+        let writable = self.provider_settings.writable_catalog().is_some();
+        let columns = (width / 210.0).floor().clamp(1.0, 4.0) as u16;
+        let body = div().flex().flex_col().gap_3().mt_3().child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
-                    self.text(self.tr("快速配置", "Quick Setup"), 17.0, palette.text)
+                    self.text(self.tr("添加供应商", "Add Providers"), 15.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(
-                    self.provider_button("close-quick-setup", self.tr("关闭", "Close"))
+                .when(writable, |heading| {
+                    heading.child(
+                        self.setting_choice(
+                            "add-provider-definition",
+                            self.tr("自定义供应商", "Custom Provider"),
+                            false,
+                        )
+                        .gap_1()
+                        .child(crate::icons::icon("plus", 14.0, palette.muted))
                         .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.cancel_provider_edit(window, cx);
+                            shell.open_provider_definition(None, false, window, cx);
                         })),
-                ),
+                    )
+                }),
         );
+        let Some(setup) = &self.provider_settings.quick_setup else {
+            return body;
+        };
         match setup {
             QuickSetup::Loading { .. } => body.child(self.text(
                 self.tr(
@@ -221,19 +235,21 @@ impl Shell {
                 .when_some(detail.as_ref(), |body, detail| {
                     body.child(self.text(detail.clone(), 13.0, palette.danger))
                 })
-                .child(
-                    div().child(
-                        self.provider_button("retry-quick-setup", self.tr("重试", "Retry"))
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.focus_provider_modal(window, cx);
-                                shell.load_quick_providers(cx);
-                            })),
-                    ),
-                ),
+                .when(writable, |body| {
+                    body.child(
+                        div().child(
+                            self.setting_choice(
+                                "retry-quick-setup",
+                                self.tr("重试", "Retry"),
+                                false,
+                            )
+                            .on_click(
+                                cx.listener(|shell, _, _, cx| shell.load_quick_providers(cx)),
+                            ),
+                        ),
+                    )
+                }),
             QuickSetup::Ready(ids) => {
-                let Some(catalog) = self.provider_settings.writable_catalog() else {
-                    return body;
-                };
                 let (subscriptions, providers): (Vec<_>, Vec<_>) = ids
                     .iter()
                     .map(String::as_str)
@@ -254,6 +270,7 @@ impl Shell {
                         self.tr("登录授权", "Sign in"),
                         &subscriptions,
                         catalog,
+                        columns,
                         cx,
                     ))
                 })
@@ -263,12 +280,14 @@ impl Shell {
                         self.tr("配置 API 密钥", "Configure API keys"),
                         &providers,
                         catalog,
+                        columns,
                         cx,
                     ))
                 })
-                .when(subscriptions.len() < SUBSCRIPTIONS.len(), |body| {
-                    body.child(self.provider_extension_install_view(None, cx))
-                })
+                .when(
+                    writable && subscriptions.len() < SUBSCRIPTIONS.len(),
+                    |body| body.child(self.provider_extension_install_view(None, cx)),
+                )
             }
         }
     }
@@ -279,9 +298,11 @@ impl Shell {
         subtitle: &str,
         ids: &[&str],
         catalog: &ProviderCatalog,
+        columns: u16,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
+        let writable = self.provider_settings.writable_catalog().is_some();
         div()
             .flex()
             .flex_col()
@@ -289,7 +310,8 @@ impl Shell {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_wrap()
+                    .items_baseline()
                     .gap_2()
                     .child(
                         self.text(title.to_owned(), 14.0, palette.text)
@@ -297,53 +319,56 @@ impl Shell {
                     )
                     .child(self.text(subtitle.to_owned(), 12.0, palette.muted)),
             )
-            .children(ids.chunks(2).map(|row| {
-                div().flex().gap_2().children(row.iter().map(|&id| {
-                    let entry = catalog.providers.iter().find(|entry| entry.id == id);
-                    let name = entry
-                        .and_then(|entry| entry.definition.as_ref())
-                        .map(|definition| definition.name.trim())
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or_else(|| provider_name(id));
-                    let saved = entry.is_some_and(|entry| match subscription_for(id) {
-                        Some(_) => entry.stored_credential == StoredCredential::OAuth,
-                        None => {
-                            entry.stored_credential != StoredCredential::None
-                                || entry.config_key_present
-                        }
-                    });
-                    let id = id.to_owned();
-                    div()
-                        .id(gpui::SharedString::from(format!("quick-provider-{id}")))
-                        .tab_index(0)
-                        .w(gpui::relative(0.5))
-                        .min_w_0()
-                        .h(px(44.0))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .hover(move |button| button.bg(palette.hover))
-                        .focus(move |button| button.border_color(palette.strong_line))
-                        .cursor_pointer()
-                        .child(self.provider_logo(&id))
-                        .child(self.text(name.to_owned(), 14.0, palette.text).truncate())
-                        .when(saved, |button| {
-                            button.child(crate::icons::icon("check", 14.0, palette.success))
-                        })
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.select_quick_provider(&id, window, cx);
-                        }))
-                }))
-            }))
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(columns)
+                    .gap_1()
+                    .children(ids.iter().map(|&id| {
+                        let entry = catalog.providers.iter().find(|entry| entry.id == id);
+                        let name = entry_name(id, entry);
+                        let saved = entry.is_some_and(|entry| match subscription_for(id) {
+                            Some(_) => entry.stored_credential == StoredCredential::OAuth,
+                            None => {
+                                entry.stored_credential != StoredCredential::None
+                                    || entry.config_key_present
+                            }
+                        });
+                        let id = id.to_owned();
+                        div()
+                            .id(gpui::SharedString::from(format!("quick-provider-{id}")))
+                            .min_w_0()
+                            .h(px(44.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .child(self.provider_logo(&id))
+                            .child(self.text(name.to_owned(), 14.0, palette.text).truncate())
+                            .when(saved, |button| {
+                                button.child(crate::icons::icon("check", 14.0, palette.success))
+                            })
+                            .when(writable, |button| {
+                                button
+                                    .tab_index(0)
+                                    .hover(move |button| button.bg(palette.hover))
+                                    .focus(move |button| button.border_color(palette.strong_line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |shell, _, window, cx| {
+                                        shell.select_quick_provider(&id, window, cx);
+                                    }))
+                            })
+                    })),
+            )
     }
 
     fn select_quick_provider(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let panel = &mut self.provider_settings;
-        if !matches!(&panel.quick_setup, Some(QuickSetup::Ready(ids)) if ids.iter().any(|item| item == id))
+        if panel.editing()
+            || !matches!(&panel.quick_setup, Some(QuickSetup::Ready(ids)) if ids.iter().any(|item| item == id))
             || panel.writable_catalog().is_none()
         {
             return;
@@ -354,7 +379,6 @@ impl Shell {
         {
             return;
         }
-        panel.quick_setup = None;
         if let Some(provider) = subscription {
             self.begin_subscription(provider, window, cx);
         } else {

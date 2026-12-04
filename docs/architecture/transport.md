@@ -452,17 +452,17 @@ specific checks. Ordinary fixture tests do not require real model calls.
 
 ## Shared host and CLI lanes
 
-`work-host` owns GUI-independent startup, HTTP configuration and ordered cleanup.
-`work-cli serve` uses the shared foreground host, lock and workspace factory. Headless
+`work-node-host` owns GUI-independent startup, HTTP configuration and ordered cleanup.
+`rpi-work serve` uses the shared foreground host, lock and workspace factory. Headless
 requires an explicit nonempty HTTP password; HTTP startup failure is fatal.
 Ctrl+C, Unix SIGTERM, or explicitly enabled stdin EOF supervise shutdown;
 there is no remote shutdown API. System-service installation is not implemented.
 
-`work-desktop --connect ORIGIN` starts only a
+`task desktop -- --connect ORIGIN` starts only a
 client. It never acquires the local data lock or silently creates an owner after
 connection failure. Default owning GUI mode still uses its in-process facade.
 
-`work-cli` now defaults to the existing node's authenticated HTTP/WebSocket entry at
+`rpi-work` defaults to the existing node's authenticated HTTP/WebSocket entry at
 `http://127.0.0.1:13031/`. `--url`/`--node` override `RPI_WORK_URL`; the client's
 `RPI_WORK_PASSWORD` or bounded `--password-stdin` authenticates each invocation.
 No plaintext credential store or cross-command login persistence is introduced.
@@ -471,36 +471,36 @@ write timeouts have unknown outcomes, without automatic replay. Watch/client
 exit detaches rather than stopping owner tasks. See the [headless guide](../guides/headless-node.md).
 
 ```text
-work-cli --help
-work-cli auth
-work-cli health
-work-cli projects
-work-cli sessions
-work-cli session-create PROJECT_ID
-work-cli prompt SESSION_ID "hello"
-work-cli watch SESSION_ID
-work-cli abort SESSION_ID
+rpi-work --help
+rpi-work auth
+rpi-work health
+rpi-work projects
+rpi-work sessions
+rpi-work session-create PROJECT_ID
+rpi-work prompt SESSION_ID "hello"
+rpi-work watch SESSION_ID
+rpi-work abort SESSION_ID
 ```
 
 Direct RPI RPC/ACP diagnostics remain explicitly opt-in; these start their own
 Agent and are not the unified node-client lane:
 
 ```text
-RPI_WORK_TRANSPORT=rpc work-cli agent-info
-RPI_WORK_TRANSPORT=rpc work-cli state
-RPI_WORK_TRANSPORT=rpc work-cli messages [LIMIT] [BEFORE_ID]
-RPI_WORK_TRANSPORT=rpc work-cli history [LIMIT] [AFTER_SEQ] [BEFORE_SEQ]
-RPI_WORK_TRANSPORT=rpc work-cli queue [--all]
-RPI_WORK_TRANSPORT=rpc work-cli models
-RPI_WORK_TRANSPORT=rpc work-cli thinking-levels
-RPI_WORK_TRANSPORT=rpc work-cli tools
-RPI_WORK_TRANSPORT=rpc work-cli commands
-RPI_WORK_TRANSPORT=rpc work-cli auth-status
-RPI_WORK_TRANSPORT=acp work-cli load-session SESSION_ID
-RPI_WORK_TRANSPORT=acp work-cli resume-session SESSION_ID
-RPI_WORK_TRANSPORT=rpc work-cli set-config thinking '"high"'
-RPI_WORK_TRANSPORT=rpc work-cli prompt "hello"
-RPI_WORK_TRANSPORT=acp work-cli prompt "hello"
+RPI_WORK_TRANSPORT=rpc rpi-work agent-info
+RPI_WORK_TRANSPORT=rpc rpi-work state
+RPI_WORK_TRANSPORT=rpc rpi-work messages [LIMIT] [BEFORE_ID]
+RPI_WORK_TRANSPORT=rpc rpi-work history [LIMIT] [AFTER_SEQ] [BEFORE_SEQ]
+RPI_WORK_TRANSPORT=rpc rpi-work queue [--all]
+RPI_WORK_TRANSPORT=rpc rpi-work models
+RPI_WORK_TRANSPORT=rpc rpi-work thinking-levels
+RPI_WORK_TRANSPORT=rpc rpi-work tools
+RPI_WORK_TRANSPORT=rpc rpi-work commands
+RPI_WORK_TRANSPORT=rpc rpi-work auth-status
+RPI_WORK_TRANSPORT=acp rpi-work load-session SESSION_ID
+RPI_WORK_TRANSPORT=acp rpi-work resume-session SESSION_ID
+RPI_WORK_TRANSPORT=rpc rpi-work set-config thinking '"high"'
+RPI_WORK_TRANSPORT=rpc rpi-work prompt "hello"
+RPI_WORK_TRANSPORT=acp rpi-work prompt "hello"
 RPI_WORK_TRANSPORT=acp work-cli prompt --allow "hello"
 ```
 

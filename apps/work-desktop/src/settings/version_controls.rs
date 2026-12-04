@@ -1,19 +1,35 @@
 use std::path::Path;
 
 use gpui::{
-    Context, Div, Entity, FontWeight, PathPromptOptions, PromptButton, PromptLevel, Stateful,
+    Context, Div, FocusHandle, FontWeight, PathPromptOptions, PromptButton, PromptLevel, Stateful,
     Window, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputState};
 use work_update::native::gpui::{NetworkField, NetworkSettings};
 
-use super::{HostStatus, SaveStatus, Shell, UpdateStatus, Updates};
-use crate::updates::HostPathStatus;
+use super::{Field, HostStatus, InstallFeedback, SaveStatus, Shell, UpdateStatus, Updates};
+use crate::{icons::icon, shell::editor::SearchInput, updates::HostPathStatus};
 
-pub(super) struct NetworkForm {
-    proxy: Entity<InputState>,
-    cdn: Entity<InputState>,
+pub(in crate::shell) struct NetworkForm {
+    scope: FocusHandle,
+    proxy: SearchInput,
+    cdn: SearchInput,
     error: Option<&'static str>,
+}
+
+impl NetworkForm {
+    pub(in crate::shell) fn input(&self, field: NetworkField) -> &SearchInput {
+        match field {
+            NetworkField::Proxy => &self.proxy,
+            NetworkField::Cdn => &self.cdn,
+        }
+    }
+
+    pub(in crate::shell) fn input_mut(&mut self, field: NetworkField) -> &mut SearchInput {
+        match field {
+            NetworkField::Proxy => &mut self.proxy,
+            NetworkField::Cdn => &mut self.cdn,
+        }
+    }
 }
 
 fn app_candidate(status: &UpdateStatus) -> Option<(&str, bool)> {
@@ -29,35 +45,35 @@ impl Shell {
         self.setting_choice(
             "settings-update-network",
             self.tr("代理设置和 CDN 加速", "Proxy and CDN Settings"),
-            self.settings.update_network_form.is_some(),
+            false,
         )
         .track_focus(&self.settings.update_network_button)
         .on_click(cx.listener(|shell, _, window, cx| {
-            if !shell.close_update_network(window, cx) {
-                shell.open_update_network(window, cx);
-            }
+            shell.open_update_network(window, cx);
         }))
     }
 
     fn open_update_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let network = &self.preferences.update_network;
-        let proxy = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("http://127.0.0.1:7890")
-                .default_value(network.proxy().unwrap_or_default().to_owned())
-        });
-        let cdn = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://cdn.example.com/rpi-work/releases")
-                .default_value(network.cdn().unwrap_or_default().to_owned())
-        });
-        proxy.update(cx, |input, cx| input.focus(window, cx));
+        let mut proxy = SearchInput::new(cx);
+        proxy.set_value(network.proxy().unwrap_or_default());
+        let mut cdn = SearchInput::new(cx);
+        cdn.set_value(network.cdn().unwrap_or_default());
+        proxy.focus.focus(window);
         self.settings.update_network_form = Some(NetworkForm {
+            scope: cx.focus_handle(),
             proxy,
             cdn,
             error: None,
         });
         cx.notify();
+    }
+
+    pub(super) fn update_network_modal_focus(&self) -> Option<&FocusHandle> {
+        self.settings
+            .update_network_form
+            .as_ref()
+            .map(|form| &form.scope)
     }
 
     pub(super) fn close_update_network(
@@ -77,8 +93,7 @@ impl Shell {
         let Some(form) = &self.settings.update_network_form else {
             return;
         };
-        let network =
-            NetworkSettings::parse(&form.proxy.read(cx).value(), &form.cdn.read(cx).value());
+        let network = NetworkSettings::parse(&form.proxy.buffer.text, &form.cdn.buffer.text);
         let error = match network {
             Ok(network) => {
                 let previous = std::mem::replace(&mut self.preferences.update_network, network);
@@ -96,14 +111,14 @@ impl Shell {
                 )
             }
             Err(NetworkField::Proxy) => {
-                form.proxy.update(cx, |input, cx| input.focus(window, cx));
+                form.proxy.focus.focus(window);
                 self.tr(
                     "请输入仅含主机和端口的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址。",
                     "Enter an HTTP, HTTPS, SOCKS5, or SOCKS5H proxy URL with a host and optional port.",
                 )
             }
             Err(NetworkField::Cdn) => {
-                form.cdn.update(cx, |input, cx| input.focus(window, cx));
+                form.cdn.focus.focus(window);
                 self.tr(
                     "请输入 CDN 的 HTTPS 发布目录地址。",
                     "Enter the HTTPS releases directory of the CDN.",
@@ -116,35 +131,82 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn update_network_form(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn update_network_modal(
+        &self,
+        height: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let form = self.settings.update_network_form.as_ref()?;
         let palette = self.palette;
-        let field = |label, input| {
+        let field = |field, label, clear_label, id| {
+            let input = form.input(field);
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(self.text(label, 13.0, palette.text))
-                .child(Input::new(input).cleanable(true))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .min_h(px(42.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if input.focus.is_focused(window) {
+                            palette.info
+                        } else {
+                            palette.line
+                        })
+                        .bg(palette.subtle)
+                        .child(self.update_network_input(field, cx))
+                        .when(!input.buffer.text.is_empty(), |row| {
+                            row.child(
+                                self.navigation_tooltip(
+                                    self.button(id, "")
+                                        .child(icon("x", 14.0, palette.muted))
+                                        .on_click(cx.listener(move |shell, _, window, cx| {
+                                            if let Some(form) =
+                                                &mut shell.settings.update_network_form
+                                            {
+                                                let input = form.input_mut(field);
+                                                input.clear();
+                                                input.focus.focus(window);
+                                                cx.notify();
+                                            }
+                                        })),
+                                    clear_label,
+                                ),
+                            )
+                        }),
+                )
         };
-        Some(div()
+        let content = div()
             .flex()
             .flex_col()
             .gap_3()
-            .p_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(palette.line)
             .child(self.text(
                 self.tr(
-                    "用于 WorkrPi 应用检查和下载更新。留空的字段沿用默认设置。",
-                    "Used to check for and download WorkrPi app updates. Leave a field blank to use its default.",
+                    "用于检查和下载 WorkrPi 更新。留空则使用默认设置。",
+                    "Used to check for and download WorkrPi updates. Leave either field blank to use its default.",
                 ),
                 13.0,
                 palette.muted,
             ))
-            .child(field(self.tr("代理地址", "Proxy URL"), &form.proxy))
-            .child(field(self.tr("CDN 发布目录", "CDN Releases URL"), &form.cdn))
+            .child(field(
+                NetworkField::Proxy,
+                self.tr("代理地址", "Proxy URL"),
+                self.tr("清空代理地址", "Clear proxy URL"),
+                "clear-update-proxy",
+            ))
+            .child(field(
+                NetworkField::Cdn,
+                self.tr("CDN 发布目录", "CDN Releases URL"),
+                self.tr("清空 CDN 发布目录", "Clear CDN releases URL"),
+                "clear-update-cdn",
+            ))
             .child(self.text(
                 self.tr("CDN 发布目录需提供 latest.json 和对应版本的下载文件。", "The CDN releases directory must provide latest.json and the versioned download files."),
                 12.0,
@@ -154,21 +216,33 @@ impl Shell {
                 panel.child(self.text(error, 13.0, palette.danger))
             })
             .child(
-                div().flex().flex_wrap().gap_2()
+                div().flex().flex_wrap().justify_end().gap_2()
                     .child(
-                        self.setting_choice("save-update-network", self.tr("保存", "Save"), true)
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.save_update_network(window, cx);
-                            })),
-                    )
-                    .child(
-                        self.setting_choice("cancel-update-network", self.tr("取消", "Cancel"), false)
+                        self.dialog_button("cancel-update-network", self.tr("取消", "Cancel"), true, false)
+                            .tab_index(0)
                             .on_click(cx.listener(|shell, _, window, cx| {
                                 shell.close_update_network(window, cx);
                             })),
+                    )
+                    .child(
+                        self.dialog_button("save-update-network", self.tr("保存", "Save"), true, true)
+                            .tab_index(0)
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.save_update_network(window, cx);
+                            })),
                     ),
-            )
-        )
+            );
+        Some(self.settings_modal(
+            (
+                "update-network-modal",
+                self.tr("代理设置和 CDN 加速", "Proxy and CDN Settings"),
+            ),
+            &form.scope,
+            height,
+            content,
+            Self::close_update_network,
+            cx,
+        ))
     }
 
     pub(super) fn confirm_app_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -363,15 +437,15 @@ impl Shell {
                 ))
             })
             .child(
-                self.text(
-                    status,
-                    13.0,
-                    if matches!(update.host_status, HostStatus::Failed { .. }) {
-                        palette.danger
-                    } else {
-                        palette.muted
-                    },
-                )
+                match &update.host_status {
+                    HostStatus::Available(_) | HostStatus::Staged(_) => self.install_feedback(
+                        "settings-host-update-status",
+                        status,
+                        InstallFeedback::UpdateAvailable,
+                    ),
+                    HostStatus::Failed { .. } => self.text(status, 13.0, palette.danger),
+                    _ => self.text(status, 13.0, palette.muted),
+                }
                 .mt_1(),
             )
             .map(|details| match &update.host_path_status {
@@ -402,6 +476,7 @@ impl Shell {
     fn host_update_actions(&self, cx: &mut Context<Self>) -> Div {
         let update = cx.global::<Updates>();
         let can_choose = update.can_choose_host_path();
+        let can_install = update.host_update_candidate().is_some();
         div()
             .flex()
             .flex_wrap()
@@ -414,6 +489,10 @@ impl Shell {
                     false,
                 )
                 .h(px(if self.settings.compact { 44.0 } else { 34.0 }))
+                .when(
+                    !can_install && self.settings.target == Some(Field::HostUpdate),
+                    |button| button.track_focus(&self.settings.target_focus),
+                )
                 .when(can_choose, |button| {
                     button
                         .tab_index(0)
@@ -430,7 +509,7 @@ impl Shell {
                     .on_click(cx.listener(|_, _, _, cx| Updates::check_host(cx))),
                 )
             })
-            .when(update.host_update_candidate().is_some(), |actions| {
+            .when(can_install, |actions| {
                 actions.child(
                     self.setting_choice(
                         "settings-install-host-update",

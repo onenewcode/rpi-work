@@ -26,7 +26,7 @@ crates/
     work-http-component/ 专用远程访问面板
   update/
     work-update/         签名更新与安装适配
-assets/vendor/           正式应用使用的二维码、Mermaid 库及许可证
+assets/vendor/           原型与历史 Web 客户端使用的二维码、Mermaid 库及许可证
 design/prototype/        冻结的 HTML 原型和原型资源
 design/reui-codex/       React 工作台的迁移记录
 examples/work-plugin/    可打包导入的 Work 插件示例

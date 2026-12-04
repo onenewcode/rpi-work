@@ -104,6 +104,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
         shell::editor::bind_keys(cx);
+        shell::project_management::bind_keys(cx);
         updates::Updates::initialize(arguments, cx);
         if let Some((snapshot, node)) = workspace {
             open_workbench(snapshot, node, cx).expect("open workbench window");

@@ -189,6 +189,7 @@ fn validate(value: &Value) -> io::Result<()> {
         "codeNumbers",
         "showContext",
         "automaticUpdates",
+        "showUpdateNotices",
         "detachedReview",
         "notifyFinish",
     ] {

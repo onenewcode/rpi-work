@@ -7,8 +7,8 @@
 | 机制 | 格式与入口 | 当前能力 | 不代表什么 |
 | --- | --- | --- | --- |
 | 原生 Agent 资源 | rpi 原生 Package / Skill / 扩展；资源页与会话资源配置 | typed `native_*` 管理、精确配置、实际 readback、恢复及源码测试/本地发布 | 安装不等于本会话 loaded；旧设计 pin 不等于 applied |
-| Work 自定义组件 | `work-component-api::Bundle`；设置 → 节点组件 | 内置/HTTPS 下载/粘贴、授权、安装/卸载、按需加载自定义 HTML 面板 | 不安装 DLL、不选择节点宿主；不授予父页面 DOM 或网络凭据 |
-| Work 惰性设计 | `rpi-work-design-package` 内的 `extension.design.json` | Agent-only / UI-only / combined、校验、静态预览、原文导出及旧 desired pins | 不编译、安装、加载或执行源码 |
+| Work 自定义组件 | `work-component-api::Bundle` 与节点组件接口 | 组件目录、授权、安装/卸载、面板文档和调用协议 | 不安装 DLL、不选择节点宿主；不授予父页面 DOM 或网络凭据 |
+| Work 惰性设计 | `rpi-work-design-package` 内的 `extension.design.json` | Agent-only / UI-only / combined 的旧声明格式与校验 | 不编译、安装、加载或执行源码 |
 | Work 桌面插件归档 | 根目录含 `plugin.json` 的 TAR，设置 → 集成 → 资源目录 → 插件 | 组合 `promptTemplate`、只读 `settingsPanel`、原生 Package、Skill 和扩展，也可精确复用已有全局资源 | 工作台启停影响设备界面；原生加载由会话配置决定 |
 
 桌面客户端管理归档的注册和 GPUI 界面。模板可用于本机和远程会话。归档声明的原生资源由本机节点通过现有 rpi 全局安装和观测机制管理。旧 `gpui-plugins` JSON 清单继续兼容。规范与示例见 [RpiWork 插件归档规范](../guides/work-plugin-spec.md)。
@@ -28,11 +28,13 @@
 | `work-core::extensions` | 惰性设计身份、Agent/UI 声明、旧 observed/applied 预留类型 |
 | `work-component-api` / `work-http-component` | 动态 UI 包协议和专用远程访问面板；能力最终由宿主绑定与检查 |
 | `work-client` | 本地/远程 typed 适配、能力观察与状态恢复 |
-| UI 的 `features/extensions` / `features/resources` | 惰性设计预览、原生资源交互与节点组件组合，各走对应契约 |
+| GPUI `apps/work-desktop` | 桌面插件注册和渲染、原生资源交互与「工作协同」设置，各走对应契约 |
 
 原生 Agent 扩展无需自定义面板，默认工具卡仍可工作；UI 包可以独立安装，但宿主未提供/未授予的能力不能被调用。详细物理模块见[总览](overview.md)。
 
 ## 惰性设计格式：一份包中的两个独立部分
+
+这部分记录仍由 `work-core::extensions` 校验的格式及其在旧 Dioxus 界面中的使用。旧界面中的设计预览、Footer 挂载及设备偏好以 [历史实现说明](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/architecture/extensions.md) 对应的版本为准。现行 GPUI 插件使用 [TAR 归档规范](../guides/work-plugin-spec.md)。
 
 `extension.design.json` 是 **RPI Work 设计格式**，不是上游 rpi 安装清单。它仍封装在 `rpi-work-design-package` 的 `design.sources` 中；外层 ID、版本与内层必须一致，Agent entry 必须在 sources 中存在。
 
@@ -112,4 +114,10 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-浏览器回归：先用 `tools/review/build-module-review.ps1 -Feature all` 构建测试模块，运行 `node tools/review/ui-review-server.mjs`，然后执行 `node tests/modules/verify-extensions-module.cjs`。测试涵盖三种设计、文本转义、非法 UI 原子拒绝、desired 版本与设备 UI 隔离、会话隔离、运行锁和刷新恢复。测试模块不随正式应用发布。
+当前测试入口覆盖 Rust 包契约、授权、组件请求及 GPUI 插件注册：
+
+```shell
+cargo test --locked -p work-plugin-api -p work-component-api
+cargo test --locked -p work-node-service --test components
+cargo test --locked --manifest-path apps/work-desktop/Cargo.toml
+```

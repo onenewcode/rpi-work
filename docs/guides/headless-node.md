@@ -1,16 +1,14 @@
 # 无头节点与统一 CLI
 
-当前首版复用桌面现有 owner，不是第二套节点实现。`work-host` 不依赖 Dioxus/WebView；`work-cli serve` 与桌面 `--headless` 调用同一宿主。本文只描述源码能力，不代表正在运行的桌面已升级，也不自动部署或安装系统服务。
+GPUI 桌面和 `rpi-work serve` 使用相同的本机工作区实现。无头节点以前台运行，适合通过已有桌面、移动端或 CLI 客户端访问。
 
 ## 三种启动方式
 
-| 方式 | owner 与退出行为 |
+| 方式 | 工作区和退出行为 |
 | --- | --- |
-| `work-ui` | 默认启动本机 owner 并打开窗口；窗口退出时停止自己拥有的任务与子进程 |
-| `work-cli serve` / `work-ui --headless` | 前台常驻同一个本机 owner，不创建窗口；停止宿主才停止其任务 |
-| `work-ui --connect http://127.0.0.1:13031/` | 纯节点客户端；不解析本机 rpi 路径、不打开本机数据锁、不另建 owner；关闭窗口不停止外部节点 |
-
-桌面也可通过 `RPI_WORK_NODE_URL` 显式选择 HTTP(S) 节点；`--connect` 优先。显式 `rpi-work://local` 仍表示启动本机 owner。默认 GUI 保留最近成功节点选择；显式远程启动失败不会创建本机 owner 兜底。非法目标或启动参数在启动节点前报错。
+| `task desktop` | 默认检测 `rpi` 并打开本机工作区。正常退出时清理该宿主持有的工作和子进程 |
+| `rpi-work serve` | 前台运行无头节点。停止宿主时清理其持有的工作和子进程 |
+| `task desktop -- --connect http://127.0.0.1:13031/` | 作为客户端连接已有节点。关闭这个窗口不停止外部节点 |
 
 **同一数据目录只能有一个 owner。** 已运行无头节点时，不再打开另一个默认 owner；用 `--connect` 连接并独立认证。不会根据占用端口自动接管服务、复用其认证或认定它就是当前节点。不同数据目录可以运行独立节点，但它们不会自动同步。
 
@@ -19,31 +17,28 @@
 先正常构建：
 
 ```shell
-cargo build --locked -p work-cli
-# 不需要构建 work-ui；适合没有图形库/WebView 的服务器。
+cargo build --locked -p work-cli --bin rpi-work
 ```
 
 通过进程环境/可信凭据管理器安全注入 `RPI_WORK_HTTP_PASSWORD`，再运行：
 
 ```shell
-work-cli serve
-# 源码开发方式：
-cargo run --locked -p work-cli -- serve
-# 已安装桌面二进制也支持：
-work-ui --headless
+rpi-work serve
+# 源码开发方式
+cargo run --locked -p work-cli --bin rpi-work -- serve
 ```
 
 - 无头模式**必须有显式非空密码**：`RPI_WORK_HTTP_PASSWORD` 优先，未设置时兼容 `RPI_HTTP_PASSWORD`。不接受命令行密码，不生成一个无人可查看的随机密码；缺失时在创建数据目录前失败。GUI 原有随机密码行为不变。
 - `RPI_WORK_RPI_BIN` 指定执行宿主；未指定时按应用可执行文件旁、PATH、macOS Homebrew 前缀（`/opt/homebrew/bin`、`/usr/local/bin`）、RPI Work 自动安装目录和 Cargo 用户目录依次查找。无头模式找不到时会输出已检查的候选路径；未指定时不会自动下载。`RPI_WORK_DATA_DIR` 沿用原平台目录，**不新增 headless 专用数据库**。对同一 data 使用同一 `<data>/node.lock`、`rpc/`、`node-id` 和 `sharing.json`。
 - `RPI_WORK_PROJECTS_ROOT` 指定项目浏览和不指定路径的新建项目使用的根目录，必须是绝对路径；未设置时沿用 `<data>/managed-projects`。显式无效值会使启动失败，不回退到默认目录。`folders [PATH]` 仍可浏览显式路径。
 - HTTP 配置复用 [桌面 HTTP 配置](desktop-http.md#配置)。默认仍是 `0.0.0.0:13031`，首次没有偏好时关闭远程协作和 Web 访问；这是既有桌面策略，不是无头新增的宽松模式。仅本机使用建议显式 `RPI_WORK_HTTP_BIND=127.0.0.1`；远程明文 HTTP 仅用于可信网络，公网配置 HTTPS 同源入口。
-- 不自动配置防火墙、代理或 Web assets。API-only 不等于可直接用浏览器打开；需 `RPI_WORK_HTTP_ASSETS` 或已配置的同源 Web 代理声明。`RPI_WORK_HTTP_WEB_PORT` 只声明既有代理，不启动代理进程。
+- 不自动配置防火墙、代理或 Web assets。API-only 不等于可直接用浏览器打开；需 `RPI_WORK_HTTP_ASSETS` 或已配置的同源 Web 代理声明。`RPI_WORK_HTTP_WEB_PORT` 声明既有代理。
 - HTTP 绑定/配置失败时，无头模式清理 owner 并以非零状态退出；不会输出成功 ready，也不会连接占用端口的其他服务。GUI 仍保留 HTTP 失败而本机 RPC 可用的既有行为。
 
 启动成功向 stdout 输出一行 JSON：
 
 ```json
-{"ready":true,"address":"http://127.0.0.1:13031/","nodeId":"持久节点标识","sharingEnabled":true,"webHosted":false}
+{"ready":true,"address":"http://127.0.0.1:13031/","nodeId":"持久节点标识","sharingEnabled":true,"webHosted":false,"webEnabled":false,"webUrl":""}
 ```
 
 `address` 是实际绑定 origin，通配地址不是远程可达性承诺。此行不含密码、Cookie、票据或用户会话。`ready` 只表示宿主 HTTP 已就绪；保存了共享关闭偏好、或偏好损坏时仍可能 `sharingEnabled:false`，登录/工作空间 API 返回 403。不会为了 CLI 可连而覆盖关闭偏好。需要恢复时先停止 owner，再通过可信本机管理流程恢复 `sharing.json`（只有 `allow_sharing`，没有密码）；不要改文件后误以为运行进程会自动重载。
@@ -55,7 +50,7 @@ Ready 发布使用原生非阻塞管道写入，准备/重试/部分写入都受
 ## 正常停止
 
 - 控制台 `Ctrl+C`；Unix 额外支持 `SIGTERM`。
-- 明确使用 `work-cli serve --shutdown-stdin` 或 `work-ui --headless --shutdown-stdin` 时，上级监督进程关闭 stdin/发送 EOF 触发正常停止；输入内容不是控制命令。
+- 明确使用 `rpi-work serve --shutdown-stdin` 时，上级监督进程关闭 stdin/发送 EOF 触发正常停止；输入内容不是控制命令。
 - 默认忽略 stdin EOF，不能把 systemd 等没有交互 stdin 的环境误判为停止请求。没有远程 HTTP shutdown 接口。
 
 停止顺序固定为：停止 HTTP 接收并 drain 已接受请求 → 等待同一 workspace 的子进程退出 → 释放 HTTP executor → 释放数据锁。最多等待 10 秒；若不能确认清理完成，返回错误并保留资源/锁直到清理完成或进程退出，不把超时伪装成成功。强杀、机器断电和 OS 级崩溃不能保证协作清理；外部服务管理器应给足停止时间，并管理进程树。
@@ -64,7 +59,7 @@ Ready 发布使用原生非阻塞管道写入，准备/重试/部分写入都受
 
 ## CLI 默认连接现有节点
 
-CLI 默认 HTTP，地址为 `http://127.0.0.1:13031/`。`--url` / `--node` 覆盖 `RPI_WORK_URL`，只接受不含凭据、路径、查询和片段的 HTTP(S) origin。显式独立 `rpi-http` 节点仍可使用 `--url http://127.0.0.1:13030/`，不会与本机 owner 合并。
+发布包中的 CLI 命令是 `rpi-work`。CLI 默认通过 HTTP 连接，地址为 `http://127.0.0.1:13031/`。`--url` / `--node` 覆盖 `RPI_WORK_URL`，只接受不含凭据、路径、查询和片段的 HTTP(S) origin。显式独立 `rpi-http` 节点仍可使用 `--url http://127.0.0.1:13030/`，不会与本机 owner 合并。
 
 实际使用的 URL/transport 环境变量或启动参数无法表示为 UTF-8 时，在读取密码、连接或启动 Agent 前脱敏拒绝，不把坏值当作“未设置”后连接默认节点。显式目标覆盖未使用的 URL 环境值；帮助与 `serve` 不校验客户端环境。
 
@@ -72,19 +67,19 @@ CLI 默认 HTTP，地址为 `http://127.0.0.1:13031/`。`--url` / `--node` 覆�
 
 ```shell
 # 预先安全注入 RPI_WORK_PASSWORD。不要把真实密码写入 shell 历史。
-work-cli --help
-work-cli auth
-work-cli projects
-work-cli project-create "Demo" "/absolute/project/path"
-work-cli session-create PROJECT_ID
-work-cli session-rename SESSION_ID "New title"
-work-cli prompt SESSION_ID "Hello"
-work-cli state SESSION_ID
-work-cli history SESSION_ID
-work-cli watch SESSION_ID
-work-cli abort SESSION_ID
-work-cli dialog-reply SESSION_ID REQUEST_ID 'true'
-work-cli --node https://node.example/ sessions
+rpi-work --help
+rpi-work auth
+rpi-work projects
+rpi-work project-create "Demo" "/absolute/project/path"
+rpi-work session-create PROJECT_ID
+rpi-work session-rename SESSION_ID "New title"
+rpi-work prompt SESSION_ID "Hello"
+rpi-work state SESSION_ID
+rpi-work history SESSION_ID
+rpi-work watch SESSION_ID
+rpi-work abort SESSION_ID
+rpi-work dialog-reply SESSION_ID REQUEST_ID 'true'
+rpi-work --node https://node.example/ sessions
 ```
 
 还支持 `health`、`capabilities`、`folders [PATH]`、`sessions`、`models SESSION_ID`、`tools SESSION_ID`。项目创建默认 `initGit=false`。会话创建/执行/对话回答取决于目标节点和绑定会话的实际能力，不新增 raw fallback，也不为协议 fixture 伪造成功。RPC 与 ACP 的回答校验沿用各自节点实现；通用 JSON 参数不绕过 ACP 的 outstanding-request、generation 和选项校验。
@@ -96,13 +91,20 @@ stdout 为 JSON（`watch` 为 JSONL），错误为 stderr/非零状态；无参�
 旧的直接启动 RPC/ACP Agent 的命令仅在明确配置 transport 时保留，不是统一节点客户端的默认通道：
 
 ```shell
-RPI_WORK_TRANSPORT=rpc work-cli agent-info
-RPI_WORK_TRANSPORT=rpc work-cli state
-RPI_WORK_TRANSPORT=acp work-cli load-session SESSION_ID
+RPI_WORK_TRANSPORT=rpc rpi-work agent-info
+RPI_WORK_TRANSPORT=rpc rpi-work state
+RPI_WORK_TRANSPORT=acp rpi-work load-session SESSION_ID
 ```
 
 PowerShell 用 `$env:RPI_WORK_TRANSPORT='rpc'` 等价设置；不再需要直连时移除该变量。HTTP 的 `state/history/models/tools/prompt` 有会话 ID 参数，与旧 native 诊断语法不同；请看 `--help`。未知 transport 拒绝执行，不悄悄回退 RPC。`serve` 是显式宿主命令，不受旧客户端 transport 变量改变。
 
 ## 验证范围
 
-[无头候选报告](../../artifacts/headless-node/REPORT.md)记录本次源码、二进制与隔离验证。回归入口 `tests/e2e/verify-headless-node.py` 使用临时 data/home、随机 loopback 端口和协议 fixture，不读取真实会话、不调用真实模型或工具。Windows 协作 EOF 退出、跨入口重开同一 data 与客户端分离验证，不能代替 Linux 实机信号测试、原生 GUI 交互、系统服务安装或 Android 真机验收。
+在仓库根目录构建并运行隔离回归。脚本使用临时 data/home、随机 loopback 端口和协议 fixture，覆盖 CLI 认证、数据锁、就绪发布、协作退出与重启恢复。
+
+```shell
+cargo build --locked -p work-cli -p work-node-service --bin rpi-work --bin work-server-rpc-fixture
+python3 tests/e2e/verify-headless-node.py
+```
+
+平台信号与原生界面、系统服务和 Android 真机需要分别验收。

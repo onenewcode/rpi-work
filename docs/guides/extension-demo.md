@@ -46,16 +46,13 @@
 
 ## 环境准备
 
-需要已安装 `rpi`、Rust/Cargo（含本机动态库编译工具链）和 Node.js。浏览器测试还需 WASM target 与本仓库 Playwright 依赖：
+原生验证需要已安装 `rpi`、Rust/Cargo（含本机动态库编译工具链）和 Node.js。
 
 ```powershell
 rpi --version
-rustup target add wasm32-unknown-unknown
-npm ci --prefix tools
-npm run install-browser --prefix tools
 ```
 
-若 rpi 不在 PATH，设置 `RPI_WORK_SMOKE_BIN` 为明确的可执行文件路径。已有 Chrome 可通过 `CHROME_PATH` 指定。第一次构建可能需要从 crates.io 下载已锁定依赖；这不是模型 API 调用。
+若 rpi 不在 PATH，设置 `RPI_WORK_SMOKE_BIN` 为明确的可执行文件路径。第一次构建可能需要从 crates.io 下载已锁定依赖。
 
 ## 1. 一条命令验证原生安装与执行
 
@@ -69,60 +66,9 @@ node tools/dev/extension-demo.mjs --verify
 
 **安装的是项目包，不是全局扩展。** 每次使用独立的 `target/extension-demo-*/project/.rpi` 和 `target/extension-demo-*/agent`；不会写入用户的全局扩展目录、会话或认证配置。
 
-## 2. 手动体验实时 UI
+## 2. 客户端验证
 
-终端 A 构建并启动测试页面：
-
-```powershell
-pwsh -File tools/review/build-module-review.ps1 -Feature all
-node tools/review/ui-review-server.mjs
-```
-
-终端 B 启动真实扩展 Demo：
-
-```powershell
-node tools/dev/extension-demo.mjs
-```
-
-等待输出 `DEMO_READY`，其中包含本次随机端口与 token 的 `endpoint`。保持终端 B 打开：
-
-1. 浏览器打开 `http://127.0.0.1:14182/modules/all/`。
-2. 点击顶部 `extension-demo`。
-3. 将本次 `endpoint` 粘到 **Demo endpoint**，点击“连接真实 Demo”。
-4. 确认显示原生安装、DLL 加载均为 `true`，初始计数为 0。
-5. 点击“运行真实计数工具”，观察进度从 1 到 4；再运行一次增至 8。
-6. 在运行中点击“隐藏实时 UI”：工具仍继续；点击“显示实时 UI”呈现最新值。
-
-也可以在页面 URL 的 hash 中传入 `demo=<URL 编码后的 endpoint>`，页面读取后不持久化 token，仍需点击 `extension-demo` 和连接按钮。
-
-结束时在终端 B 输入 `stop` 或按 Ctrl+C，等待进程正常退出：它会停止宿主、卸载项目包并核对工具已消失。然后关闭终端 A 的测试服务器。不要直接强杀进程；如果机器意外退出，残留只在对应的 `target/extension-demo-*` 中，确认宿主已退出后可删除该次目录。
-
-## 3. 自动浏览器验证
-
-构建模块后运行：
-
-```powershell
-pwsh -File tools/review/build-module-review.ps1 -Feature all
-node tests/modules/verify-extension-demo.cjs
-```
-
-测试自行选择端口并启动/关闭测试服务器与 Demo runner，不需要占用现有 14182 服务。检查实际中间进度、UI 隐藏后继续执行、第二轮计数、重复运行拒绝、token/CORS、320px 布局，以及卸载后的新宿主。
-
-另有负向回归，确认“工具完成但 Agent 后续失败”不能误报成功、缺失宿主程序不挂起、启动阶段收到 `stop` 也执行清理：
-
-```powershell
-node tests/modules/verify-extension-demo-failures.cjs
-```
-
-负向回归会覆盖通用原生证据文件；需要保留成功样本时，最后再运行 `node tools/dev/extension-demo.mjs --verify` 或浏览器验证。`--verify --fail-after-tool` 是刻意注入本地 provider 400 的诊断模式，**预期退出码为 1**，不是 Demo 不可用。
-
-本地产物（不提交 Git）：
-
-- `artifacts/extension-demo-validation.json`：宿主版本、DLL hash、真实工具事件、清理核对结果；
-- `artifacts/extension-demo-browser-validation.json`：浏览器断言结果；
-- `artifacts/extension-demo-negative-validation.json`：刻意失败与启动中断的回归结果；
-- `artifacts/extension-demo-desktop.png`、`artifacts/extension-demo-mobile.png`：实际页面截图；
-- `target/extension-demo-*/commands.log`、`host-stderr.log`：本次隔离宿主诊断。
+用 [原生 Demo](../../examples/extension-demo/README.md) 中的 runner 检查计数工具及结算事件。`work-component-api` 和 GPUI 测试覆盖当前组件面板能力。Dioxus 的 Dll 与浏览器联动步骤见 [历史 Demo 指南](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/extension-demo.md)。
 
 ## 安全与协议边界
 

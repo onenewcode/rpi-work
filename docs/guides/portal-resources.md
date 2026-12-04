@@ -94,15 +94,4 @@ python3 tests/e2e/portal-install-workflow.py
 
 脚本使用隔离项目/agent/session 目录，真实请求 portal 和 GitHub Release，安装 `rpi-todo` 当前精确版本，应用到原生会话，并通过本机回环模型驱动真实 `todo add/list`。验收必须观察原生 `Completed` settlement、实际加载清单、工具 schema 以及返回的持久任务内容；模型本身是确定性本地测试服务，不使用真实供应商密钥。
 
-如需同时验收正式 WASM UI：先构建 Web 资源，再添加 `WORK_PORTAL_ASSETS` 和 `WORK_PORTAL_BROWSER_SCRIPT`。
-
-```bash
-node tools/dev/build-ui-web.mjs --debug-build --output-root target/portal-web
-WORK_PORTAL_HOST="$PWD/target/debug/examples/portal_workflow" \
-WORK_PORTAL_NATIVE_BIN="/absolute/path/to/reviewed/rpi" \
-WORK_PORTAL_ASSETS="$PWD/target/portal-web/parity-web-server" \
-WORK_PORTAL_BROWSER_SCRIPT="$PWD/tests/e2e/verify-portal-install.cjs" \
-python3 tests/e2e/portal-install-workflow.py
-```
-
-证据写入 `artifacts/portal-acceptance/run-*`；测试宿主、浏览器和本机模型服务结束后会显式关闭。单平台、单扩展验收不代表目录内所有扩展或所有操作系统都已验证。
+证据写入 `artifacts/portal-acceptance/run-*`。覆盖的宿主、扩展和平台以每次实际记录为准。旧浏览器验证见 [历史版本](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/portal-resources.md)。

@@ -24,7 +24,7 @@ The QR generator includes its copyright/license header. Its license file was ret
 
 ## Mermaid offline renderer
 
-Mermaid is bundled for offline conversation diagrams in the formal client, without a runtime CDN or remote rendering service. The bundle is the **untouched** `dist/mermaid.min.js` from the official `mermaid@12.2.0` npm package:
+The former Web client bundled Mermaid for offline conversation diagrams. The bundle is the **untouched** `dist/mermaid.min.js` from the official `mermaid@12.2.0` npm package:
 
 - Package: `https://registry.npmjs.org/mermaid/-/mermaid-12.2.0.tgz`
 - npm package integrity (SHA-512): `sha512-w7nr/SFrLO7BaVTs3dQTvYSV6nYSBj0Yy9DjBhsIJtAcHqRzXSq4Pg32ujHZ/AdWsAMNEvvhbm5dt9E2tOiHzw==`
@@ -37,4 +37,4 @@ a8a6a6f805b074a8261a2825c86f99c8054acb3b35f50bb7e24a4f9f2c3c3b9f  mermaid.min.js
 ec9fb67dcb25eccc416ed56e1aab819222c805a2a4bfe4cb19e7556bf2ffde80  mermaid-LICENSE.txt
 ```
 
-Application security policy and theme adaptation live outside the vendor bundle in `apps/work-ui/src/features/conversation/mermaid.{rs,js,css}`. See [conversation usage and limits](../../docs/guides/codex-interactions.md#mermaid-图表) and [review evidence](../../docs/reviews/codex-visual-review.md#后续实现离线-mermaid-图表).
+The former Web client kept its security policy and theme adaptation outside the vendor bundle. See [historical conversation usage and limits](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/codex-interactions.md#mermaid-图表) and [archived review evidence](../../docs/archive/codex-visual-review.md#后续实现离线-mermaid-图表).

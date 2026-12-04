@@ -1,7 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
-    io::Cursor,
+    io::{BufRead, BufReader, Cursor},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     time::Duration,
@@ -13,6 +13,42 @@ fn archive() -> Vec<u8> {
         .unwrap();
     zip.write_all(b"verified fixture executable").unwrap();
     zip.finish().unwrap().into_inner()
+}
+
+fn http_request_path(reader: impl Read) -> Option<String> {
+    let mut reader = BufReader::new(reader.take(4096));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut words = line.split_whitespace();
+    if words.next()? != "GET" {
+        return None;
+    }
+    let path = words.next()?.to_owned();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line == "\r\n" {
+            return Some(path);
+        }
+    }
+}
+
+#[test]
+fn mock_server_reads_requests_split_across_reads() {
+    let bytes = Cursor::new(b"GET /archive HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    struct Chunks<T>(T);
+    impl<T: Read> Read for Chunks<T> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let limit = buffer.len().min(4);
+            self.0.read(&mut buffer[..limit])
+        }
+    }
+    assert_eq!(
+        http_request_path(Chunks(bytes)).as_deref(),
+        Some("/archive")
+    );
 }
 
 struct Server {
@@ -42,30 +78,27 @@ impl Server {
                     }
                     Err(error) => panic!("{error}"),
                 };
+                // Accepted sockets can inherit the listener's nonblocking mode.
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let mut request = [0; 4096];
-                let length = socket.read(&mut request).unwrap_or(0);
-                let request = String::from_utf8_lossy(&request[..length]);
-                let body = if request.contains("GET /archive ") {
-                    archive.as_slice()
-                } else {
-                    checksum.as_bytes()
+                let body = match http_request_path(&mut socket).as_deref() {
+                    Some("/archive") => archive.as_slice(),
+                    Some("/checksum") => checksum.as_bytes(),
+                    _ => continue,
                 };
-                write!(
-                    socket,
+                let mut response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )
-                .unwrap();
+                .into_bytes();
+                response.extend_from_slice(if slow { &body[..1] } else { body });
+                let _ = socket.write_all(&response);
                 if slow {
-                    let _ = socket.write_all(&body[..1]);
-                    let _ = socket.flush();
-                    let _ = stopped.recv_timeout(Duration::from_secs(5));
+                    let _ = stopped.recv();
                     return;
                 }
-                let _ = socket.write_all(body);
             }
         });
         Self {
@@ -74,6 +107,10 @@ impl Server {
             worker: Some(worker),
         }
     }
+}
+
+fn fixture_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
 impl Drop for Server {
@@ -126,7 +163,7 @@ async fn verified_preparation_keeps_old_binary_until_atomic_activation() {
         metadata.clone(),
         root.path().into(),
         lock_install(root.path()).unwrap(),
-        reqwest::Client::new(),
+        fixture_client(),
         |event| events.push(event),
     )
     .await
@@ -152,7 +189,7 @@ async fn verified_preparation_keeps_old_binary_until_atomic_activation() {
         metadata,
         root.path().into(),
         lock_install(root.path()).unwrap(),
-        reqwest::Client::new(),
+        fixture_client(),
         |_| {},
     )
     .await
@@ -184,7 +221,7 @@ async fn a_versioned_update_keeps_the_current_executable_and_selects_under_lock(
         metadata,
         root.path().into(),
         lock_install(root.path()).unwrap(),
-        reqwest::Client::new(),
+        fixture_client(),
         |_| {},
     )
     .await
@@ -218,20 +255,22 @@ async fn invalid_digest_and_checksum_leave_existing_runtime_and_release_lock() {
         metadata,
         root.path().into(),
         lock_install(root.path()).unwrap(),
-        reqwest::Client::new(),
+        fixture_client(),
         |_| {},
     )
     .await;
-    assert!(result.err().unwrap().message.contains("SHA-256"));
+    let error = result.err().unwrap().message;
+    assert!(error.contains("SHA-256"), "{error}");
     let result = prepare_archive(
         release(&server, &archive),
         root.path().into(),
         lock_install(root.path()).unwrap(),
-        reqwest::Client::new(),
+        fixture_client(),
         |_| {},
     )
     .await;
-    assert!(result.err().unwrap().message.contains("校验文件"));
+    let error = result.err().unwrap().message;
+    assert!(error.contains("校验文件"), "{error}");
     assert_eq!(fs::read(final_binary).unwrap(), b"existing runtime");
     assert!(no_staging(root.path()));
     assert!(lock_install(root.path()).is_ok());
@@ -250,7 +289,7 @@ async fn interrupted_download_cleans_staging_and_can_be_retried() {
         metadata,
         directory,
         lock,
-        reqwest::Client::new(),
+        fixture_client(),
         move |event| {
             if matches!(event, RuntimeInstallProgress::Downloading { received, .. } if received > 0)
             {
@@ -258,15 +297,39 @@ async fn interrupted_download_cleans_staging_and_can_be_retried() {
             }
         },
     ));
-    tokio::time::timeout(Duration::from_secs(3), received.recv())
+    if tokio::time::timeout(Duration::from_secs(5), received.recv())
         .await
-        .unwrap()
-        .unwrap();
+        .expect("fixture did not start transferring the archive")
+        .is_none()
+    {
+        let error = task.await.unwrap().err();
+        panic!("download finished before receiving the fixture byte: {error:?}");
+    }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+    drop(server);
     assert!(no_staging(root.path()));
-    assert!(lock_install(root.path()).is_ok());
     assert!(!root.path().join(runtime_filename()).exists());
+
+    let server = Server::new(
+        archive.clone(),
+        format!("{:x}  fixture.zip", Sha256::digest(&archive)),
+        false,
+    );
+    let prepared = prepare_archive(
+        release(&server, &archive),
+        root.path().into(),
+        lock_install(root.path()).unwrap(),
+        fixture_client(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(prepared.activate().unwrap()).unwrap(),
+        b"verified fixture executable"
+    );
+    assert!(no_staging(root.path()));
 }
 
 #[test]

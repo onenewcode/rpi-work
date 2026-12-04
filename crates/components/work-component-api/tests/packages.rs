@@ -1,4 +1,5 @@
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -135,4 +136,31 @@ fn desktop_inspector_bundle_cannot_be_installed_as_a_node_component() {
         })
         .is_err());
     assert!(host.catalog().unwrap().is_empty());
+}
+
+#[test]
+fn streaming_validation_preserves_digest_and_exact_wire_size_limit() {
+    let sample = bundle("size-limit");
+    let overhead = serde_json::to_vec(&sample).unwrap().len() - sample.files["index.html"].len();
+    let mut html = "x".repeat(work_component_api::MAX_BUNDLE - overhead);
+    let exact = Bundle::new(
+        sample.manifest.clone(),
+        BTreeMap::from([("index.html".into(), html.clone())]),
+    )
+    .unwrap();
+    let canonical = serde_json::to_vec(&(&exact.manifest, &exact.files)).unwrap();
+    assert_eq!(exact.sha256, format!("{:x}", Sha256::digest(canonical)));
+    assert_eq!(
+        serde_json::to_vec(&exact).unwrap().len(),
+        work_component_api::MAX_BUNDLE
+    );
+
+    // Replace one byte with a byte that expands when serialized as a JSON string.
+    html.pop();
+    html.push('\n');
+    assert!(Bundle::new(
+        sample.manifest,
+        BTreeMap::from([("index.html".into(), html)]),
+    )
+    .is_err());
 }

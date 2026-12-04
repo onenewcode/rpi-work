@@ -191,7 +191,7 @@ COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-ui.tar \
 
 ## 右侧富面板
 
-v2 插件可在 TAR 内附上 `panels/component.json` 和它引用的 UTF-8 HTML。组件清单沿用 Component Bundle schema 1，`id` 和 `version` 须与 `plugin.json` 一致，版本采用三段数字格式（如 `1.0.0`）。每个面板使用 `slot: "inspector.tabs"` 和 `protocol: 1`，`id` 对应同插件的页签贡献，`entry` 相对于 `panels/`。最多 16 个面板，每个 HTML 入口最多 64 KiB。没有动作或客户端模块的富面板使用原生排版。桌面组件清单禁止声明 `runtime`。
+v2 插件可在 TAR 内附上 `panels/component.json` 和它引用的 UTF-8 HTML。组件清单沿用 Component Bundle schema 1，`id` 和 `version` 须与 `plugin.json` 一致，版本采用三段数字格式（如 `1.0.0`）。每个面板使用 `slot: "inspector.tabs"` 和 `protocol: 1`，`id` 对应同插件的页签贡献，`entry` 相对于 `panels/`。最多 16 个面板，每个 HTML 入口最多 64 KiB，组件 Bundle 的 UTF-8 JSON 编码最多 2 MiB。没有动作或客户端模块的富面板使用原生排版。桌面组件清单禁止声明 `runtime`。
 
 ```sh
 COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-panel.tar \
@@ -199,7 +199,7 @@ COPYFILE_DISABLE=1 tar --format=ustar -cf review-workbench-panel.tar \
 rpi-work install ./review-workbench-panel.tar
 ```
 
-选择项目后，从首页的评审卡片或右侧页签打开面板。桌面按需把 HTML 投影为原生标题、列表、表格、代码及格式化文字。链接和图片只显示文字，脚本、样式和表单不参与渲染。页签继承贡献的作用域、可见性和排序。文档缺失、读取失败或没有可见内容时，显示贡献里的 `text`。同一归档的更新和移除会随注册变更替换或释放面板内容。[富面板示例](../../examples/work-plugin-rich-panel/panels/component.json)
+选择项目后，从首页的评审卡片或右侧页签打开面板。桌面按需把 HTML 投影为原生标题、列表、表格、代码及格式化文字。有序列表默认从 1 开始，也支持非负整数 `start`。链接和图片只显示文字，脚本、样式和表单不参与渲染。页签继承贡献的作用域、可见性和排序。文档缺失、读取失败或没有可见内容时，显示贡献里的 `text`。同一归档的更新和移除会随注册变更替换或释放面板内容。[富面板示例](../../examples/work-plugin-rich-panel/panels/component.json)
 
 ### 交互式面板
 

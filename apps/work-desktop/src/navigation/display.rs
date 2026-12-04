@@ -105,6 +105,8 @@ impl SessionOrder {
 enum Choice {
     Layout(Layout),
     Order(SessionOrder),
+    AddProject,
+    AddNode,
 }
 
 pub(super) struct Menu {
@@ -139,7 +141,7 @@ impl Shell {
                         }
                         cx.notify();
                     })),
-                    self.tr("侧栏显示", "Sidebar Display"),
+                    self.tr("项目列表设置", "Project List Settings"),
                 ),
             )
     }
@@ -158,6 +160,8 @@ impl Shell {
             .into_iter()
             .map(Choice::Layout)
             .chain(SessionOrder::ALL.into_iter().map(Choice::Order))
+            .chain(self.node.is_some().then_some(Choice::AddProject))
+            .chain([Choice::AddNode])
             .map(|choice| (choice, cx.focus_handle()))
             .collect();
         if let Some((_, focus)) = items.iter().find(|(choice, _)| {
@@ -268,6 +272,10 @@ impl Shell {
                                 order.label(locale),
                                 order == preferences.order,
                             ),
+                            Choice::AddProject => {
+                                ("folder", self.tr("添加项目", "Add Project"), false)
+                            }
+                            Choice::AddNode => ("plus", self.tr("添加节点", "Add Node"), false),
                         };
                         div()
                             .flex()
@@ -276,6 +284,10 @@ impl Shell {
                                 row.child(div().h(px(1.0)).my_1().mx_1().bg(palette.line))
                                     .child(heading(self.tr("会话排序", "Conversation Order")))
                             })
+                            .when(
+                                index == Layout::ALL.len() + SessionOrder::ALL.len(),
+                                |row| row.child(div().h(px(1.0)).my_1().mx_1().bg(palette.line)),
+                            )
                             .child(
                                 self.navigation_control(
                                     self.button(("navigation-display-option", index), ""),
@@ -304,6 +316,10 @@ impl Shell {
                                                 shell.save_device_preferences();
                                                 cx.notify();
                                             }
+                                            Choice::AddProject => {
+                                                shell.open_add_project(window, cx)
+                                            }
+                                            Choice::AddNode => shell.open_add_node(window, cx),
                                         }
                                     },
                                 )),

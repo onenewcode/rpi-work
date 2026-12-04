@@ -3,7 +3,7 @@
 //! Build once: cargo build -p work-client --bin acp-fixture --offline
 //! `WORK_SESSION_ACCESS_ACP_FIXTURE` may override the sibling binary location.
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::Cell, path::PathBuf, sync::Arc, time::Duration};
 use work_client::{LocalWorkspace, WorkClient, WorkspaceClient};
 use work_node_api::api::SessionActivity;
 use work_node_service::{HttpServer, ServerConfig};
@@ -54,9 +54,13 @@ fn production_acp_access_dialogs_and_unified_websocket() {
         .block_on(async {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    Box::pin(tokio::time::timeout(Duration::from_secs(50), scenario()))
-                        .await
-                        .unwrap();
+                    let stage = Cell::new("create local sessions");
+                    Box::pin(tokio::time::timeout(
+                        Duration::from_secs(50),
+                        scenario(&stage),
+                    ))
+                    .await
+                    .unwrap_or_else(|_| panic!("ACP HTTP scenario stalled at {}", stage.get()));
                 })
                 .await;
         });
@@ -72,7 +76,7 @@ async fn next_dialog(connection: &mut work_client::SessionConnection) -> String 
 }
 
 #[allow(clippy::too_many_lines)]
-async fn scenario() {
+async fn scenario(stage: &Cell<&'static str>) {
     let root = tempfile::tempdir().unwrap();
     let local = Arc::new(
         LocalWorkspace::new(PathBuf::from("unused-rpi"), root.path().join("data")).unwrap(),
@@ -87,6 +91,7 @@ async fn scenario() {
         .create_session_with_backend(None, "codex")
         .await
         .unwrap();
+    stage.set("start server and authenticate clients");
     let mut server = HttpServer::start(
         owner.clone(),
         ServerConfig {
@@ -163,17 +168,20 @@ async fn scenario() {
         403
     );
 
+    stage.set("connect unified session");
     let mut stream = remote.connect_session(id.clone()).await.unwrap();
     let initial = native.connect_session(id.clone()).await.unwrap();
     assert_eq!(stream.messages(), initial.messages());
     drop(initial);
     for cancelled in [false, true] {
+        stage.set("wait for a pending permission dialog");
         let prompt_client = remote.clone();
         let prompt_id = id.clone();
         let prompt = tokio::task::spawn_local(async move {
             prompt_client.prompt(&prompt_id, "permission").await
         });
         let request_id = next_dialog(&mut stream).await;
+        stage.set("verify and resolve pending permission");
         let listed = remote.sessions().await.unwrap();
         assert!(listed.iter().any(|entry| entry.session_id == id
             && entry.activity == Some(SessionActivity::AwaitingApproval)));
@@ -246,12 +254,15 @@ async fn scenario() {
         assert_eq!(observed.messages(), local_observed.messages());
         assert_eq!(observed.pending_dialogs(), []);
         drop((observed, local_observed));
+        stage.set("suspend local workspace");
         local.suspend().await;
         // Old generation is invalid after prepare/load, despite a reused wire permission ID.
+        stage.set("reload suspended session remotely");
         remote.session_access(&id).await.unwrap();
         assert!(remote.cancel_dialog(&id, &request_id).await.is_err());
         stream = remote.connect_session(id.clone()).await.unwrap();
     }
+    stage.set("revoke sharing and shut down the owner");
     server.sharing_control().set_enabled(false);
     assert_eq!(raw.get(&access_url).send().await.unwrap().status(), 403);
     assert_eq!(

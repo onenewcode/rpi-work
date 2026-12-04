@@ -368,7 +368,6 @@ impl Shell {
             && !self.session_context.open
             && !self.project_form.open
             && self.project_form.removal.is_none()
-            && self.project_form.node_picker.is_none()
             && !self.node_connection_dialog_open()
             && !self.session_management.open()
             && self.question.is_none()
@@ -438,9 +437,6 @@ impl Shell {
             })
             .when(projects, |heading| {
                 heading.child(self.sidebar_display_button(cx))
-            })
-            .when(projects, |heading| {
-                heading.child(self.sidebar_add_button(cx))
             })
     }
 
@@ -554,12 +550,21 @@ impl Shell {
     fn navigation_rows(&self, cx: &Context<Self>) -> Vec<(ElementId, AnyElement)> {
         let node = self.navigation_node_key();
         let navigation = &self.preferences.navigation;
-        let mut projects: Vec<_> = self
-            .snapshot
-            .registered_projects()
-            .filter(|(_, project)| !navigation.archived(&node, &project.id))
-            .collect();
-        projects.sort_by_key(|(_, project)| !navigation.pinned(&node, &project.id));
+        let collapsed = |section: Section| navigation.collapsed_sections.contains(section.key());
+        let node_open = !navigation.collapsed_nodes.contains(&node);
+        let show_projects = navigation.layout != Layout::Merged && !collapsed(Section::Projects);
+        let tree_open = show_projects && (navigation.layout == Layout::Projects || node_open);
+        let mut projects = Vec::new();
+        if show_projects {
+            projects.extend(
+                self.snapshot
+                    .registered_projects()
+                    .filter(|(_, project)| !navigation.archived(&node, &project.id)),
+            );
+            if tree_open {
+                projects.sort_by_key(|(_, project)| !navigation.pinned(&node, &project.id));
+            }
+        }
         let filter = self.session_filter.filter();
         let mut sessions: Vec<_> = self
             .snapshot
@@ -574,16 +579,21 @@ impl Shell {
             .collect();
         sessions.sort_by_key(|(_, session)| Reverse(navigation.order.timestamp(session)));
         let mut by_project = BTreeMap::<&str, Vec<_>>::new();
-        for &(index, session) in &sessions {
-            by_project
-                .entry(&session.project_id)
-                .or_default()
-                .push((index, session));
+        if tree_open {
+            by_project.extend(
+                projects
+                    .iter()
+                    .filter(|(_, project)| self.navigation.open_projects.contains(&project.id))
+                    .map(|(_, project)| (project.id.as_str(), Vec::new())),
+            );
         }
-        let collapsed = |section: Section| navigation.collapsed_sections.contains(section.key());
-        let node_open = !navigation.collapsed_nodes.contains(&node);
-        let show_projects = navigation.layout != Layout::Merged && !collapsed(Section::Projects);
-        let tree_open = show_projects && (navigation.layout == Layout::Projects || node_open);
+        if !by_project.is_empty() {
+            for &(index, session) in &sessions {
+                if let Some(group) = by_project.get_mut(session.project_id.as_str()) {
+                    group.push((index, session));
+                }
+            }
+        }
         let current = self.session;
         let project_selection = current.and_then(|index| {
             let session = self.snapshot.sessions.get(index)?;
@@ -592,12 +602,8 @@ impl Shell {
             } else {
                 Section::Recent
             };
-            (tree_open
-                && (self.navigation.selected_in_project || collapsed(section))
-                && self.navigation.open_projects.contains(&session.project_id)
-                && projects
-                    .iter()
-                    .any(|(_, project)| project.id == session.project_id))
+            ((self.navigation.selected_in_project || collapsed(section))
+                && by_project.contains_key(session.project_id.as_str()))
             .then_some(index)
         });
         let shortcut_selection = current.filter(|_| project_selection.is_none());
@@ -687,16 +693,13 @@ impl Shell {
                     2
                 };
                 for (index, project) in projects {
-                    let opened = self.project_sessions_open(index);
+                    let sessions = by_project.get(project.id.as_str());
                     rows.push((
                         ("project-row", index).into(),
-                        self.project_navigation_row(index, &node, depth, opened, cx)
+                        self.project_navigation_row(index, &node, depth, sessions.is_some(), cx)
                             .into_any_element(),
                     ));
-                    if opened {
-                        let sessions = by_project
-                            .get(project.id.as_str())
-                            .map_or(&[][..], Vec::as_slice);
+                    if let Some(sessions) = sessions {
                         self.project_session_rows(
                             &mut rows,
                             index,
@@ -760,12 +763,6 @@ impl Shell {
             }
         }
         rows
-    }
-
-    fn project_sessions_open(&self, index: usize) -> bool {
-        self.navigation
-            .open_projects
-            .contains(&self.snapshot.projects[index].id)
     }
 
     fn project_session_rows(

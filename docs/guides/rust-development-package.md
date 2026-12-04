@@ -94,4 +94,4 @@ python -B tests/e2e/rust-development-package.py \
 
 尚未找到该摘要对应的可信产物，故没有修改该 pin，也没有把其他二进制用于这两个集成验收入口。work-node-service/UI 资源工作流仍需单独验收。
 
-全量 DLL 加载、工具 schema 可见、少量工具成功执行是不同证据。本次没有验证所有扩展行为、远端 provider、codegraph CLI、外部 MCP、移动 SDK 或跨机/跨平台兼容性；已有 work-ui 未提交修改也不在此次变更范围。
+全量 DLL 加载、工具 schema 可见、少量工具成功执行是不同证据。该快照的验证限于记录的本机 CLI/RPC 场景，其他扩展行为、远端 provider、codegraph CLI、外部 MCP、移动 SDK 和跨平台兼容性需要分别验证。

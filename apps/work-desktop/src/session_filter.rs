@@ -386,6 +386,7 @@ impl Shell {
         let mut approvals = Vec::new();
         let mut requests = Vec::new();
         let mut pending = HashMap::new();
+        let mut selected_archived = false;
         for session in listed {
             if removed_projects.contains(session.project_id.as_str()) {
                 continue;
@@ -399,7 +400,7 @@ impl Shell {
                 continue;
             }
             let index = existing.unwrap_or(sessions.len());
-            let archived = session.archived || existing.is_some_and(|i| sessions[i].archived);
+            let archived = session.archived;
             let activity = if archived {
                 Some(SessionActivity::Inactive)
             } else {
@@ -439,12 +440,8 @@ impl Shell {
                 Observation::None => {}
             }
             if existing.is_some() {
-                // The first prompt or another client can name an existing session.
-                let current = &mut sessions[index];
-                if current.title != session.title {
-                    current.title = session.title;
-                    changed = true;
-                }
+                selected_archived |= selected && archived && !sessions[index].archived;
+                changed |= merge_catalog_metadata(&mut sessions[index], session);
                 activities[index] = activity;
             } else {
                 indices.insert(session.id.clone(), index);
@@ -460,6 +457,9 @@ impl Shell {
             // A missing row can have history references. Keep its index and show unknown activity.
             changed |= session.activity != activity;
             session.activity = activity;
+        }
+        if selected_archived {
+            self.navigate_session(None, cx);
         }
         if changed {
             cx.notify();
@@ -639,6 +639,19 @@ impl Shell {
     }
 }
 
+fn merge_catalog_metadata(current: &mut SessionItem, incoming: SessionItem) -> bool {
+    let updated_at = current.updated_at.max(incoming.updated_at);
+    let changed = current.title != incoming.title
+        || current.updated_at != updated_at
+        || current.pinned != incoming.pinned
+        || current.archived != incoming.archived;
+    current.title = incoming.title;
+    current.updated_at = updated_at;
+    current.pinned = incoming.pinned;
+    current.archived = incoming.archived;
+    changed
+}
+
 enum Observation {
     None,
     Result(ResultLabel),
@@ -689,7 +702,49 @@ impl CatalogEntry {
 mod tests {
     use serde_json::json;
 
-    use super::{CatalogEntry, CatalogRun, Filter, Observation, ResultLabel, SessionActivity};
+    use super::{
+        CatalogEntry, CatalogRun, Filter, Observation, ResultLabel, SessionActivity,
+        merge_catalog_metadata,
+    };
+    use crate::data::Snapshot;
+
+    #[test]
+    fn catalog_moves_a_recently_updated_existing_session_ahead_of_its_peers() {
+        let mut sidebar = Snapshot::fixture();
+        let mut listed = Snapshot::fixture();
+        let peer_updated_at = sidebar.sessions[0].updated_at;
+        assert!(sidebar.sessions[1].updated_at < peer_updated_at);
+        listed.sessions[1].updated_at = peer_updated_at + 1;
+
+        let changed = merge_catalog_metadata(&mut sidebar.sessions[1], listed.sessions.remove(1));
+
+        assert!(sidebar.sessions[1].updated_at > peer_updated_at);
+        assert!(changed);
+
+        let older_listing = Snapshot::fixture().sessions.remove(1);
+        assert!(!merge_catalog_metadata(
+            &mut sidebar.sessions[1],
+            older_listing
+        ));
+        assert!(sidebar.sessions[1].updated_at > peer_updated_at);
+    }
+
+    #[test]
+    fn catalog_updates_pinned_and_archived_for_an_existing_session() {
+        let mut current = Snapshot::fixture().sessions.remove(0);
+        let mut incoming = Snapshot::fixture().sessions.remove(0);
+        incoming.pinned = true;
+        incoming.archived = true;
+
+        assert!(merge_catalog_metadata(&mut current, incoming));
+        assert!(current.pinned);
+        assert!(!current.visible());
+
+        let restored = Snapshot::fixture().sessions.remove(0);
+        assert!(merge_catalog_metadata(&mut current, restored));
+        assert!(!current.pinned);
+        assert!(current.visible());
+    }
 
     #[test]
     fn catalog_requires_a_new_settlement_before_notifying() {

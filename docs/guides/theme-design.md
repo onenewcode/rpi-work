@@ -1,31 +1,29 @@
 # 主题视觉规格（Theme Design v2）
 
-主题不再只是一组颜色。正式应用将**配色 → 视觉规格 → 语义 token → 组件**分层，支持字体、字号、行高、字重、间距、圆角、尺寸、边框、阴影和动效。主题是当前设备的外观数据，不参与 Agent 配置、权限或插件执行。
+主题是设备的外观设置。共享契约保存配色和视觉规格，客户端按各自的渲染能力消费字段。GPUI 当前应用配色、对话字号、代码块字号和消息行高，并保留其他 v2 视觉字段。
 
 ## 使用方式
 
 可直接导入的完整示例：[Codex 阅读](../../examples/themes/codex-reading.json)。
 
-1. 在「外观与主题」点击「导入主题」，选择该 JSON。
-2. 立即查看实际工作台和「主题视觉规格」摘要，而非只看配色缩略图。
-3. 保存后在本设备持久化；取消、Esc 或关闭弹窗会恢复原主题及未保存的主题库。
-4. 「导出主题 JSON」保留完整视觉规格及可选工具展示偏好；「导出偏好 JSON」保存主题 ID、模式、密度及可选工具展示覆盖。
+1. 在 GPUI 的「设置 → 外观 → 主题方案」点击「导入主题」，选择 JSON 文件。
+2. 导入后立即应用并保存。可以在「主题方案」中切回其他已保存的主题。
+3. 「导出主题」保存当前主题定义、明暗模式和密度。
 
-修改示例的 `theme.id` 后可创建独立主题。相同 ID、不同内容会被拒绝，内置主题不能被覆盖。当前不提供逐字段可视化编辑器；编辑 JSON 后通过同一导入/预览/保存流程使用。字体不会下载，所选系统字体栈缺少某字体时由系统回退。
+修改示例的 `theme.id` 可以创建独立主题。相同 ID、不同内容会被拒绝，内置主题不能被覆盖。移动端主题切换使用设备内的外观设置。
 
 ## 数据格式和兼容
 
 - `kind: "rpi-work-theme"`，`schemaVersion: 1`：旧格式，仅有 `font` / `headingFont` / `shape` 和 palette；继续按原样导入、导出，不静默升级。
 - `schemaVersion: 2`：必须包含完整 `theme.design`；`font` / `headingFont` / `shape` 仍是必填的旧兼容描述，但实际视觉值由 `design` 优先决定。
 - v1 不能夹带 `design`，v2 不能缺少它，未知版本或未知字段均拒绝。
-- 外观偏好 JSON 仍为 `rpi-work-appearance / 1`，仅作为显式导入/导出的可移植格式；客户端持久化统一写入全局 `settings.json` 的 `appearance` 命名空间，不再读取旧的独立外观存储。
-- 当前默认仍为 Codex 黑白 + 浅色 + 标准密度，已有有效主题选择不强制覆盖；工具展示默认跟随主题，所有未指定的主题默认简单。
+- GPUI 偏好和自定义主题保存在 `gpui-settings.json`。已保存的有效主题选择在升级后继续使用。
 
 完整字段结构见示例，下面给出 `theme.design` 的规格。
 
 ### toolRendering：简单 / 详情
 
-在「外观与主题 → 工具展示」可选择：
+以下记录 v2 字段和旧 Web 界面的呈现方式。GPUI 能解析该字段，并在导出主题定义时保留它。
 
 - **跟随主题**（默认）：使用 `theme.design.toolRendering`；该字段缺省为 `simple`。
 - **简单 · Codex 紧凑摘要**：透明、无边框的单行工具名 / 参数摘要 / 状态；长摘要省略，完整内容仍可展开，输出仍可复制。
@@ -82,7 +80,7 @@
 - `motion.fastMs` / `normalMs` / `pressMs` 为 0–600 的整数毫秒，快速时长不能大于常规时长。作用于宿主核心按钮过渡、抽屉和弹窗动效。0 表示立即变化。
 - 系统 `prefers-reduced-motion: reduce` 优先于主题，禁止主题重新开启动画、过渡或平滑滚动。
 
-## 渲染和可访问性边界
+## 历史 Web 渲染和可访问性参考
 
 1. 所有 design 字段经强类型反序列化和范围 / 枚举校验，数值规格转换为 CSS 变量，工具展示转换为受控 `data-tool-rendering` 根属性；不接受 CSS 文本、选择器、脚本、URL、事件或远程资源。
 2. 手机文本输入字号至少 16px，发送/停止、附件等主要触控目标至少 44px；主题缩放和紧凑模式不能降低安全下限。输入框下方的模型/思考等级选择与能力入口属于辅助工具栏，使用 `--font-assist` 和 32px 高度，状态追踪与统计入口为 28px，避免多层 44px 行挤占对话。统计在标准主题下保持单行，速度明细留在统计弹窗；显式大字号主题继续按语义 token 放大，桌面布局不受影响。
@@ -94,36 +92,12 @@
 8. 全面屏安全区不属于主题。Web 使用 `viewport-fit=cover`，由 `--app-safe-{top,right,bottom,left}` 读取系统 `env(safe-area-inset-*)`；壳层在 `100dvh` 内统一留出安全区，输入区不重复扣底部，抽屉、上下文面板和弹窗不再预留不存在的 30/34px 标题栏。Android 由原生 content 根按实际系统栏、刘海和 IME Insets 设置一次 padding 并消费 Insets，再让 WebView 填满剩余区域；不能在 CSS 中再写固定状态栏高度。短视口允许输入区内部滚动，避免横屏/键盘遮住底部操作。
 
 9. 工具卡片的状态、参数/结果标记、复制和命令展开操作使用低干扰的 12px 线性图标，简洁/详情模式一致；Codex 工具名降为辅助字号、不加粗。图标保留 `title`、可访问名称及复制反馈，手机操作目标仍至少 44px；真实命令、参数、结果和失败警告不隐藏，也不降低正文阅读字号。
-10. 手机会话上方的资源快捷栏合并为单一“能力”入口，点击复用会话资源配置弹窗查看 Packages、扩展、Skills、Tools、提示词和执行后端；展开后的分类按钮可换行，不挤压标签。桌面仍保留原直接入口。运行 `node tests/e2e/verify-mobile-resources.cjs` 验证手机收起/展开、键盘操作、草稿保留和桌面布局。
-11. 手机顶部任务状态和节点连接状态仅显示 14px 图标，使用不同图形与语义色区分生成文本、执行工具、等待确认、完成／失败、中断及在线／重连／离线；不只依赖颜色。完整状态保留在 `aria-label`、`title` 和隐藏文字中，320px 也不隐藏整个状态。桌面保持原文字与状态点。运行 `node tests/e2e/verify-mobile-header.cjs` 验证明暗主题、1280／390／320px、状态变化及断线重连。
-
-全面屏回归：重建后运行 `node tests/e2e/verify-mobile-safe-area.cjs`，覆盖无安全区、刘海/手势区、320px 手机、横屏和缩短视口；它模拟的是浏览器安全区，不代替 Android 原生 Insets 验证。本次另在 Android 14 x86_64 模拟器检查了竖屏、横屏和键盘弹出时的原生 WebView 边界，未替代 Android 15 或实体手机验收。
+早期手机 WebView 的安全区、键盘和资源菜单验收见 [历史主题指南](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/theme-design.md)。
 
 ## 开发入口
 
-- [`theme_design.rs`](../../crates/client/work-viewmodel/src/theme/theme_design.rs)：强类型规格、范围、兼容默认值与规格 token；
-- [`theme_contract.rs`](../../crates/client/work-viewmodel/src/theme/theme_contract.rs)：配色、v1/v2 主题文档和整体 token 解析；
-- [`appearance.rs`](https://github.com/pi-rust/rpi-work/blob/8c57933a73c5313ddca618ff1a93eec6fc34d695/apps/work-ui/src/shared/theme/appearance.rs)：持久化、预览、取消、主题库和全量 token 应用；
-- [`theme-design.css`](https://github.com/pi-rust/rpi-work/blob/8c57933a73c5313ddca618ff1a93eec6fc34d695/apps/work-ui/src/shared/theme/theme-design.css)：核心视觉角色与移动/动效安全规则；
-- [`tool-presentation.css`](https://github.com/pi-rust/rpi-work/blob/8c57933a73c5313ddca618ff1a93eec6fc34d695/apps/work-ui/src/shared/theme/tool-presentation.css)：独立于配色 ID 的受控工具展示，详情模式沿用现有组件样式。
+- [主题契约](../../crates/client/work-viewmodel/src/theme/theme_contract.rs) 定义主题文档、颜色及视觉规格的解析规则。
+- [GPUI 桌面设置](../../apps/work-desktop/README.md) 说明主题导入导出和已应用的字段。
+- [Flutter 主题测试](../../apps/work-mobile/test/theme_ui_test.dart) 验证移动端主题切换。
 
-修改规格默认值后重新生成 Codex CSS：
-
-```shell
-cargo run -p work-ui --example sync-codex-theme --locked
-cargo run -p work-ui --example sync-codex-theme --locked -- --check
-cargo test -p work-ui shared::theme --locked
-```
-
-重建正式 WASM 并启动 review server 后运行：
-
-```powershell
-pwsh -File tools/dev/build-ui-web.ps1
-node tools/review/ui-review-server.mjs
-# 保持 server 运行，在另一终端执行：
-node tests/e2e/verify-theme-design.cjs
-```
-
-浏览器测试验证示例导入/原文数据往返、实际 computed style、非法规格原子拒绝、取消/保存/刷新、密度组合、切回内置无残留、390/320px 和 64px 大触控目标。节点为本地 HTTP fixture，不调用外部模型。报告和截图 `artifacts/theme-design-*` 是本地产物。
-
-总体主题体系见 [主题设计](../design/themes.md)，后续修改须遵循 [开发规范](development-standards.md)。
+按 [测试入口](../../tests/README.md) 运行受影响客户端的测试。原型样式和客户端当前实际消费的字段应分别核对。

@@ -34,7 +34,15 @@ pub enum PrepareError {
 pub struct LocalRuntime {
     pub rpi: PathBuf,
     pub data: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for LocalRuntime {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold our file description.
+        // Release the lock when the owner drops the guard, even in that window.
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 
 impl LocalRuntime {
@@ -98,11 +106,7 @@ impl LocalRuntime {
             .map_err(|_| PrepareError::Message("无法打开本机节点锁。".into()))?;
         lock.try_lock_exclusive()
             .map_err(|_| PrepareError::Locked)?;
-        Ok(Self {
-            rpi,
-            data,
-            _lock: lock,
-        })
+        Ok(Self { rpi, data, lock })
     }
 }
 
@@ -195,8 +199,11 @@ mod tests {
             .unwrap();
         assert!(competing.try_lock_exclusive().is_err());
         drop(competing);
+        // A concurrent process launch can briefly hold a duplicate until exec.
+        let inherited = runtime.lock.try_clone().unwrap();
         drop(runtime);
         let restarted = LocalRuntime::from_paths(rpi, data).unwrap();
+        drop(inherited);
         drop(restarted);
     }
 

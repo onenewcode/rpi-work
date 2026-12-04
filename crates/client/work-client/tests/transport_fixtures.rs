@@ -368,8 +368,8 @@ async fn acp_load_and_config_do_not_invent_catalog_or_history_operations() {
 }
 
 #[tokio::test]
-#[ignore = "requires a local rpi runtime; performs ACP/RPC handshake and config negotiation"]
-async fn installed_rpi_runtime_passes_rpc_and_acp_handshakes() {
+#[ignore = "requires a local rpi RPC runtime"]
+async fn installed_rpi_runtime_passes_rpc_handshake() {
     let executable =
         std::env::var_os("RPI_WORK_RPI_BIN").map_or_else(|| PathBuf::from("rpi"), PathBuf::from);
     let cwd = std::env::current_dir().expect("current directory");
@@ -435,8 +435,19 @@ async fn installed_rpi_runtime_passes_rpc_and_acp_handshakes() {
         rpc.tools(session.id()).await.expect("real RPC tools");
     }
     rpc.stop().await.expect("real RPC stops");
+}
 
-    let acp = AgentClient::spawn_acp(&executable, &["--acp".into()], &cwd)
+#[tokio::test]
+#[ignore = "requires an ACP adapter selected by RPI_WORK_ACP_SMOKE_BIN"]
+async fn installed_acp_adapter_passes_handshake() {
+    let executable = PathBuf::from(
+        std::env::var_os("RPI_WORK_ACP_SMOKE_BIN").expect("set RPI_WORK_ACP_SMOKE_BIN"),
+    );
+    let args = std::env::var("RPI_WORK_ACP_SMOKE_ARGS").unwrap_or_else(|_| "[]".into());
+    let args: Vec<String> =
+        serde_json::from_str(&args).expect("ACP arguments must be a JSON array");
+    let cwd = std::env::current_dir().expect("current directory");
+    let acp = AgentClient::spawn_acp(&executable, &args, &cwd)
         .await
         .expect("real ACP runtime initializes");
     let session = acp

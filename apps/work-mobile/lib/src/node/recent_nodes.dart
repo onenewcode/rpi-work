@@ -205,8 +205,10 @@ extension WorkNodeHistoryCache on WorkNode {
     );
   }
 
-  Future<SessionSnapshot?> cachedSnapshot(String id) async {
-    final data = await _recent?._read(_snapshotPath(id));
+  Future<SessionSnapshot?> cachedSnapshot(String id) async =>
+      _decodeCachedSnapshot(id, await _recent?._read(_snapshotPath(id)));
+
+  SessionSnapshot? _decodeCachedSnapshot(String id, Json? data) {
     if (data == null) return null;
     final snapshot = _decode(
       () => SessionSnapshot._fromJson({
@@ -219,45 +221,89 @@ extension WorkNodeHistoryCache on WorkNode {
   }
 
   Future<void> cacheRecentSessions(WorkspaceCatalog catalog) async {
-    if (_recent == null || _closed || _prefetching) return;
+    if (_recent == null || _closed) return;
+    // A slow snapshot can overlap several catalog refreshes. Keep the latest.
+    _pendingPrefetch = catalog;
+    if (_prefetching) return;
     _prefetching = true;
     try {
-      final sessions =
-          catalog.sessions.where((session) => !session.archived).toList()
-            ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-      for (final session in sessions.take(12)) {
-        if (_closed) return;
-        final cached = await cachedSnapshot(session.id);
-        if (cached != null && cached.lastSeq >= session.lastSeq) continue;
-        try {
-          await snapshot(
-            session.id,
-            limit: max(80, cached?.messages.length ?? 0).clamp(80, 2000),
-          );
-        } on NodeException catch (error) {
-          if (error.status != 404 && error.status != 501) return;
+      while (!_closed) {
+        final latest = _pendingPrefetch;
+        if (latest == null) {
+          await _recent?._cacheWrites;
+          if (_pendingPrefetch == null) return;
+          continue;
         }
+        _pendingPrefetch = null;
+        await _cacheRecentSessions(latest);
       }
     } finally {
       _prefetching = false;
+      _pendingPrefetch = null;
     }
   }
 
-  void _saveSnapshot(SessionSnapshot snapshot, Json data) {
+  Future<void> _cacheRecentSessions(WorkspaceCatalog catalog) async {
+    final sessions =
+        catalog.sessions.where((session) => !session.archived).toList()
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    for (final session in sessions.take(12)) {
+      if (_closed || _pendingPrefetch != null) return;
+      if (session.status == 'offline' && session.lastSeq == 0) continue;
+      final record = await _recent?._read(_snapshotPath(session.id));
+      if (_closed || _pendingPrefetch != null) return;
+      final cached = _decodeCachedSnapshot(session.id, record);
+      // Native event cursors restart with the host. Check the catalog time too.
+      if (cached?.lastSeq == session.lastSeq &&
+          record?['catalogUpdatedAt'] == session.updatedAt) {
+        continue;
+      }
+      try {
+        await _snapshot(
+          session.id,
+          limit: max(80, cached?.messages.length ?? 0).clamp(80, 2000),
+          catalogUpdatedAt: session.updatedAt,
+        );
+      } on NodeException catch (error) {
+        if (error.status != 404 && error.status != 501) return;
+      }
+    }
+  }
+
+  void _saveSnapshot(
+    SessionSnapshot snapshot,
+    Json data,
+    int? catalogUpdatedAt,
+  ) {
     final store = _recent;
     if (store == null) return;
     store._save(() async {
       final path = _snapshotPath(snapshot.sessionId);
       final previous = await store._read(path);
-      final oldSeq = previous?['lastSeq'];
-      if (oldSeq is int && oldSeq > snapshot.lastSeq) return;
       final oldMessages = previous?['messages'];
-      if (oldSeq == snapshot.lastSeq &&
+      final count = snapshot.messages.length;
+      final sameTail =
           oldMessages is List &&
-          oldMessages.length >= snapshot.messages.length) {
-        return;
+          count > 0 &&
+          oldMessages.length >= count &&
+          jsonEncode(oldMessages.sublist(oldMessages.length - count)) ==
+              jsonEncode(snapshot.messages);
+      final record = {...data};
+      if (sameTail && oldMessages.length > count) {
+        record['messages'] = oldMessages;
+        record['hasMore'] =
+            previous?['hasMore'] ?? previous?['has_more'] ?? false;
       }
-      await store._write(path, data);
+      final previousUpdate =
+          (sameTail && previous?['lastSeq'] == snapshot.lastSeq)
+          ? (previous?['catalogUpdatedAt'])
+          : null;
+      if (catalogUpdatedAt != null || previousUpdate is int) {
+        record['catalogUpdatedAt'] = catalogUpdatedAt ?? previousUpdate;
+      }
+      if (previous != null && jsonEncode(previous) == jsonEncode(record))
+        return;
+      await store._write(path, record);
       await store._trimSnapshots(recentNode);
     });
   }

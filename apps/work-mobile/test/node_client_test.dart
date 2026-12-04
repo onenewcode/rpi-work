@@ -29,6 +29,184 @@ final _nodeHash = sha256
 final _cookie = 'rpi_work_desktop_$_nodeHash=$_token';
 
 void main() {
+  test('offline cache follows a native host whose cursor has reset', () async {
+    final folder = await Directory.systemTemp.createTemp('rpi-mobile-cache.');
+    addTearDown(() => folder.delete(recursive: true));
+    FlutterSecureStorage.setMockInitialValues({});
+    var sequence = 40;
+    var updatedAt = 100;
+    var message = 'before restart';
+    var status = 'ready';
+    Completer<void>? heldSnapshot;
+    final receivedHeldSnapshot = Completer<void>();
+    final fixture = await _Fixture.start(
+      reply: (uri, _) async {
+        final payload = {
+          'sessionId': uri.pathSegments[uri.pathSegments.length - 2],
+          'lastSeq': sequence,
+          'messages': [
+            {'role': 'user', 'content': message},
+          ],
+        };
+        if (uri.pathSegments.last == 'snapshot' && heldSnapshot != null) {
+          final hold = heldSnapshot!;
+          heldSnapshot = null;
+          receivedHeldSnapshot.complete();
+          await hold.future;
+        }
+        return switch (uri.pathSegments.last) {
+          'projects' => {'projects': const []},
+          'sessions' => {
+            'sessions': [
+              {
+                'sessionId': _sessionId,
+                'title': 'Recent work',
+                'status': status,
+                'updatedAt': updatedAt,
+                'lastSeq': sequence,
+              },
+            ],
+          },
+          'snapshot' => payload,
+          _ => null,
+        };
+      },
+    );
+    final node = await fixture.connect();
+    await RecentNodes(directory: () async => folder).remember(node);
+
+    Future<void> prefetchAndCheck() async {
+      await node.cacheRecentSessions(await node.catalog());
+      for (var tries = 0; tries < 100; tries++) {
+        final cached = await node.cachedSnapshot(_sessionId);
+        if (cached?.messages.single['content'] == message) {
+          expect(cached!.lastSeq, sequence);
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      fail('Offline cache still has a previous host snapshot');
+    }
+
+    await prefetchAndCheck();
+    sequence = 1;
+    updatedAt++;
+    message = 'after restart';
+    await prefetchAndCheck();
+    updatedAt++;
+    message = 'another host with the same cursor';
+    await prefetchAndCheck();
+
+    final snapshots = fixture.requests
+        .where((request) => request.path.endsWith('/snapshot'))
+        .length;
+    await node.cacheRecentSessions(await node.catalog());
+    expect(
+      fixture.requests.where((request) => request.path.endsWith('/snapshot')),
+      hasLength(snapshots),
+    );
+
+    status = 'offline';
+    sequence = 0;
+    await node.cacheRecentSessions(await node.catalog());
+    expect(
+      fixture.requests.where((request) => request.path.endsWith('/snapshot')),
+      hasLength(snapshots),
+    );
+
+    final release = Completer<void>();
+    heldSnapshot = release;
+    final delayed = node.snapshot(_sessionId);
+    await receivedHeldSnapshot.future.timeout(const Duration(seconds: 5));
+    message = 'latest direct snapshot';
+    try {
+      await node.snapshot(_sessionId);
+    } finally {
+      release.complete();
+    }
+    await delayed;
+
+    // This write follows all prior cache writes in the same queue.
+    const barrier = 'cache-write-barrier';
+    await node.snapshot(barrier);
+    for (var tries = 0; tries < 100; tries++) {
+      if (await node.cachedSnapshot(barrier) != null) break;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(await node.cachedSnapshot(barrier) != null, true);
+    expect(
+      (await node.cachedSnapshot(_sessionId))?.messages.single['content'],
+      message,
+    );
+  });
+
+  test(
+    'cache warming keeps the newest catalog received during a download',
+    () async {
+      final folder = await Directory.systemTemp.createTemp(
+        'rpi-mobile-prefetch.',
+      );
+      addTearDown(() => folder.delete(recursive: true));
+      FlutterSecureStorage.setMockInitialValues({});
+      var sequence = 1;
+      final firstRequest = Completer<void>();
+      final release = Completer<void>();
+      final fixture = await _Fixture.start(
+        reply: (uri, _) async {
+          if (uri.pathSegments.last == 'snapshot') {
+            final current = sequence;
+            if (!firstRequest.isCompleted) {
+              firstRequest.complete();
+              await release.future;
+            }
+            return {
+              'sessionId': _sessionId,
+              'lastSeq': current,
+              'messages': [
+                {'role': 'user', 'content': 'message $current'},
+              ],
+            };
+          }
+          return switch (uri.pathSegments.last) {
+            'projects' => {'projects': const []},
+            'sessions' => {
+              'sessions': [
+                {
+                  'sessionId': _sessionId,
+                  'title': 'Recent work',
+                  'status': 'idle',
+                  'updatedAt': sequence,
+                  'lastSeq': sequence,
+                },
+              ],
+            },
+            _ => null,
+          };
+        },
+      );
+      final node = await fixture.connect();
+      await RecentNodes(directory: () async => folder).remember(node);
+      final first = node.cacheRecentSessions(await node.catalog());
+      try {
+        await firstRequest.future.timeout(const Duration(seconds: 5));
+        sequence = 2;
+        await node.cacheRecentSessions(await node.catalog());
+        sequence = 3;
+        await node.cacheRecentSessions(await node.catalog());
+      } finally {
+        release.complete();
+      }
+      await first;
+      final downloads = fixture.requests
+          .where((request) => request.path.endsWith('/snapshot'))
+          .length;
+      expect(downloads, 2);
+      final cached = await node.cachedSnapshot(_sessionId);
+      expect(cached?.lastSeq, 3);
+      expect(cached?.messages.single['content'], 'message 3');
+    },
+  );
+
   test('recent nodes keep history across outages and verify identity before resuming', () async {
     final folder = await Directory.systemTemp.createTemp(
       'rpi-mobile-node-test.',
@@ -522,7 +700,7 @@ class _Fixture {
     String helloEpoch = 'node-epoch',
     String? redirectPath,
     void Function(WebSocket, Json)? onSubscribe,
-    Json? Function(Uri, String)? reply,
+    FutureOr<Json?> Function(Uri, String)? reply,
   }) async {
     final tls = await NodeTls.start();
     final server = tls.server;
@@ -552,7 +730,7 @@ class _Fixture {
   final String helloEpoch;
   final String? redirectPath;
   final void Function(WebSocket, Json)? onSubscribe;
-  final Json? Function(Uri, String)? reply;
+  final FutureOr<Json?> Function(Uri, String)? reply;
   final requests =
       <
         ({
@@ -662,7 +840,7 @@ class _Fixture {
         'capabilities': _capabilities,
       },
       '/api/v1/auth' || '/api/v1/auth/qr/redeem' => {'authenticated': true},
-      _ => reply?.call(request.uri, requests.last.body),
+      _ => await reply?.call(request.uri, requests.last.body),
     };
     if (payload == null) response.statusCode = HttpStatus.notFound;
     response.headers.contentType = ContentType.json;

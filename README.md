@@ -25,10 +25,10 @@ task desktop
 `task`、`task dev` 和 `task dev:desktop` 都指向同一原生窗口。未安装 Task 时可直接运行：
 
 ```bash
-cargo run --manifest-path apps/work-desktop/Cargo.toml
+cargo run --locked --manifest-path apps/work-desktop/Cargo.toml
 ```
 
-默认打开标注「示例 · 未连接」的布局样例。连接已启动的节点以读取真实项目、会话和消息：
+默认检测 `rpi` 并启动本机工作区。使用 `task desktop -- --sample` 可打开布局样例。使用 `--connect` 可连接已运行的节点：
 
 ```bash
 task desktop -- --connect http://127.0.0.1:13031
