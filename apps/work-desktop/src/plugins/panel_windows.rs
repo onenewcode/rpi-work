@@ -34,7 +34,7 @@ const MAX_OUTBOUND: usize = 64 * 1024 + 512;
 const MAX_PENDING: usize = 8;
 const ENTRY: &str = "about:blank";
 const COMPONENT: &str = "about:srcdoc";
-const OUTER_DOCUMENT: &str = "<!doctype html><meta charset='utf-8'>\
+const OUTER_DOCUMENT: &str = "<meta charset='utf-8'>\
     <meta name='referrer' content='no-referrer'>\
     <meta http-equiv='x-dns-prefetch-control' content='off'>\
     <style>html,body{margin:0;width:100%;height:100%;overflow:hidden}\
@@ -180,12 +180,9 @@ impl View {
         view.message_token = Some(view.panel.configure(&view.webview).map_err(setup_error)?);
         view.panel.start_bootstrap_timer().map_err(setup_error)?;
         // SAFETY: The controller and WebView2 events live on the creating GPUI STA.
-        unsafe {
-            view.panel
-                .page
-                .NavigateToString(&HSTRING::from(OUTER_DOCUMENT))
-        }
-        .map_err(setup_error)?;
+        // NavigateToString reports a data: URI. Navigate explicitly so the
+        // initial navigation and every host message have the verified source.
+        unsafe { view.panel.page.Navigate(w!("about:blank")) }.map_err(setup_error)?;
         Ok(view)
     }
 
@@ -463,7 +460,22 @@ impl Panel {
             )?;
             let weak = Rc::downgrade(self);
             self.page.add_ProcessFailed(
-                &ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                &ProcessFailedEventHandler::create(Box::new(move |_, _args| {
+                    #[cfg(test)]
+                    if let Some(args) = _args {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                        let _ = args.ProcessFailedKind(&mut kind);
+                        let mut reason = COREWEBVIEW2_PROCESS_FAILED_REASON::default();
+                        let mut code = 0;
+                        if let Ok(details) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                            let _ = details.Reason(&mut reason);
+                            let _ = details.ExitCode(&mut code);
+                        }
+                        eprintln!(
+                            "WebView2 process failure kind {}, reason {}, exit {code:#x}",
+                            kind.0, reason.0
+                        );
+                    }
                     if let Some(panel) = weak.upgrade() {
                         panel.fail();
                     }
@@ -567,8 +579,9 @@ impl Panel {
         );
         let mount_argument =
             serde_json::to_string(&guarded_html).expect("serialize inspector bootstrap");
+        let shell = serde_json::to_string(OUTER_DOCUMENT).expect("serialize inspector shell");
         let script = format!(
-            "(() => {{ 'use strict'; {TOP_SHIM}\n{BRIDGE}\n window.workInspectorPanelMount({mount_argument}); return true; }})()"
+            "(() => {{ 'use strict'; if (window !== window.top || location.href !== 'about:blank') return false; document.documentElement.innerHTML = {shell}; {TOP_SHIM}\n{BRIDGE}\n window.workInspectorPanelMount({mount_argument}); return true; }})()"
         );
         self.allow_component_navigation.set(true);
         self.stage.set(Stage::Handshake);

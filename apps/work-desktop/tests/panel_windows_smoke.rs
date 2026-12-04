@@ -65,9 +65,9 @@ fn run_isolated(test: &str, scenario: fn(&Window)) {
         .env(CHILD_TEST, test)
         .env("TEMP", temp.path())
         .env("TMP", temp.path())
+        .env("RPI_WORK_CONFIG_DIR", temp.path().join("config"))
         .env_remove("WEBVIEW2_USER_DATA_FOLDER")
-        // WebView2 appends this switch to the production browser arguments.
-        .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu")
+        .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
         .spawn()
         .expect("start the isolated WebView2 test process");
     let deadline = Instant::now() + PROCESS_TIMEOUT;
@@ -148,6 +148,62 @@ fn bootstrap_failure_notifies_host(window: &Window) {
     close_panel(window, view, child, &calls);
 }
 
+#[test]
+fn windows_dashboard_archive_grants_and_revocation() {
+    run_isolated(
+        "windows_dashboard_archive_grants_and_revocation",
+        dashboard_grants,
+    );
+}
+
+fn dashboard_grants(window: &Window) {
+    use work_host::plugins::Store;
+    use work_plugin_api::{Archive, Contribution, UiSlot};
+
+    let bytes = include_bytes!("../../../examples/work-plugin-token-usage/token-usage-1.0.1.tar");
+    let archive = Archive::parse(bytes, env!("CARGO_PKG_VERSION")).unwrap();
+    assert!(Store::install(&archive, None, None).is_err());
+    assert!(Store::load().unwrap().records().is_empty());
+    let grants = ["desktop.usageNodes".into(), "desktop.queryUsage".into()].into();
+    let store = Store::install_with_inspector_grants(&archive, None, None, grants)
+        .unwrap()
+        .commit_with_archive(bytes)
+        .unwrap();
+    let record = &store.records()[0];
+    let bundle = record.inspector_bundle().unwrap().unwrap();
+    let (view, calls) = open_panel(window, bundle.html("token-usage").unwrap());
+    let child = mount_panel(window, &view);
+    let nodes = next_call(&calls, "installed dashboard node list");
+    assert_eq!(nodes["action"], "list-nodes");
+    let capability = &bundle.actions()["list-nodes"].capability;
+    let admit = |revision, cap: &str| {
+        Store::admit_inspector_call(revision, &record.manifest.id, &record.sha256, cap)
+    };
+    {
+        let _admission = admit(store.revision, capability).unwrap();
+        view.reply(&json!({"id": nodes["id"], "value": [{"id":"fixture", "name":"Fixture node"}]}));
+    }
+    let query = next_call(&calls, "installed dashboard usage query");
+    assert_eq!(query["action"], "query-usage");
+    assert_eq!(query["arguments"]["nodeId"], "fixture");
+    let capability = &bundle.actions()["query-usage"].capability;
+    let revoked = Store::revoke_inspector_grants(record).unwrap();
+    assert!(admit(store.revision, capability).is_err());
+    assert!(admit(revoked.revision, capability).is_err());
+    close_panel(window, view, child, &calls);
+    let registered = &revoked.records()[0];
+    assert!(registered.inspector_bundle().unwrap().is_none());
+    assert!(
+        registered
+            .manifest
+            .contributions
+            .iter()
+            .any(|entry| matches!(entry,
+        Contribution::Ui { id, slot: UiSlot::InspectorTabs, text: Some(text), .. }
+            if id == "token-usage" && text.contains("View recorded token usage")))
+    );
+}
+
 fn theme(id: &str, mode: &str, accent: &str) -> Value {
     json!({"id": id, "mode": mode, "values": {"--accent": accent}})
 }
@@ -173,10 +229,13 @@ fn mount_panel(window: &Window, view: &View) -> HWND {
     view.mount(
         window,
         Bounds {
-            origin: Point { x: 10.0, y: 15.0 },
+            origin: Point {
+                x: Pixels(10.0),
+                y: Pixels(15.0),
+            },
             size: Size {
-                width: 240.0,
-                height: 160.0,
+                width: Pixels(240.0),
+                height: Pixels(160.0),
             },
         },
     );
@@ -312,7 +371,13 @@ impl Drop for Window {
     }
 }
 
-type Pixels = f32;
+struct Pixels(f32);
+
+impl From<Pixels> for f32 {
+    fn from(value: Pixels) -> Self {
+        value.0
+    }
+}
 
 struct Bounds<T> {
     origin: Point<T>,

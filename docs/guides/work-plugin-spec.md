@@ -260,6 +260,12 @@ rpi-work install ./review-workbench-interactive.tar \
 
 macOS 使用 WKWebView，Linux X11 使用 WebKitGTK，Windows 使用 WebView2。无法建立隔离宿主时使用声明式文本回退。
 
+Windows 安装 WebView2 Runtime 后，可从仓库根目录运行以下回归。测试在临时设备配置中导入示例 TAR，以独立 Win32 窗口加载正式 WebView2 面板，检查调用、授权撤销和握手超时通知。
+
+```powershell
+cargo test --locked --manifest-path apps/work-desktop/Cargo.toml --test panel_windows_smoke
+```
+
 macOS 可运行原生桥回归，检查沙箱隔离、端口握手、动作往返、超时和释放。
 
 ```sh
