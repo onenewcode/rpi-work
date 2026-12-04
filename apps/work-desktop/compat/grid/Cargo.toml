@@ -1,0 +1,14 @@
+[package]
+name = "grid"
+version = "0.18.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+grid_fixed = { package = "grid", version = "1.0.1", default-features = false }
+
+[features]
+default = ["std"]
+std = ["grid_fixed/std"]
+serde = ["std", "grid_fixed/serde"]
