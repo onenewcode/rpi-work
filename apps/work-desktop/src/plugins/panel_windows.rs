@@ -16,18 +16,18 @@ use serde_json::{Value, json};
 use webview2_com::{CoTaskMemPWSTR, Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_POINTER, HWND},
+        Foundation::{E_FAIL, E_POINTER, HWND, RECT},
         System::Com::IStream,
         UI::{
             Shell::SHCreateMemStream,
-            WindowsAndMessaging::{KillTimer, SetTimer},
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, KillTimer, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
+                SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPCHILDREN,
+                WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
+            },
         },
     },
     core::{BOOL, HSTRING, Interface, PWSTR, Result as ComResult, w},
-};
-use wry::{
-    Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
-    dpi::{PhysicalPosition, PhysicalSize},
 };
 
 const MAX_HTML: usize = 64 * 1024;
@@ -35,6 +35,14 @@ const MAX_ARGUMENTS: usize = 16 * 1024;
 const MAX_REQUEST: usize = MAX_ARGUMENTS + 512;
 const MAX_OUTBOUND: usize = 64 * 1024 + 512;
 const MAX_PENDING: usize = 8;
+const SETUP_TIMEOUT_MS: u32 = 20_000;
+const HANDSHAKE_TIMEOUT_MS: u32 = 8_000;
+const BROWSER_ARGS: &str = concat!(
+    "--disable-background-networking --dns-prefetch-disable --no-pings ",
+    "--host-resolver-rules=\"MAP * ~NOTFOUND\" ",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp ",
+    "--disable-features=SpeculationRulesPrefetch,Prerender2"
+);
 const ENTRY: &str = "https://work-inspector.invalid/";
 const COMPONENT: &str = "about:srcdoc";
 const OUTER_DOCUMENT: &str = "<!doctype html><meta charset='utf-8'>\
@@ -55,7 +63,7 @@ const DOCUMENT_POLICIES: &[(windows::core::PCWSTR, windows::core::PCWSTR)] = &[
 ];
 
 thread_local! {
-    static BOOTSTRAPS: RefCell<HashMap<usize, Weak<Panel>>> = RefCell::default();
+    static BOOTSTRAPS: RefCell<HashMap<usize, Weak<Host>>> = RefCell::default();
 }
 
 // Runs only in the trusted main document, after its exact navigation completes.
@@ -116,22 +124,29 @@ enum Stage {
 struct Panel {
     page: ICoreWebView2,
     controller: ICoreWebView2Controller,
+    host: Weak<Host>,
     stage: Cell<Stage>,
     allow_component_navigation: Cell<bool>,
-    bootstrap_timer: Cell<Option<usize>>,
     html: RefCell<Option<String>>,
     theme: RefCell<Option<String>>,
     pending: RefCell<HashSet<String>>,
-    on_call: Box<dyn Fn(String)>,
+    message_token: Cell<Option<i64>>,
 }
 
-pub(crate) struct View {
-    webview: WebView,
-    panel: Rc<Panel>,
-    host: NonZeroIsize,
-    message_token: Option<i64>,
-    _data_directory: tempfile::TempDir,
+struct Host {
+    child: HWND,
+    parent: NonZeroIsize,
+    bounds: Cell<Option<(i32, i32, i32, i32)>>,
+    timer: Cell<Option<usize>>,
+    stopped: Cell<bool>,
+    panel: RefCell<Option<Rc<Panel>>>,
+    html: RefCell<Option<String>>,
+    theme: RefCell<Option<String>>,
+    on_call: Box<dyn Fn(String)>,
+    data_directory: Rc<tempfile::TempDir>,
 }
+
+pub(crate) struct View(Rc<Host>);
 
 impl View {
     pub(crate) fn new(
@@ -139,7 +154,7 @@ impl View {
         html: &str,
         on_call: impl Fn(String) + 'static,
     ) -> std::result::Result<Self, String> {
-        let host = hwnd(window).ok_or("Inspector panels require a Win32 window")?;
+        let parent = hwnd(window).ok_or("Inspector panels require a Win32 window")?;
         if html.len() > MAX_HTML {
             return Err("Inspector panel HTML exceeds 64 KiB".into());
         }
@@ -147,95 +162,89 @@ impl View {
             .prefix("work-inspector-")
             .tempdir()
             .map_err(setup_error)?;
-        let mut context = WebContext::new(Some(data_directory.path().to_owned()));
-        let webview = WebViewBuilder::new_with_web_context(&mut context)
-            .with_incognito(true)
-            .with_visible(false)
-            .with_focused(false)
-            .with_browser_extensions_enabled(false)
-            .with_additional_browser_args(concat!(
-                "--disable-background-networking --dns-prefetch-disable --no-pings ",
-                "--host-resolver-rules=\"MAP * ~NOTFOUND\" ",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp ",
-                "--disable-features=SpeculationRulesPrefetch,Prerender2"
-            ))
-            .build_as_child(window)
-            .map_err(setup_error)?;
-        let panel = Rc::new(Panel {
-            page: webview.webview(),
-            controller: webview.controller(),
-            stage: Cell::new(Stage::Entry),
-            allow_component_navigation: Cell::new(false),
-            bootstrap_timer: Cell::new(None),
+        // SAFETY: The creating STA owns the parent and the hidden child HWND.
+        let child = unsafe {
+            CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND(parent.get() as *mut _)),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(setup_error)?;
+        let view = Self(Rc::new(Host {
+            child,
+            parent,
+            bounds: Cell::new(None),
+            timer: Cell::new(None),
+            stopped: Cell::new(false),
+            panel: RefCell::new(None),
             html: RefCell::new(Some(html.to_owned())),
             theme: RefCell::new(None),
-            pending: RefCell::new(HashSet::new()),
             on_call: Box::new(on_call),
-        });
-        let mut view = Self {
-            webview,
-            panel,
-            host,
-            message_token: None,
-            _data_directory: data_directory,
-        };
-        view.message_token = Some(view.panel.configure(&view.webview).map_err(setup_error)?);
-        view.panel.start_bootstrap_timer().map_err(setup_error)?;
-        // SAFETY: The controller and WebView2 events live on the creating GPUI STA.
-        // The resource handler serves this host-owned document from memory.
-        // ARM64 WebView2 can crash mounting sandboxed srcdoc in about:blank.
-        unsafe { view.panel.page.Navigate(&HSTRING::from(ENTRY)) }.map_err(setup_error)?;
+            data_directory: Rc::new(data_directory),
+        }));
+        view.0.start_timer(SETUP_TIMEOUT_MS).map_err(setup_error)?;
+        view.0.create_environment().map_err(setup_error)?;
         Ok(view)
     }
 
     pub(crate) fn mount(&self, window: &Window, bounds: Bounds<Pixels>) {
-        if self.panel.stage.get() == Stage::Revoked {
+        let view = &self.0;
+        if view.stopped.get() {
             return;
         }
         let scale = window.scale_factor();
         let physical = |value: Pixels| (f32::from(value) * scale).round() as i32;
         let width = physical(bounds.size.width);
         let height = physical(bounds.size.height);
-        if hwnd(window) != Some(self.host) || width <= 0 || height <= 0 {
-            if self.webview.set_visible(false).is_err() {
-                self.panel.fail();
-            }
+        let bounds = (hwnd(window) == Some(view.parent) && width > 0 && height > 0).then(|| {
+            (
+                physical(bounds.origin.x),
+                physical(bounds.origin.y),
+                width,
+                height,
+            )
+        });
+        if view.bounds.replace(bounds) == bounds {
             return;
         }
-        let rect = Rect {
-            position: PhysicalPosition::new(physical(bounds.origin.x), physical(bounds.origin.y))
-                .into(),
-            size: PhysicalSize::new(width, height).into(),
-        };
-        if self
-            .webview
-            .set_bounds(rect)
-            .and_then(|()| self.webview.set_visible(true))
-            .is_err()
-        {
-            self.panel.fail();
+        if view.apply_bounds().is_err() {
+            view.fail();
         }
     }
 
     pub(crate) fn set_theme(&self, theme: &Value) {
-        if self.panel.stage.get() == Stage::Revoked {
-            return;
-        }
         let Some(message) = encode("theme", theme) else {
             return;
         };
-        if self.panel.stage.get() == Stage::Ready {
-            self.panel.send(&message);
-        } else {
-            self.panel.theme.replace(Some(message));
+        let panel = self.0.panel.borrow().clone();
+        match panel {
+            Some(panel) if panel.stage.get() == Stage::Ready => panel.send(&message),
+            Some(panel) if panel.stage.get() != Stage::Revoked => {
+                panel.theme.replace(Some(message));
+            }
+            None if !self.0.stopped.get() => {
+                self.0.theme.replace(Some(message));
+            }
+            _ => {}
         }
     }
 
     pub(crate) fn event(&self, event: &Value) {
-        if self.panel.stage.get() == Stage::Ready
+        let panel = self.0.panel.borrow().clone();
+        if let Some(panel) = panel.filter(|p| p.stage.get() == Stage::Ready)
             && let Some(message) = encode("event", event)
         {
-            self.panel.send(&message);
+            panel.send(&message);
         }
     }
 
@@ -243,9 +252,12 @@ impl View {
         let Some(id) = response.get("id").and_then(Value::as_str) else {
             return;
         };
-        if self.panel.stage.get() != Stage::Ready || !self.panel.pending.borrow_mut().remove(id) {
+        let panel = self.0.panel.borrow().clone();
+        let Some(panel) =
+            panel.filter(|p| p.stage.get() == Stage::Ready && p.pending.borrow_mut().remove(id))
+        else {
             return;
-        }
+        };
         let message = encode("reply", response).or_else(|| {
             encode(
                 "reply",
@@ -253,45 +265,204 @@ impl View {
             )
         });
         if let Some(message) = message {
-            self.panel.send(&message);
+            panel.send(&message);
         }
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        self.panel.revoke();
-        if let Some(token) = self.message_token.take() {
-            // SAFETY: Registration and removal both run on the creating STA.
-            let _ = unsafe { self.panel.page.remove_WebMessageReceived(token) };
-        }
-        // Wry closes the controller and destroys the child HWND on drop. The
-        // policy handlers stay active until then, including during revocation.
+        self.0.stop();
+        // SAFETY: The view owns this child, and WebView2 has been closed on its STA.
+        let _ = unsafe { DestroyWindow(self.0.child) };
     }
 }
 
-impl Panel {
-    fn start_bootstrap_timer(self: &Rc<Self>) -> ComResult<()> {
-        // SAFETY: A thread timer dispatches to this STA's message loop. The callback
-        // uses the timer ID to look up only a weak reference.
-        let id = unsafe { SetTimer(None, 0, 8_000, Some(bootstrap_timeout)) };
+impl Host {
+    fn create_environment(self: &Rc<Self>) -> ComResult<()> {
+        let weak = Rc::downgrade(self);
+        let directory = Rc::clone(&self.data_directory);
+        let path = HSTRING::from(directory.path());
+        let options = CoreWebView2EnvironmentOptions::default();
+        // SAFETY: GPUI initializes OLE on this STA. The native completion handlers
+        // return through its message loop without pumping messages inside GPUI.
+        unsafe {
+            options.set_additional_browser_arguments(BROWSER_ARGS.to_owned());
+            options.set_are_browser_extensions_enabled(false);
+            CreateCoreWebView2EnvironmentWithOptions(
+                windows::core::PCWSTR::null(),
+                &path,
+                &ICoreWebView2EnvironmentOptions::from(options),
+                &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |status, environment| {
+                        let _directory = &directory;
+                        if let Some(view) = weak.upgrade().filter(|view| !view.stopped.get()) {
+                            let result = status.and_then(|()| {
+                                view.create_controller(environment.ok_or(E_POINTER)?)
+                            });
+                            if result.is_err() {
+                                view.fail();
+                            }
+                        }
+                        Ok(())
+                    },
+                )),
+            )
+        }
+    }
+
+    fn create_controller(self: &Rc<Self>, environment: ICoreWebView2Environment) -> ComResult<()> {
+        let weak = Rc::downgrade(self);
+        let directory = Rc::clone(&self.data_directory);
+        // SAFETY: The environment and child HWND belong to this STA. InPrivate
+        // support is required before making any component content available.
+        unsafe {
+            let env = environment.cast::<ICoreWebView2Environment10>()?;
+            let options = env.CreateCoreWebView2ControllerOptions()?;
+            options.SetIsInPrivateModeEnabled(true)?;
+            env.CreateCoreWebView2ControllerWithOptions(
+                self.child,
+                &options,
+                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                    move |status, controller| {
+                        let _directory = &directory;
+                        if let Some(view) = weak.upgrade().filter(|view| !view.stopped.get()) {
+                            let result = status.and_then(|()| {
+                                view.attach_controller(
+                                    &environment,
+                                    controller.as_ref().ok_or(E_POINTER)?,
+                                )
+                            });
+                            if result.is_err() {
+                                if let Some(controller) = controller {
+                                    let _ = controller.Close();
+                                }
+                                view.fail();
+                            }
+                        } else if let Some(controller) = controller {
+                            let _ = controller.Close();
+                        }
+                        Ok(())
+                    },
+                )),
+            )
+        }
+    }
+
+    fn attach_controller(
+        self: &Rc<Self>,
+        environment: &ICoreWebView2Environment,
+        controller: &ICoreWebView2Controller,
+    ) -> ComResult<()> {
+        // SAFETY: The callback runs on the view's STA. Keep the controller hidden
+        // until policy handlers are registered and layout has placed the child.
+        let page = unsafe {
+            controller.SetIsVisible(false)?;
+            controller.CoreWebView2()?
+        };
+        let panel = Rc::new(Panel {
+            page,
+            controller: controller.clone(),
+            host: Rc::downgrade(self),
+            stage: Cell::new(Stage::Entry),
+            allow_component_navigation: Cell::new(false),
+            html: RefCell::new(self.html.borrow_mut().take()),
+            theme: RefCell::new(self.theme.borrow_mut().take()),
+            pending: RefCell::new(HashSet::new()),
+            message_token: Cell::new(None),
+        });
+        self.panel.replace(Some(Rc::clone(&panel)));
+        panel.message_token.set(Some(panel.configure(environment)?));
+        self.start_timer(HANDSHAKE_TIMEOUT_MS)?;
+        self.apply_bounds()?;
+        // SAFETY: The installed resource handler serves only this fixed document
+        // from memory. ARM64 can crash mounting sandboxed srcdoc in about:blank.
+        unsafe { panel.page.Navigate(&HSTRING::from(ENTRY)) }
+    }
+
+    fn apply_bounds(&self) -> ComResult<()> {
+        let panel = self.panel.borrow().clone();
+        // SAFETY: The child and controller belong to this STA. Position the
+        // child in parent coordinates and size the controller within the child.
+        unsafe {
+            let Some((x, y, width, height)) = self.bounds.get() else {
+                let _ = ShowWindow(self.child, SW_HIDE);
+                if let Some(panel) = panel {
+                    panel.controller.SetIsVisible(false)?;
+                }
+                return Ok(());
+            };
+            SetWindowPos(
+                self.child,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )?;
+            if let Some(panel) = panel {
+                panel.controller.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                })?;
+                panel.controller.SetIsVisible(true)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn start_timer(self: &Rc<Self>, milliseconds: u32) -> ComResult<()> {
+        self.stop_timer();
+        // SAFETY: The timer dispatches on this STA and looks up a weak reference.
+        let id = unsafe { SetTimer(None, 0, milliseconds, Some(bootstrap_timeout)) };
         if id == 0 {
             return Err(windows::core::Error::from_win32());
         }
-        self.bootstrap_timer.set(Some(id));
+        self.timer.set(Some(id));
         BOOTSTRAPS.with_borrow_mut(|timers| timers.insert(id, Rc::downgrade(self)));
         Ok(())
     }
 
-    fn stop_bootstrap_timer(&self) {
-        if let Some(id) = self.bootstrap_timer.take() {
+    fn stop_timer(&self) {
+        if let Some(id) = self.timer.take() {
             BOOTSTRAPS.with_borrow_mut(|timers| timers.remove(&id));
             // SAFETY: The timer was registered on this STA without an HWND.
             let _ = unsafe { KillTimer(None, id) };
         }
     }
 
-    fn configure(self: &Rc<Self>, webview: &WebView) -> ComResult<i64> {
+    fn stop(&self) -> bool {
+        if self.stopped.replace(true) {
+            return false;
+        }
+        self.stop_timer();
+        self.html.borrow_mut().take();
+        self.theme.borrow_mut().take();
+        let panel = self.panel.borrow_mut().take();
+        if let Some(panel) = panel {
+            panel.revoke();
+        }
+        // SAFETY: The hidden child stays owned by the view until it drops.
+        let _ = unsafe { ShowWindow(self.child, SW_HIDE) };
+        true
+    }
+
+    fn fail(&self) {
+        if self.stop() {
+            self.deliver(String::new());
+        }
+    }
+
+    fn deliver(&self, message: String) -> bool {
+        catch_unwind(AssertUnwindSafe(|| (self.on_call)(message))).is_ok()
+    }
+}
+
+impl Panel {
+    fn configure(self: &Rc<Self>, environment: &ICoreWebView2Environment) -> ComResult<i64> {
         // SAFETY: The controller, COM interfaces and handlers are confined to
         // the creating STA. No component HTML has been handed to WebView2 yet.
         unsafe {
@@ -328,7 +499,7 @@ impl Panel {
                 .cast::<ICoreWebView2Settings9>()?
                 .SetIsNonClientRegionSupportEnabled(false)?;
 
-            let environment = webview.environment();
+            let environment = environment.clone();
             let denied = environment.CreateWebResourceResponse(
                 None::<&IStream>,
                 403,
@@ -656,7 +827,9 @@ impl Panel {
         if self.stage.get() == Stage::Handshake {
             if message == "ready" && !self.allow_component_navigation.get() {
                 self.stage.set(Stage::Ready);
-                self.stop_bootstrap_timer();
+                if let Some(host) = self.host.upgrade() {
+                    host.stop_timer();
+                }
                 let theme = self.theme.borrow_mut().take();
                 if let Some(theme) = theme {
                     self.send(&theme);
@@ -674,7 +847,11 @@ impl Panel {
                 return;
             }
         }
-        if catch_unwind(AssertUnwindSafe(|| (self.on_call)(message))).is_err() {
+        if !self
+            .host
+            .upgrade()
+            .is_some_and(|host| host.deliver(message))
+        {
             self.pending.borrow_mut().remove(&id);
         }
     }
@@ -686,11 +863,10 @@ impl Panel {
         }
     }
 
-    fn revoke(&self) -> bool {
+    fn revoke(&self) {
         if self.stage.replace(Stage::Revoked) == Stage::Revoked {
-            return false;
+            return;
         }
-        self.stop_bootstrap_timer();
         self.allow_component_navigation.set(false);
         self.pending.borrow_mut().clear();
         self.html.borrow_mut().take();
@@ -702,25 +878,25 @@ impl Panel {
             if let Ok(settings) = self.page.Settings() {
                 let _ = settings.SetIsWebMessageEnabled(false);
             }
+            if let Some(token) = self.message_token.take() {
+                let _ = self.page.remove_WebMessageReceived(token);
+            }
             let _ = self.page.Stop();
+            let _ = self.controller.Close();
         }
-        true
     }
 
     fn fail(&self) {
-        if self.revoke() {
-            // SAFETY: Close on the owning STA and release the renderer before
-            // the host is notified. Wry also closes its controller on drop.
-            let _ = unsafe { self.controller.Close() };
-            let _ = catch_unwind(AssertUnwindSafe(|| (self.on_call)(String::new())));
+        if let Some(host) = self.host.upgrade() {
+            host.fail();
         }
     }
 }
 
 unsafe extern "system" fn bootstrap_timeout(_: HWND, _: u32, id: usize, _: u32) {
-    let panel = BOOTSTRAPS.with_borrow(|timers| timers.get(&id).and_then(Weak::upgrade));
-    if let Some(panel) = panel {
-        panel.fail();
+    let host = BOOTSTRAPS.with_borrow(|timers| timers.get(&id).and_then(Weak::upgrade));
+    if let Some(host) = host {
+        host.fail();
     }
 }
 

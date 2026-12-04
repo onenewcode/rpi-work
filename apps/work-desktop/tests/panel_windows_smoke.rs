@@ -34,7 +34,7 @@ use windows::{
 };
 
 const CHILD_TEST: &str = "WORK_DESKTOP_WEBVIEW2_SMOKE_CHILD";
-const MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(35);
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 const PANEL_HTML: &str = include_str!("fixtures/panel_windows_smoke.html");
 
@@ -242,7 +242,7 @@ fn open_panel(window: &Window, html: &str) -> (View, Receiver<String>) {
 }
 
 fn mount_panel(window: &Window, view: &View) -> HWND {
-    // SAFETY: The fresh parent is owned by this thread and only Wry adds a child.
+    // SAFETY: The fresh parent is owned by this thread and only the panel adds a child.
     let child = unsafe { GetWindow(window.0, GW_CHILD) }.expect("find the WebView2 container");
     assert!(!unsafe { IsWindowVisible(child) }.as_bool());
     view.mount(
