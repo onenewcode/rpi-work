@@ -587,13 +587,14 @@ async fn discover(
         Vec::new()
     };
     let hosts = root.join("hosts");
-    if native && fs::symlink_metadata(&hosts).is_ok_and(|info| info.is_dir()) {
-        if let Ok(entries) = fs::read_dir(&hosts) {
-            names.extend(entries.flatten().filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                (host_name(&name) && entry.file_type().ok()?.is_dir()).then_some(name)
-            }));
-        }
+    if native
+        && fs::symlink_metadata(&hosts).is_ok_and(|info| info.is_dir())
+        && let Ok(entries) = fs::read_dir(&hosts)
+    {
+        names.extend(entries.flatten().filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (host_name(&name) && entry.file_type().ok()?.is_dir()).then_some(name)
+        }));
     }
     if (native || shared) && names.len() > MAX_AREAS {
         notice = Some("此处最多显示 64 个 area。可通过配置文件查询其他 Host。");

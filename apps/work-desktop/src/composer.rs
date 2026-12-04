@@ -1622,13 +1622,11 @@ impl Element for InputElement {
                 }
                 origin.y += height;
             }
-            if caret {
-                if let Some(position) = layout.position(layout.head) {
-                    window.paint_quad(fill(
-                        Bounds::new(position, size(px(1.0), layout.line_height)),
-                        color,
-                    ));
-                }
+            if caret && let Some(position) = layout.position(layout.head) {
+                window.paint_quad(fill(
+                    Bounds::new(position, size(px(1.0), layout.line_height)),
+                    color,
+                ));
             }
         });
         self.shell.update(cx, |shell, _| {
