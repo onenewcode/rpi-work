@@ -142,9 +142,14 @@ fn round_trip_and_close(window: &Window) {
 fn bootstrap_failure_notifies_host(window: &Window) {
     // A static component document never sends the ready handshake. This exercises
     // the real bootstrap timer and the empty message used by the host for fallback.
+    let started = Instant::now();
     let (view, calls) = open_panel(window, "<p>Waiting for component initialization</p>");
     let child = mount_panel(window, &view);
     assert_eq!(next_message(&calls, "bootstrap failure notification"), "");
+    assert!(
+        started.elapsed() >= Duration::from_secs(8),
+        "WebView2 failed before the handshake timer expired"
+    );
     close_panel(window, view, child, &calls);
 }
 
