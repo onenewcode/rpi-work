@@ -191,61 +191,6 @@ pub(crate) async fn rename(
         .ok_or_else(|| "节点尚未确认项目的新名称。".into())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-    };
-
-    #[test]
-    fn registration_completes_from_a_valid_create_response_without_listing_projects() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = format!("http://{}", listener.local_addr().unwrap());
-                let client = WorkspaceClient::Remote(work_client::WorkClient::new(&address).unwrap());
-                let reply = async move {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let mut stream = BufReader::new(stream);
-                    let mut line = String::new();
-                    stream.read_line(&mut line).await.unwrap();
-                    assert_eq!(line, "POST /api/v1/projects HTTP/1.1\r\n");
-                    let mut length = 0;
-                    loop {
-                        line.clear();
-                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some(value) = line.strip_prefix("content-length: ") {
-                            length = value.trim().parse().unwrap();
-                        }
-                    }
-                    stream.read_exact(&mut vec![0; length]).await.unwrap();
-                    let body = r#"{"project":{"id":"project-id","name":"Fixture","path":"/canonical/project"}}"#;
-                    let response = format!("HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                };
-                let request = Registration::Register {
-                    name: "Fixture".into(),
-                    path: "/canonical/project".into(),
-                };
-                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(request.run(&client), reply)
-                })
-                .await
-                .unwrap();
-                assert!(matches!(result, ResultState::Registered(project) if project.id == "project-id"));
-            });
-    }
-}
-
 impl Shell {
     pub(super) fn dismiss_project_form(&mut self) -> bool {
         if !self.project_form.open {
@@ -1484,5 +1429,60 @@ impl Shell {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn registration_completes_from_a_valid_create_response_without_listing_projects() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = format!("http://{}", listener.local_addr().unwrap());
+                let client = WorkspaceClient::Remote(work_client::WorkClient::new(&address).unwrap());
+                let reply = async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, "POST /api/v1/projects HTTP/1.1\r\n");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) = line.strip_prefix("content-length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    stream.read_exact(&mut vec![0; length]).await.unwrap();
+                    let body = r#"{"project":{"id":"project-id","name":"Fixture","path":"/canonical/project"}}"#;
+                    let response = format!("HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                };
+                let request = Registration::Register {
+                    name: "Fixture".into(),
+                    path: "/canonical/project".into(),
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(request.run(&client), reply)
+                })
+                .await
+                .unwrap();
+                assert!(matches!(result, ResultState::Registered(project) if project.id == "project-id"));
+            });
     }
 }

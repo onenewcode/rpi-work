@@ -301,8 +301,9 @@ extension WorkNodeHistoryCache on WorkNode {
       if (catalogUpdatedAt != null || previousUpdate is int) {
         record['catalogUpdatedAt'] = catalogUpdatedAt ?? previousUpdate;
       }
-      if (previous != null && jsonEncode(previous) == jsonEncode(record))
+      if (previous != null && jsonEncode(previous) == jsonEncode(record)) {
         return;
+      }
       await store._write(path, record);
       await store._trimSnapshots(recentNode);
     });
