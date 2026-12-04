@@ -291,7 +291,8 @@ void main() {
 
     fixture.healthNodeId = _nodeId;
     sequence = 2;
-    expect((await restored.catalog()).sessions.single.lastSeq, 2);
+    final updatedCatalog = await restored.catalog();
+    expect(updatedCatalog.sessions.single.lastSeq, 2);
     expect(
       (await restored.snapshot(_sessionId)).messages.single['content'],
       'message 2',
@@ -301,6 +302,9 @@ void main() {
       isEmpty,
     );
     expect(fixture.requests.last.cookie, _cookie);
+
+    await restored.cacheRecentSessions(updatedCatalog);
+    expect((await restored.cachedSnapshot(_sessionId))?.lastSeq, 2);
   });
 
   test('project links resolve paths and line anchors within the project', () {
