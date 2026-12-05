@@ -791,7 +791,9 @@ impl Shell {
                         NativeKind::Extension => {
                             "填写已构建的原生库，可用项目相对路径或节点授权的绝对路径。"
                         }
-                        NativeKind::Package => "填写包目录，可用项目相对路径或节点授权的绝对路径。",
+                        NativeKind::Package => {
+                            "填写智能体目录，可用项目相对路径或节点授权的绝对路径。"
+                        }
                     },
                     13.0,
                     palette.muted,
@@ -1012,7 +1014,7 @@ fn install_label(kind: NativeKind) -> &'static str {
     match kind {
         NativeKind::Skill => "安装技能",
         NativeKind::Extension => "安装插件",
-        NativeKind::Package => "安装包",
+        NativeKind::Package => "安装智能体",
     }
 }
 

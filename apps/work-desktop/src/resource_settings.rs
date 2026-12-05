@@ -499,7 +499,7 @@ impl Shell {
         let online = self.portal_open();
         let kinds = self.resource_segments(
             [
-                (ResourceTab::Packages, self.tr("包", "Package")),
+                (ResourceTab::Packages, self.tr("智能体", "Package")),
                 (ResourceTab::Extensions, self.tr("扩展", "Extensions")),
                 (ResourceTab::Skills, self.tr("技能", "Skills")),
                 (ResourceTab::Plugins, self.tr("插件", "Plugins")),
@@ -900,7 +900,7 @@ impl Shell {
                     let (label, empty) = match kind {
                         NativeKind::Extension => ("插件", "节点未报告已安装的插件。"),
                         NativeKind::Skill => ("技能", "节点未报告已安装的技能。"),
-                        NativeKind::Package => ("包", "节点未报告已安装的包。"),
+                        NativeKind::Package => ("智能体", "节点未报告已安装的智能体。"),
                     };
                     div()
                         .when(kinds.len() > 1, |group| {
