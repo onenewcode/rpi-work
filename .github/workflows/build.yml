@@ -119,7 +119,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           dist=target/ci-dist
-          archive=WorkrPi.zip
+          archive="$GPUI_PACKAGE.zip"
           package_dir=$(mktemp -d "$RUNNER_TEMP/work-desktop-package.XXXXXXXX")
           app="$package_dir/WorkrPi.app"
           bash ./apps/work-desktop/bundle-macos.sh "apps/work-desktop/target/$GPUI_TARGET/release/work-desktop" "$app"
@@ -151,7 +151,7 @@ jobs:
         run: |
           export LC_ALL=C
           dist=target/ci-dist
-          archive=WorkrPi.tar.gz
+          archive="$GPUI_PACKAGE.tar.gz"
           mkdir -p "$dist"
           package_dir=$(mktemp -d "$RUNNER_TEMP/work-desktop-package.XXXXXXXX")
           install -m 0755 "apps/work-desktop/target/$GPUI_TARGET/release/work-desktop" "$package_dir/WorkrPi"
@@ -176,7 +176,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           $dist = 'target/ci-dist'
-          $archive = 'WorkrPi.zip'
+          $archive = "$env:GPUI_PACKAGE.zip"
           $binary = "apps/work-desktop/target/$env:GPUI_TARGET/release/work-desktop.exe"
           $packageDir = Join-Path $env:RUNNER_TEMP "work-desktop-package-$env:GPUI_TARGET"
           New-Item -ItemType Directory -Path $dist, $packageDir -Force | Out-Null
@@ -214,7 +214,7 @@ jobs:
             throw 'Expected one embedded icon group in the Windows executable'
           }
           $hash = (Get-FileHash -LiteralPath "$dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $archive" | Set-Content -LiteralPath "$dist/$archive.sha256" -Encoding ascii
+          "$hash  $archive`n" | Set-Content -LiteralPath "$dist/$archive.sha256" -Encoding ascii -NoNewline
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $compat = "$env:GPUI_COMPAT_PACKAGE.zip"
             $legacyExe = Join-Path $packageDir 'work-gpui.exe'
@@ -236,7 +236,7 @@ jobs:
         with:
           name: ${{ env.GPUI_PACKAGE }}
           path: |
-            target/ci-dist/WorkrPi.*
+            target/ci-dist/${{ env.GPUI_PACKAGE }}.*
             target/ci-dist/${{ env.GPUI_COMPAT_PACKAGE }}.*
             target/ci-dist/${{ env.CLI_PACKAGE }}.*
           if-no-files-found: error
@@ -363,8 +363,6 @@ jobs:
         with:
           name: rpi-work-android-arm64
           path: target/release-assets/rpi-work-android-arm64
-      - name: Assemble the shared desktop download
-        run: python3 ./scripts/ci/package-work-desktop.py target/release-assets target/release-upload
       - name: Verify packages and sign the GPUI update manifest
         shell: bash
         env:
@@ -379,20 +377,23 @@ jobs:
           apk=rpi-work-android-arm64.apk
           sha256sum -- "$apk" | diff - "$apk.sha256"
           cp -- "$apk" "$apk.sha256" ../../release-upload/
-      - name: Verify the CLI release checksums
+      - name: Verify the desktop and CLI release checksums
+        shell: bash
         working-directory: target/release-assets
         run: |
           for platform in {macos,linux,windows}-{x64,arm64}; do
-            archive="rpi-work-cli-$platform"
-            if [[ "$platform" == windows-* ]]; then
-              archive+=.zip
-            else
-              archive+=.tar.gz
-            fi
+            desktop="WorkrPi-$platform.zip"
+            cli="rpi-work-cli-$platform.tar.gz"
+            case "$platform" in
+              linux-*) desktop="WorkrPi-$platform.tar.gz" ;;
+              windows-*) cli="rpi-work-cli-$platform.zip" ;;
+            esac
             (
               cd "WorkrPi-$platform"
-              sha256sum -- "$archive" | diff - "$archive.sha256"
-              cp -- "$archive" "$archive.sha256" ../../release-upload/
+              for archive in "$desktop" "$cli"; do
+                sha256sum -- "$archive" | diff - "$archive.sha256"
+                cp -- "$archive" "$archive.sha256" ../../release-upload/
+              done
             )
           done
       - name: Verify draft assets and publish the release
@@ -403,7 +404,8 @@ jobs:
           tag=$GITHUB_REF_NAME
           cd target/release-upload
           assets=(gpui-update.json{,.sig})
-          for archive in WorkrPi.zip \
+          for archive in WorkrPi-{macos,windows}-{x64,arm64}.zip \
+                         WorkrPi-linux-{x64,arm64}.tar.gz \
                          rpi-work-macos-{x64,arm64}.zip \
                          rpi-work-linux-{x64,arm64}.tar.gz \
                          rpi-work-windows-{x64,arm64}.zip \

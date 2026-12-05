@@ -65,7 +65,7 @@ def check_assets(metadata, directory):
     manifest = json.loads((directory / "gpui-update.json").read_bytes())
     if manifest["schema"] != 1 or f"v{manifest['version']}" != metadata["tag_name"] or not manifest["artifacts"]:
         raise ValueError("Desktop update manifest does not describe this release")
-    archives = [APK, *(name for name in assets if name.startswith("rpi-work-cli-")
+    archives = [APK, *(name for name in assets if name.startswith(("WorkrPi-", "rpi-work-cli-"))
                        and name.endswith((".zip", ".tar.gz")))]
     if "WorkrPi.zip" in assets or "WorkrPi.zip.sha256" in assets:
         if "WorkrPi.zip" not in assets:

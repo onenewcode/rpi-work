@@ -11,9 +11,9 @@
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-2022` | `WorkrPi-windows-x64` |
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | `WorkrPi-windows-arm64` |
 
-GitHub Release 的桌面下载文件名为 `WorkrPi.zip`。解压后选择对应系统和架构的目录。macOS 打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。应用自动更新使用原有的 `rpi-work-*` 更新包和签名清单。CLI 压缩包沿用 `rpi-work-cli-*`，解压后运行 `rpi-work`。
+GitHub Release 提供上表所列的六个单平台桌面包。包名与制品名一致，macOS 和 Windows 使用 `.zip`，Linux 使用 `.tar.gz`。macOS 解包后打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。应用自动更新使用 `rpi-work-*` 兼容包和签名清单。CLI 压缩包沿用 `rpi-work-cli-*`，解压后运行 `rpi-work`。
 
-只需要单个平台时，可从运行页面的 **Artifacts** 下载对应制品。其中桌面包的文件名为 `WorkrPi.zip`（macOS、Windows）或 `WorkrPi.tar.gz`（Linux）。制品保留 14 天，附带 SHA-256 校验文件。打包步骤解包核对可执行文件架构、应用名称和图标。 [GitHub Actions](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [本机编译说明](../../apps/work-desktop/README.md#构建与平台)
+运行页面的 **Artifacts** 也提供对应平台的 `WorkrPi-<平台>-<架构>` 桌面包，保留 14 天并附带 SHA-256 校验文件。打包步骤解包核对可执行文件架构、应用名称和图标。 [GitHub Actions](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [本机编译说明](../../apps/work-desktop/README.md#构建与平台)
 
 ## Flutter Android APK
 
@@ -29,7 +29,7 @@ Android 客户端可在配对页右上角或「工作台设置 → 应用更新�
 
 1. 更新 `apps/work-desktop/Cargo.toml`、同目录的 `Cargo.lock` 和发布说明。 [发布说明](../../apps/work-desktop/RELEASE.md)
 2. 在提交上创建并推送匹配的 `v<版本>` 标签。Android 构建从标签读取版本名，并按 `major × 1000000 + minor × 10000 + patch × 100 + 1` 生成递增的基础版本号，其中次版本和修订版本各支持两位数字。Flutter 为 ARM64 APK 追加固定的 `2000` 偏移。
-3. 六个桌面平台、Flutter Android 和共享 Rust 检查通过后，发布任务复验 SHA-256，再将 `WorkrPi.zip`、自动更新附件、CLI 压缩包、`rpi-work-android-arm64.apk` 和校验文件上传到草稿 Release。附件核对通过后公开发布。APK 可在 Release 的 **Assets** 下直接下载。 [GitHub Releases](https://github.com/pi-rust/rpi-work/releases/latest)
+3. 六个桌面平台、Flutter Android 和共享 Rust 检查通过后，发布任务复验 SHA-256，再将单平台桌面包、自动更新附件、CLI 压缩包、`rpi-work-android-arm64.apk` 和校验文件上传到草稿 Release。附件核对通过后公开发布。APK 可在 Release 的 **Assets** 下直接下载。 [GitHub Releases](https://github.com/pi-rust/rpi-work/releases/latest)
 
 ## RustFS CDN 镜像
 

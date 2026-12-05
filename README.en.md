@@ -10,7 +10,7 @@
 
 ## Release packages
 
-The WorkrPi desktop release is packaged as `WorkrPi.zip`. Extract it and open the folder for your operating system and CPU architecture. Open `WorkrPi.app` on macOS, run `WorkrPi.exe` on Windows, or run `WorkrPi` on Linux.
+Download the `WorkrPi-<platform>-<architecture>` desktop archive for your operating system and CPU architecture. After extracting it, open `WorkrPi.app` on macOS, run `WorkrPi.exe` on Windows, or run `WorkrPi` on Linux.
 
 The Android ARM64 app is published separately as `rpi-work-android-arm64.apk`.
 

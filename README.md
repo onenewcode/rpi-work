@@ -10,7 +10,7 @@
 
 ## 发布包
 
-WorkrPi 桌面版统一打包为 `WorkrPi.zip`。解压后，进入与系统和处理器架构匹配的目录。macOS 打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。
+按系统和处理器架构下载对应的 `WorkrPi-<平台>-<架构>` 桌面包。解压后，macOS 打开 `WorkrPi.app`，Windows 运行 `WorkrPi.exe`，Linux 运行 `WorkrPi`。
 
 Android ARM64 版以独立的 `rpi-work-android-arm64.apk` 发布。
 
