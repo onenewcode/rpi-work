@@ -559,15 +559,13 @@ impl Panel {
                         let args = args.ok_or(E_POINTER)?;
                         if let Some(panel) =
                             weak.upgrade().filter(|p| p.stage.get() == Stage::Entry)
-                        {
-                            if read_wide(ENTRY.len(), |out| args.Uri(out))?.as_deref()
+                            && read_wide(ENTRY.len(), |out| args.Uri(out))?.as_deref()
                                 == Some(ENTRY)
-                            {
-                                let mut id = 0;
-                                args.NavigationId(&mut id)?;
-                                panel.stage.set(Stage::Loading(id));
-                                return Ok(());
-                            }
+                        {
+                            let mut id = 0;
+                            args.NavigationId(&mut id)?;
+                            panel.stage.set(Stage::Loading(id));
+                            return Ok(());
                         }
                         args.SetCancel(true)
                     })();
@@ -582,13 +580,11 @@ impl Panel {
                         let args = args.ok_or(E_POINTER)?;
                         if let Some(panel) = weak.upgrade().filter(|p| {
                             p.stage.get() == Stage::Handshake && p.allow_component_navigation.get()
-                        }) {
-                            if read_wide(COMPONENT.len(), |out| args.Uri(out))?.as_deref()
-                                == Some(COMPONENT)
-                            {
-                                panel.allow_component_navigation.set(false);
-                                return Ok(());
-                            }
+                        }) && read_wide(COMPONENT.len(), |out| args.Uri(out))?.as_deref()
+                            == Some(COMPONENT)
+                        {
+                            panel.allow_component_navigation.set(false);
+                            return Ok(());
                         }
                         args.SetCancel(true)
                     })();
@@ -790,10 +786,10 @@ impl Panel {
             self.page.ExecuteScript(
                 &HSTRING::from(script),
                 &ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
-                    if status.is_err() || value != "true" {
-                        if let Some(panel) = weak.upgrade() {
-                            panel.fail();
-                        }
+                    if (status.is_err() || value != "true")
+                        && let Some(panel) = weak.upgrade()
+                    {
+                        panel.fail();
                     }
                     Ok(())
                 })),
@@ -901,10 +897,10 @@ unsafe extern "system" fn bootstrap_timeout(_: HWND, _: u32, id: usize, _: u32) 
 }
 
 fn enforce(panel: Option<Rc<Panel>>, result: ComResult<()>) -> ComResult<()> {
-    if result.is_err() {
-        if let Some(panel) = panel {
-            panel.fail();
-        }
+    if result.is_err()
+        && let Some(panel) = panel
+    {
+        panel.fail();
     }
     result
 }
