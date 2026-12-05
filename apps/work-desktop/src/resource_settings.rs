@@ -354,7 +354,7 @@ impl Shell {
 
     fn resource_confirm_button(
         &self,
-        id: &'static str,
+        id: impl Into<gpui::ElementId>,
         label: &str,
         enabled: bool,
     ) -> gpui::Stateful<Div> {

@@ -1563,7 +1563,7 @@ impl Shell {
 
     fn dialog_button(
         &self,
-        id: &'static str,
+        id: impl Into<gpui::ElementId>,
         label: &str,
         enabled: bool,
         primary: bool,

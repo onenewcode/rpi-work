@@ -1,7 +1,7 @@
 //! Review a portable plugin before registering its UI and global resources.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use gpui::{Context, Div, PathPromptOptions, Stateful, Task, div, prelude::*, px};
+use gpui::{Context, Div, PathPromptOptions, Stateful, Task, div, point, prelude::*, px};
 use work_host::plugins::{ExportError, Preferences, Record, catalog};
 use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, UiSlot, kind_name};
 
@@ -213,11 +213,10 @@ impl Shell {
                 Ok(lines) => body.children(lines.iter().map(|line| self.text(line.clone(), 13.0, palette.muted))),
                 Err(error) => body.child(self.text(error.clone(), 13.0, palette.danger)),
             })
-            .child(if page.official {
-                self.official_plugin_list(cx)
-            } else {
-                self.installed_plugin_list(cx)
+            .when(page.official && page.preview.is_none(), |body| {
+                body.child(self.official_plugin_list(cx))
             })
+            .when(!page.official, |body| body.child(self.installed_plugin_list(cx)))
     }
 
     fn installed_plugin_list(&self, cx: &mut Context<Self>) -> Div {
@@ -556,9 +555,9 @@ impl Shell {
                         .when(!exact, |card| {
                             card.child(
                                 div().flex().child(
-                                    self.plugin_button(
+                                    self.resource_confirm_button(
                                         ("preview-official-plugin", position),
-                                        self.tr("查看安装详情", "Review Installation"),
+                                        self.tr("安装", "Install"),
                                         page.pending.is_none(),
                                     )
                                     .on_click(cx.listener(
@@ -612,7 +611,13 @@ impl Shell {
                 let page = &mut shell.resource_settings.plugins;
                 page.pending = None;
                 match result {
-                    Ok(preview) => page.preview = Some(preview),
+                    Ok(preview) => {
+                        page.preview = Some(preview);
+                        shell
+                            .resource_settings
+                            .scroll
+                            .set_offset(point(px(0.0), px(0.0)));
+                    }
                     Err(error) => page.notice = Some(Err(error)),
                 }
                 cx.notify();
@@ -786,6 +791,11 @@ impl Shell {
         } else {
             self.tr("信任并安装", "Trust and Install")
         };
+        let back = if self.resource_settings.plugins.official {
+            self.tr("返回官方", "Back to Official")
+        } else {
+            self.tr("取消", "Cancel")
+        };
         self.plugin_card(manifest)
             .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
             .when_some(archive.inspector_bundle(), |card, panel| {
@@ -804,9 +814,13 @@ impl Shell {
             .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
             .when(!available, |card| card.child(self.text(self.tr("需要已启动的本机 rpi 节点才能安装或核验全局资源。", "Start the local rpi node to install or verify global resources."), 13.0, self.palette.danger)))
             .child(div().flex().flex_wrap().gap_2()
-                .child(self.plugin_button("confirm-plugin-tar", confirm, !busy && available)
+                .child(self.resource_confirm_button("confirm-plugin-tar", confirm, !busy && available)
                     .on_click(cx.listener(|shell, _, _, cx| shell.install_plugin(cx))))
-                .child(self.plugin_button("cancel-plugin-preview", self.tr("取消", "Cancel"), !busy)
+                .child(self.dialog_button("cancel-plugin-preview", back, !busy, false)
+                    .h(px(44.0))
+                    .px_4()
+                    .text_sm()
+                    .when(!busy, |button| button.tab_index(0))
                     .on_click(cx.listener(|shell, _, _, cx| {
                         if shell.resource_settings.plugins.pending.is_none() {
                             shell.resource_settings.plugins.preview = None;
