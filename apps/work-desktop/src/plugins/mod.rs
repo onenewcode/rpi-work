@@ -64,6 +64,11 @@ impl Catalog {
         catalog
     }
 
+    pub(super) fn set_legacy(&mut self, legacy: LegacyCatalog) {
+        self.legacy = legacy;
+        self.set_archives(self.archives.clone());
+    }
+
     pub(super) fn set_archives(&mut self, store: Store) {
         self.archive_error = None;
         self.archive_prompts.clear();

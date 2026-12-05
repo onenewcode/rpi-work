@@ -229,6 +229,11 @@ async fn supervised_local_client_uses_the_same_owner_over_private_http_and_ws() 
 
 async fn verify_private_session_with_history(f: &Fixture, local: &WorkClient) {
     let id = &f.sessions[0];
+    let mut history = f
+        .owner
+        .subscribe(id, f.owner.snapshot(id).await.unwrap().last_seq)
+        .await
+        .unwrap();
     for _ in 0..32 {
         assert!(
             f.owner
@@ -237,7 +242,15 @@ async fn verify_private_session_with_history(f: &Fixture, local: &WorkClient) {
                 .unwrap()
                 .success
         );
+        // The prompt response acknowledges admission. Wait for the run to settle
+        // before sending the next prompt so the fixture exercises replay alone.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while history.next().await.unwrap().unwrap().event_type != "agent_settled" {}
+        })
+        .await
+        .expect("fixture prompt did not settle");
     }
+    drop(history);
     let snapshot = f.owner.snapshot(id).await.unwrap();
     assert!(snapshot.last_seq > 64);
     let mut connection = local.connect_session(id.clone()).await.unwrap();

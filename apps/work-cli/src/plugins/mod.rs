@@ -10,8 +10,7 @@ use work_downloads::Url;
 use work_host::plugins::{Record, Store};
 use work_plugin_api::{Archive, canonical_plugin_id, is_plugin_id, kind_name};
 
-mod catalog;
-use catalog::Catalog;
+use work_host::plugins::catalog::{self, Catalog};
 
 const HOST_VERSION: &str = env!("RPI_WORK_DESKTOP_VERSION");
 
@@ -76,7 +75,7 @@ pub(crate) async fn run(command: Command) -> Result<(), String> {
             let url = catalog::source(selected.as_deref(), None)?;
             let catalog = Catalog::fetch(&client, &url).await?;
             let entry = lookup(&catalog.plugins, &id, |entry| &entry.id)?;
-            let (archive, bytes) = catalog.archive(&client, &url, entry).await?;
+            let (archive, bytes) = catalog.archive(&client, &url, entry, HOST_VERSION).await?;
             let mut installer = Installer {
                 grants,
                 ..Installer::default()
@@ -238,7 +237,7 @@ async fn update_one(
             Ok(())
         }
         Ordering::Equal | Ordering::Greater => {
-            let (archive, bytes) = catalog.archive(client, &url, entry).await?;
+            let (archive, bytes) = catalog.archive(client, &url, entry, HOST_VERSION).await?;
             installer
                 .install(archive, bytes, Some(url.to_string()), Some(record))
                 .await

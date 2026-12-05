@@ -26,6 +26,7 @@ doc = false
 [dependencies]
 fs2 = "0.4"
 futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 url = "2"
 work-plugin-api = { path = "../../foundation/work-plugin-api" }
 work-downloads = { path = "../../foundation/work-downloads" }

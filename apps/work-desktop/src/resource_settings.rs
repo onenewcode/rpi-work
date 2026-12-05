@@ -499,7 +499,7 @@ impl Shell {
         let online = self.portal_open();
         let kinds = self.resource_segments(
             [
-                (ResourceTab::Packages, self.tr("智能体", "Package")),
+                (ResourceTab::Packages, "Packages"),
                 (ResourceTab::Extensions, self.tr("扩展", "Extensions")),
                 (ResourceTab::Skills, self.tr("技能", "Skills")),
                 (ResourceTab::Plugins, self.tr("插件", "Plugins")),
@@ -515,7 +515,43 @@ impl Shell {
             }),
         );
         if tab == ResourceTab::Plugins {
-            return div().flex().mb_2().child(kinds);
+            let page = &self.resource_settings.plugins;
+            let sources = self.resource_segments(
+                [
+                    ("plugin-installed", self.tr("已安装", "Installed"), false),
+                    ("plugin-official", self.tr("官方", "Official"), true),
+                ]
+                .map(|(id, label, official)| {
+                    self.resource_segment(id, label, page.official == official)
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.select_plugin_source(official, cx);
+                        }))
+                }),
+            );
+            let label = self.tr("刷新", "Refresh");
+            let refresh = self
+                .button_frame("refresh-plugins")
+                .size(px(34.0))
+                .justify_center()
+                .tab_index(0)
+                .child(icon("refresh-cw", 16.0, palette.muted))
+                .on_click(cx.listener(|shell, _, _, cx| shell.refresh_plugin_page(cx)));
+            return div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .mb_2()
+                .when(stacked, |toolbar| toolbar.flex_col())
+                .when(!stacked, |toolbar| toolbar.justify_between())
+                .child(kinds)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(sources)
+                        .child(self.navigation_tooltip(refresh, label)),
+                );
         }
         let sources = self.resource_segments(
             [
@@ -900,7 +936,7 @@ impl Shell {
                     let (label, empty) = match kind {
                         NativeKind::Extension => ("插件", "节点未报告已安装的插件。"),
                         NativeKind::Skill => ("技能", "节点未报告已安装的技能。"),
-                        NativeKind::Package => ("智能体", "节点未报告已安装的智能体。"),
+                        NativeKind::Package => ("Packages", "节点未报告已安装的 Package。"),
                     };
                     div()
                         .when(kinds.len() > 1, |group| {

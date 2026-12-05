@@ -348,7 +348,7 @@ impl Shell {
                     match entry.kind {
                         SlashCommandKind::Skill => self.tr("调用会话技能", "Invoke session skill"),
                         SlashCommandKind::Extension => self.tr("扩展命令", "Extension command"),
-                        SlashCommandKind::Package => self.tr("智能体命令", "Package command"),
+                        SlashCommandKind::Package => self.tr("Package 命令", "Package command"),
                     }
                     .to_owned()
                 } else {

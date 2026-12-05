@@ -1305,7 +1305,10 @@ impl Shell {
                     .as_ref()
                     .and_then(|configuration| configuration.desired.main_package.as_ref());
                 let name = package.map_or_else(
-                    || self.tr("暂无已保存的智能体", "No saved package").to_owned(),
+                    || {
+                        self.tr("暂无已保存的 Package", "No saved package")
+                            .to_owned()
+                    },
                     |package| display_name(&package.identity),
                 );
                 body.child(
@@ -1315,7 +1318,7 @@ impl Shell {
                         .rounded(px(8.0))
                         .bg(palette.subtle)
                         .child(self.text(
-                            self.tr("已保存的智能体", "Saved Package"),
+                            self.tr("已保存的 Package", "Saved Package"),
                             12.0,
                             palette.muted,
                         ))
@@ -1431,7 +1434,7 @@ impl Shell {
                 |body| {
                     body.child(self.text(
                         self.tr(
-                            "保存后将清除原智能体的专属指引。",
+                            "保存后将清除原 Package 的专属指引。",
                             "Saving clears the previous package’s instructions.",
                         ),
                         13.0,
@@ -1479,7 +1482,7 @@ impl Shell {
                 |body| {
                     body.child(self.text(
                         self.tr(
-                            "选择一个智能体后即可保存。",
+                            "选择一个 Package 后即可保存。",
                             "Select a package to save this configuration.",
                         ),
                         13.0,
@@ -1542,7 +1545,7 @@ impl Shell {
     fn configuration_kind_tabs(&self, active: NativeKind, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let labels = [
-            self.tr("智能体", "Package"),
+            "Package",
             self.tr("技能", "Skills"),
             self.tr("扩展", "Extensions"),
         ];
@@ -1610,7 +1613,7 @@ impl Shell {
                 if kind == NativeKind::Package {
                     self.text(
                         self.tr(
-                            "原智能体不可用。请选择一个已安装的智能体。",
+                            "原 Package 不可用。请选择一个已安装的 Package。",
                             "The saved package is unavailable. Choose an installed package.",
                         ),
                         13.0,

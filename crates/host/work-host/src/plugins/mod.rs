@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod catalog;
 mod legacy;
 mod preferences;
 mod store;

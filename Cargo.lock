@@ -2724,6 +2724,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "libc",
+ "reqwest",
  "rpi-node",
  "rpi-node-core",
  "semver",

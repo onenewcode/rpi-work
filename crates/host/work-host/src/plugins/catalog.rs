@@ -10,7 +10,7 @@ const INDEX_URL: &str = "RPI_WORK_PLUGIN_INDEX_URL";
 const CDN_INDEX_URL: &str = "RPI_WORK_PLUGIN_CDN_INDEX_URL";
 const MAX_INDEX_BYTES: usize = 256 * 1024;
 
-pub(super) fn source(selected: Option<&str>, saved: Option<&str>) -> Result<Url, String> {
+pub fn source(selected: Option<&str>, saved: Option<&str>) -> Result<Url, String> {
     match selected.or(saved) {
         None => required_url(INDEX_URL),
         Some("cdn") => required_url(CDN_INDEX_URL),
@@ -19,9 +19,9 @@ pub(super) fn source(selected: Option<&str>, saved: Option<&str>) -> Result<Url,
     }
 }
 
-pub(super) fn http() -> Result<Client, String> {
+pub fn http() -> Result<Client, String> {
     Client::builder()
-        .user_agent("rpi-work-plugin-cli")
+        .user_agent("rpi-work-plugin-catalog")
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
         .redirect(Policy::custom(|attempt| {
@@ -43,24 +43,24 @@ pub(super) fn http() -> Result<Client, String> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Catalog {
+pub struct Catalog {
     schema_version: u32,
     // Published GitHub and CDN indexes pin downloads to a release tag.
     release_tag: Option<String>,
-    pub(super) plugins: Vec<Entry>,
+    pub plugins: Vec<Entry>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Entry {
-    pub(super) id: String,
-    pub(super) version: String,
-    pub(super) sha256: String,
+pub struct Entry {
+    pub id: String,
+    pub version: String,
+    pub sha256: String,
     size: usize,
 }
 
 impl Catalog {
-    pub(super) async fn fetch(client: &Client, url: &Url) -> Result<Self, String> {
+    pub async fn fetch(client: &Client, url: &Url) -> Result<Self, String> {
         let bytes = download(client, url.clone(), MAX_INDEX_BYTES, "plugin index").await?;
         let catalog: Self = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Invalid plugin index: {error}"))?;
@@ -86,11 +86,12 @@ impl Catalog {
         Ok(catalog)
     }
 
-    pub(super) async fn archive(
+    pub async fn archive(
         &self,
         client: &Client,
         index: &Url,
         entry: &Entry,
+        host_version: &str,
     ) -> Result<(Archive, Vec<u8>), String> {
         let file = format!("{}-{}.tar", entry.id, entry.version);
         let url = archive_url(index, self.release_tag.as_deref(), &file)?;
@@ -98,7 +99,7 @@ impl Catalog {
         if bytes.len() != entry.size {
             return Err(format!("Size mismatch for {file}"));
         }
-        let archive = Archive::parse(&bytes, super::HOST_VERSION)?;
+        let archive = Archive::parse(&bytes, host_version)?;
         if archive.sha256() != entry.sha256 {
             return Err(format!("SHA-256 mismatch for {file}"));
         }

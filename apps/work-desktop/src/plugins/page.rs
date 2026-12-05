@@ -2,7 +2,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{Context, Div, PathPromptOptions, Stateful, Task, div, prelude::*, px};
-use work_host::plugins::{ExportError, Preferences, Record};
+use work_host::plugins::{ExportError, Preferences, Record, catalog};
 use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, UiSlot, kind_name};
 
 use super::Shell;
@@ -13,32 +13,73 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Page {
+    pub(super) official: bool,
+    index: Option<Result<Arc<OfficialIndex>, String>>,
     development_status: Option<Result<(), String>>,
     pending: Option<Task<()>>,
     preview: Option<Arc<Preview>>,
     notice: Option<Result<Vec<String>, String>>,
 }
 
+struct OfficialIndex {
+    url: reqwest::Url,
+    catalog: catalog::Catalog,
+}
+
 struct Preview {
     archive: Archive,
     bytes: Vec<u8>,
+    source: Option<String>,
 }
 
 impl Shell {
     pub(crate) fn refresh_plugin_registrations(&mut self, cx: &mut Context<Self>) {
+        self.read_plugin_registrations(false, cx);
+    }
+
+    pub(super) fn refresh_plugin_page(&mut self, cx: &mut Context<Self>) {
+        if self.resource_settings.plugins.pending.is_some() {
+            return;
+        }
+        if self.resource_settings.plugins.official {
+            self.read_official_plugins(cx);
+        } else {
+            self.read_plugin_registrations(true, cx);
+        }
+    }
+
+    fn read_plugin_registrations(&mut self, manual: bool, cx: &mut Context<Self>) {
         let background = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let (observed, preferences) = background
-                .spawn(async { (work_host::plugins::Store::load(), Preferences::load()) })
+        let task = cx.spawn(async move |this, cx| {
+            let (archives, preferences, legacy) = background
+                .spawn(async move {
+                    (
+                        work_host::plugins::Store::load(),
+                        Preferences::load(),
+                        manual.then(work_host::plugins::legacy_catalog),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if let Ok(store) = observed
-                    && store.revision > shell.desktop_plugins.archives.revision
+                let error = archives
+                    .as_ref()
+                    .err()
+                    .or_else(|| preferences.as_ref().err());
+                if manual {
+                    let page = &mut shell.resource_settings.plugins;
+                    page.pending = None;
+                    page.notice = error.map(|error| Err(error.clone()));
+                }
+                if let Ok(store) = archives
+                    && (store.revision > shell.desktop_plugins.archives.revision
+                        || (manual && store.revision == shell.desktop_plugins.archives.revision))
                     && cx
                         .try_global::<Store>()
-                        .is_none_or(|current| current.revision < store.revision)
+                        .is_none_or(|current| current.revision <= store.revision)
                 {
-                    cx.set_global(Store(store));
+                    let store = Store(store);
+                    shell.desktop_plugins.set_archives(store.clone());
+                    cx.set_global(store);
                 }
                 if let Ok(preferences) = preferences
                     && preferences.revision() > shell.desktop_plugins.preferences.revision()
@@ -48,9 +89,60 @@ impl Shell {
                 {
                     cx.set_global(DevicePreferences(preferences));
                 }
+                if let Some(legacy) = legacy {
+                    shell.desktop_plugins.set_legacy(legacy);
+                }
+                cx.notify();
             });
-        })
-        .detach();
+        });
+        if manual {
+            self.resource_settings.plugins.pending = Some(task);
+            cx.notify();
+        } else {
+            task.detach();
+        }
+    }
+
+    pub(super) fn select_plugin_source(&mut self, official: bool, cx: &mut Context<Self>) {
+        let page = &mut self.resource_settings.plugins;
+        if page.pending.is_some() || page.official == official {
+            return;
+        }
+        page.official = official;
+        page.preview = None;
+        page.notice = None;
+        if official && page.index.is_none() {
+            self.read_official_plugins(cx);
+        }
+        cx.notify();
+    }
+
+    fn read_official_plugins(&mut self, cx: &mut Context<Self>) {
+        let page = &mut self.resource_settings.plugins;
+        page.notice = None;
+        let background = cx.background_executor().clone();
+        page.pending = Some(cx.spawn(async move |this, cx| {
+            let index = background
+                .spawn(async move {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    runtime.block_on(async {
+                        let url = catalog::source(Some("github"), None)?;
+                        let catalog = catalog::Catalog::fetch(&catalog::http()?, &url).await?;
+                        Ok(Arc::new(OfficialIndex { url, catalog }))
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let page = &mut shell.resource_settings.plugins;
+                page.pending = None;
+                page.index = Some(index);
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub(crate) fn watch_plugin_development_archive(&self, cx: &mut Context<Self>) {
@@ -108,30 +200,65 @@ impl Shell {
 
     pub(super) fn plugin_page(&self, cx: &mut Context<Self>) -> Div {
         let page = &self.resource_settings.plugins;
-        let catalog = &self.desktop_plugins;
         let busy = page.pending.is_some();
         let palette = self.palette;
         div().flex().flex_col().gap_3()
-            .child(self.text(self.tr("插件界面在此设备的工作台可用。内带资源安装到本机 rpi 的全局目录。", "Plugin UI is available on this device. Bundled resources are installed globally in the local rpi node."), 13.0, palette.muted))
+            .when(!page.official, |body| body.child(self.text(self.tr("插件界面在此设备的工作台可用。内带资源安装到本机 rpi 的全局目录。", "Plugin UI is available on this device. Bundled resources are installed globally in the local rpi node."), 13.0, palette.muted)))
             .child(div().flex().items_center().gap_3()
-                .child(self.plugin_button("import-plugin-tar", self.tr("导入插件 TAR", "Import Plugin TAR"), !busy)
-                    .on_click(cx.listener(|shell, _, _, cx| shell.pick_plugin(cx))))
+                .when(!page.official, |row| row.child(self.plugin_button("import-plugin-tar", self.tr("导入插件 TAR", "Import Plugin TAR"), !busy)
+                    .on_click(cx.listener(|shell, _, _, cx| shell.pick_plugin(cx)))))
                 .when(busy, |row| row.child(self.text(self.tr("正在处理…", "Working…"), 13.0, palette.muted))))
             .when_some(page.preview.as_deref(), |body, preview| body.child(self.plugin_preview(&preview.archive, cx)))
             .when_some(page.notice.as_ref(), |body, notice| match notice {
                 Ok(lines) => body.children(lines.iter().map(|line| self.text(line.clone(), 13.0, palette.muted))),
                 Err(error) => body.child(self.text(error.clone(), 13.0, palette.danger)),
             })
+            .child(if page.official {
+                self.official_plugin_list(cx)
+            } else {
+                self.installed_plugin_list(cx)
+            })
+    }
+
+    fn installed_plugin_list(&self, cx: &mut Context<Self>) -> Div {
+        let page = &self.resource_settings.plugins;
+        let catalog = &self.desktop_plugins;
+        let busy = page.pending.is_some();
+        let palette = self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .children(page.development_status.as_ref().map(|status| match status {
-                Ok(()) => self.text(self.tr("开发归档热重载已开启。", "Development archive reload is active."), 13.0, palette.muted),
+                Ok(()) => self.text(
+                    self.tr(
+                        "开发归档热重载已开启。",
+                        "Development archive reload is active.",
+                    ),
+                    13.0,
+                    palette.muted,
+                ),
                 Err(error) => self.text(error.clone(), 13.0, palette.danger),
             }))
-            .children(catalog.problems().map(|error| self.text(error.clone(), 13.0, palette.danger)))
-            .children(self.plugin_preference_error().map(|error| self.text(error.to_owned(), 13.0, palette.danger)))
-            .child(self.text(self.tr("此设备的插件", "Plugins on This Device"), 15.0, palette.text))
-            .when(catalog.archives.records().is_empty() && catalog.legacy().is_empty(), |body| {
-                body.child(self.text(self.tr("尚未安装插件。", "No plugins installed."), 13.0, palette.muted))
-            })
+            .children(
+                catalog
+                    .problems()
+                    .map(|error| self.text(error.clone(), 13.0, palette.danger)),
+            )
+            .children(
+                self.plugin_preference_error()
+                    .map(|error| self.text(error.to_owned(), 13.0, palette.danger)),
+            )
+            .when(
+                catalog.archives.records().is_empty() && catalog.legacy().is_empty(),
+                |body| {
+                    body.child(self.text(
+                        self.tr("尚未安装插件。", "No plugins installed."),
+                        13.0,
+                        palette.muted,
+                    ))
+                },
+            )
             .children(catalog.archives.records().iter().map(|record| {
                 let manifest = &record.manifest;
                 let compatible = manifest.validate(HOST_VERSION).is_ok();
@@ -139,7 +266,10 @@ impl Shell {
                 let remove_id = id.clone();
                 let enabled = record.enabled;
                 let label = if !compatible {
-                    self.tr("与此工作台版本不兼容", "Incompatible with this Work version")
+                    self.tr(
+                        "与此工作台版本不兼容",
+                        "Incompatible with this Work version",
+                    )
                 } else if enabled {
                     self.tr("已启用", "Enabled")
                 } else {
@@ -147,7 +277,13 @@ impl Shell {
                 };
                 self.plugin_card(manifest)
                     .child(self.text(label, 13.0, palette.muted))
-                    .when(record.development, |card| card.child(self.text(self.tr("开发归档", "Development archive"), 12.0, palette.muted)))
+                    .when(record.development, |card| {
+                        card.child(self.text(
+                            self.tr("开发归档", "Development archive"),
+                            12.0,
+                            palette.muted,
+                        ))
+                    })
                     .when(enabled && compatible, |card| {
                         let onboarding = manifest.onboarding.as_ref().filter(|_| {
                             !catalog.preferences.is_hidden(&manifest.id, "@onboarding")
@@ -156,57 +292,333 @@ impl Shell {
                             let id = manifest.id.clone();
                             let target = onboarding.settings.clone();
                             let dismiss_id = id.clone();
-                            card.child(div().flex().flex_col().gap_2().p_3().bg(palette.subtle)
-                                .child(self.text(onboarding.text.clone(), 13.0, palette.text))
-                                .child(div().flex().gap_2()
-                                    .child(self.plugin_button(gpui::SharedString::from(format!("setup-plugin-{id}")), self.tr("配置插件", "Configure Plugin"), !busy)
-                                        .on_click(cx.listener(move |shell, _, window, cx| {
-                                            if let Some(surface) = shell.resolve_plugin_target(id.clone(), target.clone(), UiSlot::SettingsSections) {
-                                                shell.open_plugin_settings(surface, window, cx);
-                                            }
-                                        })))
-                                    .child(self.plugin_button(gpui::SharedString::from(format!("dismiss-plugin-{dismiss_id}")), self.tr("关闭引导", "Dismiss Setup"), !busy)
-                                        .on_click(cx.listener(move |shell, _, _, cx| {
-                                            let id = dismiss_id.clone();
-                                            shell.save_plugin_preference(move || Preferences::set_hidden(&id, "@onboarding", true), cx);
-                                        })))))
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3()
+                                    .bg(palette.subtle)
+                                    .child(self.text(onboarding.text.clone(), 13.0, palette.text))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                self.plugin_button(
+                                                    gpui::SharedString::from(format!(
+                                                        "setup-plugin-{id}"
+                                                    )),
+                                                    self.tr("配置插件", "Configure Plugin"),
+                                                    !busy,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |shell, _, window, cx| {
+                                                        if let Some(surface) = shell
+                                                            .resolve_plugin_target(
+                                                                id.clone(),
+                                                                target.clone(),
+                                                                UiSlot::SettingsSections,
+                                                            )
+                                                        {
+                                                            shell.open_plugin_settings(
+                                                                surface, window, cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                self.plugin_button(
+                                                    gpui::SharedString::from(format!(
+                                                        "dismiss-plugin-{dismiss_id}"
+                                                    )),
+                                                    self.tr("关闭引导", "Dismiss Setup"),
+                                                    !busy,
+                                                )
+                                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                                    let id = dismiss_id.clone();
+                                                    shell.save_plugin_preference(
+                                                        move || {
+                                                            Preferences::set_hidden(
+                                                                &id,
+                                                                "@onboarding",
+                                                                true,
+                                                            )
+                                                        },
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
+                                    ),
+                            )
                         })
                     })
                     .children(record.inspector_grants.iter().map(|grant| {
                         let label = self.tr("面板授权", "Panel grant");
                         self.text(format!("{label} · {grant}"), 12.0, palette.muted)
                     }))
-                    .when(enabled && compatible, |card| card.children(manifest.contributions.iter().filter_map(|item| {
-                        let Contribution::SettingsPanel { title, fields, .. } = item else { return None; };
-                        Some(div().flex().flex_col().gap_2().p_3().bg(palette.subtle).rounded(px(6.0))
-                            .child(self.text(title.clone(), 14.0, palette.text))
-                            .children(fields.iter().map(|field| div().flex().flex_col().gap_1()
-                                .child(self.text(field.label.clone(), 12.0, palette.muted))
-                                .child(self.text(field.text.clone(), 13.0, palette.text)))))
-                    })))
-                    .when(enabled && compatible, |card| card.children(manifest.contributions.iter().filter_map(|item| {
-                        let Contribution::Ui { id, title, order, .. } = item else { return None; };
-                        Some(self.plugin_contribution_controls(&manifest.id, id, title, *order, cx))
-                    })))
-                    .child(div().flex().flex_wrap().gap_2()
-                        .child({
-                            let record = record.clone();
-                            self.plugin_button(gpui::SharedString::from(format!("plugin-export-{}", manifest.id)), self.tr("导出 TAR", "Export TAR"), !busy)
-                                .on_click(cx.listener(move |shell, _, _, cx| shell.export_plugin(record.clone(), cx)))
-                        })
-                        .when(!record.inspector_grants.is_empty(), |row| {
-                            let record = record.clone();
-                            row.child(self.plugin_button(gpui::SharedString::from(format!("plugin-revoke-{}", manifest.id)), self.tr("撤销面板授权", "Revoke Panel Grants"), !busy)
-                                .on_click(cx.listener(move |shell, _, _, cx| shell.revoke_plugin_panel_grants(record.clone(), cx))))
-                        })
-                        .child(self.plugin_button(gpui::SharedString::from(format!("plugin-toggle-{}", manifest.id)), if enabled { self.tr("停用", "Disable") } else { self.tr("启用", "Enable") }, !busy && (enabled || compatible))
-                            .on_click(cx.listener(move |shell, _, _, cx| shell.change_plugin(id.clone(), Some(!enabled), cx))))
-                        .child(self.plugin_button(gpui::SharedString::from(format!("plugin-remove-{}", manifest.id)), self.tr("移除工作台插件", "Remove Workbench Plugin"), !busy)
-                            .on_click(cx.listener(move |shell, _, _, cx| shell.change_plugin(remove_id.clone(), None, cx)))))
+                    .when(enabled && compatible, |card| {
+                        card.children(manifest.contributions.iter().filter_map(|item| {
+                            let Contribution::SettingsPanel { title, fields, .. } = item else {
+                                return None;
+                            };
+                            Some(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3()
+                                    .bg(palette.subtle)
+                                    .rounded(px(6.0))
+                                    .child(self.text(title.clone(), 14.0, palette.text))
+                                    .children(fields.iter().map(|field| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(self.text(
+                                                field.label.clone(),
+                                                12.0,
+                                                palette.muted,
+                                            ))
+                                            .child(self.text(
+                                                field.text.clone(),
+                                                13.0,
+                                                palette.text,
+                                            ))
+                                    })),
+                            )
+                        }))
+                    })
+                    .when(enabled && compatible, |card| {
+                        card.children(manifest.contributions.iter().filter_map(|item| {
+                            let Contribution::Ui {
+                                id, title, order, ..
+                            } = item
+                            else {
+                                return None;
+                            };
+                            Some(self.plugin_contribution_controls(
+                                &manifest.id,
+                                id,
+                                title,
+                                *order,
+                                cx,
+                            ))
+                        }))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child({
+                                let record = record.clone();
+                                self.plugin_button(
+                                    gpui::SharedString::from(format!(
+                                        "plugin-export-{}",
+                                        manifest.id
+                                    )),
+                                    self.tr("导出 TAR", "Export TAR"),
+                                    !busy,
+                                )
+                                .on_click(cx.listener(
+                                    move |shell, _, _, cx| shell.export_plugin(record.clone(), cx),
+                                ))
+                            })
+                            .when(!record.inspector_grants.is_empty(), |row| {
+                                let record = record.clone();
+                                row.child(
+                                    self.plugin_button(
+                                        gpui::SharedString::from(format!(
+                                            "plugin-revoke-{}",
+                                            manifest.id
+                                        )),
+                                        self.tr("撤销面板授权", "Revoke Panel Grants"),
+                                        !busy,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |shell, _, _, cx| {
+                                            shell.revoke_plugin_panel_grants(record.clone(), cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                self.plugin_button(
+                                    gpui::SharedString::from(format!(
+                                        "plugin-toggle-{}",
+                                        manifest.id
+                                    )),
+                                    if enabled {
+                                        self.tr("停用", "Disable")
+                                    } else {
+                                        self.tr("启用", "Enable")
+                                    },
+                                    !busy && (enabled || compatible),
+                                )
+                                .on_click(cx.listener(
+                                    move |shell, _, _, cx| {
+                                        shell.change_plugin(id.clone(), Some(!enabled), cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.plugin_button(
+                                    gpui::SharedString::from(format!(
+                                        "plugin-remove-{}",
+                                        manifest.id
+                                    )),
+                                    self.tr("移除工作台插件", "Remove Workbench Plugin"),
+                                    !busy,
+                                )
+                                .on_click(cx.listener(
+                                    move |shell, _, _, cx| {
+                                        shell.change_plugin(remove_id.clone(), None, cx)
+                                    },
+                                )),
+                            ),
+                    )
             }))
-            .children(catalog.legacy().iter().map(|plugin| div().p_3().rounded(px(8.0)).border_1().border_color(palette.line)
-                .child(self.text(plugin.name.clone(), 14.0, palette.text))
-                .child(self.text(format!("{} · {}", plugin.id, self.tr("本机旧版清单", "Local legacy manifest")), 12.0, palette.muted))))
+            .children(catalog.legacy().iter().map(|plugin| {
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette.line)
+                    .child(self.text(plugin.name.clone(), 14.0, palette.text))
+                    .child(self.text(
+                        format!(
+                            "{} · {}",
+                            plugin.id,
+                            self.tr("本机旧版清单", "Local legacy manifest")
+                        ),
+                        12.0,
+                        palette.muted,
+                    ))
+            }))
+    }
+
+    fn official_plugin_list(&self, cx: &mut Context<Self>) -> Div {
+        let page = &self.resource_settings.plugins;
+        let palette = self.palette;
+        let body = div().flex().flex_col().gap_3();
+        let Some(result) = &page.index else {
+            return body;
+        };
+        let index = match result {
+            Ok(index) => index,
+            Err(error) => return body.child(self.text(error.clone(), 13.0, palette.danger)),
+        };
+        body.when(index.catalog.plugins.is_empty(), |body| {
+            body.child(self.text(
+                self.tr("暂无官方插件。", "No official plugins available."),
+                13.0,
+                palette.muted,
+            ))
+        })
+        .children(
+            index
+                .catalog
+                .plugins
+                .iter()
+                .enumerate()
+                .map(|(position, entry)| {
+                    let installed = self
+                        .desktop_plugins
+                        .archives
+                        .records()
+                        .iter()
+                        .find(|record| record.manifest.id == entry.id);
+                    let exact = installed.is_some_and(|record| record.sha256 == entry.sha256);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(palette.line)
+                        .child(self.text(entry.id.clone(), 15.0, palette.text))
+                        .child(self.text(format!("v{}", entry.version), 13.0, palette.muted))
+                        .when_some(installed, |card, record| {
+                            card.child(self.text(
+                                format!(
+                                    "{} · v{}",
+                                    self.tr("已安装", "Installed"),
+                                    record.manifest.version
+                                ),
+                                13.0,
+                                palette.muted,
+                            ))
+                        })
+                        .when(!exact, |card| {
+                            card.child(
+                                div().flex().child(
+                                    self.plugin_button(
+                                        ("preview-official-plugin", position),
+                                        self.tr("查看安装详情", "Review Installation"),
+                                        page.pending.is_none(),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |shell, _, _, cx| {
+                                            shell.preview_official_plugin(position, cx)
+                                        },
+                                    )),
+                                ),
+                            )
+                        })
+                }),
+        )
+    }
+
+    fn preview_official_plugin(&mut self, position: usize, cx: &mut Context<Self>) {
+        let page = &mut self.resource_settings.plugins;
+        if page.pending.is_some() {
+            return;
+        }
+        let Some(Ok(index)) = &page.index else { return };
+        let index = index.clone();
+        page.preview = None;
+        page.notice = None;
+        let background = cx.background_executor().clone();
+        page.pending = Some(cx.spawn(async move |this, cx| {
+            let result = background
+                .spawn(async move {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    runtime.block_on(async {
+                        let entry = index
+                            .catalog
+                            .plugins
+                            .get(position)
+                            .ok_or("Plugin entry is unavailable")?;
+                        let (archive, bytes) = index
+                            .catalog
+                            .archive(&catalog::http()?, &index.url, entry, HOST_VERSION)
+                            .await?;
+                        Ok(Arc::new(Preview {
+                            archive,
+                            bytes,
+                            source: Some(index.url.to_string()),
+                        }))
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let page = &mut shell.resource_settings.plugins;
+                page.pending = None;
+                match result {
+                    Ok(preview) => page.preview = Some(preview),
+                    Err(error) => page.notice = Some(Err(error)),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn plugin_contribution_controls(
@@ -428,8 +840,13 @@ impl Shell {
                 };
                 background
                     .spawn(async move {
-                        Archive::read(&path, HOST_VERSION)
-                            .map(|(archive, bytes)| Some(Arc::new(Preview { archive, bytes })))
+                        Archive::read(&path, HOST_VERSION).map(|(archive, bytes)| {
+                            Some(Arc::new(Preview {
+                                archive,
+                                bytes,
+                                source: None,
+                            }))
+                        })
                     })
                     .await
             }
@@ -521,7 +938,7 @@ impl Shell {
                 .map(|action| action.capability.clone())
                 .collect();
             let pending = work_host::plugins::Store::install_with_inspector_grants(
-                &preview.archive, None, None, grants,
+                &preview.archive, preview.source.clone(), None, grants,
             )?;
             let mut notice = vec![installed.to_owned()];
             if let Some(client) = client {
