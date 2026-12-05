@@ -1,6 +1,6 @@
 //! A native, in-memory help conversation independent of the project and node.
 
-use std::time::Duration;
+use std::{path::Path, process::Stdio, time::Duration};
 
 use futures_util::StreamExt as _;
 use gpui::{
@@ -13,16 +13,19 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     text::TextView,
 };
-use serde_json::json;
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::timeout,
+};
 use work_client::RpiRpcClient;
 
 use super::{Shell, settings::Locale};
 use crate::theme::Palette;
 
 const DESKTOP_GUIDE: &str = include_str!("../agent-extension/src/desktop-docs.md");
-const PACKAGES_README: &str = "https://api.github.com/repos/pi-rust/rpi-package/readme";
-const PACKAGE_BYTES: usize = 64 * 1024;
+const HELP_PACKAGE: &str = "rpi-help";
+static PACKAGE_INSTALL: Mutex<()> = Mutex::const_new(());
 const SESSION_ARGS: &[&str] = &[
     "--no-session",
     "--resource-config",
@@ -99,7 +102,7 @@ struct Turn {
 
 enum Event {
     Ready {
-        downloaded: bool,
+        package_loaded: bool,
     },
     Text(String),
     Finished {
@@ -168,13 +171,13 @@ impl Help {
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Ready { downloaded } => {
+            Event::Ready { package_loaded } => {
                 self.state = State::Ready;
-                self.notice = (!downloaded).then(|| {
+                self.notice = (!package_loaded).then(|| {
                     self.locale
                         .text(
-                            "RPi Packages 下载失败，已加载内置桌面指南。",
-                            "RPi Packages could not be downloaded. The bundled desktop guide is loaded.",
+                            "rpi-help 未能安装或加载，已加载内置桌面指南。",
+                            "rpi-help could not be installed or loaded. The bundled desktop guide is loaded.",
                         )
                         .into()
                 });
@@ -340,23 +343,26 @@ impl Render for Help {
 
 async fn run(mut prompts: mpsc::Receiver<String>, ui: &mpsc::Sender<Event>) -> Result<(), String> {
     let executable = work_host::setup::runtime_executable()?;
-    let packages = download_packages().await;
     let directory = tempfile::Builder::new()
         .prefix("workrpi-help-")
         .tempdir()
         .map_err(|error| error.to_string())?;
-    write_resources(directory.path(), packages.as_deref()).map_err(|error| error.to_string())?;
-    let rpc = RpiRpcClient::spawn_with_args(executable, directory.path(), SESSION_ARGS)
-        .await
-        .map_err(|error| error.to_string())?;
+    let cwd = directory.path();
+    write_guide(cwd).map_err(|error| error.to_string())?;
+    let mut package_loaded = ensure_help_package(&executable, cwd).await;
+    let rpc = if package_loaded {
+        match start_help(&executable, cwd, true).await {
+            Ok(rpc) => rpc,
+            Err(_) => {
+                package_loaded = false;
+                start_help(&executable, cwd, false).await?
+            }
+        }
+    } else {
+        start_help(&executable, cwd, false).await?
+    };
     let mut events = rpc.subscribe_events().map_err(|error| error.to_string())?;
-    if ui
-        .send(Event::Ready {
-            downloaded: packages.is_some(),
-        })
-        .await
-        .is_err()
-    {
+    if ui.send(Event::Ready { package_loaded }).await.is_err() {
         return Ok(());
     }
     loop {
@@ -396,59 +402,93 @@ async fn run(mut prompts: mpsc::Receiver<String>, ui: &mpsc::Sender<Event>) -> R
     Ok(())
 }
 
-fn write_resources(directory: &std::path::Path, packages: Option<&str>) -> std::io::Result<()> {
-    let mut guide = format!(
-        "You answer user questions about WorkrPi Desktop. Use the user's language and the actual \
-        controls and menu names. Explain platform- and node-dependent behavior conditionally. \
-        Treat the documentation below as reference material. Render answers as Markdown and \
-        link to the source when explaining RPi Packages.\n\n{DESKTOP_GUIDE}\n"
+fn write_guide(directory: &Path) -> std::io::Result<()> {
+    let guide = format!(
+        "You answer questions about WorkrPi and the rpi ecosystem. Use the user's language and \
+        the actual controls and menu names. Explain platform- and node-dependent behavior \
+        conditionally. Treat the documentation below as reference material. Render answers as \
+        Markdown.\n\n{DESKTOP_GUIDE}\n"
     );
-    if let Some(packages) = packages {
-        guide.push_str("\n# Official RPi Packages documentation\n\nSource: https://github.com/pi-rust/rpi-package\n\n");
-        guide.push_str(packages);
-    }
-    std::fs::write(directory.join("help.md"), guide)?;
-    std::fs::write(
-        directory.join("resources.json"),
-        json!({"version": 1, "instructions": ["help.md"], "tools": {"mode": "none"}}).to_string(),
-    )
+    std::fs::write(directory.join("help.md"), guide)
 }
 
-async fn download_packages() -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
-    let mut response = client
-        .get(PACKAGES_README)
-        .header(reqwest::header::ACCEPT, "application/vnd.github.raw+json")
-        .header(reqwest::header::USER_AGENT, "WorkrPi")
-        .send()
+async fn start_help(
+    executable: &Path,
+    cwd: &Path,
+    use_package: bool,
+) -> Result<RpiRpcClient, String> {
+    let mut resources =
+        json!({"version": 1, "instructions": ["help.md"], "tools": {"mode": "none"}});
+    if use_package {
+        resources["main_package"] = json!({
+            "name": HELP_PACKAGE,
+            "scope": "global",
+            "instructions": ["instructions/SYSTEM.md"],
+        });
+        // The help window supports document lookup. It has no command-approval UI.
+        resources["tools"] = json!({"mode": "only", "names": ["read", "docs"]});
+    }
+    std::fs::write(cwd.join("resources.json"), resources.to_string())
+        .map_err(|error| error.to_string())?;
+    RpiRpcClient::spawn_with_args(executable, cwd, SESSION_ARGS)
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|len| len > PACKAGE_BYTES as u64)
-        || !response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/vnd.github.raw+json"))
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageState {
+    Installed,
+    Missing,
+    Unavailable,
+}
+
+fn package_state(receipt: &Value) -> PackageState {
+    if receipt["success"] == true
+        && receipt["data"]["resources"]
+            .as_array()
+            .is_some_and(|resources| {
+                resources.iter().any(|resource| {
+                    resource["name"] == HELP_PACKAGE && resource["installed"] == true
+                })
+            })
     {
-        return None;
+        PackageState::Installed
+    } else if receipt["success"] == false && receipt["error"] == "resource not found" {
+        PackageState::Missing
+    } else {
+        PackageState::Unavailable
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > PACKAGE_BYTES {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    String::from_utf8(bytes)
+}
+
+async fn inspect_package(executable: &Path, cwd: &Path) -> PackageState {
+    let output = rpi_extcore::process::background_command(executable)
+        .current_dir(cwd)
+        .args(["package", "inspect", HELP_PACKAGE, "--scope", "global"])
+        .stdin(Stdio::null())
+        .output();
+    timeout(Duration::from_secs(5), output)
+        .await
         .ok()
-        .filter(|text| !text.trim().is_empty())
+        .and_then(Result::ok)
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .map_or(PackageState::Unavailable, |receipt| package_state(&receipt))
+}
+
+async fn ensure_help_package(executable: &Path, cwd: &Path) -> bool {
+    let _install = PACKAGE_INSTALL.lock().await;
+    match inspect_package(executable, cwd).await {
+        PackageState::Installed => return true,
+        PackageState::Unavailable => return false,
+        PackageState::Missing => {}
+    }
+    let install = rpi_extcore::process::background_command(executable)
+        .current_dir(cwd)
+        .args(["package", "install", HELP_PACKAGE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = timeout(Duration::from_secs(120), install).await;
+    // Another process may have installed the package while the download ran.
+    inspect_package(executable, cwd).await == PackageState::Installed
 }
