@@ -1,10 +1,8 @@
 //! Renderer-independent transcript model.
 //!
-//! Stable display slots for canonical history and the append-only run projection,
-//! plus the identity rules that decide which history message owns a projection
-//! block. Only identities are retained: callers always render the current input
-//! at `source`. Projection indices must stay stable within a scope; reset the
-//! scope when a run replaces its projection rather than appending to it.
+//! Stable display slots for canonical history and live projection blocks.
+//! Callers render the current input at `source`. Blocks can be inserted in
+//! content order or have their IDs promoted by canonical history within a scope.
 
 use std::collections::{HashMap, HashSet};
 
@@ -74,6 +72,7 @@ pub struct TranscriptOrder {
     scope: Option<String>,
     next_key: u64,
     slots: Vec<Slot>,
+    projection_ids: Vec<String>,
 }
 
 struct Slot {
@@ -111,10 +110,24 @@ impl TranscriptOrder {
         if self.scope.as_deref() != Some(scope) {
             self.scope = Some(scope.to_owned());
             self.slots.clear();
+            self.projection_ids.clear();
             // Never recycle a DOM key, including across scope changes.
         }
 
         let (candidates, projection_candidates) = build_candidates(history, blocks);
+        let mut projection_indices = HashMap::new();
+        for (index, block) in blocks.iter().enumerate() {
+            projection_indices
+                .entry(block.id())
+                .and_modify(|position| *position = None)
+                .or_insert(Some(index));
+        }
+        let relocated: Vec<_> = self
+            .projection_ids
+            .iter()
+            .map(|id| projection_indices.get(id.as_str()).copied().flatten())
+            .collect();
+        let claimed: HashSet<_> = relocated.iter().flatten().copied().collect();
 
         let mut history_candidates = HashMap::new();
         for (index, candidate) in candidates.iter().enumerate() {
@@ -139,9 +152,13 @@ impl TranscriptOrder {
                 .as_deref()
                 .and_then(|id| history_candidates.get(id).copied())
                 .or_else(|| {
-                    slot.projections
-                        .iter()
-                        .find_map(|&index| projection_candidates.get(index).copied())
+                    slot.projections.iter().find_map(|&index| {
+                        // A canonical ID can replace a temporary ID in place.
+                        // Reserve positions of surviving IDs before using that fallback.
+                        let current = relocated[index]
+                            .or_else(|| (!claimed.contains(&index)).then_some(index))?;
+                        projection_candidates.get(current).copied()
+                    })
                 });
             if let Some(index) = candidate_index {
                 if !selected[index] {
@@ -171,11 +188,24 @@ impl TranscriptOrder {
             ordered.insert(position, (index, self.allocate_key()));
             selected[index] = true;
         }
-        // Independent projection candidates were built in projection-index order.
+        // A late block can be inserted before an already displayed projection.
+        // Use the following projection as its display anchor when one exists.
+        let mut existing_projections = selected
+            .iter()
+            .enumerate()
+            .skip(history.len())
+            .filter_map(|(index, selected)| selected.then_some(index))
+            .peekable();
         for (index, is_selected) in selected.iter().enumerate().skip(history.len()) {
-            if !is_selected {
-                ordered.push((index, self.allocate_key()));
+            if *is_selected {
+                existing_projections.next();
+                continue;
             }
+            let position = existing_projections
+                .peek()
+                .and_then(|next| ordered.iter().position(|(candidate, _)| candidate == next))
+                .unwrap_or(ordered.len());
+            ordered.insert(position, (index, self.allocate_key()));
         }
 
         reconcile_canonical_order(&mut ordered, history, &optimistic);
@@ -197,6 +227,7 @@ impl TranscriptOrder {
                     || (index < history.len() && history[index]["__rpiPendingUser"] == true),
             })
             .collect();
+        self.projection_ids = blocks.iter().map(|block| block.id().to_owned()).collect();
         rows
     }
 
@@ -273,6 +304,11 @@ fn reconcile_canonical_order(
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        conversation::transcript_view::{Part, present},
+        session_controls::PendingRequests,
+    };
+
     use super::{OrderedRow, RowSource, TranscriptOrder};
     use serde_json::{Value, json};
     use work_core::{MessageBlock, ToolStatus};
@@ -327,6 +363,56 @@ mod tests {
         );
         assert_eq!(&after[..2], &before);
         assert!(after[2].key > before[1].key);
+    }
+
+    #[test]
+    fn late_thinking_inserts_before_its_existing_answer() {
+        let mut order = TranscriptOrder::default();
+        let answer = block("reply-text-1");
+        let initial = order.update("run", &[], std::slice::from_ref(&answer));
+        let history = [json!({"id":"next-user","role":"user","content":"next turn"})];
+        let with_user = order.update("run", &history, std::slice::from_ref(&answer));
+        let blocks = [
+            MessageBlock::Thinking {
+                id: "reply-thinking-0".into(),
+                text: "reasoning".into(),
+            },
+            answer,
+        ];
+
+        let after = order.update("run", &history, &blocks);
+        assert_eq!(
+            sources(&after),
+            vec![
+                RowSource::Projection(0),
+                RowSource::Projection(1),
+                RowSource::History(0),
+            ]
+        );
+        assert_ne!(after[0].key, initial[0].key);
+        assert_eq!(after[1].key, initial[0].key);
+        assert_eq!(after[2], with_user[1]);
+        assert_eq!(order.update("run", &history, &blocks), after);
+
+        let view = present(
+            &after,
+            &history,
+            &blocks,
+            None,
+            None,
+            PendingRequests::default(),
+        );
+        assert!(matches!(
+            view.parts.as_slice(),
+            [
+                Part::Activity { .. },
+                Part::Message {
+                    role: "assistant",
+                    ..
+                },
+                Part::Message { role: "user", .. }
+            ]
+        ));
     }
 
     #[test]

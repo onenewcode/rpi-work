@@ -377,6 +377,22 @@ fn private_reasoning_signatures_images_and_unknown_roles_never_become_prose() {
     assert_eq!(value["parts"].as_array().unwrap().len(), 1);
 }
 #[test]
+fn empty_streaming_thinking_does_not_create_an_activity_row() {
+    let blocks = [
+        MessageBlock::Thinking {
+            id: "reply-thinking-0".into(),
+            text: String::new(),
+        },
+        MessageBlock::Text {
+            id: "reply-text-1".into(),
+            text: "answer".into(),
+        },
+    ];
+    let result = view(&[], &blocks, RunPhase::Text, PendingRequests::default());
+    assert_reasoning_and_answer(&result, None, Some("answer"));
+}
+
+#[test]
 fn permitted_thinking_stays_inside_activity_not_answer() {
     let history = [
         json!({"id":"a","role":"assistant","content":[{"type":"thinking","thinking":"visible reasoning","signature":"opaque"},{"type":"text","text":"answer"}]}),

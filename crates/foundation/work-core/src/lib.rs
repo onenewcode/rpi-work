@@ -446,15 +446,6 @@ impl RunProjection {
     /// snapshot. Keep the projection in content order rather than appending
     /// thinking after the final answer merely because it arrived later.
     fn insert_ordered_message_block(&mut self, block: MessageBlock) {
-        let empty = matches!(
-            &block,
-            MessageBlock::Text { text, .. } | MessageBlock::Thinking { text, .. }
-                if text.is_empty()
-        );
-        if empty {
-            self.blocks.push(block);
-            return;
-        }
         let Some((message_id, index, kind)) = projected_block_position(block.id()) else {
             self.blocks.push(block);
             return;
@@ -571,6 +562,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_thinking_delta_reserves_its_slot_before_the_answer() {
+        let mut run = RunProjection::new("run-1");
+        for (seq, kind) in [
+            (
+                1,
+                EventKind::TextSnapshot {
+                    block_id: "reply-text-1".into(),
+                    text: "answer".into(),
+                },
+            ),
+            (
+                2,
+                EventKind::ThinkingDelta {
+                    block_id: "reply-thinking-0".into(),
+                    delta: String::new(),
+                },
+            ),
+            (
+                3,
+                EventKind::ThinkingDelta {
+                    block_id: "reply-thinking-0".into(),
+                    delta: "reasoning".into(),
+                },
+            ),
+        ] {
+            run.apply(event(seq, &seq.to_string(), kind));
+        }
+        assert!(matches!(
+            run.blocks.as_slice(),
+            [MessageBlock::Thinking { text: reasoning, .. }, MessageBlock::Text { text: answer, .. }]
+                if reasoning == "reasoning" && answer == "answer"
+        ));
     }
 
     #[test]

@@ -520,11 +520,15 @@ impl Builder<'_> {
             MessageBlock::Failure { id, detail } => {
                 self.failure(id.strip_suffix("-failure").unwrap_or(id), detail);
             }
-            MessageBlock::Thinking { id, text } => self.activity.push(ActivityItem::Note {
-                key: id.clone(),
-                label: "思考过程",
-                text: text.clone(),
-            }),
+            MessageBlock::Thinking { id, text } => {
+                if !text.trim().is_empty() {
+                    self.activity.push(ActivityItem::Note {
+                        key: id.clone(),
+                        label: "思考过程",
+                        text: text.clone(),
+                    });
+                }
+            }
             MessageBlock::ToolCall {
                 id,
                 name,
