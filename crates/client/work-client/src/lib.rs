@@ -32,9 +32,9 @@ use work_core::api::events::WireEventProjection as _;
 use work_core::api::events::{
     assistant_failure, content_text, has_image_content, has_tool_call_content,
 };
-use work_core::{ApplyResult, Event, EventKind, RunProjection};
+use work_core::{ApplyResult, ConnectionState, Event, EventKind, RunProjection};
 #[cfg(test)]
-use work_core::{ConnectionState, OutputMode, SettlementOutcome};
+use work_core::{OutputMode, SettlementOutcome};
 
 /// Per-user configuration shared by native `RpiWork` clients on this device.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -1680,6 +1680,11 @@ impl SessionConnection {
         };
         let pending_dialogs = snapshot_dialogs(&snapshot);
         let (messages, projection) = snapshot_state(&snapshot)?;
+        if projection.connection != ConnectionState::Online {
+            return Err(ClientError::Protocol(
+                "Session went offline while restoring its subscription".into(),
+            ));
+        }
         // Publish the new snapshot only once its subscription is ready.
         self.projection = projection;
         self.identity = MessageIdentity::default();
@@ -2311,7 +2316,10 @@ pub fn projection_from_snapshot(snapshot: &Snapshot) -> Result<RunProjection, Cl
 
 fn snapshot_state(snapshot: &Snapshot) -> Result<(Vec<Value>, RunProjection), ClientError> {
     let mut projection = RunProjection::new(snapshot.session_id.clone());
-    // The snapshot only includes events emitted while it was being read. A
+    if matches!(snapshot.status.as_deref(), Some("offline" | "closed")) {
+        projection.connection = ConnectionState::Offline;
+    }
+    // The native snapshot only includes events emitted while it was being read. A
     // silent long-running tool (including a child agent) may have no deltas,
     // so restore the host's boundary state before replaying newer events.
     projection.phase = match snapshot.status.as_deref() {
@@ -2347,7 +2355,14 @@ fn snapshot_state(snapshot: &Snapshot) -> Result<(Vec<Value>, RunProjection), Cl
             data: annotated[index].clone(),
         };
         replayed_settlement |= event.event_type == "agent_settled";
-        if covered[index] {
+        // ACP snapshots include prior process generations. Only the current
+        // status above and the live subscription can report connectivity.
+        if covered[index]
+            || matches!(
+                event.event_type.as_str(),
+                "ready" | "connection_online" | "connection_offline" | "connection_reconnecting"
+            )
+        {
             continue;
         }
         if let Some(message) = event.data.get("message") {

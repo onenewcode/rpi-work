@@ -221,9 +221,45 @@ async fn supervised_local_client_uses_the_same_owner_over_private_http_and_ws() 
     assert!(facade.is_local());
     assert!(WorkClient::local_control("http://example.com/", capability).is_err());
     assert!(WorkClient::local_control("http://127.0.0.1/escape", capability).is_err());
+    verify_private_session_with_history(&f, &local).await;
     private.drain().await.unwrap();
     drop((local, facade));
     f.finish().await;
+}
+
+async fn verify_private_session_with_history(f: &Fixture, local: &WorkClient) {
+    let id = &f.sessions[0];
+    for _ in 0..32 {
+        assert!(
+            f.owner
+                .prompt(id, "build replay history")
+                .await
+                .unwrap()
+                .success
+        );
+    }
+    let snapshot = f.owner.snapshot(id).await.unwrap();
+    assert!(snapshot.last_seq > 64);
+    let mut connection = local.connect_session(id.clone()).await.unwrap();
+    // Leave the subscription unpolled as a busy desktop would. A subscription
+    // starting at zero can overflow the 64-event buffer on covered history.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(local.prompt(id, "after snapshot").await.unwrap().success);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = connection.next().await.unwrap().unwrap();
+            assert_eq!(
+                connection.projection().connection,
+                work_core::ConnectionState::Online
+            );
+            if event.wire.event_type == "agent_settled" {
+                assert!(event.wire.seq.unwrap() > snapshot.last_seq);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 /// Fifteen independently authenticated sockets leave exactly the 16th node

@@ -33,6 +33,11 @@ fn wait_for(name: &str) {
 #[allow(clippy::too_many_lines)]
 fn main() {
     std::fs::write("fixture.pid", std::process::id().to_string()).unwrap();
+    let replay_count = if std::env::args().any(|arg| arg == "--short-replay") {
+        1
+    } else {
+        600
+    };
     let mut pending = None;
     let mut selected_config = "balanced".to_owned();
     for line in io::stdin().lock().lines() {
@@ -56,8 +61,8 @@ fn main() {
             Some("session/load") => {
                 assert!(pending.is_none());
                 let session = &request["params"]["sessionId"];
-                // Exceed Tokio's cooperative budget so replay spans multiple polls.
-                for _ in 0..600 {
+                // The default replay exceeds Tokio's cooperative budget.
+                for _ in 0..replay_count {
                     delta(session, "HISTORIC-REPLAY");
                 }
                 permission(session, &json!(7), "historical-tool");

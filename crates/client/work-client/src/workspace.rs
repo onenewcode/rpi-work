@@ -1018,41 +1018,38 @@ impl WorkspaceClient {
         session_id: &str,
         access: &crate::SessionAccess,
     ) -> Result<(Snapshot, EventStream), ClientError> {
-        if self.is_local() {
-            // subscribe() acquires the bounded core replay and receiver eagerly.
-            let stream = self.subscribe(session_id, 0).await?;
-            let snapshot = if access.snapshot_limit {
-                self.snapshot_with_limit(session_id, MESSAGE_PAGE_SIZE)
-                    .await?
-            } else {
-                self.snapshot(session_id).await?
-            };
-            let after = snapshot.last_seq;
-            let stream = stream.filter_map(move |event| async move {
-                match &event {
-                    Ok(wire) if wire.seq.is_some_and(|seq| seq <= after) => None,
-                    // The initial replay starts at zero; its old-history gap is
-                    // covered by this snapshot. Live lag notices contain dropped.
-                    Ok(wire)
-                        if wire.event_type == "resync_required"
-                            && wire.data.get("dropped").is_none() =>
-                    {
-                        None
-                    }
-                    _ => Some(event),
-                }
-            });
-            Ok((snapshot, Box::pin(stream)))
+        let in_process_stream: Option<EventStream> = match self {
+            // HTTP clients, including local control, subscribe at the snapshot
+            // cursor to keep covered history out of the bounded WebSocket queue.
+            Self::Remote(_) => None,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => Some(client.subscribe(session_id, 0).await?),
+        };
+        let snapshot = if access.snapshot_limit {
+            self.snapshot_with_limit(session_id, MESSAGE_PAGE_SIZE)
+                .await?
         } else {
-            let snapshot = if access.snapshot_limit {
-                self.snapshot_with_limit(session_id, MESSAGE_PAGE_SIZE)
-                    .await?
-            } else {
-                self.snapshot(session_id).await?
-            };
-            let stream = self.subscribe(session_id, snapshot.last_seq).await?;
-            Ok((snapshot, stream))
-        }
+            self.snapshot(session_id).await?
+        };
+        let after = snapshot.last_seq;
+        let Some(stream) = in_process_stream else {
+            return Ok((snapshot, self.subscribe(session_id, after).await?));
+        };
+        let stream = stream.filter_map(move |event| async move {
+            match &event {
+                Ok(wire) if wire.seq.is_some_and(|seq| seq <= after) => None,
+                // The in-process stream starts at zero. The snapshot covers its
+                // initial replay gap, while live lag notices contain dropped.
+                Ok(wire)
+                    if wire.event_type == "resync_required"
+                        && wire.data.get("dropped").is_none() =>
+                {
+                    None
+                }
+                _ => Some(event),
+            }
+        });
+        Ok((snapshot, Box::pin(stream)))
     }
     pub async fn connect_session(
         &self,
@@ -1093,6 +1090,7 @@ impl WorkspaceClient {
         }
         let pending_dialogs = snapshot_dialogs(&snapshot);
         let message_page_info = MessagePageInfo::from_snapshot(&snapshot);
+        let reconnecting = projection.connection != work_core::ConnectionState::Online;
         Ok(SessionConnection {
             client: self.clone(),
             session_id,
@@ -1105,7 +1103,7 @@ impl WorkspaceClient {
             pending_dialogs,
             pending_resume: super::snapshot_pending_resume(&snapshot),
             reconnect_attempt: 0,
-            reconnecting: false,
+            reconnecting,
             connection_epoch: 0,
             identity,
         })

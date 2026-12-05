@@ -1,7 +1,8 @@
 #![cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 //! No credentials, real agents, global env mutation or `AgentClient` UI path.
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use work_client::{LocalWorkspace, WorkspaceClient};
+use work_client::{LocalWorkspace, WorkspaceClient, projection_from_snapshot};
+use work_core::ConnectionState;
 
 #[test]
 fn acp_unified_connect_and_restore() {
@@ -14,7 +15,7 @@ fn acp_unified_connect_and_restore() {
                     "RPI_WORK_CODEX_ACP_BIN",
                     env!("CARGO_BIN_EXE_acp-workspace-fixture")
                 )
-                .env("RPI_WORK_CODEX_ACP_ARGS", "[]")
+                .env("RPI_WORK_CODEX_ACP_ARGS", r#"["--short-replay"]"#)
                 .status()
                 .unwrap()
                 .success()
@@ -52,7 +53,7 @@ async fn scenario() {
     // Strict ACP command validation rejects get_messages: successful connect and
     // restore thus prove neither path needs native pagination commands.
     client.prompt(&id, "fresh").await.unwrap();
-    let connection = client.connect_session(id.clone()).await.unwrap();
+    let mut connection = client.connect_session(id.clone()).await.unwrap();
     let before = connection.messages().to_vec();
     assert_ne!(before, [] as [serde_json::Value; 0]);
     assert!(
@@ -68,10 +69,26 @@ async fn scenario() {
             .contains("historical-tool")
     );
     drop(second);
-    // A second unified connect restores the persisted snapshot without relying
-    // on an ACP child restart. Owner-wide suspend/restart is covered by the
-    // dedicated lifecycle tests; this test focuses on the ACP access contract.
+
+    assert!(client.prompt(&id, "crash").await.is_err());
+    let offline = client.snapshot(&id).await.unwrap();
+    assert_eq!(
+        projection_from_snapshot(&offline).unwrap().connection,
+        ConnectionState::Offline
+    );
+    while connection.next().await.unwrap().unwrap().wire.event_type != "connection_online" {}
+    assert_eq!(connection.projection().connection, ConnectionState::Online);
+
+    let restored = client.connect_session(id.clone()).await.unwrap();
+    assert_eq!(
+        restored.projection().connection,
+        ConnectionState::Online,
+        "a live ACP subscription must not inherit the prior child's offline state"
+    );
+    assert!(restored.subscription_access().supports_command("prompt"));
+    client.prompt(&id, "after restart").await.unwrap();
+
     local.shutdown().await;
-    drop((connection, client, local));
+    drop((restored, connection, client, local));
     std::fs::remove_dir_all(root).unwrap();
 }
