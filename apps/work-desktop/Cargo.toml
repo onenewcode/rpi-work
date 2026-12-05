@@ -45,6 +45,7 @@ arboard = { version = "3.6", default-features = false, features = ["image-data"]
 
 [dependencies]
 base64 = "0.22"
+futures-util = "0.3"
 gpui-component = { version = "0.5.1", features = ["tree-sitter-languages"] }
 gpui-component-assets = "0.5.1"
 html5ever = "0.27"

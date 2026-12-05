@@ -29,6 +29,8 @@ mod file_format;
 mod file_reference;
 #[path = "git_plugin.rs"]
 pub(crate) mod git_plugin;
+#[path = "help.rs"]
+mod help;
 #[path = "message_attachments.rs"]
 mod message_attachments;
 #[path = "message_queue.rs"]
@@ -1588,6 +1590,53 @@ impl Shell {
             .child(label.to_owned())
     }
 
+    fn sidebar_conversation_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let checking = self.creation_readback.is_some();
+        let enabled = self.creating_session.is_none() && (!checking || self.can_create_session());
+        let label = if self.creating_session.is_some() {
+            self.tr("正在读取…", "Loading…")
+        } else if checking {
+            self.tr("核对新会话", "Verify New Conversation")
+        } else {
+            self.tr("新对话", "New Conversation")
+        };
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(4.0))
+            .flex_none()
+            .when(self.node.is_some() && self.project.is_some(), |row| {
+                row.child(
+                    self.navigation_control(self.button("new-session", ""), enabled)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .justify_start()
+                        .gap(px(8.0))
+                        .h(px(30.0))
+                        .child(icon("compose", 15.0, palette.text))
+                        .child(
+                            self.text(label, 12.0, palette.text)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .when(enabled, |button| {
+                            button.on_click(cx.listener(move |shell, _, window, cx| {
+                                if checking {
+                                    shell.close_resource_catalog();
+                                    shell.dismiss_drawer(window);
+                                    shell.focus_composer(window);
+                                } else {
+                                    shell.open_new_conversation(window, cx);
+                                }
+                                shell.create_session(SessionCreation::New, cx);
+                            }))
+                        })
+                        .when(!enabled, |button| button.opacity(0.6).cursor_default()),
+                )
+            })
+            .child(self.sidebar_help_button(cx))
+    }
+
     fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let lists = self.navigation_lists(window, cx);
@@ -1681,51 +1730,18 @@ impl Shell {
                     ),
             )
             .children(self.plugin_group("plugin-sidebar-entries", UiSlot::SidebarEntries, cx))
-            .when(self.node.is_some() && self.project.is_some(), |sidebar| {
-                let checking = self.creation_readback.is_some();
-                let enabled =
-                    self.creating_session.is_none() && (!checking || self.can_create_session());
-                let label = if self.creating_session.is_some() {
-                    self.tr("正在读取…", "Loading…")
-                } else if self.creation_readback.is_some() {
-                    self.tr("核对新会话", "Verify New Conversation")
-                } else {
-                    self.tr("新对话", "New Conversation")
-                };
-                sidebar
-                    .child(
-                        self.navigation_control(self.button("new-session", ""), enabled)
-                            .justify_start()
-                            .gap(px(8.0))
-                            .h(px(30.0))
-                            .child(icon("compose", 15.0, palette.text))
-                            .child(
-                                self.text(label, 14.0, palette.text)
-                                    .font_weight(FontWeight::MEDIUM),
-                            )
-                            .when(enabled, |button| {
-                                button.on_click(cx.listener(move |shell, _, window, cx| {
-                                    if checking {
-                                        shell.close_resource_catalog();
-                                        shell.dismiss_drawer(window);
-                                        shell.focus_composer(window);
-                                    } else {
-                                        shell.open_new_conversation(window, cx);
-                                    }
-                                    shell.create_session(SessionCreation::New, cx);
-                                }))
-                            })
-                            .when(!enabled, |button| button.opacity(0.6).cursor_default()),
-                    )
-                    .when(self.session.is_some(), |sidebar| {
-                        sidebar.when_some(self.creation_error.as_ref(), |sidebar, error| {
-                            sidebar.child(
-                                self.text(error.message().to_owned(), 12.0, palette.danger)
-                                    .p_2(),
-                            )
-                        })
+            .child(self.sidebar_conversation_actions(cx))
+            .when(
+                self.node.is_some() && self.project.is_some() && self.session.is_some(),
+                |sidebar| {
+                    sidebar.when_some(self.creation_error.as_ref(), |sidebar, error| {
+                        sidebar.child(
+                            self.text(error.message().to_owned(), 12.0, palette.danger)
+                                .p_2(),
+                        )
                     })
-            })
+                },
+            )
             .child(lists)
             .children(self.quick_session_feedback(cx))
             .when(self.startup.is_some(), |sidebar| {

@@ -72,8 +72,17 @@ impl RpiRpcClient {
         executable: impl AsRef<Path>,
         cwd: impl Into<PathBuf>,
     ) -> Result<Self, RuntimeError> {
+        Self::spawn_with_args(executable, cwd, &[]).await
+    }
+
+    pub async fn spawn_with_args(
+        executable: impl AsRef<Path>,
+        cwd: impl Into<PathBuf>,
+        args: &[&str],
+    ) -> Result<Self, RuntimeError> {
         let mut child = protocol_command(executable.as_ref(), cwd.into())
             .args(["--mode", "rpc"])
+            .args(args)
             .spawn()
             .map_err(|error| RuntimeError::Process(error.to_string()))?;
         let stdin = child

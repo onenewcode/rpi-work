@@ -106,6 +106,9 @@ impl AssetSource for Icons {
             }
             "pencil" => r#"<path d="m14 6 4 4M3 21l1-5L16 4a2.8 2.8 0 0 1 4 4L8 20z"/>"#,
             "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>"#,
+            "circle-help" => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.5-3 4m.1 3h.01"/>"#
+            }
             "circle-alert" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/>"#,
             "eye" => {
                 r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>"#

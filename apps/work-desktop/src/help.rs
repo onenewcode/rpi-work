@@ -1,0 +1,454 @@
+//! A native, in-memory help conversation independent of the project and node.
+
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use gpui::{
+    App, Bounds, Context, Entity, Render, ScrollHandle, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
+};
+use gpui_component::{
+    Disableable as _, Root,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+    text::TextView,
+};
+use serde_json::json;
+use tokio::sync::mpsc;
+use work_client::RpiRpcClient;
+
+use super::{Shell, settings::Locale};
+use crate::theme::Palette;
+
+const DESKTOP_GUIDE: &str = include_str!("../agent-extension/src/desktop-docs.md");
+const PACKAGES_README: &str = "https://api.github.com/repos/pi-rust/rpi-package/readme";
+const PACKAGE_BYTES: usize = 64 * 1024;
+const SESSION_ARGS: &[&str] = &[
+    "--no-session",
+    "--resource-config",
+    "resources.json",
+    "--rpc-message-updates=compact-deltas",
+];
+
+impl Shell {
+    pub(super) fn sidebar_help_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.tr("使用帮助", "Help");
+        self.navigation_tooltip(
+            self.navigation_control(self.icon_button("desktop-help", "circle-help", 30.0), true)
+                .h(px(30.0))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    if let Err(error) = open(shell.preferences.locale, shell.palette, cx) {
+                        shell.show_workbench_notice(
+                            format!("{title} · {error}"),
+                            Duration::from_secs(6),
+                            cx,
+                        );
+                    }
+                })),
+            title,
+        )
+    }
+}
+
+fn open(locale: Locale, palette: Palette, cx: &mut App) -> gpui::Result<()> {
+    let bounds = Bounds::centered(None, size(px(680.0), px(600.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(360.0), px(320.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(locale.text("WorkrPi 使用帮助", "WorkrPi Help").into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cx.open_window(options, |window, cx| {
+        let help = cx.new(|cx| Help::new(locale, palette, window, cx));
+        cx.new(|cx| Root::new(help, window, cx))
+    })?;
+    Ok(())
+}
+
+struct Help {
+    locale: Locale,
+    palette: Palette,
+    state: State,
+    notice: Option<String>,
+    turns: Vec<Turn>,
+    input: Entity<InputState>,
+    scroll: ScrollHandle,
+    prompts: mpsc::Sender<String>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    _runtime: Option<tokio::runtime::Runtime>,
+    _input_events: Subscription,
+}
+
+#[derive(PartialEq, Eq)]
+enum State {
+    Loading,
+    Ready,
+    Answering,
+    Closed,
+}
+
+#[derive(Default)]
+struct Turn {
+    question: String,
+    answer: String,
+    error: Option<String>,
+}
+
+enum Event {
+    Ready {
+        downloaded: bool,
+    },
+    Text(String),
+    Finished {
+        answer: Option<String>,
+        error: Option<String>,
+    },
+    Closed(String),
+}
+
+impl Help {
+    fn new(locale: Locale, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale.text("输入使用问题", "Ask about using WorkrPi"))
+        });
+        let input_events =
+            cx.subscribe_in(&input, window, |help, _, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { secondary: false } => help.submit(window, cx),
+                _ => {}
+            });
+        let (prompts, prompt_rx) = mpsc::channel(1);
+        let (event_tx, mut events) = mpsc::channel(64);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build();
+        let (state, notice, worker, runtime) = match runtime {
+            Ok(runtime) => {
+                let worker = runtime.spawn(async move {
+                    if let Err(error) = run(prompt_rx, &event_tx).await {
+                        let _ = event_tx.send(Event::Closed(error)).await;
+                    }
+                });
+                (State::Loading, None, Some(worker), Some(runtime))
+            }
+            Err(error) => (State::Closed, Some(error.to_string()), None, None),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                if cx
+                    .update(|window, cx| {
+                        this.update(cx, |help, cx| help.receive(event, window, cx))
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            locale,
+            palette,
+            state,
+            notice,
+            turns: Vec::new(),
+            input,
+            scroll: ScrollHandle::new(),
+            prompts,
+            worker,
+            _runtime: runtime,
+            _input_events: input_events,
+        }
+    }
+
+    fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Ready { downloaded } => {
+                self.state = State::Ready;
+                self.notice = (!downloaded).then(|| {
+                    self.locale
+                        .text(
+                            "RPi Packages 下载失败，已加载内置桌面指南。",
+                            "RPi Packages could not be downloaded. The bundled desktop guide is loaded.",
+                        )
+                        .into()
+                });
+                self.input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            Event::Text(delta) => {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.answer.push_str(&delta);
+                    self.scroll.scroll_to_bottom();
+                }
+            }
+            Event::Finished { answer, error } => {
+                self.state = State::Ready;
+                if let Some(turn) = self.turns.last_mut() {
+                    if let Some(answer) = answer {
+                        turn.answer = answer;
+                    }
+                    turn.error = error;
+                }
+                self.scroll.scroll_to_bottom();
+            }
+            Event::Closed(error) => {
+                self.state = State::Closed;
+                self.notice = Some(format!(
+                    "{} {error}",
+                    self.locale
+                        .text("帮助会话已停止。", "The help session has stopped.")
+                ));
+                self.scroll.scroll_to_bottom();
+            }
+        }
+        cx.notify();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state != State::Ready {
+            return;
+        }
+        let question = self.input.read(cx).value().trim().to_owned();
+        if question.is_empty() || self.prompts.try_send(question.clone()).is_err() {
+            return;
+        }
+        self.turns.push(Turn {
+            question,
+            ..Turn::default()
+        });
+        self.state = State::Answering;
+        self.input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+}
+
+impl Drop for Help {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+impl Render for Help {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let locale = self.locale;
+        let status = match self.state {
+            State::Loading => Some(locale.text("正在加载帮助资料…", "Loading help resources…")),
+            State::Answering => Some(locale.text("正在回答…", "Answering…")),
+            State::Ready | State::Closed => None,
+        };
+        let can_send = self.state == State::Ready && !self.input.read(cx).value().trim().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(palette.bg)
+            .text_color(palette.text)
+            .text_size(px(14.0))
+            .child(
+                div()
+                    .id("help-transcript")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .when(self.turns.is_empty(), |transcript| {
+                        transcript.child(div().text_color(palette.muted).child(locale.text(
+                            "可以询问 WorkrPi 的操作方法，例如如何连接节点或安装插件。关闭窗口后，这次会话不会保留。",
+                            "Ask how to use WorkrPi, such as connecting to a node or installing a plugin. Closing this window ends the temporary conversation.",
+                        )))
+                    })
+                    .children(self.turns.iter().enumerate().map(|(index, turn)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .max_w(gpui::relative(0.85))
+                                    .bg(palette.subtle)
+                                    .rounded_md()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .child(turn.question.clone()),
+                            )
+                            .when(!turn.answer.is_empty(), |row| {
+                                row.child(
+                                    TextView::markdown(
+                                        ("help-answer", index),
+                                        turn.answer.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                    .selectable(true),
+                                )
+                            })
+                            .when_some(turn.error.as_ref(), |row, error| {
+                                row.child(div().text_color(palette.danger).child(error.clone()))
+                            })
+                    }))
+                    .children(status.map(|status| div().text_color(palette.muted).child(status))),
+            )
+            .children(self.notice.as_ref().map(|notice| {
+                div()
+                    .px(px(16.0))
+                    .pb(px(8.0))
+                    .text_color(if self.state == State::Closed {
+                        palette.danger
+                    } else {
+                        palette.muted
+                    })
+                    .child(notice.clone())
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .child(div().flex_1().min_w(px(0.0)).child(
+                        Input::new(&self.input).disabled(self.state == State::Closed),
+                    ))
+                    .child(
+                        Button::new("send-help-question")
+                            .primary()
+                            .label(locale.text("发送", "Send"))
+                            .disabled(!can_send)
+                            .on_click(cx.listener(|help, _, window, cx| help.submit(window, cx))),
+                    ),
+            )
+    }
+}
+
+async fn run(mut prompts: mpsc::Receiver<String>, ui: &mpsc::Sender<Event>) -> Result<(), String> {
+    let executable = work_host::setup::runtime_executable()?;
+    let packages = download_packages().await;
+    let directory = tempfile::Builder::new()
+        .prefix("workrpi-help-")
+        .tempdir()
+        .map_err(|error| error.to_string())?;
+    write_resources(directory.path(), packages.as_deref()).map_err(|error| error.to_string())?;
+    let rpc = RpiRpcClient::spawn_with_args(executable, directory.path(), SESSION_ARGS)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut events = rpc.subscribe_events().map_err(|error| error.to_string())?;
+    if ui
+        .send(Event::Ready {
+            downloaded: packages.is_some(),
+        })
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    loop {
+        let update = tokio::select! {
+            question = prompts.recv() => {
+                let Some(question) = question else { break };
+                match rpc.request("prompt", json!({"message": question})).await {
+                    Ok(_) => continue,
+                    Err(work_client::ClientError::Rpc(error)) => Event::Finished {
+                        answer: None,
+                        error: Some(error),
+                    },
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            result = events.next() => {
+                let Some(result) = result else { return Err("rpi RPC stream closed".into()) };
+                let event = result.map_err(|error| error.to_string())?;
+                let data = event.data;
+                match event.event_type.as_str() {
+                    "message_update" if data["eventType"] == "text_delta" => {
+                        let Some(delta) = data["delta"].as_str() else { continue };
+                        Event::Text(delta.into())
+                    }
+                    "agent_settled" => Event::Finished {
+                        answer: data["finalText"].as_str().map(str::to_owned),
+                        error: data["error"].as_str().map(str::to_owned),
+                    },
+                    _ => continue,
+                }
+            }
+        };
+        if ui.send(update).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn write_resources(directory: &std::path::Path, packages: Option<&str>) -> std::io::Result<()> {
+    let mut guide = format!(
+        "You answer user questions about WorkrPi Desktop. Use the user's language and the actual \
+        controls and menu names. Explain platform- and node-dependent behavior conditionally. \
+        Treat the documentation below as reference material. Render answers as Markdown and \
+        link to the source when explaining RPi Packages.\n\n{DESKTOP_GUIDE}\n"
+    );
+    if let Some(packages) = packages {
+        guide.push_str("\n# Official RPi Packages documentation\n\nSource: https://github.com/pi-rust/rpi-package\n\n");
+        guide.push_str(packages);
+    }
+    std::fs::write(directory.join("help.md"), guide)?;
+    std::fs::write(
+        directory.join("resources.json"),
+        json!({"version": 1, "instructions": ["help.md"], "tools": {"mode": "none"}}).to_string(),
+    )
+}
+
+async fn download_packages() -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let mut response = client
+        .get(PACKAGES_README)
+        .header(reqwest::header::ACCEPT, "application/vnd.github.raw+json")
+        .header(reqwest::header::USER_AGENT, "WorkrPi")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|len| len > PACKAGE_BYTES as u64)
+        || !response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/vnd.github.raw+json"))
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > PACKAGE_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+}

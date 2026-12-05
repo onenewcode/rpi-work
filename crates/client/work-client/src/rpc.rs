@@ -27,6 +27,17 @@ impl RpiRpcClient {
             .map_err(ClientError::from)
     }
 
+    pub async fn spawn_with_args(
+        executable: impl AsRef<Path>,
+        cwd: impl Into<PathBuf>,
+        args: &[&str],
+    ) -> Result<Self, ClientError> {
+        work_node_runtime::runtime::RpiRpcClient::spawn_with_args(executable, cwd, args)
+            .await
+            .map(|runtime| Self { runtime })
+            .map_err(ClientError::from)
+    }
+
     #[must_use]
     pub fn descriptor(&self) -> AgentDescriptor {
         self.runtime.descriptor()

@@ -2,6 +2,8 @@
 
 原生桌面客户端使用 GPUI 渲染，布局参照 [`design/reui-message-layout/`](../../design/reui-message-layout/)。Android 和 iOS 使用独立的 [Flutter 移动端](../work-mobile/README.md)。
 
+安装和日常操作见 [WorkrPi 桌面使用指南](../../docs/guides/desktop-user-guide.md)。
+
 在仓库根目录运行：
 
 ```bash

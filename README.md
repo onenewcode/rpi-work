@@ -14,6 +14,8 @@
 
 Android ARM64 版以独立的 `rpi-work-android-arm64.apk` 发布。
 
+首次使用可从[桌面使用指南](docs/guides/desktop-user-guide.md)开始。
+
 ## 从源码启动 WorkrPi 桌面版
 
 在仓库根目录运行：

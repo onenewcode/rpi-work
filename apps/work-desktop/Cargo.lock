@@ -9784,6 +9784,7 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "embed-resource",
+ "futures-util",
  "gdkx11",
  "gpui",
  "gpui-component",
