@@ -2249,7 +2249,7 @@ impl Shell {
                                 .absolute()
                                 .top_0()
                                 .left(px(76.0))
-                                .right(px(if stacked { 0.0 } else { 50.0 }))
+                                .right_0()
                                 .h(px(titlebar_height))
                                 .window_control_area(WindowControlArea::Drag),
                         )
@@ -2264,8 +2264,13 @@ impl Shell {
                                     } else {
                                         12.0
                                     }))
-                                    .right_3()
+                                    .right(px(if stacked {
+                                        12.0
+                                    } else {
+                                        dialog_width - nav_width + 12.0
+                                    }))
                                     .h(px(close_size))
+                                    .occlude()
                                     .track_focus(&self.settings.close_focus)
                                     .tab_index(0)
                                     .border_1()
