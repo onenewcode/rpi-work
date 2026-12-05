@@ -419,7 +419,7 @@ impl Host {
         // SAFETY: The timer dispatches on this STA and looks up a weak reference.
         let id = unsafe { SetTimer(None, 0, milliseconds, Some(bootstrap_timeout)) };
         if id == 0 {
-            return Err(windows::core::Error::from_win32());
+            return Err(windows::core::Error::from_thread());
         }
         self.timer.set(Some(id));
         BOOTSTRAPS.with_borrow_mut(|timers| timers.insert(id, Rc::downgrade(self)));

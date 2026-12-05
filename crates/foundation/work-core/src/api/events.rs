@@ -214,13 +214,21 @@ fn message_text_snapshot(
     complete: bool,
     failure: Option<&str>,
 ) -> EventKind {
-    let scalar = || content.map(content_text).unwrap_or_default();
-    let Some(items) = content.and_then(Value::as_array) else {
+    let Some(content) = content.filter(|value| !value.is_null()) else {
+        return failure.map_or(EventKind::Ignored, |failure| EventKind::TextSnapshots {
+            message_id: message_id.into(),
+            snapshots: Vec::new(),
+            thinking: Vec::new(),
+            authoritative: false,
+            failure: Some(failure.into()),
+        });
+    };
+    let Some(items) = content.as_array() else {
         let block_id = format!("{message_id}-text-0");
         return if let Some(failure) = failure {
             EventKind::TextSnapshots {
                 message_id: message_id.into(),
-                snapshots: vec![(block_id, scalar())],
+                snapshots: vec![(block_id, content_text(content))],
                 thinking: Vec::new(),
                 authoritative: true,
                 failure: Some(failure.into()),
@@ -228,7 +236,7 @@ fn message_text_snapshot(
         } else {
             EventKind::TextSnapshot {
                 block_id,
-                text: scalar(),
+                text: content_text(content),
             }
         };
     };

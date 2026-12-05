@@ -160,14 +160,12 @@ impl Panel {
         panel
             .controller
             .connect_script_message_received(Some(HANDLER), move |_, result| {
-                if let Some(panel) = weak.upgrade() {
-                    if let Some(value) = result.js_value().filter(ValueExt::is_string) {
-                        if let Some(bytes) = value.to_string_as_bytes() {
-                            if let Ok(message) = std::str::from_utf8(bytes.as_ref()) {
-                                panel.receive(message);
-                            }
-                        }
-                    }
+                if let Some(panel) = weak.upgrade()
+                    && let Some(value) = result.js_value().filter(ValueExt::is_string)
+                    && let Some(bytes) = value.to_string_as_bytes()
+                    && let Ok(message) = std::str::from_utf8(bytes.as_ref())
+                {
+                    panel.receive(message);
                 }
             });
         if !panel
@@ -191,25 +189,24 @@ impl Panel {
         });
         let weak = Rc::downgrade(&panel);
         panel.page.connect_load_changed(move |page, event| {
-            if event == LoadEvent::Finished {
-                if let Some(panel) = weak
+            if event == LoadEvent::Finished
+                && let Some(panel) = weak
                     .upgrade()
                     .filter(|panel| panel.stage.get() == Stage::Loading)
-                {
-                    if page.uri().as_deref() != Some("about:blank") {
-                        panel.fail();
-                        return;
-                    }
-                    let Some(html) = panel.html.borrow_mut().take() else {
-                        return;
-                    };
-                    panel.bootstrap_navigation.set(Some("about:srcdoc"));
-                    panel.stage.set(Stage::Handshake);
-                    panel.send(
-                        "globalThis.workInspectorPanelMount(JSON.parse(json));",
-                        &html,
-                    );
+            {
+                if page.uri().as_deref() != Some("about:blank") {
+                    panel.fail();
+                    return;
                 }
+                let Some(html) = panel.html.borrow_mut().take() else {
+                    return;
+                };
+                panel.bootstrap_navigation.set(Some("about:srcdoc"));
+                panel.stage.set(Stage::Handshake);
+                panel.send(
+                    "globalThis.workInspectorPanelMount(JSON.parse(json));",
+                    &html,
+                );
             }
         });
         let weak = Rc::downgrade(&panel);
@@ -400,20 +397,20 @@ impl Panel {
             None,
             Some(&self.cancel),
             move |result| {
-                if result.is_err() {
-                    if let Some(panel) = weak.upgrade() {
-                        panel.fail();
-                    }
+                if result.is_err()
+                    && let Some(panel) = weak.upgrade()
+                {
+                    panel.fail();
                 }
             },
         );
     }
 
     fn send_theme(self: &Rc<Self>) {
-        if self.stage.get() == Stage::Ready {
-            if let Some(json) = self.theme.borrow().as_deref() {
-                self.send("globalThis.workInspectorPanelTheme(json);", json);
-            }
+        if self.stage.get() == Stage::Ready
+            && let Some(json) = self.theme.borrow().as_deref()
+        {
+            self.send("globalThis.workInspectorPanelTheme(json);", json);
         }
     }
 
