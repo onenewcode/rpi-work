@@ -247,7 +247,8 @@ pub async fn check(current: &str) -> Result<Option<Release>, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let manifest = signed_manifest(&client, release_page()?, version, "update.json").await?;
+        let manifest =
+            signed_manifest(&client, release_page()?, version, "update.json", None).await?;
         select_release(manifest, current, target())
     }
 }
@@ -268,9 +269,28 @@ async fn signed_manifest(
     base: Url,
     version: &str,
     name: &str,
+    network: Option<&work_downloads::NetworkSettings>,
 ) -> Result<Manifest, String> {
     let url = release_asset(base.clone(), version, name);
-    let signature_url = release_asset(base, version, &format!("{name}.sig"));
+    let signature = release_asset(base, version, &format!("{name}.sig"));
+    if let Some(network) = network
+        && let Some(mirror) = network.mirror_asset(&url)
+        && let Ok(manifest) =
+            verified_release_manifest(client, mirror, network.asset(signature.clone()), version)
+                .await
+    {
+        return Ok(manifest);
+    }
+    verified_release_manifest(client, url, signature, version).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn verified_release_manifest(
+    client: &reqwest::Client,
+    url: Url,
+    signature_url: Url,
+    version: &str,
+) -> Result<Manifest, String> {
     let manifest = bounded(
         client.get(url).send().await.map_err(|e| e.to_string())?,
         MAX_MANIFEST,

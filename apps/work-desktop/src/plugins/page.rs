@@ -118,6 +118,7 @@ impl Shell {
     }
 
     fn read_official_plugins(&mut self, cx: &mut Context<Self>) {
+        let network = self.download_network().clone();
         let page = &mut self.resource_settings.plugins;
         page.notice = None;
         let background = cx.background_executor().clone();
@@ -130,7 +131,9 @@ impl Shell {
                         .map_err(|error| error.to_string())?;
                     runtime.block_on(async {
                         let url = catalog::source(Some("github"), None)?;
-                        let catalog = catalog::Catalog::fetch(&catalog::http()?, &url).await?;
+                        let catalog =
+                            catalog::Catalog::fetch(&catalog::http_with_network(&network)?, &url)
+                                .await?;
                         Ok(Arc::new(OfficialIndex { url, catalog }))
                     })
                 })
@@ -573,6 +576,7 @@ impl Shell {
     }
 
     fn preview_official_plugin(&mut self, position: usize, cx: &mut Context<Self>) {
+        let network = self.download_network().clone();
         let page = &mut self.resource_settings.plugins;
         if page.pending.is_some() {
             return;
@@ -597,7 +601,13 @@ impl Shell {
                             .ok_or("Plugin entry is unavailable")?;
                         let (archive, bytes) = index
                             .catalog
-                            .archive(&catalog::http()?, &index.url, entry, HOST_VERSION)
+                            .archive_with_network(
+                                &catalog::http_with_network(&network)?,
+                                &index.url,
+                                entry,
+                                HOST_VERSION,
+                                &network,
+                            )
                             .await?;
                         Ok(Arc::new(Preview {
                             archive,

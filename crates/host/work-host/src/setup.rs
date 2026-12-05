@@ -13,6 +13,7 @@ use tokio::{
     process::Command,
     sync::watch,
 };
+use work_downloads::NetworkSettings;
 use work_update::native::rpi_runtime::{self, RuntimeInstallProgress};
 
 #[cfg(windows)]
@@ -406,13 +407,20 @@ impl DesktopSetup {
         } else if matches!(selection, Selection::Managed | Selection::AutomaticInstall) {
             ensure_running(&cancel)?;
             self.update(Phase::Resolving, "正在获取 rpi 安装包信息…");
+            let network = match self.node {
+                NodeSource::Desktop(_) => crate::desktop_settings_path()
+                    .map_or_else(NetworkSettings::default, |path| {
+                        NetworkSettings::read_desktop(&path)
+                    }),
+                NodeSource::Embedded => NetworkSettings::direct(),
+            };
             let mut retry = 0u32;
             loop {
                 ensure_running(&cancel)?;
                 let result = tokio::select! {
                     biased;
                     _ = cancel.changed() => return Err(Failure::cancelled()),
-                    result = rpi_runtime::prepare_latest(|event| self.install_progress(event, retry)) => result,
+                    result = rpi_runtime::prepare_latest(&network, |event| self.install_progress(event, retry)) => result,
                 };
                 match result {
                     Ok(runtime) => {
@@ -546,8 +554,9 @@ pub async fn stage_runtime_path(path: PathBuf) -> Result<RuntimeExecutable, Stri
 /// Returns an error if downloading, verification, or saving the runtime selection fails.
 pub async fn stage_runtime_update(
     release: rpi_runtime::RuntimeRelease,
+    network: &NetworkSettings,
 ) -> Result<RuntimeExecutable, String> {
-    let prepared = rpi_runtime::prepare_release(release, |_| {})
+    let prepared = rpi_runtime::prepare_release(release, network, |_| {})
         .await
         .map_err(|error| error.to_string())?;
     let (_cancel, mut receiver) = watch::channel(false);
@@ -728,9 +737,9 @@ fn collaboration_requested() -> bool {
 ///
 /// # Errors
 /// An install, compatibility check, or preference write can fail.
-pub async fn prepare_collaboration(path: &Path) -> Result<(), String> {
+pub async fn prepare_collaboration(path: &Path, network: &NetworkSettings) -> Result<(), String> {
     if !supports_collaboration(path).await {
-        install_node(path).await?;
+        install_node(path, network).await?;
         if !supports_collaboration(path).await {
             return Err("已安装的 rpi-node 不支持托管 Work 服务。需要等待兼容版本发布。".into());
         }
@@ -746,9 +755,9 @@ pub async fn prepare_collaboration(path: &Path) -> Result<(), String> {
 ///
 /// # Errors
 /// The install or the outbound capability check can fail.
-pub async fn prepare_node_client(path: &Path) -> Result<(), String> {
+pub async fn prepare_node_client(path: &Path, network: &NetworkSettings) -> Result<(), String> {
     if !supports_node_client(path).await {
-        install_node(path).await?;
+        install_node(path, network).await?;
         if !supports_node_client(path).await {
             return Err(
                 "已安装的 rpi-node 版本暂不支持查找和连接其他节点。请安装支持此功能的版本。".into(),
@@ -758,9 +767,10 @@ pub async fn prepare_node_client(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn install_node(path: &Path) -> Result<(), String> {
+async fn install_node(path: &Path, network: &NetworkSettings) -> Result<(), String> {
     let mut command = Command::new(path);
     command.args(["install", "rpi-node", "--github", "pi-rust/rpi-extension"]);
+    command.envs(network.command_env());
     if let Some(cdn) = work_downloads::optional_url("RPI_CDN_BASE_URL")? {
         command.args(["--cdn", cdn.as_str()]);
     }

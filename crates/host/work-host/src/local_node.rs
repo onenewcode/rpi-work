@@ -246,6 +246,9 @@ impl Process {
             command.arg(work_node_host::LOCAL_SERVICE_FLAG);
             command
         };
+        if let Some(path) = crate::desktop_settings_path() {
+            command.env(work_downloads::DESKTOP_SETTINGS_ENV, path);
+        }
         command
             .env("RPI_WORK_RPI_BIN", runtime)
             .env(crate::DESKTOP_AGENT_LIBRARY_ENV, extension_path)

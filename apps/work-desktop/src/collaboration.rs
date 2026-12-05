@@ -410,13 +410,14 @@ impl Shell {
             return;
         }
         self.collaboration.setup_result = None;
-        let task = cx.background_executor().spawn(async {
+        let network = self.download_network().clone();
+        let task = cx.background_executor().spawn(async move {
             let path = work_host::setup::runtime_executable()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| error.to_string())?;
-            runtime.block_on(work_host::setup::prepare_collaboration(&path))
+            runtime.block_on(work_host::setup::prepare_collaboration(&path, &network))
         });
         self.collaboration.setup_pending = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1378,13 +1379,14 @@ impl Shell {
             return;
         }
         self.collaboration.client_install_error = None;
-        let install = cx.background_executor().spawn(async {
+        let network = self.download_network().clone();
+        let install = cx.background_executor().spawn(async move {
             let path = work_host::setup::runtime_executable()?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| error.to_string())?
-                .block_on(work_host::setup::prepare_node_client(&path))
+                .block_on(work_host::setup::prepare_node_client(&path, &network))
         });
         self.collaboration.client_install = Some(cx.spawn(async move |this, cx| {
             let error = install.await.err();

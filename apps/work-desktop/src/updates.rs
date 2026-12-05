@@ -300,9 +300,10 @@ impl Updates {
             return;
         }
         let version = host.version.clone();
+        let network = state.network.clone();
         state.host_status = HostStatus::Checking;
         let check = runtime.spawn(async move {
-            let release = rpi_runtime::latest().await?;
+            let release = rpi_runtime::latest(&network).await?;
             Ok(if release.is_newer_than(&version) {
                 HostStatus::Available(release)
             } else {
@@ -322,9 +323,10 @@ impl Updates {
         }
         let release = release.clone();
         let retry = release.clone();
+        let network = state.network.clone();
         state.host_status = HostStatus::Installing(release.version.clone());
         let install = runtime.spawn(async move {
-            setup::stage_runtime_update(release)
+            setup::stage_runtime_update(release, &network)
                 .await
                 .map(HostStatus::Staged)
         });

@@ -9,14 +9,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use work_downloads::{append_path, required_url};
+use work_downloads::{NetworkSettings, Url, append_path, required_url};
 const MAX_METADATA: usize = 512 * 1024;
 const MAX_CHECKSUM: usize = 4096;
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const MAX_RUNTIME: u64 = 256 * 1024 * 1024;
 
-fn http_client() -> Result<reqwest::Client, String> {
-    crate::http_client_builder()
+fn http_client(network: &NetworkSettings) -> Result<reqwest::Client, String> {
+    network
+        .configure(crate::http_client_builder())?
         .http1_only()
         .read_timeout(std::time::Duration::from_secs(30))
         .build()
@@ -60,11 +61,15 @@ struct GitHubAsset {
 }
 
 /// Return the latest stable rpi release for this desktop's target.
-pub async fn latest() -> Result<RuntimeRelease, String> {
-    release_metadata().await.map_err(|error| error.to_string())
+pub async fn latest(network: &NetworkSettings) -> Result<RuntimeRelease, String> {
+    release_metadata(network)
+        .await
+        .map_err(|error| error.to_string())
 }
 
-async fn release_metadata() -> Result<RuntimeRelease, RuntimeInstallError> {
+async fn release_metadata(
+    network: &NetworkSettings,
+) -> Result<RuntimeRelease, RuntimeInstallError> {
     let target = super::super::target();
     let extension = if target.contains("windows") {
         "zip"
@@ -75,7 +80,7 @@ async fn release_metadata() -> Result<RuntimeRelease, RuntimeInstallError> {
         return Err("当前平台没有可用的 rpi 下载包".into());
     }
 
-    let client = http_client()?;
+    let client = http_client(network)?;
     let response = client
         .get(required_url("RPI_WORK_RUNTIME_METADATA_URL")?)
         .timeout(std::time::Duration::from_secs(20))
@@ -242,7 +247,7 @@ fn persist(binary: tempfile::TempPath, destination: &Path) -> Result<(), String>
 
 /// Keep the existing settings entry on the same verified installation path.
 pub async fn install_latest(mut progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
-    prepare_latest(|event| {
+    prepare_latest(&NetworkSettings::direct(), |event| {
         if let RuntimeInstallProgress::Downloading { received, total } = event {
             progress(received, total);
         }
@@ -253,21 +258,39 @@ pub async fn install_latest(mut progress: impl FnMut(u64, u64)) -> Result<PathBu
 }
 
 pub async fn prepare_latest(
+    network: &NetworkSettings,
     mut progress: impl FnMut(RuntimeInstallProgress),
 ) -> Result<PreparedRuntime, RuntimeInstallError> {
     let (directory, lock) = installation()?;
     progress(RuntimeInstallProgress::Resolving);
-    let release = release_metadata().await?;
-    prepare_archive(release, directory, lock, http_client()?, progress).await
+    let release = release_metadata(network).await?;
+    prepare_archive(
+        release,
+        directory,
+        lock,
+        http_client(network)?,
+        network,
+        progress,
+    )
+    .await
 }
 
 /// Prepare the exact version shown to the user during confirmation.
 pub async fn prepare_release(
     release: RuntimeRelease,
+    network: &NetworkSettings,
     progress: impl FnMut(RuntimeInstallProgress),
 ) -> Result<PreparedRuntime, RuntimeInstallError> {
     let (directory, lock) = installation()?;
-    prepare_archive(release, directory, lock, http_client()?, progress).await
+    prepare_archive(
+        release,
+        directory,
+        lock,
+        http_client(network)?,
+        network,
+        progress,
+    )
+    .await
 }
 
 fn installation() -> Result<(PathBuf, fs::File), RuntimeInstallError> {
@@ -295,6 +318,7 @@ async fn prepare_archive(
     directory: PathBuf,
     lock: fs::File,
     client: reqwest::Client,
+    network: &NetworkSettings,
     mut progress: impl FnMut(RuntimeInstallProgress),
 ) -> Result<PreparedRuntime, RuntimeInstallError> {
     let staging = tempfile::Builder::new()
@@ -302,52 +326,22 @@ async fn prepare_archive(
         .tempdir_in(&directory)
         .map_err(|error| error.to_string())?;
     let archive = staging.path().join(&release.archive_name);
-    progress(RuntimeInstallProgress::Downloading {
-        received: 0,
-        total: release.archive_size,
-    });
-    let mut response = client
-        .get(&release.archive_url)
-        .send()
-        .await
-        .map_err(|error| RuntimeInstallError::http("rpi 下载失败", error))?
-        .error_for_status()
-        .map_err(|error| RuntimeInstallError::http("rpi 下载失败", error))?;
-    if response
-        .content_length()
-        .is_some_and(|size| size != release.archive_size)
-    {
-        return Err("rpi 下载大小与 GitHub 摘要不一致".into());
-    }
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&archive)
-        .map_err(|error| error.to_string())?;
-    let mut received = 0u64;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| RuntimeInstallError::http("rpi 下载中断", error))?
-    {
-        received = received.saturating_add(chunk.len() as u64);
-        if received > release.archive_size || received > MAX_ARCHIVE {
-            return Err("rpi 下载超过大小限制".into());
+    let url = Url::parse(&release.archive_url).map_err(|error| error.to_string())?;
+    let archive = if let Some(mirror) = network.mirror_asset(&url) {
+        let candidate = staging.path().join("mirror.part");
+        if download_archive(&client, &release, mirror, &candidate, &mut progress)
+            .await
+            .is_ok()
+        {
+            candidate
+        } else {
+            download_archive(&client, &release, url, &archive, &mut progress).await?;
+            archive
         }
-        output
-            .write_all(&chunk)
-            .map_err(|error| error.to_string())?;
-        progress(RuntimeInstallProgress::Downloading {
-            received,
-            total: release.archive_size,
-        });
-    }
-    output.sync_all().map_err(|error| error.to_string())?;
-    drop(output);
-    progress(RuntimeInstallProgress::Verifying);
-    if received != release.archive_size || sha256(&archive)? != release.archive_sha256 {
-        return Err("rpi 下载包 SHA-256 校验失败，已阻止安装".into());
-    }
+    } else {
+        download_archive(&client, &release, url, &archive, &mut progress).await?;
+        archive
+    };
     let checksum = client
         .get(&release.checksum_url)
         .send()
@@ -379,6 +373,62 @@ async fn prepare_archive(
         _staging: staging,
         _lock: lock,
     })
+}
+
+async fn download_archive(
+    client: &reqwest::Client,
+    release: &RuntimeRelease,
+    url: Url,
+    archive: &Path,
+    mut progress: impl FnMut(RuntimeInstallProgress),
+) -> Result<(), RuntimeInstallError> {
+    progress(RuntimeInstallProgress::Downloading {
+        received: 0,
+        total: release.archive_size,
+    });
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| RuntimeInstallError::http("rpi 下载失败", error))?
+        .error_for_status()
+        .map_err(|error| RuntimeInstallError::http("rpi 下载失败", error))?;
+    if response
+        .content_length()
+        .is_some_and(|size| size != release.archive_size)
+    {
+        return Err("rpi 下载大小与 GitHub 摘要不一致".into());
+    }
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(archive)
+        .map_err(|error| error.to_string())?;
+    let mut received = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| RuntimeInstallError::http("rpi 下载中断", error))?
+    {
+        received = received.saturating_add(chunk.len() as u64);
+        if received > release.archive_size || received > MAX_ARCHIVE {
+            return Err("rpi 下载超过大小限制".into());
+        }
+        output
+            .write_all(&chunk)
+            .map_err(|error| error.to_string())?;
+        progress(RuntimeInstallProgress::Downloading {
+            received,
+            total: release.archive_size,
+        });
+    }
+    output.sync_all().map_err(|error| error.to_string())?;
+    drop(output);
+    progress(RuntimeInstallProgress::Verifying);
+    if received != release.archive_size || sha256(archive)? != release.archive_sha256 {
+        return Err("rpi 下载包 SHA-256 校验失败，已阻止安装".into());
+    }
+    Ok(())
 }
 
 pub fn install_dir() -> Result<PathBuf, String> {

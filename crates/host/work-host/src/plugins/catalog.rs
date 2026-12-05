@@ -3,7 +3,7 @@ use std::{collections::HashSet, time::Duration};
 use reqwest::{Client, redirect::Policy};
 use semver::Version;
 use serde::Deserialize;
-use work_downloads::{Url, append_path, parse_url, required_url};
+use work_downloads::{NetworkSettings, Url, append_path, parse_url, required_url};
 use work_plugin_api::{Archive, MAX_ARCHIVE_BYTES, is_digest, is_plugin_id};
 
 const INDEX_URL: &str = "RPI_WORK_PLUGIN_INDEX_URL";
@@ -20,7 +20,12 @@ pub fn source(selected: Option<&str>, saved: Option<&str>) -> Result<Url, String
 }
 
 pub fn http() -> Result<Client, String> {
-    Client::builder()
+    http_with_network(&NetworkSettings::direct())
+}
+
+pub fn http_with_network(network: &NetworkSettings) -> Result<Client, String> {
+    network
+        .configure(Client::builder())?
         .user_agent("rpi-work-plugin-catalog")
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
@@ -93,22 +98,56 @@ impl Catalog {
         entry: &Entry,
         host_version: &str,
     ) -> Result<(Archive, Vec<u8>), String> {
+        self.archive_with_network(
+            client,
+            index,
+            entry,
+            host_version,
+            &NetworkSettings::direct(),
+        )
+        .await
+    }
+
+    pub async fn archive_with_network(
+        &self,
+        client: &Client,
+        index: &Url,
+        entry: &Entry,
+        host_version: &str,
+        network: &NetworkSettings,
+    ) -> Result<(Archive, Vec<u8>), String> {
         let file = format!("{}-{}.tar", entry.id, entry.version);
         let url = archive_url(index, self.release_tag.as_deref(), &file)?;
+        if let Some(mirror) = network.mirror_asset(&url)
+            && let Ok(bytes) = download(client, mirror, entry.size, &file).await
+            && let Ok(archive) = verify_archive(&bytes, entry, &file, host_version)
+        {
+            return Ok((archive, bytes));
+        }
         let bytes = download(client, url, entry.size, &file).await?;
-        if bytes.len() != entry.size {
-            return Err(format!("Size mismatch for {file}"));
-        }
-        let archive = Archive::parse(&bytes, host_version)?;
-        if archive.sha256() != entry.sha256 {
-            return Err(format!("SHA-256 mismatch for {file}"));
-        }
-        let manifest = archive.manifest();
-        if manifest.id != entry.id || manifest.version != entry.version {
-            return Err(format!("Plugin identity or version mismatch for {file}"));
-        }
+        let archive = verify_archive(&bytes, entry, &file, host_version)?;
         Ok((archive, bytes))
     }
+}
+
+fn verify_archive(
+    bytes: &[u8],
+    entry: &Entry,
+    file: &str,
+    host_version: &str,
+) -> Result<Archive, String> {
+    if bytes.len() != entry.size {
+        return Err(format!("Size mismatch for {file}"));
+    }
+    let archive = Archive::parse(bytes, host_version)?;
+    if archive.sha256() != entry.sha256 {
+        return Err(format!("SHA-256 mismatch for {file}"));
+    }
+    let manifest = archive.manifest();
+    if manifest.id != entry.id || manifest.version != entry.version {
+        return Err(format!("Plugin identity or version mismatch for {file}"));
+    }
+    Ok(archive)
 }
 
 fn archive_url(index: &Url, release_tag: Option<&str>, filename: &str) -> Result<Url, String> {

@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, PathPromptOptions, PromptButton, PromptLevel, Stateful,
-    Window, div, prelude::*, px,
+    Context, Div, FontWeight, PathPromptOptions, PromptButton, PromptLevel, Window, div,
+    prelude::*, px,
 };
 use work_update::native::gpui::{NetworkField, NetworkSettings};
 
@@ -10,7 +10,7 @@ use super::{Field, HostStatus, InstallFeedback, SaveStatus, Shell, UpdateStatus,
 use crate::{icons::icon, shell::editor::SearchInput, updates::HostPathStatus};
 
 pub(in crate::shell) struct NetworkForm {
-    scope: FocusHandle,
+    github_prefix: SearchInput,
     proxy: SearchInput,
     cdn: SearchInput,
     error: Option<&'static str>,
@@ -21,6 +21,7 @@ impl NetworkForm {
         match field {
             NetworkField::Proxy => &self.proxy,
             NetworkField::Cdn => &self.cdn,
+            NetworkField::GitHubPrefix => &self.github_prefix,
         }
     }
 
@@ -28,6 +29,7 @@ impl NetworkForm {
         match field {
             NetworkField::Proxy => &mut self.proxy,
             NetworkField::Cdn => &mut self.cdn,
+            NetworkField::GitHubPrefix => &mut self.github_prefix,
         }
     }
 }
@@ -41,59 +43,34 @@ fn app_candidate(status: &UpdateStatus) -> Option<(&str, bool)> {
 }
 
 impl Shell {
-    pub(super) fn update_network_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        self.setting_choice(
-            "settings-update-network",
-            self.tr("代理设置和 CDN 加速", "Proxy and CDN Settings"),
-            false,
-        )
-        .track_focus(&self.settings.update_network_button)
-        .on_click(cx.listener(|shell, _, window, cx| {
-            shell.open_update_network(window, cx);
-        }))
-    }
-
-    fn open_update_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let network = &self.preferences.update_network;
+    pub(super) fn ensure_download_network_form(&mut self, cx: &mut Context<Self>) {
+        if self.settings.update_network_form.is_some() {
+            return;
+        }
+        let network = self.download_network();
         let mut proxy = SearchInput::new(cx);
         proxy.set_value(network.proxy().unwrap_or_default());
         let mut cdn = SearchInput::new(cx);
         cdn.set_value(network.cdn().unwrap_or_default());
-        proxy.focus.focus(window);
+        let mut github_prefix = SearchInput::new(cx);
+        github_prefix.set_value(network.github_prefix().unwrap_or_default());
         self.settings.update_network_form = Some(NetworkForm {
-            scope: cx.focus_handle(),
             proxy,
             cdn,
+            github_prefix,
             error: None,
         });
-        cx.notify();
-    }
-
-    pub(super) fn update_network_modal_focus(&self) -> Option<&FocusHandle> {
-        self.settings
-            .update_network_form
-            .as_ref()
-            .map(|form| &form.scope)
-    }
-
-    pub(super) fn close_update_network(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.settings.update_network_form.take().is_none() {
-            return false;
-        }
-        self.settings.update_network_button.focus(window);
-        cx.notify();
-        true
     }
 
     fn save_update_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.settings.update_network_form else {
             return;
         };
-        let network = NetworkSettings::parse(&form.proxy.buffer.text, &form.cdn.buffer.text);
+        let network = NetworkSettings::parse(
+            &form.proxy.buffer.text,
+            &form.cdn.buffer.text,
+            &form.github_prefix.buffer.text,
+        );
         let error = match network {
             Ok(network) => {
                 let previous = std::mem::replace(&mut self.preferences.update_network, network);
@@ -101,13 +78,20 @@ impl Shell {
                     self.device_preferences_changed();
                     self.settings.save_status = SaveStatus::Saved;
                     self.sync_update_network(cx);
-                    self.close_update_network(window, cx);
+                    let form = self.settings.update_network_form.as_mut().unwrap();
+                    let network = &self.preferences.update_network;
+                    form.proxy.set_value(network.proxy().unwrap_or_default());
+                    form.cdn.set_value(network.cdn().unwrap_or_default());
+                    form.github_prefix
+                        .set_value(network.github_prefix().unwrap_or_default());
+                    form.error = None;
+                    cx.notify();
                     return;
                 }
                 self.preferences.update_network = previous;
                 self.tr(
-                    "保存更新网络设置失败。",
-                    "Could not save update network settings.",
+                    "保存下载网络设置失败。",
+                    "Could not save download network settings.",
                 )
             }
             Err(NetworkField::Proxy) => {
@@ -124,6 +108,13 @@ impl Shell {
                     "Enter the HTTPS releases directory of the CDN.",
                 )
             }
+            Err(NetworkField::GitHubPrefix) => {
+                form.github_prefix.focus.focus(window);
+                self.tr(
+                    "请输入 HTTPS 加速源地址。",
+                    "Enter an HTTPS accelerator URL.",
+                )
+            }
         };
         if let Some(form) = &mut self.settings.update_network_form {
             form.error = Some(error);
@@ -131,13 +122,10 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn update_network_modal(
-        &self,
-        height: f32,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        let form = self.settings.update_network_form.as_ref()?;
+    pub(super) fn download_network_settings(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let Some(form) = &self.settings.update_network_form else {
+            return div();
+        };
         let palette = self.palette;
         let field = |field, label, clear_label, id| {
             let input = form.input(field);
@@ -183,17 +171,46 @@ impl Shell {
                         }),
                 )
         };
-        let content = div()
+        let sources = std::iter::once((self.tr("直连", "Direct"), ""))
+            .chain(work_host::GITHUB_PREFIX_PRESETS.iter().copied())
+            .enumerate()
+            .map(|(index, (label, url))| {
+                let selected = form.github_prefix.buffer.text.trim().trim_end_matches('/')
+                    == url.trim_end_matches('/');
+                self.setting_choice(("download-source", index), label, selected)
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(form) = &mut shell.settings.update_network_form {
+                            form.github_prefix.set_value(url);
+                            form.error = None;
+                            cx.notify();
+                        }
+                    }))
+            });
+        let changed = NetworkSettings::parse(
+            &form.proxy.buffer.text,
+            &form.cdn.buffer.text,
+            &form.github_prefix.buffer.text,
+        )
+        .map_or(true, |network| network != *self.download_network());
+        div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .child(self.text(
                 self.tr(
-                    "用于检查和下载 WorkrPi 更新。留空则使用默认设置。",
-                    "Used to check for and download WorkrPi updates. Leave either field blank to use its default.",
+                    "应用更新、rpi 宿主和本机资源库的下载共用此设置。",
+                    "App updates, the rpi host, and the local resource library share these download settings.",
                 ),
                 13.0,
                 palette.muted,
+            ))
+            .child(self.text(self.tr("GitHub 加速源", "GitHub Accelerator"), 14.0, palette.text))
+            .child(div().flex().flex_wrap().gap_2().children(sources))
+            .child(field(
+                NetworkField::GitHubPrefix,
+                self.tr("加速源地址", "Accelerator URL"),
+                self.tr("清空加速源地址", "Clear accelerator URL"),
+                "clear-github-prefix",
             ))
             .child(field(
                 NetworkField::Proxy,
@@ -201,48 +218,26 @@ impl Shell {
                 self.tr("清空代理地址", "Clear proxy URL"),
                 "clear-update-proxy",
             ))
-            .child(field(
-                NetworkField::Cdn,
-                self.tr("CDN 发布目录", "CDN Releases URL"),
-                self.tr("清空 CDN 发布目录", "Clear CDN releases URL"),
-                "clear-update-cdn",
-            ))
             .child(self.text(
-                self.tr("CDN 发布目录需提供 latest.json 和对应版本的下载文件。", "The CDN releases directory must provide latest.json and the versioned download files."),
+                self.tr("代理留空时使用系统网络设置。", "Leave the proxy blank to use the default network settings."),
                 12.0,
                 palette.muted,
             ))
-            .when_some(form.error, |panel, error| {
-                panel.child(self.text(error, 13.0, palette.danger))
+            .when(!form.cdn.buffer.text.is_empty() || self.download_network().cdn().is_some(), |body| {
+                body.child(field(
+                    NetworkField::Cdn,
+                    self.tr("原桌面更新 CDN", "Existing Desktop Updates CDN"),
+                    self.tr("清空原桌面更新 CDN", "Clear existing desktop updates CDN"),
+                    "clear-update-cdn",
+                ))
             })
-            .child(
-                div().flex().flex_wrap().justify_end().gap_2()
-                    .child(
-                        self.dialog_button("cancel-update-network", self.tr("取消", "Cancel"), true, false)
-                            .tab_index(0)
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.close_update_network(window, cx);
-                            })),
-                    )
-                    .child(
-                        self.dialog_button("save-update-network", self.tr("保存", "Save"), true, true)
-                            .tab_index(0)
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.save_update_network(window, cx);
-                            })),
-                    ),
-            );
-        Some(self.settings_modal(
-            (
-                "update-network-modal",
-                self.tr("代理设置和 CDN 加速", "Proxy and CDN Settings"),
-            ),
-            &form.scope,
-            height,
-            content,
-            Self::close_update_network,
-            cx,
-        ))
+            .when_some(form.error, |body, error| body.child(self.text(error, 13.0, palette.danger)))
+            .child(div().flex().justify_end().child(
+                self.dialog_button("save-update-network", self.tr("保存", "Save"), changed, true)
+                    .when(changed, |button| button.tab_index(0).on_click(cx.listener(|shell, _, window, cx| {
+                        shell.save_update_network(window, cx);
+                    })))
+            ))
     }
 
     pub(super) fn confirm_app_update(&self, window: &mut Window, cx: &mut Context<Self>) {

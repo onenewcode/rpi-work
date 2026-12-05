@@ -167,8 +167,7 @@ impl Default for Preferences {
 
 impl Preferences {
     fn path() -> Option<PathBuf> {
-        work_viewmodel::connection::native_path()
-            .map(|path| path.with_file_name("gpui-settings.json"))
+        work_host::desktop_settings_path()
     }
 
     fn from_value(value: &Value) -> Self {
@@ -233,6 +232,7 @@ impl Preferences {
             "updateNetwork": {
                 "proxy": self.update_network.proxy().unwrap_or_default(),
                 "cdn": self.update_network.cdn().unwrap_or_default(),
+                "githubPrefix": self.update_network.github_prefix().unwrap_or_default(),
             },
             "detachedReview": self.detached_review,
             "notifyFinish": self.notify_finish,
@@ -292,6 +292,7 @@ enum Section {
     FeatureEntries,
     ChatIntegrations,
     Collaboration,
+    DownloadNetwork,
     Advanced,
     About,
 }
@@ -314,6 +315,7 @@ impl Section {
                     "settings-collaboration",
                     "laptop-phone",
                 ),
+                (Self::DownloadNetwork, "settings-download-network", "globe"),
                 (Self::Advanced, "settings-advanced", "file-text"),
             ],
         ),
@@ -356,6 +358,7 @@ impl Section {
             Self::FeatureEntries => locale.text("扩展功能入口", "Extension Feature Visibility"),
             Self::ChatIntegrations => locale.text("接入聊天软件", "Chat Integrations"),
             Self::Collaboration => locale.text("工作协同", "Collaboration"),
+            Self::DownloadNetwork => locale.text("下载网络", "Download Network"),
             Self::Advanced => locale.text("高级", "Advanced"),
             Self::About => locale.text("关于", "About"),
         }
@@ -392,6 +395,9 @@ impl Section {
             Self::ChatIntegrations => "飞书 企业微信 机器人 feishu lark wecom im-message",
             Self::Collaboration => {
                 "节点 地址 局域网 连接 分享 二维码 下载 App Android APK node connection download"
+            }
+            Self::DownloadNetwork => {
+                "代理 CDN 加速源 镜像 下载网络 gh-proxy GitHub proxy CDN mirror accelerator"
             }
             Self::Advanced => "高级设置 advanced",
             Self::About => {
@@ -604,7 +610,7 @@ impl Field {
                 "自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json"
             }
             Self::AppUpdate => {
-                "自动更新 更新日志 代理设置和 CDN 加速 检查 下载 安装 重启 版本 update version changelog proxy and cdn settings"
+                "自动更新 更新日志 检查 下载 安装 重启 版本 update version changelog"
             }
             Self::HostUpdate => "rpi 宿主 路径 rpi host runtime path",
         }
@@ -739,7 +745,6 @@ pub(super) struct Panel {
     pub(super) content_scroll: ScrollHandle,
     save_status: SaveStatus,
     pub(super) update_network_form: Option<version_controls::NetworkForm>,
-    update_network_button: FocusHandle,
     file: SettingsFile,
     _file_watcher: Option<Task<()>>,
     file_open_error: Option<String>,
@@ -820,7 +825,6 @@ impl Panel {
             content_scroll: ScrollHandle::new(),
             save_status: SaveStatus::Idle,
             update_network_form: None,
-            update_network_button: cx.focus_handle().tab_stop(true),
             file,
             _file_watcher: watcher,
             file_open_error: None,
@@ -916,6 +920,10 @@ impl Shell {
         self.preferences.automatic_updates
     }
 
+    pub(super) fn download_network(&self) -> &NetworkSettings {
+        &self.preferences.update_network
+    }
+
     pub(crate) fn sync_update_network(&self, cx: &mut Context<Self>) {
         Updates::set_network(self.preferences.update_network.clone(), cx);
     }
@@ -966,10 +974,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let git_enabled = self.preferences.entries.shows(Entry::Git);
+        let network = self.preferences.update_network.clone();
         if !self.settings.file.reload(read, &mut self.preferences) {
             return;
         }
         if self.settings.file.problem.is_none() {
+            if self.preferences.update_network != network {
+                self.settings.update_network_form = None;
+            }
             self.device_preferences_changed();
             if git_enabled != self.preferences.entries.shows(Entry::Git) {
                 self.reset_project_files(cx);
@@ -1273,7 +1285,7 @@ impl Shell {
             self.clear_resource_detail();
         }
         let panel = &mut self.settings;
-        if destination.section != Section::About {
+        if destination.section != Section::DownloadNetwork {
             panel.update_network_form = None;
         }
         panel.section = destination.section;
@@ -1709,7 +1721,6 @@ impl Shell {
                     // Keep model search independent of the settings navigation search.
                 } else if self.close_collaboration_modal(window, cx)
                     || self.close_rpi_host_modal(window, cx)
-                    || self.close_update_network(window, cx)
                 {
                     // Focus is restored by the modal close handler.
                 } else if self.settings_form_open() {
@@ -1741,7 +1752,6 @@ impl Shell {
                         .as_ref()
                         .or_else(|| self.collaboration_modal_focus())
                         .or_else(|| self.rpi_host_modal_focus())
-                        .or_else(|| self.update_network_modal_focus())
                 };
                 if let Some(scope) = modal_focus {
                     let initial = window.focused(cx);
@@ -1913,6 +1923,15 @@ impl Shell {
                     self.provider_settings(catalog_width, cx).into_any_element(),
                 )],
                 Section::Advanced => vec![self.settings_file_row(cx)],
+                Section::DownloadNetwork => {
+                    self.ensure_download_network_form(cx);
+                    vec![SettingsRow(
+                        None,
+                        self.download_network_settings(window, cx)
+                            .into_any_element(),
+                    )]
+                }
+
                 Section::Skills => vec![SettingsRow(
                     None,
                     self.resource_settings(section.resource_kinds(), cx)
@@ -2272,7 +2291,6 @@ impl Shell {
             .children(self.provider_modal(height, cx))
             .children(self.collaboration_modal(height, cx))
             .children(self.rpi_host_modal(height, cx))
-            .children(self.update_network_modal(height, window, cx))
     }
 
     pub(super) fn settings_modal(
@@ -2627,8 +2645,7 @@ impl Shell {
                     .on_click(
                         cx.listener(|shell, _, window, cx| shell.open_changelog(false, window, cx)),
                     ),
-                )
-                .child(self.update_network_button(cx));
+                );
         SettingsRow(
             Some(Field::AppUpdate),
             div()
@@ -3775,6 +3792,8 @@ mod tests {
                 Some(Field::SettingsFile),
             ),
             ("自动更新", Section::About, Some(Field::AppUpdate)),
+            ("下载网络", Section::DownloadNetwork, None),
+            ("gh-proxy", Section::DownloadNetwork, None),
             ("App updates", Section::About, Some(Field::AppUpdate)),
             ("飞书", Section::ChatIntegrations, None),
             ("wecom", Section::ChatIntegrations, None),

@@ -3,6 +3,11 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 pub use url::Url;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod network;
+#[cfg(not(target_arch = "wasm32"))]
+pub use network::{DESKTOP_SETTINGS_ENV, GITHUB_PREFIX_PRESETS, NetworkField, NetworkSettings};
+
 const DEFAULTS: &str = include_str!("../../../../config/downloads.json");
 
 fn defaults() -> &'static BTreeMap<String, Option<String>> {

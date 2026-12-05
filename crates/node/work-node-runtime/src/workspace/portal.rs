@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, process::Stdio, time::Duration};
-use work_downloads::{Url, append_path, optional_url, required_url};
+use work_downloads::{NetworkSettings, Url, append_path, optional_url, required_url};
 use work_node_api::api::{
     NativeKind, NativeManagement, NativeScope, PortalCatalog, PortalInstall, PortalInstallReceipt,
     PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
@@ -98,8 +98,15 @@ fn catalog_query(query: &PortalQuery) -> Result<Vec<(&'static str, String)>, Wor
         ("perPage", query.per_page.to_string()),
     ])
 }
-fn client() -> Result<reqwest::Client, WorkspaceError> {
-    reqwest::Client::builder()
+fn client(network: Option<&NetworkSettings>) -> Result<reqwest::Client, WorkspaceError> {
+    let builder = reqwest::Client::builder();
+    let builder = match network {
+        Some(network) => network
+            .configure(builder)
+            .map_err(|_| unavailable("portal download proxy unavailable"))?,
+        None => builder,
+    };
+    builder
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("rpi-work/", env!("CARGO_PKG_VERSION")))
@@ -174,6 +181,7 @@ fn installer(
     request: &PortalInstall,
     manifest: Option<&Url>,
     cdn: Option<&Url>,
+    network: Option<&NetworkSettings>,
 ) -> Result<tokio::process::Command, WorkspaceError> {
     validate_request(request)?;
     let mut command = rpi_extcore::process::background_command(executable);
@@ -200,6 +208,11 @@ fn installer(
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+    if let Some(network) = network {
+        command.envs(network.command_env());
+    } else if let Some(prefix) = std::env::var_os("RPI_GITHUB_DOWNLOAD_PREFIX") {
+        command.env("RPI_GITHUB_DOWNLOAD_PREFIX", prefix);
     }
     command
         .current_dir(stage)
@@ -447,8 +460,13 @@ impl LocalWorkspace {
         query: PortalQuery,
     ) -> Result<PortalCatalog, WorkspaceError> {
         let filters = catalog_query(&query)?;
-        let catalog: PortalCatalog =
-            fetch(client()?.get(endpoint(&query.kind, None)?).query(&filters)).await?;
+        let network = NetworkSettings::for_node();
+        let catalog: PortalCatalog = fetch(
+            client(network.as_ref())?
+                .get(endpoint(&query.kind, None)?)
+                .query(&filters),
+        )
+        .await?;
         if catalog.items.len() > query.per_page as usize || catalog.meta.page != query.page {
             return Err(unavailable("portal returned invalid pagination"));
         }
@@ -469,8 +487,9 @@ impl LocalWorkspace {
         } else {
             "extension"
         };
+        let network = NetworkSettings::for_node();
         let package: PortalPackage =
-            fetch(client()?.get(endpoint(catalog, Some(&request.name))?)).await?;
+            fetch(client(network.as_ref())?.get(endpoint(catalog, Some(&request.name))?)).await?;
         if package.name != request.name
             || package.version != request.version
             || package.repository != request.repository
@@ -489,7 +508,9 @@ impl LocalWorkspace {
                 "portal resource type changed or no prebuilt release is available",
             ));
         }
-        let (stage, source, provenance) = self.acquire_portal_release(&request).await?;
+        let (stage, source, provenance) = self
+            .acquire_portal_release(&request, network.as_ref())
+            .await?;
         let native = self
             .manage_resource_request(
                 project,
@@ -541,8 +562,9 @@ impl LocalWorkspace {
             }
             service
         };
+        let network = NetworkSettings::for_node();
         let package: PortalPackage =
-            fetch(client()?.get(endpoint("extension", Some(PROVIDER))?)).await?;
+            fetch(client(network.as_ref())?.get(endpoint("extension", Some(PROVIDER))?)).await?;
         if package.name != PROVIDER
             || package.repository != PROVIDERS_REPO
             || package.kind != "extension"
@@ -561,7 +583,9 @@ impl LocalWorkspace {
             trusted: true,
         };
         validate_request(&request)?;
-        let (stage, source, provenance) = self.acquire_portal_release(&request).await?;
+        let (stage, source, provenance) = self
+            .acquire_portal_release(&request, network.as_ref())
+            .await?;
         let Some(native) = self
             .install_global_extension(service, request.name, source, request.version.clone())
             .await?
@@ -588,6 +612,7 @@ impl LocalWorkspace {
     async fn acquire_portal_release(
         &self,
         request: &PortalInstall,
+        network: Option<&NetworkSettings>,
     ) -> Result<(PathBuf, PathBuf, Value), WorkspaceError> {
         let (manifest, cdn) = if request.kind == Some(NativeKind::Package) {
             let base =
@@ -624,6 +649,7 @@ impl LocalWorkspace {
             request,
             manifest.as_ref(),
             cdn.as_ref(),
+            network,
         )?;
         let output = if manifest.is_some() {
             std::fs::OpenOptions::new()
@@ -683,12 +709,15 @@ mod tests {
     fn command_is_structured_pinned_and_isolated() {
         let req = request();
         let cdn = Url::parse("https://mirror.test/extensions").unwrap();
+        let network =
+            NetworkSettings::parse("http://127.0.0.1:7890", "", "https://gh-proxy.org").unwrap();
         let command = installer(
             Path::new("/native/rpi"),
             Path::new("/owned/stage"),
             &req,
             None,
             Some(&cdn),
+            Some(&network),
         )
         .unwrap();
         let command = command.as_std();
@@ -709,6 +738,12 @@ mod tests {
             ]
         );
         let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+        for (key, value) in network.command_env() {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)),
+                Some(&Some(std::ffi::OsStr::new(value)))
+            );
+        }
         assert_eq!(
             env.get(std::ffi::OsStr::new("RPI_CODING_AGENT_DIR"))
                 .unwrap()
@@ -739,6 +774,7 @@ mod tests {
             &req,
             Some(&manifest),
             None,
+            Some(&NetworkSettings::default()),
         )
         .unwrap();
         assert_eq!(

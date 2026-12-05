@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use work_update::native::gpui::{NetworkField, NetworkSettings};
+use work_update::native::gpui::NetworkSettings;
 
 use super::super::navigation::{Layout, SessionOrder};
 use super::{Locale, Preferences, avatars::Avatars};
@@ -240,24 +240,7 @@ fn validate(value: &Value) -> io::Result<()> {
 }
 
 pub(super) fn read_update_network(value: Option<&Value>) -> io::Result<NetworkSettings> {
-    let Some(value) = value else {
-        return Ok(NetworkSettings::default());
-    };
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid("updateNetwork 必须是 JSON 对象。"))?;
-    let address = |key| match object.get(key) {
-        Some(value) => value
-            .as_str()
-            .ok_or_else(|| invalid(format!("updateNetwork.{key} 必须是字符串。"))),
-        None => Ok(""),
-    };
-    NetworkSettings::parse(address("proxy")?, address("cdn")?).map_err(|field| {
-        invalid(match field {
-            NetworkField::Proxy => "updateNetwork.proxy 必须是有效的代理地址。",
-            NetworkField::Cdn => "updateNetwork.cdn 必须是有效的 HTTPS 下载根地址。",
-        })
-    })
+    NetworkSettings::from_json(value).map_err(invalid)
 }
 
 fn one_of(object: &Value, key: &str, options: &[&str]) -> io::Result<()> {
@@ -370,10 +353,12 @@ mod tests {
         let network = NetworkSettings::parse(
             "http://127.0.0.1:7890",
             "https://cdn.example.test/rpi-work/releases",
+            "https://gh-proxy.com/",
         )
         .unwrap();
         preferences.update_network = network.clone();
         file.save(&mut preferences).unwrap();
+        assert_eq!(NetworkSettings::read_desktop(&path), network);
 
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         assert!(preferences.update_network == network);
@@ -387,10 +372,10 @@ mod tests {
         assert!(file.problem.is_some());
         assert!(preferences.update_network == network);
 
-        preferences.update_network = NetworkSettings::default();
+        preferences.update_network = NetworkSettings::direct();
         file.save(&mut preferences).unwrap();
         let (_, preferences) = SettingsFile::load(Some(path));
-        assert!(preferences.update_network == NetworkSettings::default());
+        assert_eq!(preferences.update_network, NetworkSettings::direct());
         assert!(!preferences.automatic_updates);
     }
 

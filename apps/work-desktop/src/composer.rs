@@ -272,9 +272,13 @@ impl Shell {
 
     pub(super) fn focused_update_network_field(&self, window: &Window) -> Option<NetworkField> {
         let form = self.settings.update_network_form.as_ref()?;
-        [NetworkField::Proxy, NetworkField::Cdn]
-            .into_iter()
-            .find(|field| form.input(*field).focus.is_focused(window))
+        [
+            NetworkField::Proxy,
+            NetworkField::Cdn,
+            NetworkField::GitHubPrefix,
+        ]
+        .into_iter()
+        .find(|field| form.input(*field).focus.is_focused(window))
     }
 
     fn input_is_marked(&self, field: InputField) -> bool {
@@ -1252,6 +1256,7 @@ impl Element for InputElement {
                 match field {
                     NetworkField::Proxy => "http://127.0.0.1:7890",
                     NetworkField::Cdn => "https://cdn.example.com/rpi-work/releases",
+                    NetworkField::GitHubPrefix => "https://mirror.example.com/",
                 }
                 .into()
             } else if self.field == InputField::ProviderSearch {

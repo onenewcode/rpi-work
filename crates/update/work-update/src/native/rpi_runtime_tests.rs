@@ -146,6 +146,9 @@ fn no_staging(directory: &Path) -> bool {
     })
 }
 
+static DIRECT_NETWORK: std::sync::LazyLock<NetworkSettings> =
+    std::sync::LazyLock::new(NetworkSettings::direct);
+
 #[tokio::test]
 async fn verified_preparation_keeps_old_binary_until_atomic_activation() {
     let root = tempfile::tempdir().unwrap();
@@ -164,6 +167,7 @@ async fn verified_preparation_keeps_old_binary_until_atomic_activation() {
         root.path().into(),
         lock_install(root.path()).unwrap(),
         fixture_client(),
+        &DIRECT_NETWORK,
         |event| events.push(event),
     )
     .await
@@ -190,6 +194,7 @@ async fn verified_preparation_keeps_old_binary_until_atomic_activation() {
         root.path().into(),
         lock_install(root.path()).unwrap(),
         fixture_client(),
+        &DIRECT_NETWORK,
         |_| {},
     )
     .await
@@ -222,6 +227,7 @@ async fn a_versioned_update_keeps_the_current_executable_and_selects_under_lock(
         root.path().into(),
         lock_install(root.path()).unwrap(),
         fixture_client(),
+        &DIRECT_NETWORK,
         |_| {},
     )
     .await
@@ -256,6 +262,7 @@ async fn invalid_digest_and_checksum_leave_existing_runtime_and_release_lock() {
         root.path().into(),
         lock_install(root.path()).unwrap(),
         fixture_client(),
+        &DIRECT_NETWORK,
         |_| {},
     )
     .await;
@@ -266,6 +273,7 @@ async fn invalid_digest_and_checksum_leave_existing_runtime_and_release_lock() {
         root.path().into(),
         lock_install(root.path()).unwrap(),
         fixture_client(),
+        &DIRECT_NETWORK,
         |_| {},
     )
     .await;
@@ -290,6 +298,7 @@ async fn interrupted_download_cleans_staging_and_can_be_retried() {
         directory,
         lock,
         fixture_client(),
+        &DIRECT_NETWORK,
         move |event| {
             if matches!(event, RuntimeInstallProgress::Downloading { received, .. } if received > 0)
             {
@@ -321,6 +330,7 @@ async fn interrupted_download_cleans_staging_and_can_be_retried() {
         root.path().into(),
         lock_install(root.path()).unwrap(),
         fixture_client(),
+        &DIRECT_NETWORK,
         |_| {},
     )
     .await

@@ -12,6 +12,7 @@ mod local_node;
 pub mod node_client;
 pub mod plugins;
 pub mod setup;
+pub use work_downloads::GITHUB_PREFIX_PRESETS;
 
 /// Connect to the supervised node, or to an owner started by a library caller.
 #[must_use]
@@ -24,4 +25,10 @@ pub fn client() -> Option<work_client::WorkspaceClient> {
             work_client::LocalWorkspace::from_node_owner(owner),
         ))
     })
+}
+
+/// Shared preference file owned by the desktop, including download settings.
+#[must_use]
+pub fn desktop_settings_path() -> Option<std::path::PathBuf> {
+    work_client::native_config_directory().map(|root| root.join("gpui-settings.json"))
 }
