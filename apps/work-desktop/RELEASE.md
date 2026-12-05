@@ -1,4 +1,4 @@
-## WorkrPi v0.1.41
+## WorkrPi v0.1.42
 
 ### 桌面体验
 
@@ -11,4 +11,4 @@
 
 - macOS、Windows 和 Linux 各提供 x64 与 arm64 桌面安装包，文件名以 `WorkrPi-` 开头。发布页也提供独立 CLI 和 Android ARM64 安装包。各安装包均提供 SHA-256 校验。
 
-[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.39...v0.1.41)
+[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.39...v0.1.42)

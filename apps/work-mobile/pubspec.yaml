@@ -1,7 +1,7 @@
 name: work_mobile
 description: RpiWork for Android and iOS.
 publish_to: none
-version: 0.1.41+14101
+version: 0.1.42+14201
 
 environment:
   sdk: ^3.14.0

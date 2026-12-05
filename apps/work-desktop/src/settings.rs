@@ -380,7 +380,9 @@ impl Section {
             Self::Shortcuts => "快捷键 shortcut keyboard",
             Self::Archives => "归档 恢复 archive",
             Self::Skills => "skill",
-            Self::ResourceCatalog => "技能 扩展 插件 软件包 skill extension package packages plugin",
+            Self::ResourceCatalog => {
+                "技能 扩展 插件 软件包 skill extension package packages plugin"
+            }
             Self::ResourceConfiguration => {
                 "项目资源配置 会话资源配置 扩展 导入技能 主包 project resource configuration conversation resources package packages extension import skill"
             }
