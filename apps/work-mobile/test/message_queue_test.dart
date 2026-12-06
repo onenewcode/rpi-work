@@ -16,17 +16,17 @@ const _message = '  queued text\nwith formatting';
 
 void main() {
   for (final scenario in [
-    'steer',
-    'idle after cancellation',
+    'send next',
+    'restore draft',
+    'remove',
     'consumed',
-    'steer rejected',
     'cancellation unconfirmed',
-    'steer unconfirmed',
   ]) {
-    testWidgets('Send now: $scenario', (tester) async {
+    testWidgets('Follow-up action: $scenario', (tester) async {
       final mutations = <Json>[];
-      final prompted = <String>[];
-      var running = true;
+      final prioritized = <PriorityMessage>[];
+      final copies = <PriorityMessage>[];
+      final restored = <String>[];
       var queued = true;
       final node = (await tester.runAsync(
         () => _node((input) {
@@ -42,7 +42,6 @@ void main() {
               });
             case 'cancel_queued':
               mutations.add(input);
-              if (scenario == 'idle after cancellation') running = false;
               queued = false;
               return _reply(command, {
                 'entryId': scenario == 'cancellation unconfirmed'
@@ -52,38 +51,42 @@ void main() {
                     ? 'alreadyconsumed'
                     : 'cancelled',
               });
-            case 'queue_message':
-              mutations.add(input);
-              return _reply(
-                command,
-                scenario == 'steer unconfirmed'
-                    ? const {}
-                    : {'accepted': scenario != 'steer rejected'},
-              );
             default:
               throw StateError('Unexpected command: $command');
           }
         }),
       ))!;
+      final updates = ValueNotifier(0);
+      addTearDown(updates.dispose);
       await tester.pumpWidget(
         MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: TextButton(
-                onPressed: () => showMessageQueue(
-                  context,
-                  node: node,
-                  sessionId: _session,
-                  commands: const {
-                    'get_queue',
-                    'cancel_queued',
-                    'queue_message',
-                    'prompt',
-                  },
-                  canMutate: () => true,
-                  isRunning: () => running,
-                  sendWhenIdle: (text) async => prompted.add(text),
-                  restoreDraft: (_) => true,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => Scaffold(
+                      body: MessageQueuePanel(
+                        node: node,
+                        sessionId: _session,
+                        commands: const {
+                          'get_queue',
+                          'cancel_queued',
+                          'prompt',
+                        },
+                        canMutate: () => true,
+                        priority: const [],
+                        prioritize: prioritized.add,
+                        removePriority: (_) {},
+                        keepCopy: copies.add,
+                        restoreDraft: restored.add,
+                        authorizationLost: () =>
+                            fail('Unexpected authorization loss'),
+                        updates: updates,
+                        maxListHeight: 132,
+                      ),
+                    ),
+                  ),
                 ),
                 child: const Text('Open'),
               ),
@@ -92,34 +95,33 @@ void main() {
         ),
       );
 
-      final send = find.widgetWithText(TextButton, '立即发送');
-      await _tapAndWait(tester, find.text('Open'), send);
-      final result = switch (scenario) {
-        'steer' => '已加入当前运行的引导队列。',
-        'idle after cancellation' => '节点已接受发送。',
-        'consumed' => '节点已领取这条消息。',
-        'steer rejected' => '节点拒绝了立即发送。',
-        _ => '保留的消息副本',
-      };
-      await _tapAndWait(tester, send, find.text(result));
+      final action = find.byTooltip(switch (scenario) {
+        'restore draft' => '放回草稿',
+        'remove' => '移除',
+        _ => '立即发送',
+      });
+      await _tapAndWait(
+        tester,
+        find.text('Open'),
+        () => action.evaluate().isNotEmpty,
+      );
+      await _tapAndWait(tester, action, () => action.evaluate().isEmpty);
       expect(mutations, [
         {'type': 'cancel_queued', 'entryId': 'q1'},
-        if (scenario.startsWith('steer'))
-          {'type': 'queue_message', 'message': _message, 'deliverAs': 'steer'},
       ]);
-      expect(prompted, [if (scenario == 'idle after cancellation') _message]);
-      if (scenario == 'steer rejected' || scenario.endsWith('unconfirmed')) {
-        expect(
-          tester.widget<TextField>(find.byType(TextField)).controller!.text,
-          _message,
-        );
-        final requeue = find.widgetWithText(FilledButton, '重新排队');
-        expect(
-          tester.widget<FilledButton>(requeue).onPressed != null,
-          scenario == 'steer rejected',
-        );
+      expect(prioritized.map((item) => item.text), [
+        if (scenario == 'send next') _message,
+      ]);
+      expect(restored, [if (scenario == 'restore draft') _message]);
+      if (scenario == 'consumed') {
+        expect(find.text('节点已领取这条消息。'), findsOneWidget);
+      }
+      if (scenario == 'cancellation unconfirmed') {
+        expect(find.text('消息已离开队列，请到会话中核对。'), findsOneWidget);
+        expect(copies.single.text, _message);
+        expect(copies.single.stage, PriorityMessageStage.recallUnconfirmed);
       } else {
-        expect(find.byType(TextField), findsNothing);
+        expect(copies, isEmpty);
       }
     });
   }
@@ -184,17 +186,17 @@ void main() {
 Future<void> _tapAndWait(
   WidgetTester tester,
   Finder target,
-  Finder ready,
+  bool Function() ready,
 ) async {
   final progress = find.byType(LinearProgressIndicator);
   await tester.runAsync(() async {
     await tester.tap(target);
     for (var attempt = 0; attempt < 100; attempt++) {
       await tester.pump(const Duration(milliseconds: 50));
-      if (ready.evaluate().isNotEmpty && progress.evaluate().isEmpty) return;
+      if (ready() && progress.evaluate().isEmpty) return;
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    expect(ready, findsOneWidget);
+    expect(ready(), isTrue);
     expect(progress, findsNothing);
   });
   await tester.pumpAndSettle();

@@ -38,12 +38,52 @@ enum RuntimePicker {
       commands.contains(setCommand);
 }
 
+sealed class RuntimeChoice {
+  const RuntimeChoice(this.picker);
+
+  final RuntimePicker picker;
+
+  bool matches(RuntimeSummary? summary);
+  Future<void> apply(WorkNode node, String id);
+}
+
+class ModelChoice extends RuntimeChoice {
+  const ModelChoice(this.model) : super(RuntimePicker.model);
+
+  final RuntimeModel model;
+
+  @override
+  bool matches(RuntimeSummary? summary) =>
+      summary?.provider == model.provider && summary?.modelId == model.id;
+
+  @override
+  Future<void> apply(WorkNode node, String id) =>
+      node.setRuntimeModel(id, model);
+}
+
+class ThinkingChoice extends RuntimeChoice {
+  const ThinkingChoice(this.level) : super(RuntimePicker.thinking);
+
+  final String level;
+
+  @override
+  bool matches(RuntimeSummary? summary) => summary?.thinkingLevel == level;
+
+  @override
+  Future<void> apply(WorkNode node, String id) =>
+      node.setRuntimeThinking(id, level);
+}
+
 Future<void> showRuntimePanel(
   BuildContext context, {
   required WorkNode node,
   required String sessionId,
   required Set<String> commands,
   required bool Function() canWrite,
+  required bool Function() canChoose,
+  required ValueChanged<RuntimeChoice> choose,
+  required Map<RuntimePicker, RuntimeChoice> pendingChoices,
+  VoidCallback? discardPending,
   VoidCallback? authorizationLost,
   VoidCallback? changed,
   String? lastCompactionSummary,
@@ -54,6 +94,10 @@ Future<void> showRuntimePanel(
     sessionId: sessionId,
     commands: Set.unmodifiable(commands),
     canWrite: canWrite,
+    canChoose: canChoose,
+    choose: choose,
+    pendingChoices: pendingChoices,
+    discardPending: discardPending,
     authorizationLost: authorizationLost,
     changed: changed,
     lastCompactionSummary: lastCompactionSummary,
@@ -89,6 +133,10 @@ class _RuntimePanel extends StatefulWidget {
     required this.sessionId,
     required this.commands,
     required this.canWrite,
+    required this.canChoose,
+    required this.choose,
+    required this.pendingChoices,
+    this.discardPending,
     this.authorizationLost,
     this.changed,
     this.lastCompactionSummary,
@@ -99,6 +147,10 @@ class _RuntimePanel extends StatefulWidget {
   final String sessionId;
   final Set<String> commands;
   final bool Function() canWrite;
+  final bool Function() canChoose;
+  final ValueChanged<RuntimeChoice> choose;
+  final Map<RuntimePicker, RuntimeChoice> pendingChoices;
+  final VoidCallback? discardPending;
   final VoidCallback? authorizationLost;
   final VoidCallback? changed;
   final String? lastCompactionSummary;
@@ -134,6 +186,7 @@ const _compactionUnconfirmed = (
 class _RuntimePanelState extends State<_RuntimePanel> {
   final _instructions = TextEditingController();
   final _errors = <_RuntimeRead, NodeException>{};
+  late RuntimePicker? _picker = widget.picker;
   RuntimeConfiguration? _config;
   RuntimeSummary? _summary;
   List<RuntimeModel>? _models;
@@ -228,7 +281,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       () async {
         _models =
             rpi &&
-                widget.picker != RuntimePicker.thinking &&
+                _picker != RuntimePicker.thinking &&
                 _supports(RuntimePicker.model.listCommand)
             ? await _read(_RuntimeRead.models, () => _node.runtimeModels(_id))
             : null;
@@ -236,7 +289,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       () async {
         _levels =
             rpi &&
-                widget.picker != RuntimePicker.model &&
+                _picker != RuntimePicker.model &&
                 _supports(RuntimePicker.thinking.listCommand)
             ? await _read(
                 _RuntimeRead.thinking,
@@ -292,34 +345,38 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               );
             }
           });
-          if (widget.picker != null &&
-              acknowledged &&
-              _notice == null &&
-              ModalRoute.of(context)?.isCurrent == true) {
-            widget.changed?.call();
-            Navigator.of(context).pop();
-          }
         }
       }
     }
   }
 
-  bool _isCurrentModel(RuntimeModel model) =>
-      _summary?.modelId == model.id && _summary?.provider == model.provider;
+  bool _canChoose(RuntimePicker picker) =>
+      !_reading &&
+      !_writing &&
+      !_expired &&
+      _supports(picker.setCommand) &&
+      widget.canChoose();
 
-  bool _isCurrentLevel(String level) => _summary?.thinkingLevel == level;
+  bool _isCurrentModel(RuntimeModel model) {
+    final pending = widget.pendingChoices[RuntimePicker.model];
+    return pending is ModelChoice
+        ? pending.model.provider == model.provider &&
+              pending.model.id == model.id
+        : ModelChoice(model).matches(_summary);
+  }
 
-  Future<void> _setModel(RuntimeModel model) => _write(
-    () => _node.setRuntimeModel(_id, model),
-    command: RuntimePicker.model.setCommand,
-    confirmed: () => _isCurrentModel(model),
-  );
+  bool _isCurrentLevel(String level) {
+    final pending = widget.pendingChoices[RuntimePicker.thinking];
+    return pending is ThinkingChoice
+        ? pending.level == level
+        : ThinkingChoice(level).matches(_summary);
+  }
 
-  Future<void> _setLevel(String level) => _write(
-    () => _node.setRuntimeThinking(_id, level),
-    command: RuntimePicker.thinking.setCommand,
-    confirmed: () => _isCurrentLevel(level),
-  );
+  void _select(RuntimeChoice choice) {
+    if (!_canChoose(choice.picker)) return;
+    widget.choose(choice);
+    if (ModalRoute.of(context)?.isCurrent == true) Navigator.of(context).pop();
+  }
 
   Future<void> _chooseModel() async {
     final models = _models;
@@ -332,7 +389,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       searchTerms: (item) => item.id,
       selected: _isCurrentModel,
     );
-    if (mounted && selected != null) await _setModel(selected);
+    if (mounted && selected != null) _select(ModelChoice(selected));
   }
 
   Future<void> _chooseLevel() async {
@@ -344,7 +401,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       label: (context, level) => runtimeThinkingLabel(level, context: context),
       selected: _isCurrentLevel,
     );
-    if (mounted && selected != null) await _setLevel(selected);
+    if (mounted && selected != null) _select(ThinkingChoice(selected));
   }
 
   Future<void> _chooseOption(RuntimeOption option) async {
@@ -504,7 +561,10 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   }
 
   Widget _buildPicker(RuntimePicker picker) {
-    final enabled = _canEdit(command: picker.setCommand);
+    final enabled = _canChoose(picker);
+    final alternate = picker == RuntimePicker.model
+        ? RuntimePicker.thinking
+        : RuntimePicker.model;
     final count = picker == RuntimePicker.model
         ? _models?.length
         : _levels?.length;
@@ -520,6 +580,21 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
               ),
+              if (alternate.supportedBy(widget.commands))
+                IconButton(
+                  tooltip: alternate.titleFor(context),
+                  icon: Icon(
+                    alternate == RuntimePicker.model
+                        ? Icons.memory
+                        : Icons.psychology_outlined,
+                  ),
+                  onPressed: _reading || _writing || _expired
+                      ? null
+                      : () {
+                          _picker = alternate;
+                          unawaited(_refresh());
+                        },
+                ),
               IconButton(
                 tooltip: context.tr('刷新', 'Refresh'),
                 icon: const Icon(Icons.refresh),
@@ -538,15 +613,23 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             _errors.isEmpty &&
             count != null &&
             count > 0 &&
-            !enabled &&
-            !_writing)
+            enabled &&
+            _summary?.busy == true)
           ListTile(
             title: Text(
               context.tr(
-                '会话当前无法切换，请在空闲时重试。',
-                'Session settings can be changed when the session is idle.',
+                '所选配置将在会话空闲后应用。',
+                'Your selection will apply when the session is idle.',
               ),
             ),
+          ),
+        if (widget.pendingChoices.isNotEmpty && widget.discardPending != null)
+          TextButton(
+            onPressed: () {
+              widget.discardPending?.call();
+              Navigator.of(context).pop();
+            },
+            child: Text(context.tr('取消待应用设置', 'Discard pending settings')),
           ),
         if (_notice case (final chinese, final english))
           ListTile(title: Text(context.tr(chinese, english))),
@@ -569,7 +652,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                       groupBy: (item) => item.provider,
                       searchTerms: (item) => item.id,
                       selected: _isCurrentModel,
-                      choose: enabled ? _setModel : null,
+                      choose: enabled
+                          ? (model) => _select(ModelChoice(model))
+                          : null,
                     ),
                   RuntimePicker.thinking when _levels?.isNotEmpty == true =>
                     _RuntimeChoices<String>(
@@ -577,7 +662,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                       label: (context, level) =>
                           runtimeThinkingLabel(level, context: context),
                       selected: _isCurrentLevel,
-                      choose: enabled ? _setLevel : null,
+                      choose: enabled
+                          ? (level) => _select(ThinkingChoice(level))
+                          : null,
                     ),
                   _ =>
                     _reading
@@ -598,7 +685,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.picker case final picker?) return _buildPicker(picker);
+    if (_picker case final picker?) return _buildPicker(picker);
     final summary = _summary;
     final models = _models;
     final levels = _levels;
@@ -614,10 +701,11 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   'The node did not report the current model',
                 ),
           ),
-          trailing: models?.isNotEmpty == true && _canEdit(command: 'set_model')
+          trailing:
+              models?.isNotEmpty == true && _canChoose(RuntimePicker.model)
               ? const Icon(Icons.chevron_right)
               : null,
-          onTap: models?.isNotEmpty == true && _canEdit(command: 'set_model')
+          onTap: models?.isNotEmpty == true && _canChoose(RuntimePicker.model)
               ? _chooseModel
               : null,
         ),
@@ -636,13 +724,11 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   ),
           ),
           trailing:
-              levels?.isNotEmpty == true &&
-                  _canEdit(command: 'set_thinking_level')
+              levels?.isNotEmpty == true && _canChoose(RuntimePicker.thinking)
               ? const Icon(Icons.chevron_right)
               : null,
           onTap:
-              levels?.isNotEmpty == true &&
-                  _canEdit(command: 'set_thinking_level')
+              levels?.isNotEmpty == true && _canChoose(RuntimePicker.thinking)
               ? _chooseLevel
               : null,
         ),

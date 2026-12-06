@@ -4,141 +4,105 @@ import 'package:flutter/foundation.dart';
 // Match the framework Material widgets used by the app.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import '../node/work_node.dart';
 import '../work_controls.dart' show workNodeErrorTranslation;
 import '../work_language.dart';
 
-typedef _QueueText = (String, String);
+enum PriorityMessageStage { waiting, sending, paused, recallUnconfirmed }
 
-class QueuedSendUnavailable extends NodeException {
-  const QueuedSendUnavailable() : super('会话当前无法开始新一轮。');
+class PriorityMessage {
+  PriorityMessage(this.text, {this.stage = PriorityMessageStage.waiting});
+
+  final String text;
+  PriorityMessageStage stage;
 }
 
-Future<void> showMessageQueue(
-  BuildContext context, {
-  required WorkNode node,
-  required String sessionId,
-  required Set<String> commands,
-  required bool Function() canMutate,
-  bool Function()? isRunning,
-  Future<void> Function(String)? sendWhenIdle,
-  Future<bool> Function(String, String)? enqueue,
-  VoidCallback? authorizationLost,
-  required bool Function(String) restoreDraft,
-  ValueListenable<int>? updates,
-}) => Navigator.of(context).push<void>(
-  MaterialPageRoute<void>(
-    fullscreenDialog: true,
-    builder: (_) => _MessageQueue(
-      node: node,
-      sessionId: sessionId,
-      commands: commands,
-      canMutate: canMutate,
-      isRunning: isRunning,
-      sendWhenIdle: sendWhenIdle,
-      enqueue: enqueue,
-      authorizationLost: authorizationLost,
-      restoreDraft: restoreDraft,
-      updates: updates,
-    ),
-  ),
-);
-
-class _MessageQueue extends StatefulWidget {
-  const _MessageQueue({
+class MessageQueuePanel extends StatefulWidget {
+  const MessageQueuePanel({
+    super.key,
     required this.node,
     required this.sessionId,
     required this.commands,
     required this.canMutate,
-    required this.isRunning,
-    required this.sendWhenIdle,
-    required this.enqueue,
-    required this.authorizationLost,
     required this.restoreDraft,
+    required this.priority,
+    required this.prioritize,
+    required this.removePriority,
+    required this.keepCopy,
+    required this.authorizationLost,
     required this.updates,
+    required this.maxListHeight,
+    this.pendingResume = false,
+    this.resume,
   });
 
   final WorkNode node;
   final String sessionId;
   final Set<String> commands;
   final bool Function() canMutate;
-  final bool Function()? isRunning;
-  // The conversation checks idle admission and throws NodeException on failure.
-  final Future<void> Function(String)? sendWhenIdle;
-  final Future<bool> Function(String, String)? enqueue;
-  final VoidCallback? authorizationLost;
-  final bool Function(String) restoreDraft;
-  final ValueListenable<int>? updates;
+  final void Function(String) restoreDraft;
+  final List<PriorityMessage> priority;
+  final void Function(PriorityMessage) prioritize;
+  final void Function(PriorityMessage) removePriority;
+  final void Function(PriorityMessage) keepCopy;
+  final VoidCallback authorizationLost;
+  final ValueListenable<int> updates;
+  final double maxListHeight;
+  final bool pendingResume;
+  final VoidCallback? resume;
 
   @override
-  State<_MessageQueue> createState() => _MessageQueueState();
+  State<MessageQueuePanel> createState() => _MessageQueuePanelState();
 }
 
-class _MessageQueueState extends State<_MessageQueue> {
+enum _QueueAction { send, edit, remove }
+
+class _MessageQueuePanelState extends State<MessageQueuePanel> {
   static final _uncertainCancellations = Expando<Map<String, Set<String>>>();
 
-  final _editor = TextEditingController();
   late final Set<String> _uncertainEntries =
       (_uncertainCancellations[widget.node] ??= {}).putIfAbsent(
         widget.sessionId,
         () => {},
       );
-  List<QueuedMessage>? _items;
-  QueuedMessage? _editing;
-  _QueueText? _readError;
-  _QueueText? _notice;
+  List<QueuedMessage> _items = const [];
+  (String, String)? _readError;
+  (String, String)? _notice;
+  bool _collapsed = false;
   bool _reading = false;
   bool _refreshRequested = false;
   bool _writing = false;
-  bool _authorizationExpired = false;
-  bool _replacementUnconfirmed = false;
 
-  bool get _canRead =>
-      !_authorizationExpired && widget.commands.contains('get_queue');
+  bool get _canRead => widget.commands.contains('get_queue');
 
-  bool _canWrite(String command) =>
+  bool get _canCancel =>
+      _canRead &&
+      widget.commands.contains('cancel_queued') &&
       widget.canMutate() &&
-      widget.commands.contains(command) &&
-      !_authorizationExpired &&
-      !_writing;
-
-  bool _canCancel(QueuedMessage item) =>
-      _canWrite('cancel_queued') &&
       !_reading &&
-      _readError == null &&
-      _editing == null &&
-      item.isPending &&
-      !_uncertainEntries.contains(item.entryId) &&
-      (_items?.contains(item) ?? false);
-
-  bool get _supportsSendNow =>
-      widget.isRunning != null &&
-      (widget.commands.contains('queue_message') ||
-          (widget.commands.contains('prompt') && widget.sendWhenIdle != null));
-
-  bool _canDeliverNow(bool running) => running
-      ? widget.commands.contains('queue_message')
-      : widget.commands.contains('prompt') && widget.sendWhenIdle != null;
-
-  bool _canSendNow(QueuedMessage item) =>
-      _supportsSendNow &&
-      item.canEdit &&
-      _canCancel(item) &&
-      _canDeliverNow(widget.isRunning!());
+      !_writing &&
+      _readError == null;
 
   @override
   void initState() {
     super.initState();
-    widget.updates?.addListener(_requestRefresh);
+    widget.updates.addListener(_requestRefresh);
     _requestRefresh();
   }
 
   @override
+  void didUpdateWidget(covariant MessageQueuePanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_canRead && !oldWidget.commands.contains('get_queue')) {
+      _requestRefresh();
+    }
+  }
+
+  @override
   void dispose() {
-    widget.updates?.removeListener(_requestRefresh);
-    _editor.dispose();
+    widget.updates.removeListener(_requestRefresh);
     super.dispose();
   }
 
@@ -156,12 +120,11 @@ class _MessageQueueState extends State<_MessageQueue> {
         final items = await widget.node.getQueue(widget.sessionId);
         if (!mounted) return;
         setState(() {
-          _items = items;
+          _items = items.where((item) => item.isPending).toList();
           _readError = null;
           if (_uncertainEntries.isNotEmpty) {
-            final stillPending = items.any(
-              (item) =>
-                  item.isPending && _uncertainEntries.contains(item.entryId),
+            final stillPending = _items.any(
+              (item) => _uncertainEntries.contains(item.entryId),
             );
             _uncertainEntries.clear();
             _notice = stillPending
@@ -170,69 +133,83 @@ class _MessageQueueState extends State<_MessageQueue> {
                     'The message is still in the queue after refreshing.',
                   )
                 : (
-                    '刷新后已离开待处理队列。',
-                    'The message is no longer in the pending queue after refreshing.',
+                    '消息已离开队列，请到会话中核对。',
+                    'The message left the queue. Check the conversation.',
                   );
           }
         });
       } on NodeException catch (error) {
         if (!mounted) return;
-        setState(() => _readError = _errorMessage(error));
-        _handleAuthorization(error);
+        setState(() => _readError = workNodeErrorTranslation(error));
+        if (error.authorizationLost) {
+          _refreshRequested = false;
+          widget.authorizationLost();
+        }
       }
     } while (_refreshRequested && _canRead);
     if (mounted) setState(() => _reading = false);
   }
 
-  _QueueText _errorMessage(NodeException error) => switch (error) {
-    _ when error.authorizationLost => (
-      '节点授权已结束。',
-      'Node authorization expired.',
-    ),
-    QueuedSendUnavailable() => (
-      error.message,
-      'This session cannot start a new turn right now.',
-    ),
-    _ => workNodeErrorTranslation(error),
-  };
-
-  void _handleAuthorization(NodeException error) {
-    if (!error.authorizationLost || _authorizationExpired) return;
-    setState(() => _authorizationExpired = true);
-    if (_editing == null) _closeAfterAuthorizationLoss();
-  }
-
-  bool _closeAfterAuthorizationLoss() {
-    final notify = widget.authorizationLost;
-    if (!_authorizationExpired || notify == null) return false;
-    final route = ModalRoute.of(context);
-    if (route != null && route.isActive) {
-      route.navigator?.removeRoute(route);
-    }
-    notify();
-    return true;
-  }
-
-  Future<void> _write(
-    Future<void> Function() action, {
-    required _QueueText uncertainMessage,
-    VoidCallback? onUncertain,
-  }) async {
+  Future<void> _actOnNodeItem(QueuedMessage item, _QueueAction action) async {
+    if (!_canCancel || !_items.contains(item)) return;
+    final restore = widget.restoreDraft;
+    final prioritize = widget.prioritize;
+    final keepCopy = widget.keepCopy;
     setState(() {
       _writing = true;
       _notice = null;
     });
     try {
-      await action();
-    } on NodeException catch (error) {
+      final outcome = await widget.node.cancelQueued(
+        widget.sessionId,
+        item.entryId,
+      );
+      if (outcome == QueueCancellation.cancelled) {
+        // Complete the transfer even if the user opened another session while
+        // the cancellation was in flight. The callbacks own the session draft.
+        switch (action) {
+          case _QueueAction.send:
+            prioritize(PriorityMessage(item.text));
+          case _QueueAction.edit:
+            restore(item.text);
+          case _QueueAction.remove:
+            break;
+        }
+      }
       if (!mounted) return;
       setState(() {
-        if (error.outcomeUnknown) onUncertain?.call();
-        _notice = error.outcomeUnknown
-            ? uncertainMessage
-            : _errorMessage(error);
+        _items.remove(item);
+        _notice = switch (outcome) {
+          QueueCancellation.alreadyCleared => (
+            '这条消息已被清除。',
+            'This message was already cleared.',
+          ),
+          QueueCancellation.alreadyConsumed => (
+            '节点已领取这条消息。',
+            'The node has already claimed this message.',
+          ),
+          QueueCancellation.cancelled => null,
+        };
       });
-      _handleAuthorization(error);
+    } on NodeException catch (error) {
+      if (error.outcomeUnknown) {
+        _uncertainEntries.add(item.entryId);
+        if (action != _QueueAction.remove) {
+          keepCopy(
+            PriorityMessage(
+              item.text,
+              stage: PriorityMessageStage.recallUnconfirmed,
+            ),
+          );
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _notice = error.outcomeUnknown
+            ? ('正在核对撤回结果…', 'Checking the recall outcome…')
+            : workNodeErrorTranslation(error);
+      });
+      if (error.authorizationLost) widget.authorizationLost();
     } finally {
       if (mounted) {
         setState(() => _writing = false);
@@ -241,388 +218,209 @@ class _MessageQueueState extends State<_MessageQueue> {
     }
   }
 
-  Future<bool> _confirm(
-    _QueueText title,
-    _QueueText message,
-    _QueueText label,
-  ) async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(context.tr(title.$1, title.$2)),
-          content: Text(context.tr(message.$1, message.$2)),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(context.tr('返回', 'Back')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(context.tr(label.$1, label.$2)),
-            ),
-          ],
-        ),
-      ) ==
-      true;
-
-  Future<void> _cancel(QueuedMessage item, {required bool edit}) async {
-    final confirmed = await _confirm(
-      edit
-          ? ('撤回并编辑消息？', 'Recall and edit this message?')
-          : ('移除排队消息？', 'Remove this queued message?'),
-      edit
-          ? (
-              '撤回成功后可编辑消息，再选择重新排队或带回输入框。',
-              'After recalling the message, you can edit it and requeue it or return it to the composer.',
-            )
-          : (
-              '这条消息将从待处理队列中移除。',
-              'This message will be removed from the pending queue.',
-            ),
-      edit ? ('撤回并编辑', 'Recall and edit') : ('移除', 'Remove'),
-    );
-    if (!confirmed || !mounted || !_canCancel(item)) return;
-    await _write(
-      () async {
-        final outcome = await widget.node.cancelQueued(
-          widget.sessionId,
-          item.entryId,
-        );
-        if (!mounted) return;
-        setState(() {
-          if (outcome == QueueCancellation.cancelled && edit) {
-            _beginEditing(item);
-          } else {
-            _notice = _cancellationNotice(outcome);
-          }
-        });
-      },
-      uncertainMessage: ('正在确认撤回结果…', 'Checking the recall outcome…'),
-      onUncertain: () => _uncertainEntries.add(item.entryId),
-    );
-  }
-
-  _QueueText _cancellationNotice(QueueCancellation outcome) =>
-      switch (outcome) {
-        QueueCancellation.cancelled => ('已移除排队消息。', 'Queued message removed.'),
-        QueueCancellation.alreadyCleared => (
-          '这条消息已被清除。',
-          'This message was already cleared.',
-        ),
-        QueueCancellation.alreadyConsumed => (
-          '节点已领取这条消息。',
-          'The node has already claimed this message.',
-        ),
-      };
-
-  void _beginEditing(QueuedMessage item) {
-    _editor.text = item.text;
-    _editing = item;
-    _replacementUnconfirmed = false;
-  }
-
-  Future<void> _sendNow(QueuedMessage item) async {
-    if (!_canSendNow(item)) return;
-    var cancelled = false;
-    await _write(
-      () async {
-        final outcome = await widget.node.cancelQueued(
-          widget.sessionId,
-          item.entryId,
-        );
-        if (!mounted) return;
-        if (outcome != QueueCancellation.cancelled) {
-          setState(() => _notice = _cancellationNotice(outcome));
-          return;
-        }
-
-        cancelled = true;
-        setState(() => _beginEditing(item));
-        final running = widget.isRunning!();
-        if (!widget.canMutate() || !_canDeliverNow(running)) {
-          setState(
-            () => _notice = (
-              '会话状态已变化，消息已撤回并保留在编辑区。',
-              'The session state changed. The recalled message is still in the editor.',
-            ),
-          );
-          return;
-        }
-
-        if (running) {
-          final accepted = await _enqueue(item.text, 'steer');
-          if (!accepted) {
-            if (mounted) {
-              setState(
-                () => _notice = (
-                  '节点拒绝了立即发送。',
-                  'The node declined to send the message now.',
-                ),
-              );
-            }
-            return;
-          }
-        } else {
-          await widget.sendWhenIdle!(item.text);
-        }
-        if (!mounted) return;
-        setState(() {
-          _finishEditing();
-          _notice = running
-              ? (
-                  '已加入当前运行的引导队列。',
-                  'Added to the steering queue for the current run.',
-                )
-              : ('节点已接受发送。', 'The node accepted the message.');
-        });
-      },
-      uncertainMessage: (
-        '立即发送结果未确认，消息副本已保留。',
-        'The send outcome could not be confirmed. A copy was kept.',
-      ),
-      onUncertain: () {
-        if (!cancelled) {
-          _uncertainEntries.add(item.entryId);
-          _beginEditing(item);
-        }
-        _replacementUnconfirmed = true;
-      },
-    );
-  }
-
-  bool _canRequeue(QueuedMessage item) =>
-      _canWrite('queue_message') &&
-      !_replacementUnconfirmed &&
-      _delivery(item) != null &&
-      _editor.text.trim().isNotEmpty;
-
-  String? _delivery(QueuedMessage item) => switch (item.queue) {
-    'followUp' || 'steer' || 'nextTurn' => item.queue,
-    'nextRun' => 'nextTurn',
-    _ => null,
-  };
-
-  Future<bool> _enqueue(String text, String delivery) =>
-      widget.enqueue?.call(text, delivery) ??
-      widget.node.enqueueMessage(widget.sessionId, text, deliverAs: delivery);
-
-  Future<void> _requeue(QueuedMessage item) async {
-    if (!_canRequeue(item)) return;
-    final text = _editor.text;
-    await _write(
-      () async {
-        final accepted = await _enqueue(text, _delivery(item)!);
-        if (!mounted) return;
-        setState(() {
-          _notice = accepted
-              ? ('已重新排队。', 'Message requeued.')
-              : (
-                  '节点拒绝重新排队，编辑内容已保留。',
-                  'The node declined to requeue the message. Your edits were kept.',
-                );
-          if (accepted) _finishEditing();
-        });
-      },
-      uncertainMessage: (
-        '重新排队结果未确认，编辑内容已保留。',
-        'The requeue outcome could not be confirmed. Your edits were kept.',
-      ),
-      onUncertain: () => _replacementUnconfirmed = true,
-    );
-  }
-
-  Future<void> _restore() async {
-    if (_writing || _editor.text.trim().isEmpty) return;
-    if (!mounted || _writing || _editing == null) return;
-    if (widget.restoreDraft(_editor.text)) {
-      _finishEditing();
-      if (!_closeAfterAuthorizationLoss()) Navigator.of(context).pop();
-    } else {
-      setState(
-        () => _notice = (
-          '无法带回输入框。您可以在此编辑或复制消息，现有草稿已保留。',
-          'Could not restore the message to the composer. You can edit or copy it here. Your existing draft was kept.',
-        ),
+  Widget _button(String zh, String en, IconData icon, VoidCallback? press) =>
+      IconButton(
+        visualDensity: VisualDensity.compact,
+        tooltip: context.tr(zh, en),
+        icon: Icon(icon, size: 17),
+        onPressed: press,
       );
-    }
+
+  String _preview(String text) {
+    final line = text.trimLeft().split('\n').first.trimRight();
+    return line.isEmpty ? context.tr('非文本消息', 'Non-text message') : line;
   }
 
-  void _finishEditing() {
-    _editing = null;
-    _editor.clear();
-    _replacementUnconfirmed = false;
-  }
-
-  Future<void> _discard() async {
-    final confirmed = await _confirm(
-      ('放弃这条消息？', 'Discard this message?'),
-      ('编辑内容将被丢弃。', 'Your edits will be discarded.'),
-      ('放弃', 'Discard'),
-    );
-    if (confirmed && mounted && !_writing) {
-      setState(() {
-        _finishEditing();
-        _notice = null;
-      });
-      _closeAfterAuthorizationLoss();
-    }
-  }
-
-  Widget _buildEditor(QueuedMessage item) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _row(String text, List<Widget> actions, {String? status}) => Row(
     children: [
-      Text(
-        _replacementUnconfirmed
-            ? context.tr('保留的消息副本', 'Saved copy of the message')
-            : context.tr('编辑已撤回的消息', 'Edit recalled message'),
-        style: Theme.of(context).textTheme.titleMedium,
+      Expanded(
+        child: Text(
+          status == null ? _preview(text) : '${_preview(text)} · $status',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
-      const SizedBox(height: 8),
-      TextField(
-        controller: _editor,
-        readOnly: _writing,
-        minLines: 3,
-        maxLines: 8,
-        onChanged: (_) => setState(() {}),
-        decoration: InputDecoration(labelText: context.tr('消息', 'Message')),
-      ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        children: [
-          if (widget.commands.contains('queue_message'))
-            FilledButton(
-              onPressed: _canRequeue(item) ? () => _requeue(item) : null,
-              child: Text(context.tr('重新排队', 'Requeue')),
-            ),
-          OutlinedButton(
-            onPressed: _writing || _editor.text.trim().isEmpty
-                ? null
-                : _restore,
-            child: Text(context.tr('带回输入框', 'Restore to composer')),
-          ),
-          TextButton(
-            onPressed: _writing || _editor.text.isEmpty
-                ? null
-                : () => Clipboard.setData(ClipboardData(text: _editor.text)),
-            child: Text(context.tr('复制', 'Copy')),
-          ),
-          TextButton(
-            onPressed: _writing ? null : _discard,
-            child: Text(context.tr('放弃', 'Discard')),
-          ),
-        ],
-      ),
+      ...actions,
     ],
   );
 
-  Widget _buildItem(QueuedMessage item) => Card(
-    key: ValueKey(item.entryId),
-    child: Padding(
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SelectableText(
-            item.text.isEmpty
-                ? context.tr('消息没有文本预览', 'No text preview for this message')
-                : item.text,
-          ),
-          Text(switch (item.status?.toLowerCase()) {
-            null || 'queued' || 'pending' => context.tr('待处理', 'Pending'),
-            'claimed' ||
-            'reserved' ||
-            'running' ||
-            'in_progress' ||
-            'in-progress' => context.tr('已领取', 'Claimed'),
-            _ => item.status!,
-          }),
-          if (item.isPending && _uncertainEntries.contains(item.entryId))
-            Text(context.tr('正在确认撤回结果…', 'Checking the recall outcome…')),
-          if (item.isPending &&
-              widget.canMutate() &&
-              widget.commands.contains('cancel_queued'))
-            Wrap(
-              spacing: 8,
-              children: [
-                if (_supportsSendNow && item.canEdit)
-                  TextButton(
-                    onPressed: _canSendNow(item) ? () => _sendNow(item) : null,
-                    child: Text(context.tr('立即发送', 'Send now')),
-                  ),
-                if (item.canEdit)
-                  TextButton(
-                    onPressed: _canCancel(item)
-                        ? () => _cancel(item, edit: true)
-                        : null,
-                    child: Text(context.tr('编辑', 'Edit')),
-                  ),
-                TextButton(
-                  onPressed: _canCancel(item)
-                      ? () => _cancel(item, edit: false)
-                      : null,
-                  child: Text(context.tr('移除', 'Remove')),
-                ),
-              ],
-            ),
-        ],
+  Widget _nodeRow(QueuedMessage item) {
+    final available = _canCancel && !_uncertainEntries.contains(item.entryId);
+    return _row(item.text, [
+      if (item.canEdit && widget.commands.contains('prompt'))
+        _button(
+          '立即发送',
+          'Send now',
+          LucideIcons300.arrowUp,
+          available ? () => _actOnNodeItem(item, _QueueAction.send) : null,
+        ),
+      if (item.canEdit)
+        _button(
+          '放回草稿',
+          'Restore to composer',
+          LucideIcons300.pencil,
+          available ? () => _actOnNodeItem(item, _QueueAction.edit) : null,
+        ),
+      _button(
+        '移除',
+        'Remove',
+        LucideIcons300.x,
+        available ? () => _actOnNodeItem(item, _QueueAction.remove) : null,
       ),
-    ),
-  );
+    ]);
+  }
+
+  Widget _priorityRow(PriorityMessage item) {
+    final available = item.stage != PriorityMessageStage.sending;
+    return _row(
+      item.text,
+      [
+        if (item.stage != PriorityMessageStage.recallUnconfirmed)
+          _button(
+            '立即发送',
+            'Send now',
+            LucideIcons300.arrowUp,
+            available ? () => widget.prioritize(item) : null,
+          ),
+        _button(
+          '放回草稿',
+          'Restore to composer',
+          LucideIcons300.pencil,
+          available
+              ? () {
+                  widget.removePriority(item);
+                  widget.restoreDraft(item.text);
+                }
+              : null,
+        ),
+        _button(
+          '移除',
+          'Remove',
+          LucideIcons300.x,
+          available ? () => widget.removePriority(item) : null,
+        ),
+      ],
+      status: switch (item.stage) {
+        PriorityMessageStage.waiting => context.tr('下一轮优先', 'Next turn'),
+        PriorityMessageStage.sending => context.tr('正在发送', 'Sending'),
+        PriorityMessageStage.paused => context.tr('已暂停', 'Paused'),
+        PriorityMessageStage.recallUnconfirmed => context.tr(
+          '撤回未确认，已保留副本',
+          'Recall unconfirmed, copy kept',
+        ),
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final editing = _editing;
-    final items = _items;
-    return PopScope(
-      canPop: !_writing && editing == null,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(context.tr('消息队列', 'Message queue')),
-          actions: [
-            IconButton(
-              tooltip: context.tr('刷新队列', 'Refresh queue'),
-              onPressed: _canRead && !_reading && !_writing
-                  ? _requestRefresh
-                  : null,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        body: SafeArea(
-          child: ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              if (_reading || _writing) const LinearProgressIndicator(),
-              if (_notice case final notice?)
-                Semantics(
-                  liveRegion: true,
-                  child: Text(context.tr(notice.$1, notice.$2)),
-                ),
-              if (editing != null) _buildEditor(editing),
-              if (_readError case final error?)
-                Semantics(
-                  liveRegion: true,
-                  child: Text(context.tr(error.$1, error.$2)),
-                ),
-              if (!widget.commands.contains('get_queue'))
-                Text(
-                  context.tr(
-                    '当前会话不支持读取队列。',
-                    'The queue is unavailable for this session.',
-                  ),
-                ),
-              if (items != null && items.isEmpty && _readError == null)
-                Text(
-                  context.tr(
-                    '队列没有待处理消息。',
-                    'There are no pending messages in the queue.',
-                  ),
-                ),
-              if (items != null)
-                for (final item in items) _buildItem(item),
-            ],
+    final count = widget.priority.length + _items.length;
+    final error = _readError;
+    final notice = _notice;
+    if (count == 0 &&
+        !widget.pendingResume &&
+        error == null &&
+        notice == null) {
+      return const SizedBox.shrink();
+    }
+    final theme = Theme.of(context);
+    final heading = Row(
+      children: [
+        const Icon(LucideIcons300.listOrdered, size: 17),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            context.tr('后续消息', 'Follow-up messages'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
+        ),
+        if (count > 0) ...[
+          const SizedBox(width: 8),
+          Text('$count', style: theme.textTheme.labelSmall),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _collapsed
+                ? Text(
+                    _preview(
+                      widget.priority.firstOrNull?.text ?? _items.first.text,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  )
+                : const SizedBox.shrink(),
+          ),
+          Icon(
+            _collapsed
+                ? LucideIcons300.chevronRight
+                : LucideIcons300.chevronDown,
+            size: 17,
+          ),
+        ],
+      ],
+    );
+    return Card(
+      margin: const EdgeInsetsDirectional.fromSTEB(12, 0, 12, 4),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: count == 0
+                      ? heading
+                      : TextButton(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                          ),
+                          onPressed: () =>
+                              setState(() => _collapsed = !_collapsed),
+                          child: heading,
+                        ),
+                ),
+                if (widget.pendingResume)
+                  TextButton(
+                    onPressed: _writing ? null : widget.resume,
+                    child: Text(context.tr('继续队列', 'Resume queue')),
+                  ),
+                if (error != null)
+                  _button(
+                    '重新读取队列',
+                    'Reload queue',
+                    LucideIcons300.refreshCw,
+                    _canRead && !_reading && !_writing ? _requestRefresh : null,
+                  ),
+              ],
+            ),
+            if (_reading || _writing) const LinearProgressIndicator(),
+            if (error != null || notice != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  error != null
+                      ? context.tr(error.$1, error.$2)
+                      : context.tr(notice!.$1, notice.$2),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            if (count > 0 && !_collapsed)
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxListHeight),
+                child: ListView.builder(
+                  primary: false,
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  itemCount: count,
+                  itemBuilder: (_, index) => index < widget.priority.length
+                      ? _priorityRow(widget.priority[index])
+                      : _nodeRow(_items[index - widget.priority.length]),
+                ),
+              ),
+          ],
         ),
       ),
     );

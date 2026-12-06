@@ -389,7 +389,7 @@ void main() {
     await tester.tap(find.text('原始会话标题'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '原始草稿');
-    expect(find.byTooltip('隐藏历史消息导航').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('显示历史消息导航').hitTestable(), findsOneWidget);
     await tester.tap(find.byTooltip('会话操作'));
     await tester.pumpAndSettle();
     expect(find.text('会话节点 ${node.origin.authority}'), findsOneWidget);

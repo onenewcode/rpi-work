@@ -82,54 +82,6 @@ class RuntimeCompactResponse {
 }
 
 extension WorkNodeRuntimeCommands on WorkNode {
-  Future<RuntimeConfiguration> runtimeConfiguration(String id) => _request(
-    'GET',
-    _session(id, 'configuration'),
-    decode: (value) {
-      final data = _object(value);
-      final seen = <String>{};
-      final options = _array(
-        data['configOptions'],
-        _runtimeOption,
-      ).whereType<RuntimeOption>().where((option) => seen.add(option.id));
-      return RuntimeConfiguration._(
-        _string(data['protocol']),
-        Set.unmodifiable(_array(data['supportedCommands'], _string)),
-        List.unmodifiable(options),
-      );
-    },
-  );
-
-  /// Call after session access has advertised `get_state`.
-  Future<RuntimeSummary> runtimeSummary(String id) =>
-      _runtimeCommand(id, 'get_state', const {}, decode: RuntimeSummary._);
-
-  Future<List<RuntimeModel>> runtimeModels(String id) => _runtimeCommand(
-    id,
-    'get_available_models',
-    const {},
-    decode: (data) {
-      final seen = <(String, String)>{};
-      final models = _array(data['models'], (item) {
-        final model = _object(item);
-        final id = _runtimeText(model['id']);
-        final provider = _runtimeText(model['provider']);
-        if (id == null || provider == null || !seen.add((provider, id))) {
-          return null;
-        }
-        return RuntimeModel._(id, provider, _runtimeText(model['name']) ?? id);
-      });
-      return List.unmodifiable(models.whereType<RuntimeModel>());
-    },
-  );
-
-  Future<List<String>> runtimeThinkingLevels(String id) => _runtimeCommand(
-    id,
-    'get_available_thinking_levels',
-    const {},
-    decode: (data) => _runtimeNames(data['levels']),
-  );
-
   Future<RuntimeToolCatalog> runtimeTools(String id) => _runtimeCommand(
     id,
     'get_available_tools',
@@ -140,23 +92,6 @@ extension WorkNodeRuntimeCommands on WorkNode {
           ? null
           : Set.unmodifiable(_runtimeNames(data['activeTools'])),
     ),
-  );
-
-  Future<void> setRuntimeModel(String id, RuntimeModel model) =>
-      _runtimeCommand(
-        id,
-        'set_model',
-        {'modelId': model.id, 'provider': model.provider},
-        mutation: true,
-        decode: (_) {},
-      );
-
-  Future<void> setRuntimeThinking(String id, String level) => _runtimeCommand(
-    id,
-    'set_thinking_level',
-    {'level': level},
-    mutation: true,
-    decode: (_) {},
   );
 
   Future<void> setRuntimeTools(String id, Set<String> tools) => _runtimeCommand(

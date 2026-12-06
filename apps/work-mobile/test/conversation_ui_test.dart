@@ -65,6 +65,12 @@ void main() {
       final submission = await _open(t, node, draft: '未发送的草稿');
       await t.pumpAndSettle();
       final rail = find.byKey(const ValueKey('conversation-history-marks'));
+      final hideHistory = _icon('隐藏历史消息导航');
+      final showHistory = _icon('显示历史消息导航');
+      expect(rail, findsNothing);
+      expect(showHistory.hitTestable(), findsOneWidget);
+      await t.tap(showHistory);
+      await t.pumpAndSettle();
       final preview = find.byKey(
         const ValueKey('conversation-history-preview'),
       );
@@ -119,8 +125,6 @@ void main() {
         find.widgetWithText(SelectableText, newer).hitTestable(),
         findsOneWidget,
       );
-      final hideHistory = _icon('隐藏历史消息导航');
-      final showHistory = _icon('显示历史消息导航');
       final selected = find.widgetWithText(SelectableText, newer);
       final anchoredTop = t.getTopLeft(selected).dy;
       await t.tap(hideHistory);
@@ -168,6 +172,8 @@ void main() {
     await _open(t, node);
     await t.pumpAndSettle();
     node.frame = _snapshot(messages: [older, recent]);
+    await t.tap(_icon('显示历史消息导航'));
+    await t.pumpAndSettle();
     await t.tap(find.byTooltip('更早的提问'));
     await t.pumpAndSettle();
     expect(node.snapshotLimits, [80, 180]);
@@ -273,6 +279,7 @@ void main() {
         ..commands = {
           'prompt',
           'abort',
+          'get_state',
           'get_available_models',
           'set_model',
           'get_available_thinking_levels',
@@ -280,6 +287,7 @@ void main() {
         };
       await _open(t, node, draft: '待发送的消息');
       await t.showKeyboard(_input);
+      t.state<EditableTextState>(find.byType(EditableText)).hideToolbar();
       t.view.viewInsets = const FakeViewPadding(bottom: 248);
       await t.pumpAndSettle();
       final model = find.byTooltip('选择模型');
@@ -303,9 +311,85 @@ void main() {
           of: control,
           matching: find.byType(TextButton),
         );
-        expect(t.widget<TextButton>(button).onPressed, isNull);
+        expect(t.widget<TextButton>(button).onPressed, isNotNull);
       }
       expect(_stop.hitTestable(), findsOneWidget);
+    },
+  );
+
+  for (final applied in [true, false]) {
+    testWidgets('running settings apply in order with readback ($applied)', (
+      t,
+    ) async {
+      final node = _Node()
+        ..frame = _snapshot(status: 'running')
+        ..commands = {
+          'prompt',
+          'abort',
+          'get_state',
+          'get_available_models',
+          'set_model',
+          'get_available_thinking_levels',
+          'set_thinking_level',
+        }
+        ..acceptModel = applied;
+      final submission = await _open(t, node, draft: '保留的草稿');
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('选择模型'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('第二个模型'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('选择思考等级'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('高'));
+      await t.pumpAndSettle();
+      expect(node.configWrites, isEmpty);
+      expect(submission.draft, '保留的草稿');
+
+      node.emit('agent_settled', 8);
+      await t.pumpAndSettle();
+      expect(node.configWrites, ['provider-b/shared', if (applied) 'high']);
+      expect(node.prompts, isEmpty);
+      expect(_enabled(t, _send), applied);
+      if (!applied) {
+        node.selectedModel = node.availableModels.last;
+        await t.tap(find.byTooltip('核对当前配置'));
+        await t.pumpAndSettle();
+        expect(node.configWrites, ['provider-b/shared', 'high']);
+        expect(_enabled(t, _send), isTrue);
+      }
+      expect(submission.draft, '保留的草稿');
+    });
+  }
+
+  testWidgets(
+    'discarding a pending model leaves the active run and draft alone',
+    (t) async {
+      final node = _Node()
+        ..frame = _snapshot(status: 'running')
+        ..commands = {
+          'prompt',
+          'abort',
+          'get_state',
+          'get_available_models',
+          'set_model',
+        };
+      final submission = await _open(t, node, draft: '原有草稿');
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('选择模型'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('第二个模型'));
+      await t.pumpAndSettle();
+      expect(find.text('配置待应用 · 会话空闲后生效'), findsOneWidget);
+      await t.tap(find.byTooltip('选择模型'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('取消待应用设置'));
+      await t.pumpAndSettle();
+      node.emit('agent_settled', 8);
+      await t.pumpAndSettle();
+      expect(node.configWrites, isEmpty);
+      expect(submission.draft, '原有草稿');
+      expect(_enabled(t, _send), isTrue);
     },
   );
 
@@ -1388,6 +1472,66 @@ void main() {
     },
   );
 
+  testWidgets('follow-ups can return to the composer or run next', (t) async {
+    final node = _Node()
+      ..commands = {
+        'prompt',
+        'abort',
+        'queue_message',
+        'get_queue',
+        'cancel_queued',
+      }
+      ..frame = _snapshot(status: 'running')
+      ..queueItems = [_QueueItem('q1', '放回这一条'), _QueueItem('q2', '优先这一条')];
+    final submission = await _open(t, node, draft: '原有草稿');
+    await t.pumpAndSettle();
+    expect(find.text('后续消息'), findsOneWidget);
+    expect(
+      t.getBottomLeft(find.text('后续消息')).dy,
+      lessThan(t.getTopLeft(_input).dy),
+    );
+
+    await t.tap(_icon('放回草稿').first);
+    await t.pumpAndSettle();
+    expect(submission.draft, '原有草稿\n\n放回这一条');
+    expect(_editor(t).controller.text, submission.draft);
+
+    await t.tap(_icon('立即发送'));
+    await t.pumpAndSettle();
+    expect(node.cancelledEntries, ['q1', 'q2']);
+    expect(node.queuedTexts, isEmpty);
+    expect(node.prompts, isEmpty);
+    expect(find.text('优先这一条 · 下一轮优先'), findsOneWidget);
+
+    node.emit('agent_settled', 8);
+    await t.pumpAndSettle();
+    expect(node.prompts, ['优先这一条']);
+    expect(submission.draft, '原有草稿\n\n放回这一条');
+    expect(find.text('后续消息'), findsNothing);
+  });
+
+  testWidgets('a rejected priority follow-up remains available for retry', (
+    t,
+  ) async {
+    final node = _Node()
+      ..commands = {'prompt', 'get_queue', 'cancel_queued'}
+      ..queueItems = [_QueueItem('q1', '重试这一条')]
+      ..promptFailure = const NodeException('节点拒绝了会话操作。');
+    await _open(t, node);
+    await t.pumpAndSettle();
+    await t.tap(_icon('立即发送'));
+    await t.pumpAndSettle();
+    expect(node.prompts, ['重试这一条']);
+    expect(find.text('重试这一条 · 已暂停'), findsOneWidget);
+
+    node.promptFailure = null;
+    await t.tap(_icon('立即发送'));
+    await t.pumpAndSettle();
+    expect(node.cancelledEntries, ['q1']);
+    expect(node.prompts, ['重试这一条', '重试这一条']);
+    expect(find.text('后续消息'), findsNothing);
+  });
+
   for (final accepted in [false, true]) {
     testWidgets(
       'uncertain queue submission checks new IDs (accepted: $accepted)',
@@ -1706,6 +1850,48 @@ class _QueueItem extends Fake implements QueuedMessage {
   final String entryId;
   @override
   final String text;
+  @override
+  bool get isPending => true;
+  @override
+  bool get canEdit => true;
+}
+
+class _RuntimeModel extends Fake implements RuntimeModel {
+  _RuntimeModel(this.provider, this.name);
+
+  @override
+  final String provider;
+  @override
+  final String name;
+  @override
+  String get id => 'shared';
+}
+
+class _RuntimeSummary extends Fake implements RuntimeSummary {
+  _RuntimeSummary(this.model, this.thinkingLevel, this.busy);
+
+  final RuntimeModel model;
+  @override
+  final String thinkingLevel;
+  @override
+  final bool busy;
+  @override
+  String get modelId => model.id;
+  @override
+  String get provider => model.provider;
+  @override
+  Json get stats => const {};
+  @override
+  Json get context => const {};
+}
+
+class _RuntimeConfiguration extends Fake implements RuntimeConfiguration {
+  _RuntimeConfiguration(this.commands);
+
+  @override
+  final Set<String> commands;
+  @override
+  String get protocol => 'rpi';
 }
 
 class _Node extends Fake implements WorkNode {
@@ -1741,9 +1927,57 @@ class _Node extends Fake implements WorkNode {
   NodeException? queueFailure;
   List<QueuedMessage> queueItems = [];
   final queuedTexts = <String>[];
+  final cancelledEntries = <String>[];
+  final availableModels = [
+    _RuntimeModel('provider-a', '第一个模型'),
+    _RuntimeModel('provider-b', '第二个模型'),
+  ];
+  late RuntimeModel selectedModel = availableModels.first;
+  String selectedLevel = 'low';
+  bool acceptModel = true;
+  final configWrites = <String>[];
+
+  @override
+  Future<RuntimeConfiguration> runtimeConfiguration(String id) async =>
+      _RuntimeConfiguration(commands);
+
+  @override
+  Future<RuntimeSummary> runtimeSummary(String id) async => _RuntimeSummary(
+    selectedModel,
+    selectedLevel,
+    frame.status == 'running' && configWrites.isEmpty,
+  );
+
+  @override
+  Future<List<RuntimeModel>> runtimeModels(String id) async => availableModels;
+
+  @override
+  Future<List<String>> runtimeThinkingLevels(String id) async => [
+    'low',
+    'high',
+  ];
+
+  @override
+  Future<void> setRuntimeModel(String id, RuntimeModel model) async {
+    configWrites.add('${model.provider}/${model.id}');
+    if (acceptModel) selectedModel = model;
+  }
+
+  @override
+  Future<void> setRuntimeThinking(String id, String level) async {
+    configWrites.add(level);
+    selectedLevel = level;
+  }
 
   @override
   Future<List<QueuedMessage>> getQueue(String id) async => List.of(queueItems);
+
+  @override
+  Future<QueueCancellation> cancelQueued(String id, String entryId) async {
+    cancelledEntries.add(entryId);
+    queueItems.removeWhere((item) => item.entryId == entryId);
+    return QueueCancellation.cancelled;
+  }
 
   @override
   Future<bool> enqueueMessage(

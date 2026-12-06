@@ -41,6 +41,38 @@ class SessionSubmission extends ChangeNotifier {
   _PendingPrompt? _activePrompt;
   _PendingPrompt? _queuedPrompt;
   Set<String>? _priorQueueIds;
+  final _priorityQueue = <PriorityMessage>[];
+  final _runtimeChoices = <RuntimePicker, RuntimeChoice>{};
+  RuntimeChoice? _unverifiedRuntimeChoice;
+  bool _writingRuntimeChoice = false;
+  (String, String)? _runtimeNotice;
+
+  bool get _runtimeBlocksSend =>
+      _writingRuntimeChoice ||
+      _unverifiedRuntimeChoice != null ||
+      _runtimeChoices.isNotEmpty;
+
+  void _prioritize(PriorityMessage message) {
+    _priorityQueue.remove(message);
+    final firstIsSending =
+        _priorityQueue.firstOrNull?.stage == PriorityMessageStage.sending;
+    _priorityQueue.insert(firstIsSending ? 1 : 0, message);
+    message.stage = PriorityMessageStage.waiting;
+    refresh();
+  }
+
+  void _removePriority(PriorityMessage message) {
+    if (_priorityQueue.remove(message)) refresh();
+  }
+
+  void _keepQueueCopy(PriorityMessage message) {
+    _priorityQueue.add(message);
+    refresh();
+  }
+
+  void _restoreQueuedDraft(String text) {
+    changeDraft(draft.isEmpty ? text : '$draft\n\n$text');
+  }
 
   bool get hasDraft => draft.trim().isNotEmpty || _attachments.isNotEmpty;
 
@@ -184,7 +216,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   static const _readingChannel = MethodChannel('rpi_work/reading_mode');
   LocalHistoryEntry? _readingEntry;
   bool get _reading => _readingEntry != null;
-  bool _showHistoryRail = true;
+  bool _showHistoryRail = false;
   bool _loadingHistoryMarks = false;
   Key? _historyAnchor;
   int _historyLatestRevision = 0;
@@ -268,6 +300,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     setState(() {});
     _scheduleReadback();
+    _schedulePendingWork();
   }
 
   @override
@@ -574,6 +607,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       _sendFirstPrompt();
       _checkReadback();
     }
+    _schedulePendingWork();
     if (nearEnd) _scrollToEnd();
   }
 
@@ -597,6 +631,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       });
       _sendFirstPrompt();
       _checkReadback();
+      _schedulePendingWork();
     } on NodeException catch (error) {
       _liveFailed(generation, error);
     }
@@ -632,6 +667,7 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   bool get _caughtUp => _online && (_transcript?.cursor ?? -1) >= _targetSeq;
   bool get _canSend =>
+      !_submission._runtimeBlocksSend &&
       _caughtUp &&
       _canReadState &&
       _transcript?.running == false &&
@@ -735,6 +771,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   bool get _canQueue =>
+      !_submission._runtimeBlocksSend &&
       _caughtUp &&
       _transcript?.running == true &&
       !_cancelRequested &&
@@ -747,25 +784,31 @@ class _ConversationScreenState extends State<ConversationScreen>
       !_submission._readingAttachments &&
       _draft.text.trim().isNotEmpty;
 
-  bool get _canContinue =>
-      _caughtUp &&
+  bool get _canResumeQueue =>
+      !_submission._runtimeBlocksSend &&
+      _pendingResume &&
+      _canMutateQueue &&
       _transcript?.running == false &&
       _transcript!.dialogs.isEmpty &&
-      !_submission.sending &&
-      !_submission.queueOutcomeUnknown &&
       _submission.cursor == null &&
+      _access?.commands.contains('resume_pending') == true;
+
+  bool get _canContinue =>
       !_submission.hasDraft &&
       !_submission._readingAttachments &&
-      (_pendingResume
-          ? _access?.commands.contains('resume_pending') == true
-          : _canContinueRun && _canSend);
+      (_pendingResume ? _canResumeQueue : _canContinueRun && _canSend);
 
   Future<void> _continue() async {
     if (!_canContinue) return;
-    if (!_pendingResume) {
+    if (_pendingResume) {
+      await _resumeQueue();
+    } else {
       await _send(continueRun: true);
-      return;
     }
+  }
+
+  Future<void> _resumeQueue() async {
+    if (!_canResumeQueue) return;
     final submission = _submission;
     final start = _transcript!.cursor;
     _readbackGeneration = null;
@@ -803,13 +846,12 @@ class _ConversationScreenState extends State<ConversationScreen>
     try {
       final accepted = await _submitQueued(
         _draft.text,
-        'followUp',
         consumeDraft: () {
           if (revision == submission.draftRevision) submission.changeDraft('');
         },
       );
       if (!mounted) return;
-      if (accepted) {
+      if (accepted && _access?.commands.contains('get_queue') != true) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Builder(
@@ -825,18 +867,10 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   Future<bool> _submitQueued(
-    String text,
-    String delivery, {
-    VoidCallback? consumeDraft,
+    String text, {
+    required VoidCallback consumeDraft,
   }) async {
     final submission = _submission;
-    if (!mounted ||
-        !_caughtUp ||
-        submission.sending ||
-        submission.queueOutcomeUnknown ||
-        submission.unknown) {
-      return false;
-    }
     _readbackGeneration = null;
     setState(() {
       _actionError = null;
@@ -856,25 +890,21 @@ class _ConversationScreenState extends State<ConversationScreen>
       }
       if (!mounted ||
           !_caughtUp ||
+          _submission._runtimeBlocksSend ||
           _stopping ||
           _cancelRequested ||
-          ((consumeDraft != null || delivery == 'steer') &&
-              _transcript?.running != true)) {
+          _transcript?.running != true) {
         return false;
       }
       pending = _PendingPrompt(
         ChatMessage.pendingPrompt(text, hasImage: false),
         _transcript!,
       )..consumeDraft = consumeDraft;
-      final accepted = await widget.node.enqueueMessage(
-        _id,
-        text,
-        deliverAs: delivery,
-      );
+      final accepted = await widget.node.enqueueMessage(_id, text);
       if (accepted) {
         pending.confirm();
         if (mounted) _queueUpdates.value++;
-      } else if (consumeDraft != null && mounted) {
+      } else if (mounted) {
         setState(
           () => _actionError = (
             '节点未接受这条排队消息，草稿已保留。',
@@ -985,21 +1015,44 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
-  Future<void> _sendQueuedWhenIdle(String text) async {
-    if (!_canSend) throw const QueuedSendUnavailable();
+  bool get _canSendPriority =>
+      _canSend &&
+      !_stopping &&
+      !_cancelRequested &&
+      _submission._priorityQueue.firstOrNull?.stage ==
+          PriorityMessageStage.waiting;
+
+  void _schedulePendingWork() {
+    if (_canApplyRuntime && _submission._runtimeChoices.isNotEmpty) {
+      scheduleMicrotask(_applyRuntimeChoice);
+    } else if (_canSendPriority) {
+      scheduleMicrotask(_sendPriority);
+    }
+  }
+
+  Future<void> _sendPriority() async {
+    if (!mounted || !_canSendPriority) return;
     final submission = _submission;
-    final pending = _showSentPrompt(text);
+    final message = submission._priorityQueue.first;
+    message.stage = PriorityMessageStage.sending;
+    final pending = _showSentPrompt(message.text);
     try {
-      await widget.node.prompt(_id, text);
+      await widget.node.prompt(_id, message.text);
       pending.confirm();
     } on NodeException catch (error) {
       _promptFailed(submission, pending, error);
-      if (!pending.accepted && !error.outcomeUnknown) rethrow;
+      if (!pending.accepted && !error.outcomeUnknown) {
+        pending.finishWithoutConfirmation();
+        if (mounted) _actionFailed(error);
+      }
     } finally {
       _submissionFinished(submission);
     }
-    if (!await pending.receipt.future) {
-      throw const NodeException('会话记录中未找到这条消息。');
+    if (await pending.receipt.future) {
+      submission._removePriority(message);
+    } else {
+      message.stage = PriorityMessageStage.paused;
+      submission.refresh();
     }
   }
 
@@ -1188,6 +1241,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       }
     }
     _queueUpdates.value++;
+    _schedulePendingWork();
   }
 
   bool get _canAbort =>
@@ -1229,7 +1283,10 @@ class _ConversationScreenState extends State<ConversationScreen>
       _actionFailed(error);
       if (mounted && error.outcomeUnknown) unawaited(_sync());
     } finally {
-      if (mounted) setState(() => _stopping = false);
+      if (mounted) {
+        setState(() => _stopping = false);
+        _schedulePendingWork();
+      }
     }
   }
 
@@ -1706,35 +1763,40 @@ class _ConversationScreenState extends State<ConversationScreen>
     forkFromQuestion: widget.forkFromQuestion,
   );
 
-  Future<void> _showQueue() => showMessageQueue(
-    context,
-    node: widget.node,
-    sessionId: _id,
-    commands: _access?.commands ?? const {},
-    canMutate: () =>
-        mounted &&
-        _caughtUp &&
-        !_stopping &&
-        !_cancelRequested &&
-        !_submission.sending &&
-        !_submission.queueOutcomeUnknown &&
-        !_submission.unknown,
-    isRunning: () => _transcript?.running == true,
-    sendWhenIdle: _sendQueuedWhenIdle,
-    enqueue: (text, delivery) => _submitQueued(text, delivery),
-    authorizationLost: widget.authorizationLost,
-    updates: _queueUpdates,
-    restoreDraft: (text) {
-      if (!mounted || _submission.hasDraft || _submission.sending) return false;
-      _submission.changeDraft(text);
-      return true;
-    },
-  );
+  bool get _canMutateQueue =>
+      mounted &&
+      _caughtUp &&
+      !_stopping &&
+      !_cancelRequested &&
+      !_submission.sending &&
+      !_submission.queueOutcomeUnknown &&
+      !_submission.unknown;
+
+  Widget _queuePanel(double maxListHeight) {
+    final submission = _submission;
+    final commands = _access?.commands ?? const <String>{};
+    return MessageQueuePanel(
+      node: widget.node,
+      sessionId: _id,
+      commands: commands,
+      canMutate: () => _canMutateQueue,
+      prioritize: submission._prioritize,
+      removePriority: submission._removePriority,
+      keepCopy: submission._keepQueueCopy,
+      priority: submission._priorityQueue,
+      restoreDraft: submission._restoreQueuedDraft,
+      authorizationLost: widget.authorizationLost,
+      updates: _queueUpdates,
+      maxListHeight: maxListHeight,
+      pendingResume: _pendingResume && commands.contains('resume_pending'),
+      resume: _canResumeQueue ? _resumeQueue : null,
+    );
+  }
 
   bool get _hasRuntime => _access?.commands.contains('get_state') == true;
 
   Future<void> _refreshRuntimeSummary() async {
-    if (!_hasRuntime) return;
+    if (!_hasRuntime || _submission._writingRuntimeChoice) return;
     final generation = _generation;
     final revision = ++_runtimeRevision;
     try {
@@ -1765,16 +1827,118 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
   }
 
+  bool get _canChooseRuntime =>
+      mounted &&
+      _caughtUp &&
+      _hasRuntime &&
+      !_submission._writingRuntimeChoice &&
+      _submission._unverifiedRuntimeChoice == null;
+
   bool get _canChangeRuntime =>
       mounted &&
       _caughtUp &&
       !_stopping &&
       !_cancelRequested &&
-      _transcript?.running == false &&
-      _transcript!.dialogs.isEmpty &&
+      _idleForReadback &&
       !_submission.sending &&
       !_submission.queueOutcomeUnknown &&
       _submission.cursor == null;
+
+  bool get _canApplyRuntime => _canChooseRuntime && _canChangeRuntime;
+
+  void _chooseRuntime(RuntimeChoice choice) {
+    if (!_canChooseRuntime || !choice.picker.supportedBy(_access?.commands)) {
+      return;
+    }
+    final choices = _submission._runtimeChoices;
+    final modelPending =
+        choice is ThinkingChoice && choices.containsKey(RuntimePicker.model);
+    if (!modelPending && choice.matches(_runtimeSummary)) {
+      choices.remove(choice.picker);
+    } else {
+      choices[choice.picker] = choice;
+    }
+    _submission._runtimeNotice = null;
+    _submission.refresh();
+  }
+
+  void _discardRuntimeChoices() {
+    if (_submission._writingRuntimeChoice) return;
+    _submission._runtimeChoices.clear();
+    _submission._unverifiedRuntimeChoice = null;
+    _submission._runtimeNotice = null;
+    _submission.refresh();
+  }
+
+  Future<void> _applyRuntimeChoice() async {
+    if (!_canApplyRuntime) return;
+    final choices = _submission._runtimeChoices;
+    final choice =
+        choices[RuntimePicker.model] ?? choices[RuntimePicker.thinking];
+    if (choice == null) return;
+    if (!choice.picker.supportedBy(_access?.commands)) {
+      _rejectRuntimeChoice((
+        '节点已不支持所选设置。',
+        'The node no longer supports the selected setting.',
+      ));
+      _submission.refresh();
+      return;
+    }
+    if (choice.matches(_runtimeSummary)) {
+      choices.remove(choice.picker);
+      _submission.refresh();
+      return;
+    }
+    await _updateRuntimeChoice(choice, write: true);
+  }
+
+  void _rejectRuntimeChoice((String, String) notice) {
+    final submission = _submission;
+    submission._runtimeChoices.clear();
+    submission._runtimeNotice = notice;
+    for (final message in submission._priorityQueue) {
+      if (message.stage == PriorityMessageStage.waiting) {
+        message.stage = PriorityMessageStage.paused;
+      }
+    }
+  }
+
+  Future<void> _updateRuntimeChoice(
+    RuntimeChoice choice, {
+    required bool write,
+  }) async {
+    final submission = _submission;
+    if (submission._writingRuntimeChoice) return;
+    final node = widget.node;
+    final id = _id;
+    submission._writingRuntimeChoice = true;
+    submission._runtimeNotice = null;
+    _runtimeRevision++;
+    submission.refresh();
+    try {
+      if (write) {
+        try {
+          await choice.apply(node, id);
+        } on NodeException catch (error) {
+          if (!error.outcomeUnknown) {
+            _rejectRuntimeChoice(workNodeErrorTranslation(error));
+            if (mounted && error.authorizationLost) widget.authorizationLost();
+            return;
+          }
+        }
+        submission._runtimeChoices.remove(choice.picker);
+        submission._unverifiedRuntimeChoice = choice;
+      }
+      final summary = await node.runtimeSummary(id);
+      if (mounted) setState(() => _runtimeSummary = summary);
+      if (choice.matches(summary)) submission._unverifiedRuntimeChoice = null;
+    } on NodeException catch (error) {
+      if (mounted && error.authorizationLost) widget.authorizationLost();
+    } finally {
+      submission._writingRuntimeChoice = false;
+      submission.refresh();
+    }
+  }
 
   Future<void> _showRuntime([RuntimePicker? picker]) {
     stopAutoRead(sessionId: _id);
@@ -1783,7 +1947,11 @@ class _ConversationScreenState extends State<ConversationScreen>
       node: widget.node,
       sessionId: _id,
       commands: _access?.commands ?? const {},
-      canWrite: () => mounted && _canChangeRuntime,
+      canWrite: () => _canChangeRuntime && !_submission._runtimeBlocksSend,
+      canChoose: () => _canChooseRuntime,
+      choose: _chooseRuntime,
+      pendingChoices: Map.unmodifiable(_submission._runtimeChoices),
+      discardPending: _discardRuntimeChoices,
       authorizationLost: widget.authorizationLost,
       changed: () => unawaited(_refreshRuntimeSummary()),
       lastCompactionSummary: _transcript?.latestCompactionSummary,
@@ -2099,7 +2267,6 @@ class _ConversationScreenState extends State<ConversationScreen>
     final hasQuestions =
         _hasNativeHistory ||
         transcript?.messages.any((message) => message.role == 'user') == true;
-    final hasQueue = _access?.commands.contains('get_queue') == true;
     final sessionStatus = _sessionStatus;
     final sessionLabel = sessionStatusLabel(sessionStatus, context: context);
     final defaultIcon = running || _cancelRequested
@@ -2155,7 +2322,27 @@ class _ConversationScreenState extends State<ConversationScreen>
       ),
       _ => (context.tr('已连接', 'Connected'), defaultIcon),
     };
+    final runtimeNotice = switch (_submission) {
+      _ when _submission._writingRuntimeChoice => context.tr(
+        '正在提交并核对会话配置…',
+        'Submitting and verifying session settings…',
+      ),
+      _ when _submission._unverifiedRuntimeChoice != null => context.tr(
+        '配置结果待确认，请核对当前设置。',
+        'The setting is unconfirmed. Check the current settings.',
+      ),
+      _ when _submission._runtimeChoices.isNotEmpty => context.tr(
+        '配置待应用 · 会话空闲后生效',
+        'Settings pending · Apply when the session is idle',
+      ),
+      SessionSubmission(_runtimeNotice: (final zh, final en)) => context.tr(
+        zh,
+        en,
+      ),
+      _ => null,
+    };
     final notices = [
+      ?runtimeNotice,
       if (!running && _runError != null) _runError!,
       if (_connectionError case final error? when !widget.node.keepsHistory)
         context.tr(error.$1, error.$2),
@@ -2163,6 +2350,20 @@ class _ConversationScreenState extends State<ConversationScreen>
     ];
     final noticeLabel = context.tr('会话提示', 'Conversation notices');
     final statusActions = <_StatusAction>[
+      if (_submission._unverifiedRuntimeChoice case final choice?
+          when !_submission._writingRuntimeChoice) ...[
+        if (_caughtUp && _hasRuntime)
+          (
+            label: context.tr('核对当前配置', 'Check current settings'),
+            icon: LucideIcons300.refreshCw,
+            run: () => _updateRuntimeChoice(choice, write: false),
+          ),
+        (
+          label: context.tr('取消待应用设置', 'Discard pending settings'),
+          icon: LucideIcons300.x,
+          run: _discardRuntimeChoices,
+        ),
+      ],
       if (notices.isNotEmpty)
         (
           label: noticeLabel,
@@ -2360,12 +2561,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                           menuContext.tr('提问历史', 'Question history'),
                           _showQuestionHistory,
                         ),
-                      if (hasQueue)
-                        shortcut(
-                          LucideIcons300.listOrdered,
-                          menuContext.tr('消息队列', 'Message queue'),
-                          _showQueue,
-                        ),
                       if (transcript != null)
                         shortcut(
                           LucideIcons300.activity,
@@ -2465,6 +2660,31 @@ class _ConversationScreenState extends State<ConversationScreen>
                                 : LucideIcons300.activity,
                           ),
                         ),
+                      ),
+                    if (!_reading &&
+                        !tight &&
+                        _submission._runtimeBlocksSend &&
+                        runtimeNotice != null)
+                      Padding(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
+                          18,
+                          0,
+                          18,
+                          4,
+                        ),
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            runtimeNotice,
+                            style: theme.textTheme.labelSmall,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    if (!_reading && !tight)
+                      _queuePanel(
+                        (constraints.maxHeight * 0.22).clamp(48.0, 132.0),
                       ),
                     if (!_reading)
                       _composer(
@@ -2815,22 +3035,36 @@ class _ConversationScreenState extends State<ConversationScreen>
     final theme = Theme.of(context);
     final isModel = picker == RuntimePicker.model;
     final summary = _runtimeSummary;
-    final label = isModel
-        ? _runtimeModelNames[(summary?.provider, summary?.modelId)] ??
-              summary?.modelId ??
-              context.tr('模型', 'Model')
-        : switch (summary?.thinkingLevel) {
-            final String level => runtimeThinkingLabel(level, context: context),
-            null => context.tr('思考', 'Thinking'),
-          };
+    final pending =
+        _submission._runtimeChoices[picker] ??
+        (_submission._unverifiedRuntimeChoice?.picker == picker
+            ? _submission._unverifiedRuntimeChoice
+            : null);
+    final label = switch (pending) {
+      ModelChoice(:final model) => model.name,
+      ThinkingChoice(:final level) => runtimeThinkingLabel(
+        level,
+        context: context,
+      ),
+      null =>
+        isModel
+            ? _runtimeModelNames[(summary?.provider, summary?.modelId)] ??
+                  summary?.modelId ??
+                  context.tr('模型', 'Model')
+            : switch (summary?.thinkingLevel) {
+                final String level => runtimeThinkingLabel(
+                  level,
+                  context: context,
+                ),
+                null => context.tr('思考', 'Thinking'),
+              },
+    };
     final title = picker.titleFor(context);
     return Tooltip(
       message: title,
       excludeFromSemantics: true,
       child: TextButton(
-        onPressed: _canChangeRuntime && summary?.busy != true
-            ? () => _showRuntime(picker)
-            : null,
+        onPressed: _canChooseRuntime ? () => _showRuntime(picker) : null,
         style: TextButton.styleFrom(
           foregroundColor: theme.colorScheme.onSurfaceVariant,
           textStyle: theme.textTheme.labelMedium,
@@ -2850,7 +3084,12 @@ class _ConversationScreenState extends State<ConversationScreen>
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            const Icon(LucideIcons300.chevronDown, size: 12),
+            Icon(
+              pending == null
+                  ? LucideIcons300.chevronDown
+                  : LucideIcons300.clock,
+              size: 12,
+            ),
           ],
         ),
       ),
@@ -3021,12 +3260,13 @@ class _ConversationScreenState extends State<ConversationScreen>
                       if (picker.supportedBy(commands))
                         IconButton(
                           tooltip: picker.titleFor(context),
-                          onPressed:
-                              _canChangeRuntime && _runtimeSummary?.busy != true
+                          onPressed: _canChooseRuntime
                               ? () => _showRuntime(picker)
                               : null,
                           icon: Icon(
-                            picker == RuntimePicker.model
+                            _submission._runtimeChoices.containsKey(picker)
+                                ? LucideIcons300.clock
+                                : picker == RuntimePicker.model
                                 ? LucideIcons300.cpu
                                 : LucideIcons300.brain,
                             size: 17,
@@ -3065,8 +3305,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                             value: action.run,
                             enabled:
                                 statusActions.contains(action) ||
-                                (_canChangeRuntime &&
-                                    _runtimeSummary?.busy != true),
+                                _canChooseRuntime,
                             child: Text(action.label),
                           ),
                       ],

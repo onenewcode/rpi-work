@@ -113,23 +113,6 @@ extension WorkNodeQueueCommands on WorkNode {
     },
   );
 
-  Future<QueueCancellation> cancelQueued(String id, String entryId) =>
-      _queueCommand(
-        id,
-        'cancel_queued',
-        {'entryId': entryId},
-        mutation: true,
-        decode: (data) {
-          if (data['entryId'] != entryId) throw const FormatException();
-          return switch (data['outcome']) {
-            'cancelled' || 'canceled' => QueueCancellation.cancelled,
-            'alreadycleared' => QueueCancellation.alreadyCleared,
-            'alreadyconsumed' => QueueCancellation.alreadyConsumed,
-            _ => throw const FormatException(),
-          };
-        },
-      );
-
   Future<T> _queueCommand<T>(
     String id,
     String command,
