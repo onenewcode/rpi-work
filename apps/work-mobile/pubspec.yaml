@@ -1,7 +1,7 @@
 name: work_mobile
 description: WorkrPi for Android and iOS.
 publish_to: none
-version: 0.1.42+14201
+version: 0.1.43+14301
 
 environment:
   sdk: ^3.14.0

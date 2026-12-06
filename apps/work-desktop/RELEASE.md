@@ -1,14 +1,6 @@
-## WorkrPi v0.1.42
+## RPI Work v0.1.43
 
-### 桌面体验
+- Move settings close button to the sidebar
+- Share download network settings across updates and resources
 
-- 「设置 → 集成 → 资源目录 → 插件」增加「已安装」「官方」和刷新按钮。可从官方目录查看插件版本，点「安装」进入详情，详情页可直接返回官方列表。也可在「已安装」导入 TAR、启停或移除本机插件。
-- 资源目录的中文页签恢复为「Packages」。
-- 点击侧栏「新对话」旁的问号，可在临时会话中询问 WorkrPi 的用法。帮助会话会使用已安装的 `rpi-help`，缺少时尝试安装，加载失败时仍可使用内置桌面指南。
-- 改善供应商与模型管理，修复添加项目后默认模型未加载以及 WebSocket 重连后的会话恢复问题。推理内容延迟到达时按消息内容顺序显示，消息正文缺失时保留已收到的流式文本。
-
-### 下载
-
-- macOS、Windows 和 Linux 各提供 x64 与 arm64 桌面安装包，文件名以 `WorkrPi-` 开头。发布页也提供独立 CLI 和 Android ARM64 安装包。各安装包均提供 SHA-256 校验。
-
-[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.39...v0.1.42)
+[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.42...00fe918d469e5ec1e5a39e97fc1ae9043fcc52bd)
