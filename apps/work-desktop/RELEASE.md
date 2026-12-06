@@ -1,10 +1,8 @@
-## 待发布
+## WorkrPi v0.1.44
 
-- 点击侧栏「新对话」旁的问号，会在当前项目创建对话并在主界面打开，可从项目的会话列表继续查看。
+- 移动端历史导航默认收起。输入框上方可查看和管理后续消息，模型和思考等级可在当前轮结束后应用。
+- 桌面端新增历史分页、已发消息编辑和 `/btw` 旁问，并改进队列附件、工具预览、流式渲染与用量统计。
+- 桌面扫码授权恢复二维码封装，保留 TLS 证书指纹校验。共享密码可即时生效，macOS 新增后台模式。
+- 本机节点接入 IPC，资源目录支持全局安装和进度反馈。
 
-## RPI Work v0.1.43
-
-- Move settings close button to the sidebar
-- Share download network settings across updates and resources
-
-[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.42...00fe918d469e5ec1e5a39e97fc1ae9043fcc52bd)
+[查看完整变更](https://github.com/pi-rust/rpi-work/compare/v0.1.43...6d97bc0b88b53c770365e362f6fcb8412d927e21)
