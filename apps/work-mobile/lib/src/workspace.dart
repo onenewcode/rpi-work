@@ -54,7 +54,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   final _search = TextEditingController();
   final _welcomeFocus = FocusNode();
   final _drawerSearch = TextEditingController();
-  final _aggregateTools = ValueNotifier(false);
+  final _aggregateTools = ValueNotifier(true);
   final _openProjects = <String>{};
   bool _recentOpen = true;
   bool _nodeOpen = true;
@@ -556,8 +556,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       final saved = await _presentationChannel.invokeMethod<bool>(
         'getAggregateActivity',
       );
-      if (mounted && !_presentationChanged && saved == true) {
-        setState(() => _aggregateTools.value = true);
+      if (mounted && !_presentationChanged && saved != null) {
+        setState(() => _aggregateTools.value = saved);
       }
     } on MissingPluginException {
       // The default remains available without the native preference store.

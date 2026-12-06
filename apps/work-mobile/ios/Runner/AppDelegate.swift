@@ -44,7 +44,7 @@ import UIKit
       let key = "conversation_presentation.aggregate_activity"
       switch call.method {
       case "getAggregateActivity":
-        result(UserDefaults.standard.bool(forKey: key))
+        result(UserDefaults.standard.object(forKey: key) as? Bool ?? true)
       case "setAggregateActivity":
         guard let enabled = call.arguments as? Bool else {
           result(FlutterError(code: "invalid_preference", message: nil, details: nil))

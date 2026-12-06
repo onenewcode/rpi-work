@@ -653,6 +653,7 @@ class ChatMessageTile extends StatelessWidget {
     this.loadProjectImage,
     this.durationLabel,
     this.earlierTodoUpdates = const [],
+    this.onToolExpansionChanged,
   });
 
   final ChatMessage message;
@@ -661,6 +662,8 @@ class ChatMessageTile extends StatelessWidget {
   final Future<Uint8List> Function(String)? loadProjectImage;
   final String? durationLabel;
   final List<ChatMessage> earlierTodoUpdates;
+  final void Function(BuildContext, bool)? onToolExpansionChanged;
+  static const toolExpansionDuration = Duration(milliseconds: 200);
 
   @override
   Widget build(BuildContext context) {
@@ -839,6 +842,12 @@ class ChatMessageTile extends StatelessWidget {
       horizontalTitleGap: 8,
       child: ExpansionTile(
         key: ValueKey((message._sessionId, message.id)),
+        onExpansionChanged: onToolExpansionChanged == null
+            ? null
+            : (expanded) => onToolExpansionChanged!(context, expanded),
+        expansionAnimationStyle: onToolExpansionChanged == null
+            ? null
+            : const AnimationStyle(duration: toolExpansionDuration),
         minTileHeight: 48,
         tilePadding: const EdgeInsets.symmetric(horizontal: 8),
         childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),

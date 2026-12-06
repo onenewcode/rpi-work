@@ -44,13 +44,31 @@ Future<void> showWorkSettings(
                     },
                   ),
                 if (aggregateTools != null)
-                  ValueListenableBuilder(
-                    valueListenable: aggregateTools,
-                    builder: (context, value, _) => SwitchListTile(
-                      secondary: const Icon(LucideIcons300.layers, size: 20),
-                      title: Text(context.tr('聚合工具消息', 'Group tool messages')),
-                      value: value,
-                      onChanged: setAggregateTools,
+                  ListTile(
+                    leading: const Icon(LucideIcons300.layers, size: 20),
+                    title: Text(context.tr('工具消息展示', 'Tool message display')),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: ValueListenableBuilder(
+                        valueListenable: aggregateTools,
+                        builder: (context, value, _) => SegmentedButton<bool>(
+                          segments: [
+                            ButtonSegment(
+                              value: true,
+                              label: Text(context.tr('合并展示', 'Grouped')),
+                            ),
+                            ButtonSegment(
+                              value: false,
+                              label: Text(context.tr('平铺', 'Flat')),
+                            ),
+                          ],
+                          selected: {value},
+                          onSelectionChanged: setAggregateTools == null
+                              ? null
+                              : (selected) =>
+                                    setAggregateTools(selected.single),
+                        ),
+                      ),
                     ),
                   ),
                 _SettingsLink(

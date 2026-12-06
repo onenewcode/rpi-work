@@ -75,6 +75,12 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_busy) ...[
+          LinearProgressIndicator(
+            semanticsLabel: context.tr('正在登录…', 'Signing in…'),
+          ),
+          const SizedBox(height: 12),
+        ],
         TextFormField(
           controller: _address,
           readOnly: widget.address != null,
@@ -150,11 +156,7 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
         const SizedBox(height: 16),
         FilledButton(
           onPressed: _busy ? null : _submit,
-          child: Text(
-            _busy
-                ? context.tr('正在登录…', 'Signing in…')
-                : context.tr('登录并打开', 'Sign in and open'),
-          ),
+          child: Text(context.tr('登录并打开', 'Sign in and open')),
         ),
       ],
     ),

@@ -220,8 +220,15 @@ void main() {
       'example',
     );
     await tester.testTextInput.receiveAction(TextInputAction.done);
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(current?.call(), isTrue);
+    final progress = find.byType(LinearProgressIndicator);
+    expect(progress, findsOneWidget);
+    final address = find.widgetWithText(TextFormField, '节点地址');
+    expect(
+      tester.getRect(progress).bottom,
+      lessThan(tester.getRect(address).top),
+    );
     await tester.tap(find.byTooltip('关闭'));
     expect(current?.call(), isFalse);
     request.complete();

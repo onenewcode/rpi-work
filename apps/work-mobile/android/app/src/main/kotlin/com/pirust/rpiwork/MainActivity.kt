@@ -62,7 +62,7 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rpi_work/conversation_presentation")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "getAggregateActivity" -> result.success(presentation.getBoolean("aggregate_activity", false))
+                    "getAggregateActivity" -> result.success(presentation.getBoolean("aggregate_activity", true))
                     "setAggregateActivity" -> {
                         val enabled = call.arguments as? Boolean
                         if (enabled == null) {

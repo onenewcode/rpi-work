@@ -282,57 +282,84 @@ void main() {
     },
   );
 
-  testWidgets(
-    'bottom settings persist tool display and contain app preferences',
-    (tester) async {
-      const channel = MethodChannel('rpi_work/conversation_presentation');
-      final messenger = tester.binding.defaultBinaryMessenger;
-      var saved = false;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        switch (call.method) {
-          case 'getAggregateActivity':
-            return saved;
-          case 'setAggregateActivity':
-            saved = call.arguments as bool;
-            return null;
-          default:
-            fail('Unexpected preference call: ${call.method}');
-        }
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      var updates = 0;
-      final node = _Node(_catalog(sessions: [_session('a', 'Tool session')]));
-      await _mount(tester, node, showUpdates: () => updates++);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('设置'));
-      await tester.pumpAndSettle();
-      expect(find.text('节点连接'), findsOneWidget);
-      expect(find.text('回复朗读'), findsOneWidget);
-      await tester.tap(find.text('应用更新'));
-      expect(updates, 1);
-      final toggle = find.widgetWithText(SwitchListTile, '聚合工具消息');
-      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
-      expect(saved, isTrue);
-      expect(find.widgetWithText(AppBar, '设置'), findsOneWidget);
-      await tester.tap(find.byType(BackButton));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Tool session'));
-      await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<ConversationScreen>(find.byType(ConversationScreen))
-            .aggregateTools,
-        isTrue,
-      );
-      await tester.pumpWidget(const SizedBox.shrink());
-      await _show(tester, node);
-      await tester.tap(find.text('设置'));
-      await tester.pumpAndSettle();
-      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
-    },
-  );
+  testWidgets('tool messages default to grouped and restore the flat setting', (
+    tester,
+  ) async {
+    const channel = MethodChannel('rpi_work/conversation_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    bool? saved;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getAggregateActivity':
+          return saved;
+        case 'setAggregateActivity':
+          saved = call.arguments as bool;
+          return null;
+        default:
+          fail('Unexpected preference call: ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    var updates = 0;
+    final node = _Node(_catalog(sessions: [_session('a', 'Tool session')]))
+      ..messages = const [
+        {
+          'role': 'toolResult',
+          'toolCallId': 'a',
+          'toolName': 'read',
+          'content': 'File content',
+        },
+        {
+          'role': 'toolResult',
+          'toolCallId': 'b',
+          'toolName': 'edit',
+          'content': 'Edit result',
+        },
+      ];
+    final session = find.text('Tool session');
+    final group = find.text('工具过程 · 2 项');
+    final flat = find.text('平铺');
+    final grouped = find.text('合并展示');
+    Set<bool> selection() => tester
+        .widget<SegmentedButton<bool>>(find.byType(SegmentedButton<bool>))
+        .selected;
+    await _mount(tester, node, showUpdates: () => updates++);
+    await tester.pumpAndSettle();
+    await tester.tap(session);
+    await tester.pumpAndSettle();
+    expect(group.hitTestable(), findsOneWidget);
+    expect(find.text('read'), findsNothing);
+    expect(saved, isNull);
+
+    await _openDrawer(tester);
+    await tester.tap(_drawerText('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('节点连接'), findsOneWidget);
+    expect(find.text('回复朗读'), findsOneWidget);
+    expect(find.text('工具消息展示'), findsOneWidget);
+    await tester.tap(find.text('应用更新'));
+    expect(updates, 1);
+    expect(selection(), {true});
+    await tester.tap(flat);
+    await tester.pumpAndSettle();
+    expect(saved, isFalse);
+    expect(selection(), {false});
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(group, findsNothing);
+    expect(find.text('read').hitTestable(), findsOneWidget);
+    expect(find.text('edit').hitTestable(), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _show(tester, node);
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(selection(), {false});
+    await tester.tap(grouped);
+    await tester.pumpAndSettle();
+    expect(saved, isTrue);
+    expect(selection(), {true});
+  });
 
   testWidgets('language changes live and restores after app restart', (
     tester,
@@ -380,7 +407,13 @@ void main() {
     expect(saved, 'en');
     expect(find.text('Settings'), findsOneWidget);
     expect(find.text('Language'), findsOneWidget);
-    expect(find.text('Group tool messages'), findsOneWidget);
+    expect(find.text('Tool message display'), findsOneWidget);
+    final grouped = find.text('Grouped');
+    final flat = find.text('Flat');
+    await tester.ensureVisible(find.byType(SegmentedButton<bool>));
+    await tester.pumpAndSettle();
+    expect(grouped.hitTestable(), findsOneWidget);
+    expect(flat.hitTestable(), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.byTooltip('Send message'), findsOneWidget);
@@ -1214,7 +1247,7 @@ void main() {
     expect(find.widgetWithText(AppBar, '设置'), findsOneWidget);
     expect(find.text('节点连接'), findsOneWidget);
     expect(find.text('回复朗读'), findsOneWidget);
-    expect(find.text('聚合工具消息'), findsOneWidget);
+    expect(find.text('工具消息展示'), findsOneWidget);
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
 

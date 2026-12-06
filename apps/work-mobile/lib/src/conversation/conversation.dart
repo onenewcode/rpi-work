@@ -5,6 +5,8 @@ import 'dart:io';
 // Keep the framework Material theme shared with the Markdown renderer.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart'
+    show RenderAbstractViewport, ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
@@ -129,7 +131,7 @@ class ConversationScreen extends StatefulWidget {
     this.switchSession,
     this.showSettings,
     this.drawer,
-    this.aggregateTools = false,
+    this.aggregateTools = true,
     this.sessionStatusChanged,
     this.previewChanged,
     this.openProject,
@@ -176,6 +178,9 @@ class _ConversationScreenState extends State<ConversationScreen>
   int _runtimeRevision = 0;
   static const _latestDistance = 120.0;
   bool _showLatest = false;
+  bool _earlierScheduled = false;
+  Object? _toolExpansion;
+  bool _correctingToolExpansion = false;
   static const _readingChannel = MethodChannel('rpi_work/reading_mode');
   LocalHistoryEntry? _readingEntry;
   bool get _reading => _readingEntry != null;
@@ -1341,6 +1346,7 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   void _jumpToLatest() {
     if (!mounted || !_scroll.hasClients) return;
+    _toolExpansion = null;
     if (_historyAnchor != null) {
       setState(() {
         _historyAnchor = null;
@@ -1507,8 +1513,109 @@ class _ConversationScreenState extends State<ConversationScreen>
       }) ==
       true;
 
+  bool get _canOpenEarlierMessages =>
+      !_loading &&
+      _limit < 2000 &&
+      _access?.snapshotLimit == true &&
+      _transcript?.hasMore == true;
+
+  bool _onTimelineScroll(ScrollNotification notification) {
+    if (notification.depth != 0 || _correctingToolExpansion) return false;
+    if (notification is UserScrollNotification &&
+        notification.direction != ScrollDirection.idle) {
+      _toolExpansion = null;
+    }
+    if (_earlierScheduled || !_canOpenEarlierMessages) {
+      return false;
+    }
+    final delta = switch (notification) {
+      ScrollUpdateNotification(:final scrollDelta) => scrollDelta ?? 0.0,
+      OverscrollNotification(:final overscroll) => overscroll,
+      _ => 0.0,
+    };
+    final metrics = notification.metrics;
+    // The latest-first list is reversed. A timeline centered on a selected
+    // question uses the opposite scroll direction for older messages.
+    final approachingHistory = switch (metrics.axisDirection) {
+      AxisDirection.up => delta > 0 && metrics.extentAfter <= 48,
+      AxisDirection.down => delta < 0 && metrics.extentBefore <= 48,
+      _ => false,
+    };
+    if (approachingHistory) {
+      _earlierScheduled = true;
+      final generation = _generation;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _earlierScheduled = false;
+        if (_current(generation)) unawaited(_openEarlierMessages());
+      });
+    }
+    return false;
+  }
+
+  void _keepToolHeader(
+    BuildContext tileContext,
+    bool expanded, {
+    Duration duration = ChatMessageTile.toolExpansionDuration,
+  }) {
+    if (!_scroll.hasClients) return;
+    final tile = tileContext.findRenderObject();
+    final viewport = RenderAbstractViewport.maybeOf(tile);
+    if (tile is! RenderBox || viewport == null) return;
+    final position = _scroll.position;
+    final top = tile.localToGlobal(Offset.zero, ancestor: viewport).dy;
+    // Give the newly opened detail some room if its header is near the bottom.
+    final target = expanded
+        ? top.clamp(
+            0.0,
+            (position.viewportDimension - tile.size.height - 88).clamp(
+              0.0,
+              position.viewportDimension,
+            ),
+          )
+        : top;
+    final expansion = _toolExpansion = Object();
+    final binding = WidgetsBinding.instance;
+    Duration? start;
+    void correct(Duration timestamp) {
+      if (!mounted || _toolExpansion != expansion) return;
+      if (!tile.attached ||
+          !_scroll.hasClients ||
+          _scroll.position != position) {
+        _toolExpansion = null;
+        return;
+      }
+      start ??= timestamp;
+      final current = tile.localToGlobal(Offset.zero, ancestor: viewport).dy;
+      final delta = position.axisDirection == AxisDirection.up
+          ? target - current
+          : current - target;
+      final next = (position.pixels + delta).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if ((next - position.pixels).abs() > 0.5) {
+        _correctingToolExpansion = true;
+        try {
+          position.jumpTo(next);
+        } finally {
+          _correctingToolExpansion = false;
+        }
+      }
+      if (timestamp - start! < duration) {
+        binding.addPostFrameCallback(correct);
+        binding.ensureVisualUpdate();
+      } else {
+        _toolExpansion = null;
+      }
+    }
+
+    // The reverse list lays out from the bottom. Compensate for each change
+    // in row height so the header stays in place while the detail grows below.
+    binding.addPostFrameCallback(correct);
+  }
+
   Future<void> _openEarlierMessages() async {
-    if (_loading || _limit >= 2000 || _access?.snapshotLimit != true) return;
+    if (!_canOpenEarlierMessages) return;
     _limit = (_limit + 100).clamp(80, 2000);
     await _sync();
   }
@@ -1780,10 +1887,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     ),
   );
 
-  Widget _footer(
-    List<_StatusAction> actions, {
-    ({String label, IconData icon})? execution,
-  }) {
+  Widget _footer(List<_StatusAction> actions) {
     final usage = RuntimeUsage(
       _runtimeSummary,
       recentReplies: _transcript?.recentReplyUsage ?? const [],
@@ -1863,11 +1967,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                 child: Row(
                   spacing: 12,
                   children: [
-                    if (execution != null)
-                      _ExecutionWaiting(
-                        label: execution.label,
-                        icon: execution.icon,
-                      ),
                     metric(
                       LucideIcons300.arrowDownLeft,
                       input == null
@@ -1980,7 +2079,13 @@ class _ConversationScreenState extends State<ConversationScreen>
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
     );
-    final width = MediaQuery.sizeOf(context).width;
+    final viewport = MediaQuery.sizeOf(context);
+    final width = viewport.width;
+    final menuHeight =
+        viewport.height -
+        MediaQuery.viewPaddingOf(context).vertical -
+        (theme.appBarTheme.toolbarHeight ?? kToolbarHeight) -
+        16;
     final compactActions = width < 680 || scaler.scale(14) > 20;
     final nodeInMenu = width < 460 && widget.drawer != null;
     final sessionNodeLabel = context.tr(
@@ -2199,6 +2304,14 @@ class _ConversationScreenState extends State<ConversationScreen>
                 PopupMenuButton<VoidCallback>(
                   tooltip: context.tr('会话操作', 'Session actions'),
                   icon: const Icon(LucideIcons300.ellipsis, size: 19),
+                  position: PopupMenuPosition.under,
+                  offset: const Offset(0, 12),
+                  constraints: BoxConstraints(
+                    minWidth: 112,
+                    maxWidth: 280,
+                    maxHeight: menuHeight.clamp(0, double.infinity),
+                  ),
+                  onOpened: () => FocusScope.of(context).unfocus(),
                   onSelected: (open) => open(),
                   itemBuilder: (menuContext) {
                     PopupMenuItem<VoidCallback> shortcut(
@@ -2335,27 +2448,31 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ],
                       ),
                     ),
+                    if (!tight &&
+                        !_reading &&
+                        (stopping || running && dialogs.isEmpty))
+                      Padding(
+                        padding: const EdgeInsetsDirectional.only(
+                          start: 18,
+                          bottom: 4,
+                        ),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: _ExecutionWaiting(
+                            label: stopping ? stoppingLabel : runningLabel,
+                            icon: stopping
+                                ? LucideIcons300.square
+                                : LucideIcons300.activity,
+                          ),
+                        ),
+                      ),
                     if (!_reading)
                       _composer(
                         running,
                         constraints.maxHeight,
                         statusActions: tight ? statusActions : const [],
                       ),
-                    if (!tight && !_reading)
-                      _footer(
-                        statusActions,
-                        execution: stopping
-                            ? (
-                                label: stoppingLabel,
-                                icon: LucideIcons300.square,
-                              )
-                            : running && dialogs.isEmpty
-                            ? (
-                                label: runningLabel,
-                                icon: LucideIcons300.activity,
-                              )
-                            : null,
-                      ),
+                    if (!tight && !_reading) _footer(statusActions),
                   ],
                 );
               },
@@ -2451,6 +2568,7 @@ class _ConversationScreenState extends State<ConversationScreen>
               context: context,
             ),
             earlierTodoUpdates: row.previousTodoUpdates,
+            onToolExpansionChanged: _keepToolHeader,
           );
           return nested
               ? Padding(
@@ -2467,10 +2585,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         key: const ValueKey('earlier-messages'),
         builder: (context) => Align(
           child: TextButton.icon(
-            onPressed:
-                _loading || _limit >= 2000 || _access?.snapshotLimit != true
-                ? null
-                : _openEarlierMessages,
+            onPressed: _canOpenEarlierMessages ? _openEarlierMessages : null,
             icon: const Icon(LucideIcons300.history),
             label: Text(
               _limit >= 2000
@@ -2503,12 +2618,16 @@ class _ConversationScreenState extends State<ConversationScreen>
             _submission._activityOverrides[id] ?? (!mayCollapse || attention);
         items.add((
           key: ValueKey(('activity', id)),
-          builder: (_) => _activityHeader(
-            count: count,
-            open: open,
-            attention: attention,
-            onTap: () =>
-                setState(() => _submission._activityOverrides[id] = !open),
+          builder: (_) => Builder(
+            builder: (context) => _activityHeader(
+              count: count,
+              open: open,
+              attention: attention,
+              onTap: () {
+                _keepToolHeader(context, !open, duration: Duration.zero);
+                setState(() => _submission._activityOverrides[id] = !open);
+              },
+            ),
           ),
         ));
         if (open) {
@@ -2570,10 +2689,14 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
 
     const center = ValueKey('conversation-history-anchor');
+    final historyPhysics = hasMore
+        ? const AlwaysScrollableScrollPhysics()
+        : null;
     final timeline = anchor == null
         ? ListView.builder(
             controller: _scroll,
             reverse: true,
+            physics: historyPhysics,
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: padding,
             itemCount: items.length,
@@ -2587,6 +2710,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         : CustomScrollView(
             controller: _scroll,
             center: center,
+            physics: historyPhysics,
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             slivers: [
               SliverPadding(
@@ -2618,7 +2742,10 @@ class _ConversationScreenState extends State<ConversationScreen>
     return Stack(
       fit: StackFit.expand,
       children: [
-        timeline,
+        NotificationListener<ScrollNotification>(
+          onNotification: _onTimelineScroll,
+          child: timeline,
+        ),
         if (showRail)
           ConversationHistoryRail(
             marks: marks,

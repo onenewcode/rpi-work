@@ -309,6 +309,90 @@ void main() {
     },
   );
 
+  testWidgets('tool details expand below a stationary title', (t) async {
+    _display(t, const Size(390, 780), scale: 1);
+    final node = _Node()
+      ..frame = _snapshot(
+        messages: [
+          for (var i = 0; i < 18; i++) {'role': 'user', 'content': '较早消息 $i'},
+          _toolResult('a', 'read'),
+          for (var i = 0; i < 4; i++) {'role': 'user', 'content': '较新消息 $i'},
+        ],
+      );
+    await _open(t, node);
+    await t.pumpAndSettle();
+    final title = find.text('read');
+    final detail = find.text('工具输出 a');
+    expect(title.hitTestable(), findsOneWidget);
+    final top = t.getTopLeft(title).dy;
+    await t.tap(title);
+    await t.pumpAndSettle();
+    expect(t.getTopLeft(title).dy, closeTo(top, 1));
+    expect(detail.hitTestable(), findsOneWidget);
+    expect(t.getTopLeft(detail).dy, greaterThan(t.getBottomLeft(title).dy));
+    await t.tap(title);
+    await t.pumpAndSettle();
+    expect(detail, findsNothing);
+    expect(t.getTopLeft(title).dy, closeTo(top, 1));
+  });
+
+  testWidgets('the latest tool makes room above the composer for details', (
+    t,
+  ) async {
+    _display(t, const Size(390, 780), scale: 1);
+    final node = _Node()
+      ..frame = _snapshot(
+        messages: [
+          for (var i = 0; i < 18; i++) {'role': 'user', 'content': '较早消息 $i'},
+          _toolResult('a', 'read'),
+        ],
+      );
+    await _open(t, node);
+    await t.pumpAndSettle();
+    final title = find.text('read');
+    await t.tap(title);
+    await t.pumpAndSettle();
+    final result = find.text('工具输出 a');
+    expect(title.hitTestable(), findsOneWidget);
+    expect(result.hitTestable(), findsOneWidget);
+    expect(t.getTopLeft(result).dy, greaterThan(t.getBottomLeft(title).dy));
+    expect(
+      t.getBottomLeft(result).dy,
+      lessThan(t.getTopLeft(find.byType(WorkComposerFrame)).dy),
+    );
+  });
+
+  testWidgets('collapsed tool groups reveal their rows below the title', (
+    t,
+  ) async {
+    _display(t, const Size(390, 780), scale: 1);
+    final aggregate = ValueNotifier(true);
+    addTearDown(aggregate.dispose);
+    final node = _Node()
+      ..frame = _snapshot(
+        messages: [
+          for (var i = 0; i < 18; i++) {'role': 'user', 'content': '较早消息 $i'},
+          _toolResult('a', 'read'),
+          _toolResult('b', 'edit'),
+          for (var i = 0; i < 4; i++) {'role': 'user', 'content': '较新消息 $i'},
+        ],
+      );
+    await _open(t, node, aggregateTools: aggregate);
+    await t.pumpAndSettle();
+    final title = find.text('工具过程 · 2 项');
+    expect(title.hitTestable(), findsOneWidget);
+    final top = t.getTopLeft(title).dy;
+    await t.tap(title);
+    await t.pumpAndSettle();
+    expect(t.getTopLeft(title).dy, closeTo(top, 1));
+    final read = find.text('read');
+    final edit = find.text('edit');
+    expect(read.hitTestable(), findsOneWidget);
+    expect(edit.hitTestable(), findsOneWidget);
+    expect(t.getTopLeft(read).dy, greaterThan(t.getBottomLeft(title).dy));
+    expect(t.getTopLeft(edit).dy, greaterThan(t.getBottomLeft(read).dy));
+  });
+
   testWidgets('grouped tools preserve message boundaries and toggle live', (
     t,
   ) async {
@@ -582,6 +666,72 @@ void main() {
     await t.pump();
   });
 
+  testWidgets('pulling down at the old edge automatically loads one page', (
+    t,
+  ) async {
+    final messages = [
+      for (var i = 0; i < 45; i++)
+        {'role': 'user', 'entryId': 'q$i', 'content': '历史 $i'},
+    ];
+    final node = _Node()
+      ..frame = _snapshot(hasMore: true, messages: messages.sublist(15));
+    final submission = await _open(t, node, draft: '保留草稿');
+    await t.pumpAndSettle();
+    final timeline = find.byType(ListView);
+    final position = t
+        .state<ScrollableState>(
+          find
+              .descendant(of: timeline, matching: find.byType(Scrollable))
+              .first,
+        )
+        .position;
+    expect(node.snapshotLimits, [80]);
+    await t.drag(timeline, const Offset(0, -200));
+    await t.pumpAndSettle();
+    expect(node.snapshotLimits, [80]);
+
+    final pending = Completer<SessionSnapshot>();
+    node.snapshotRequest = pending;
+    for (var i = 0; i < 12 && node.snapshotLimits.length == 1; i++) {
+      await t.drag(timeline, const Offset(0, 400));
+      await t.pump();
+    }
+    expect(node.snapshotLimits, [80, 180]);
+    await t.drag(timeline, const Offset(0, 200));
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    expect(position.outOfRange, isFalse);
+    expect(node.snapshotLimits, [80, 180]);
+    final previousOffset = position.pixels;
+    pending.complete(_snapshot(messages: messages));
+    await t.pumpAndSettle();
+    expect(position.pixels, closeTo(previousOffset, 1));
+    for (
+      var i = 0;
+      i < 12 && find.text('历史 0').hitTestable().evaluate().isEmpty;
+      i++
+    ) {
+      await t.drag(timeline, const Offset(0, 400));
+      await t.pumpAndSettle();
+    }
+    expect(find.text('历史 0').hitTestable(), findsOneWidget);
+    expect(node.snapshotLimits, [80, 180]);
+    expect(submission.draft, '保留草稿');
+  });
+
+  testWidgets('a short history can load older messages by pulling down', (
+    t,
+  ) async {
+    final node = _Node()..frame = _snapshot(hasMore: true);
+    await _open(t, node);
+    await t.pumpAndSettle();
+    node.frame = _snapshot(messages: [_saved]);
+    await t.drag(find.byType(ListView), const Offset(0, 160));
+    await t.pumpAndSettle();
+    expect(node.snapshotLimits, [80, 180]);
+    expect(find.text(_saved['content']!), findsOneWidget);
+  });
+
   testWidgets('050 dragging saved history dismisses the draft keyboard', (
     t,
   ) async {
@@ -642,6 +792,50 @@ void main() {
     expect(find.text('已复制回复 Markdown'), findsOneWidget);
     expect(submission.draft, '后续问题');
     expect(node.prompts, isEmpty);
+  });
+
+  testWidgets('the overflow menu fits below the toolbar on a short screen', (
+    t,
+  ) async {
+    _display(t, const Size(390, 340), scale: 2);
+    t.view.padding = const FakeViewPadding(top: 24, bottom: 16);
+    t.view.viewPadding = t.view.padding;
+    addTearDown(t.view.resetPadding);
+    addTearDown(t.view.resetViewPadding);
+    final node = _Node()
+      ..commands = {'prompt', 'abort', 'get_queue'}
+      ..frame = _snapshot(messages: [_saved, _toolResult('a', 'read')]);
+    final submission = await _open(t, node, draft: '保留草稿');
+    await t.showKeyboard(_input);
+    await t.pump();
+    expect(_editor(t).focusNode.hasFocus, isTrue);
+
+    final more = find.byTooltip('会话操作');
+    final search = find.widgetWithText(PopupMenuItem<VoidCallback>, '搜索消息');
+    await t.tap(more);
+    await t.pumpAndSettle();
+    expect(_editor(t).focusNode.hasFocus, isFalse);
+    final menu = find.ancestor(of: search, matching: find.byType(Scrollable));
+    final rect = t.getRect(menu);
+    expect(
+      rect.top,
+      greaterThanOrEqualTo(t.getRect(find.byType(AppBar)).bottom),
+    );
+    expect(rect.bottom, lessThanOrEqualTo(324));
+    final settings = find.widgetWithText(PopupMenuItem<VoidCallback>, '设置');
+    await t.scrollUntilVisible(settings, 100, scrollable: menu);
+    expect(settings.hitTestable(), findsOneWidget);
+
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await t.tap(more);
+    await t.pumpAndSettle();
+    await t.tap(search);
+    await t.pumpAndSettle();
+    expect(find.widgetWithText(WorkPanel, '搜索消息'), findsOneWidget);
+    expect(find.byType(PopupMenuItem<VoidCallback>), findsNothing);
+    expect(submission.draft, '保留草稿');
+    expect(t.takeException(), isNull);
   });
 
   testWidgets(
@@ -1044,7 +1238,10 @@ void main() {
         matching: find.byKey(const ValueKey('waiting-dot-0')),
       );
       expect(find.byTooltip('运行中'), findsOneWidget);
-      expect(find.byTooltip('执行中'), findsOneWidget);
+      final running = find.byTooltip('执行中');
+      expect(running, findsOneWidget);
+      final composer = find.byType(WorkComposerFrame);
+      expect(t.getRect(running).bottom, lessThan(t.getRect(composer).top));
       expect(t.getSize(_stop).shortestSide, greaterThanOrEqualTo(48));
       await t.tap(_stop);
       await t.pump();
@@ -1457,7 +1654,7 @@ Future<SessionSubmission> _open(
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: workTheme(Brightness.light),
       home: ValueListenableBuilder(
-        valueListenable: aggregateTools ?? const AlwaysStoppedAnimation(false),
+        valueListenable: aggregateTools ?? const AlwaysStoppedAnimation(true),
         builder: (context, aggregate, _) => ConversationScreen(
           node: node,
           session: node.summary,
