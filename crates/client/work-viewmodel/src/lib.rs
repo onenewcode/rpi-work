@@ -34,5 +34,6 @@ pub mod qr;
 pub mod resources;
 pub mod session_controls;
 pub mod session_receipts;
+pub mod source_language;
 pub mod theme;
 pub mod transcript;

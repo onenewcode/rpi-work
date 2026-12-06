@@ -29,13 +29,155 @@ impl Panel {
 enum Target {
     Session(usize),
     Project(usize),
-    NewConversation,
-    Browser,
-    Files,
-    Settings,
-    SettingsFile,
-    Collaboration,
-    Context,
+    Command(&'static Command),
+}
+
+type Labels = (&'static str, &'static str);
+type Execute = fn(&mut Shell, &mut Window, &mut Context<Shell>);
+
+pub(super) struct Command {
+    id: &'static str,
+    pub(super) label: Labels,
+    pub(super) shortcut: Option<(&'static str, bool)>,
+    search: Option<(&'static str, Labels)>,
+    available: Option<fn(&Shell, &Window) -> bool>,
+    pub(super) execute: Execute,
+}
+
+impl Command {
+    pub(super) fn available(&self, shell: &Shell, window: &Window) -> bool {
+        self.available
+            .is_none_or(|available| available(shell, window))
+    }
+}
+
+pub(super) static COMMANDS: &[Command] = &[
+    Command {
+        id: "workbench.search",
+        label: ("搜索与操作", "Search and actions"),
+        shortcut: Some(("K", false)),
+        search: None,
+        available: None,
+        execute: Shell::open_workbench_search,
+    },
+    Command {
+        id: "workbench.transcript.find",
+        label: ("在当前会话中查找", "Find in conversation"),
+        shortcut: Some(("F", false)),
+        search: None,
+        available: Some(Shell::transcript_find_available),
+        execute: Shell::open_transcript_search,
+    },
+    Command {
+        id: "workbench.conversation.new",
+        label: ("新对话", "New Conversation"),
+        shortcut: Some(("N", false)),
+        search: Some(("plus", ("", ""))),
+        available: None,
+        execute: Shell::open_new_conversation,
+    },
+    Command {
+        id: "workbench.navigation.toggle",
+        label: ("切换侧栏", "Toggle sidebar"),
+        shortcut: Some(("B", false)),
+        search: None,
+        available: None,
+        execute: |shell, window, cx| {
+            let compact = window.viewport_size().width <= px(super::COMPACT_NAVIGATION_WIDTH);
+            shell.exit_immersive(window);
+            shell.toggle_navigation(compact, window, cx);
+        },
+    },
+    Command {
+        id: "workbench.browser.toggle",
+        label: ("切换浏览器面板", "Toggle browser panel"),
+        shortcut: Some(("B", true)),
+        search: None,
+        available: None,
+        execute: |shell, window, cx| shell.toggle_inspector(shell.browser_panel_tab(), window, cx),
+    },
+    Command {
+        id: "workbench.browser.open",
+        label: ("打开浏览器", "Open Browser"),
+        shortcut: None,
+        search: Some(("globe", ("", ""))),
+        available: None,
+        execute: |shell, window, cx| {
+            shell.reveal_inspector(window);
+            shell.open_browser_from_search(window, cx);
+        },
+    },
+    Command {
+        id: "workbench.files.open",
+        label: ("打开代码工作区", "Open Code Workspace"),
+        shortcut: None,
+        search: Some(("code-xml", ("", ""))),
+        available: None,
+        execute: |shell, window, cx| {
+            shell.reveal_inspector(window);
+            shell.show_project_tab(Tab::Files, cx);
+        },
+    },
+    Command {
+        id: "workbench.settings.open",
+        label: ("打开设置", "Open Settings"),
+        shortcut: Some((",", false)),
+        search: Some(("settings", ("", ""))),
+        available: None,
+        execute: Shell::open_settings,
+    },
+    Command {
+        id: "workbench.settings.edit-file",
+        label: ("编辑设置 JSON", "Edit Settings JSON"),
+        shortcut: None,
+        search: Some(("file-text", ("设置文件", "Settings file"))),
+        available: None,
+        execute: Shell::edit_settings_file,
+    },
+    Command {
+        id: "workbench.collaboration.open",
+        label: ("打开工作协同", "Open Collaboration"),
+        shortcut: None,
+        search: Some((
+            "laptop-phone",
+            ("连接节点 远程 设备", "Connect node remote device"),
+        )),
+        available: None,
+        execute: Shell::open_collaboration_settings,
+    },
+    Command {
+        id: "workbench.context.open",
+        label: ("查看上下文", "View Context"),
+        shortcut: None,
+        search: Some(("list-checks", ("", ""))),
+        available: Some(|shell, _| shell.session.is_some()),
+        execute: |shell, window, cx| {
+            // Let this key release finish before focusing the dialog's Close button.
+            let revision = shell.navigation_revision;
+            cx.on_next_frame(window, move |shell, window, cx| {
+                if shell.navigation_revision == revision && shell.session.is_some() {
+                    shell.open_session_context(window, cx);
+                }
+            });
+        },
+    },
+];
+
+#[cfg(test)]
+#[test]
+fn command_ids_and_shortcuts_are_unique() {
+    let mut ids = std::collections::HashSet::new();
+    let mut shortcuts = std::collections::HashSet::new();
+    for command in COMMANDS {
+        assert!(ids.insert(command.id), "duplicate command {}", command.id);
+        if let Some((key, shift)) = command.shortcut {
+            assert!(
+                shortcuts.insert((key.to_ascii_lowercase(), shift)),
+                "duplicate shortcut for {}",
+                command.id
+            );
+        }
+    }
 }
 
 struct ResultRow<'a> {
@@ -82,7 +224,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn workbench_search_results(&self) -> Vec<ResultRow<'_>> {
+    fn workbench_search_results(&self, window: &Window) -> Vec<ResultRow<'_>> {
         let text = self.search.buffer.text.trim();
         let query = text
             .strip_prefix('>')
@@ -131,65 +273,17 @@ impl Shell {
                     }),
             );
         }
-        results.extend(
-            [
-                (
-                    Target::NewConversation,
-                    self.tr("新对话", "New Conversation"),
-                    "plus",
-                ),
-                (
-                    Target::Browser,
-                    self.tr("打开浏览器", "Open Browser"),
-                    "globe",
-                ),
-                (
-                    Target::Files,
-                    self.tr("打开代码工作区", "Open Code Workspace"),
-                    "code-xml",
-                ),
-                (
-                    Target::Settings,
-                    self.tr("打开设置", "Open Settings"),
-                    "settings",
-                ),
-                (
-                    Target::SettingsFile,
-                    self.tr("编辑设置 JSON", "Edit Settings JSON"),
-                    "file-text",
-                ),
-                (
-                    Target::Collaboration,
-                    self.tr("打开工作协同", "Open Collaboration"),
-                    "laptop-phone",
-                ),
-                (
-                    Target::Context,
-                    self.tr("查看上下文", "View Context"),
-                    "list-checks",
-                ),
-            ]
-            .into_iter()
-            .filter(|(target, title, _)| {
-                (!matches!(target, Target::Context) || self.session.is_some())
-                    && matches(
-                        title,
-                        match target {
-                            Target::SettingsFile => self.tr("设置文件", "Settings file"),
-                            Target::Collaboration => {
-                                self.tr("连接节点 远程 设备", "Connect node remote device")
-                            }
-                            _ => "",
-                        },
-                    )
-            })
-            .map(|(target, title, glyph)| ResultRow {
-                target,
-                title,
-                detail: self.tr("操作", "Action"),
-                glyph,
-            }),
-        );
+        results.extend(COMMANDS.iter().filter_map(|command| {
+            let (glyph, aliases) = command.search?;
+            let title = self.tr(command.label.0, command.label.1);
+            (command.available(self, window) && matches(title, self.tr(aliases.0, aliases.1)))
+                .then_some(ResultRow {
+                    target: Target::Command(command),
+                    title,
+                    detail: self.tr("操作", "Action"),
+                    glyph,
+                })
+        }));
         results
     }
 
@@ -228,7 +322,7 @@ impl Shell {
         } else if self.workbench_search.open
             && self.search.buffer.is_committed()
             && let Some(target) = self
-                .workbench_search_results()
+                .workbench_search_results(window)
                 .first()
                 .map(|row| row.target)
         {
@@ -254,6 +348,9 @@ impl Shell {
         {
             return;
         }
+        if matches!(target, Target::Command(command) if !command.available(self, window)) {
+            return;
+        }
         self.close_workbench_search(window, cx);
         window.prevent_default();
         match target {
@@ -269,27 +366,7 @@ impl Shell {
                 self.inspector_full = false;
                 self.open_project_welcome(index, window, cx);
             }
-            Target::NewConversation => self.open_new_conversation(window, cx),
-            Target::Browser | Target::Files => {
-                self.reveal_inspector(window);
-                if matches!(target, Target::Browser) {
-                    self.open_browser_from_search(window, cx);
-                } else {
-                    self.show_project_tab(Tab::Files, cx);
-                }
-            }
-            Target::Settings => self.open_settings(window, cx),
-            Target::SettingsFile => self.edit_settings_file(window, cx),
-            Target::Collaboration => self.open_collaboration_settings(window, cx),
-            Target::Context => {
-                // Let this key release finish before focusing the dialog's Close button.
-                let revision = self.navigation_revision;
-                cx.on_next_frame(window, move |shell, window, cx| {
-                    if shell.navigation_revision == revision {
-                        shell.open_session_context(window, cx);
-                    }
-                });
-            }
+            Target::Command(command) => (command.execute)(self, window, cx),
         }
     }
 
@@ -320,14 +397,18 @@ impl Shell {
     ) -> impl IntoElement {
         let palette = self.palette;
         let mut result_focus = std::mem::take(&mut self.workbench_search.result_focus);
-        let results = self.workbench_search_results();
+        let results = self.workbench_search_results(window);
         result_focus.resize_with(results.len(), || cx.focus_handle());
         let rows: Vec<_> = results
             .into_iter()
             .zip(&result_focus)
             .enumerate()
             .map(|(index, (row, focus))| {
-                self.button(("workbench-search-result", index), "")
+                let id = match row.target {
+                    Target::Command(command) => gpui::ElementId::from(command.id),
+                    _ => gpui::ElementId::from(("workbench-search-result", index)),
+                };
+                self.button(id, "")
                     .track_focus(focus)
                     .focus(|button| button.bg(palette.hover).border_color(palette.muted))
                     .border_1()

@@ -29,6 +29,34 @@ struct Profile {
     args: Vec<String>,
 }
 
+struct BackendSpec {
+    id: &'static str,
+    name: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
+}
+
+const ACP_BACKENDS: &[BackendSpec] = &[
+    BackendSpec {
+        id: "claude",
+        name: "Claude",
+        program: "claude-agent-acp",
+        args: &[],
+    },
+    BackendSpec {
+        id: "codex",
+        name: "Codex",
+        program: "codex-acp",
+        args: &[],
+    },
+    BackendSpec {
+        id: "opencode",
+        name: "OpenCode",
+        program: "opencode",
+        args: &["acp"],
+    },
+];
+
 fn executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -82,17 +110,19 @@ fn resolve(program: &str) -> Option<PathBuf> {
 }
 
 fn profile(id: &str) -> Result<Profile, WorkspaceError> {
-    let (name, default, args) = match id {
-        "claude" => ("Claude", "claude-agent-acp", vec![]),
-        "codex" => ("Codex", "codex-acp", vec![]),
-        "opencode" => ("OpenCode", "opencode", vec!["acp".to_owned()]),
-        _ => return Err(unsupported("unknown agent backend", id)),
-    };
-    let prefix = format!("RPI_WORK_{}_ACP", id.to_ascii_uppercase());
-    let program = std::env::var(format!("{prefix}_BIN")).unwrap_or_else(|_| default.into());
+    ACP_BACKENDS
+        .iter()
+        .find(|spec| spec.id == id)
+        .map(resolve_profile)
+        .ok_or_else(|| unsupported("unknown agent backend", id))
+}
+
+fn resolve_profile(spec: &BackendSpec) -> Profile {
+    let prefix = format!("RPI_WORK_{}_ACP", spec.id.to_ascii_uppercase());
+    let program = std::env::var(format!("{prefix}_BIN")).unwrap_or_else(|_| spec.program.into());
     let parsed = match std::env::var(format!("{prefix}_ARGS")) {
         Ok(value) => serde_json::from_str::<Vec<String>>(&value),
-        Err(_) => Ok(args),
+        Err(_) => Ok(spec.args.iter().map(|arg| (*arg).to_owned()).collect()),
     };
     let (args, executable, reason) = match parsed {
         Ok(args) => {
@@ -106,16 +136,16 @@ fn profile(id: &str) -> Result<Profile, WorkspaceError> {
             Some(format!("{prefix}_ARGS must be a JSON string array")),
         ),
     };
-    Ok(Profile {
+    Profile {
         option: AgentBackendOption {
-            id: id.into(),
-            name: name.into(),
+            id: spec.id.into(),
+            name: spec.name.into(),
             available: executable.is_some(),
             reason,
         },
         executable,
         args,
-    })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -568,17 +598,15 @@ impl Manager {
             }
         })
     }
-    pub(super) fn backends() -> Result<Vec<AgentBackendOption>, WorkspaceError> {
-        let mut options = vec![AgentBackendOption {
+    pub(super) fn backends() -> Vec<AgentBackendOption> {
+        std::iter::once(AgentBackendOption {
             id: "rpi".into(),
             name: "RPI".into(),
             available: true,
             reason: None,
-        }];
-        for id in ["claude", "codex", "opencode"] {
-            options.push(profile(id)?.option);
-        }
-        Ok(options)
+        })
+        .chain(ACP_BACKENDS.iter().map(|spec| resolve_profile(spec).option))
+        .collect()
     }
     pub(super) async fn create(
         &self,
@@ -1369,6 +1397,19 @@ async fn cancel_restored_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_acp_backends_resolve_through_the_same_catalog() {
+        let mut advertised = Manager::backends().into_iter();
+        assert_eq!(advertised.next().unwrap().id, "rpi");
+        let mut seen = std::collections::HashSet::new();
+        for option in advertised {
+            assert!(seen.insert(option.id.clone()));
+            assert_eq!(profile(&option.id).unwrap().option, option);
+        }
+        assert_eq!(seen.len(), ACP_BACKENDS.len());
+        assert!(profile("unknown-backend").is_err());
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

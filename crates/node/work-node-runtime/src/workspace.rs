@@ -905,7 +905,7 @@ impl LocalWorkspace {
         &self,
     ) -> Result<Vec<work_node_api::api::AgentBackendOption>, WorkspaceError> {
         local(self.lock().map(|_| ()))?;
-        agents::Manager::backends()
+        Ok(agents::Manager::backends())
     }
     pub async fn session_agent_binding(
         &self,

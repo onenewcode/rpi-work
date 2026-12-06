@@ -137,58 +137,6 @@ const PRIMARY_MODIFIER_LABEL: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 
-#[derive(Clone, Copy)]
-enum WorkbenchShortcut {
-    NewConversation,
-    Navigation,
-    Browser,
-    Settings,
-    Search,
-    TranscriptFind,
-}
-
-impl WorkbenchShortcut {
-    const BINDINGS: [(Self, &str, bool, (&str, &str)); 6] = [
-        (
-            Self::Search,
-            "K",
-            false,
-            ("搜索与操作", "Search and actions"),
-        ),
-        (
-            Self::TranscriptFind,
-            "F",
-            false,
-            ("在当前会话中查找", "Find in conversation"),
-        ),
-        (
-            Self::NewConversation,
-            "N",
-            false,
-            ("新对话", "New conversation"),
-        ),
-        (Self::Navigation, "B", false, ("切换侧栏", "Toggle sidebar")),
-        (
-            Self::Browser,
-            "B",
-            true,
-            ("切换浏览器面板", "Toggle browser panel"),
-        ),
-        (Self::Settings, ",", false, ("打开设置", "Open settings")),
-    ];
-
-    fn from_keystroke(stroke: &gpui::Keystroke) -> Option<Self> {
-        if !primary_modifier(stroke.modifiers) || stroke.modifiers.alt || stroke.modifiers.function
-        {
-            return None;
-        }
-        Self::BINDINGS.iter().find_map(|&(action, key, shift, _)| {
-            (stroke.key.eq_ignore_ascii_case(key) && stroke.modifiers.shift == shift)
-                .then_some(action)
-        })
-    }
-}
-
 fn primary_modifier(modifiers: gpui::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
         modifiers.platform && !modifiers.control
@@ -2146,43 +2094,41 @@ impl Shell {
         }
     }
 
+    fn transcript_find_available(&self, window: &Window) -> bool {
+        let width = f32::from(window.viewport_size().width);
+        let full = !self.inspector_uses_drawer(width)
+            && !self.immersive
+            && self.desktop_inspector_open()
+            && self.inspector_full;
+        self.transcript_search_visible(full) && !self.user_history.browsing()
+    }
+
     fn handle_workbench_shortcut(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(shortcut) = WorkbenchShortcut::from_keystroke(&event.keystroke) else {
-            return false;
-        };
-        if !self.navigation_keyboard_enabled() || self.focused_input_is_marked(window) {
-            return false;
-        }
-        let width = window.viewport_size().width;
-        let full = !self.inspector_uses_drawer(f32::from(width))
-            && !self.immersive
-            && self.desktop_inspector_open()
-            && self.inspector_full;
-        if matches!(shortcut, WorkbenchShortcut::TranscriptFind)
-            && (!self.transcript_search_visible(full) || self.user_history.browsing())
+        let stroke = &event.keystroke;
+        if !primary_modifier(stroke.modifiers) || stroke.modifiers.alt || stroke.modifiers.function
         {
             return false;
         }
-        if event.is_held {
-            return true;
+        let Some(command) = workbench_search::COMMANDS.iter().find(|command| {
+            command.shortcut.is_some_and(|(key, shift)| {
+                stroke.key.eq_ignore_ascii_case(key) && stroke.modifiers.shift == shift
+            })
+        }) else {
+            return false;
+        };
+        if !self.navigation_keyboard_enabled()
+            || self.focused_input_is_marked(window)
+            || !command.available(self, window)
+        {
+            return false;
         }
-        match shortcut {
-            WorkbenchShortcut::NewConversation => self.open_new_conversation(window, cx),
-            WorkbenchShortcut::Search => self.open_workbench_search(window, cx),
-            WorkbenchShortcut::TranscriptFind => self.open_transcript_search(window, cx),
-            WorkbenchShortcut::Navigation => {
-                self.exit_immersive(window);
-                self.toggle_navigation(width <= px(COMPACT_NAVIGATION_WIDTH), window, cx);
-            }
-            WorkbenchShortcut::Browser => {
-                self.toggle_inspector(self.browser_panel_tab(), window, cx);
-            }
-            WorkbenchShortcut::Settings => self.open_settings(window, cx),
+        if !event.is_held {
+            (command.execute)(self, window, cx);
         }
         true
     }

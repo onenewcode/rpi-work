@@ -4,48 +4,7 @@ use gpui_component::input::Position;
 use tree_sitter_tags::{TagsConfiguration, TagsContext};
 
 pub(super) fn language(path: &str) -> &'static str {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    match name.as_str() {
-        "cmakelists.txt" => return "cmake",
-        "makefile" | "gnumakefile" => return "make",
-        "gemfile" | "rakefile" => return "ruby",
-        _ => {}
-    }
-    match name
-        .rsplit_once('.')
-        .map(|(_, suffix)| suffix)
-        .unwrap_or("")
-    {
-        "rs" => "rust",
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "tsx",
-        "py" | "pyi" => "python",
-        "go" => "go",
-        "java" => "java",
-        "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
-        "cs" => "csharp",
-        "swift" => "swift",
-        "sh" | "bash" | "zsh" => "bash",
-        "rb" => "ruby",
-        "ex" | "exs" => "elixir",
-        "scala" | "sbt" => "scala",
-        "zig" => "zig",
-        "json" | "jsonc" => "json",
-        "yaml" | "yml" => "yaml",
-        "toml" => "toml",
-        "md" | "markdown" => "markdown",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "graphql" | "gql" => "graphql",
-        "proto" => "proto",
-        "cmake" => "cmake",
-        "mk" => "make",
-        "diff" | "patch" => "diff",
-        _ => "text",
-    }
+    work_viewmodel::source_language::from_path(path).unwrap_or("text")
 }
 
 macro_rules! grammars {

@@ -6,6 +6,8 @@
 //! omits contextual syntax such as JS regex/JSX, template interpolation and shell
 //! heredocs. Incomplete streamed strings/comments may extend through EOF.
 
+use crate::source_language;
+
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_TOKENS: usize = 4096;
 const MAX_FILE_SOURCE_BYTES: usize = 1024 * 1024;
@@ -36,41 +38,18 @@ enum Language {
 }
 
 impl Language {
-    fn from_alias(alias: &str) -> Option<Self> {
-        // Bound metadata work too; do not parse fence attributes or HTML labels.
-        if alias.len() > 32 || !alias.is_ascii() {
-            return None;
-        }
-        let alias = alias.trim_matches(|c: char| c.is_ascii_whitespace());
-        [
-            (Self::Rust, &["rust", "rs"][..]),
-            (
-                Self::JavaScript,
-                &[
-                    "js",
-                    "javascript",
-                    "jsx",
-                    "ts",
-                    "typescript",
-                    "tsx",
-                    "mjs",
-                    "cjs",
-                ][..],
-            ),
-            (Self::Python, &["python", "py"][..]),
-            (Self::Json, &["json"][..]),
-            (Self::Shell, &["shell", "bash", "sh", "zsh"][..]),
-            (Self::Html, &["html", "htm", "xml", "svg"][..]),
-            (Self::Css, &["css", "scss"][..]),
-            (Self::Toml, &["toml"][..]),
-            (Self::Yaml, &["yaml", "yml"][..]),
-        ]
-        .into_iter()
-        .find_map(|(language, aliases)| {
-            aliases
-                .iter()
-                .any(|known| alias.eq_ignore_ascii_case(known))
-                .then_some(language)
+    fn for_source(language: &str) -> Option<Self> {
+        Some(match language {
+            "rust" => Self::Rust,
+            "javascript" | "typescript" | "tsx" => Self::JavaScript,
+            "python" => Self::Python,
+            "json" => Self::Json,
+            "bash" => Self::Shell,
+            "html" | "xml" | "svg" => Self::Html,
+            "css" => Self::Css,
+            "toml" => Self::Toml,
+            "yaml" => Self::Yaml,
+            _ => return None,
         })
     }
 
@@ -250,12 +229,17 @@ impl Language {
 }
 
 pub fn tokenize<'a>(source: &'a str, language: &str) -> Vec<Token<'a>> {
-    tokenize_bounded(source, language, MAX_SOURCE_BYTES, MAX_TOKENS)
+    tokenize_bounded(
+        source,
+        source_language::from_alias(language).and_then(Language::for_source),
+        MAX_SOURCE_BYTES,
+        MAX_TOKENS,
+    )
 }
 
 fn tokenize_bounded<'a>(
     source: &'a str,
-    language: &str,
+    language: Option<Language>,
     max_source_bytes: usize,
     max_tokens: usize,
 ) -> Vec<Token<'a>> {
@@ -265,7 +249,7 @@ fn tokenize_bounded<'a>(
     if source.len() > max_source_bytes {
         return plain(source);
     }
-    let Some(language) = Language::from_alias(language) else {
+    let Some(language) = language else {
         return plain(source);
     };
     let bytes = source.as_bytes();
@@ -294,17 +278,32 @@ fn tokenize_bounded<'a>(
     tokens
 }
 
+/// Color source by its file extension without changing the original text.
+pub fn tokenize_path<'a>(source: &'a str, path: &str) -> Vec<Token<'a>> {
+    let language = source_language::from_path(path).and_then(Language::for_source);
+    tokenize_bounded(source, language, MAX_FILE_SOURCE_BYTES, MAX_FILE_TOKENS)
+}
+
+#[cfg(test)]
+#[test]
+fn python_stub_preview_uses_the_python_highlighter() {
+    let source = "def example() -> int: ...";
+    let tokens = tokenize_path(source, "src/example.PYI");
+    assert_eq!(tokens, tokenize(source, "python"));
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.text == "def" && token.class == KEYWORD)
+    );
+}
+
 /// Color the complete file before splitting rows, preserving multiline tokens.
 pub fn tokenize_file<'a>(source: &'a str, path: &str) -> Vec<Vec<Token<'a>>> {
     if source.is_empty() {
         return Vec::new();
     }
-    let language = std::path::Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default();
     let mut lines = vec![Vec::new()];
-    for token in tokenize_bounded(source, language, MAX_FILE_SOURCE_BYTES, MAX_FILE_TOKENS) {
+    for token in tokenize_path(source, path) {
         for fragment in token.text.split_inclusive('\n') {
             let newline = fragment.ends_with('\n');
             let text = if newline {

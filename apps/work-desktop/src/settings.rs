@@ -297,7 +297,13 @@ enum Section {
     About,
 }
 
-type SectionLink = (Section, &'static str, &'static str);
+struct SectionLink {
+    section: Section,
+    id: &'static str,
+    glyph: &'static str,
+    labels: (&'static str, &'static str),
+    terms: &'static str,
+}
 type SectionGroup = ((&'static str, &'static str), &'static [SectionLink]);
 
 impl Section {
@@ -305,63 +311,130 @@ impl Section {
         (
             ("应用", "App"),
             &[
-                (Self::General, "settings-general", "settings"),
-                (Self::Appearance, "settings-appearance", "appearance"),
-                (Self::Notifications, "settings-notifications", "bell"),
-                (Self::Configuration, "settings-configuration", "code-xml"),
-                (Self::Shortcuts, "settings-shortcuts", "keyboard"),
-                (
-                    Self::Collaboration,
-                    "settings-collaboration",
-                    "laptop-phone",
-                ),
-                (Self::DownloadNetwork, "settings-download-network", "globe"),
-                (Self::Advanced, "settings-advanced", "file-text"),
+                SectionLink {
+                    section: Self::General,
+                    id: "settings-general",
+                    glyph: "settings",
+                    labels: ("常规", "General"),
+                    terms: "general",
+                },
+                SectionLink {
+                    section: Self::Appearance,
+                    id: "settings-appearance",
+                    glyph: "appearance",
+                    labels: ("外观", "Appearance"),
+                    terms: "appearance",
+                },
+                SectionLink {
+                    section: Self::Notifications,
+                    id: "settings-notifications",
+                    glyph: "bell",
+                    labels: ("通知", "Notifications"),
+                    terms: "notification",
+                },
+                SectionLink {
+                    section: Self::Configuration,
+                    id: "settings-configuration",
+                    glyph: "code-xml",
+                    labels: ("模型", "Models"),
+                    terms: "配置 configuration 供应商管理 服务商管理 模型 API 密钥 Base URL provider management key",
+                },
+                SectionLink {
+                    section: Self::Shortcuts,
+                    id: "settings-shortcuts",
+                    glyph: "keyboard",
+                    labels: ("键盘快捷键", "Keyboard Shortcuts"),
+                    terms: "快捷键 shortcut keyboard",
+                },
+                SectionLink {
+                    section: Self::Collaboration,
+                    id: "settings-collaboration",
+                    glyph: "laptop-phone",
+                    labels: ("工作协同", "Collaboration"),
+                    terms: "节点 地址 局域网 连接 分享 二维码 下载 App Android APK node connection download",
+                },
+                SectionLink {
+                    section: Self::DownloadNetwork,
+                    id: "settings-download-network",
+                    glyph: "globe",
+                    labels: ("下载网络", "Download Network"),
+                    terms: "代理 CDN 加速源 镜像 下载网络 gh-proxy GitHub proxy CDN mirror accelerator",
+                },
+                SectionLink {
+                    section: Self::Advanced,
+                    id: "settings-advanced",
+                    glyph: "file-text",
+                    labels: ("高级", "Advanced"),
+                    terms: "高级设置 advanced",
+                },
             ],
         ),
         (
             ("数据与隐私", "Data & Privacy"),
-            &[(Self::Archives, "settings-archives", "archive-box")],
+            &[SectionLink {
+                section: Self::Archives,
+                id: "settings-archives",
+                glyph: "archive-box",
+                labels: ("已归档的聊天", "Archived Chats"),
+                terms: "归档 恢复 archive",
+            }],
         ),
         (
             ("集成", "Integrations"),
             &[
-                (Self::Skills, "settings-skills", "list-checks"),
-                (Self::ResourceCatalog, "settings-resource-catalog", "blocks"),
-                (
-                    Self::ResourceConfiguration,
-                    "settings-conversation-resources",
-                    "folder",
-                ),
-                (Self::FeatureEntries, "settings-feature-entries", "settings"),
-                (
-                    Self::ChatIntegrations,
-                    "settings-chat-integrations",
-                    "message-circle",
-                ),
-                (Self::About, "settings-about", "info"),
+                SectionLink {
+                    section: Self::Skills,
+                    id: "settings-skills",
+                    glyph: "list-checks",
+                    labels: ("技能", "Skills"),
+                    terms: "skill",
+                },
+                SectionLink {
+                    section: Self::ResourceCatalog,
+                    id: "settings-resource-catalog",
+                    glyph: "blocks",
+                    labels: ("资源目录", "Resource Catalog"),
+                    terms: "技能 扩展 插件 软件包 skill extension package packages plugin",
+                },
+                SectionLink {
+                    section: Self::ResourceConfiguration,
+                    id: "settings-conversation-resources",
+                    glyph: "folder",
+                    labels: ("资源配置", "Resource Configuration"),
+                    terms: "项目资源配置 会话资源配置 扩展 导入技能 主包 project resource configuration conversation resources package packages extension import skill",
+                },
+                SectionLink {
+                    section: Self::FeatureEntries,
+                    id: "settings-feature-entries",
+                    glyph: "settings",
+                    labels: ("扩展功能入口", "Extension Feature Visibility"),
+                    terms: "目标模式 goal 功能开关 菜单 Host 模式 共享宿主 持久化 area Agent native-host",
+                },
+                SectionLink {
+                    section: Self::ChatIntegrations,
+                    id: "settings-chat-integrations",
+                    glyph: "message-circle",
+                    labels: ("接入聊天软件", "Chat Integrations"),
+                    terms: "飞书 企业微信 机器人 feishu lark wecom im-message",
+                },
+                SectionLink {
+                    section: Self::About,
+                    id: "settings-about",
+                    glyph: "info",
+                    labels: ("关于", "About"),
+                    terms: "WorkrPi 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path",
+                },
             ],
         ),
     ];
 
     fn label(self, locale: Locale) -> &'static str {
-        match self {
-            Self::General => locale.text("常规", "General"),
-            Self::Appearance => locale.text("外观", "Appearance"),
-            Self::Notifications => locale.text("通知", "Notifications"),
-            Self::Configuration => locale.text("模型", "Models"),
-            Self::Shortcuts => locale.text("键盘快捷键", "Keyboard Shortcuts"),
-            Self::Archives => locale.text("已归档的聊天", "Archived Chats"),
-            Self::Skills => locale.text("技能", "Skills"),
-            Self::ResourceCatalog => locale.text("资源目录", "Resource Catalog"),
-            Self::ResourceConfiguration => locale.text("资源配置", "Resource Configuration"),
-            Self::FeatureEntries => locale.text("扩展功能入口", "Extension Feature Visibility"),
-            Self::ChatIntegrations => locale.text("接入聊天软件", "Chat Integrations"),
-            Self::Collaboration => locale.text("工作协同", "Collaboration"),
-            Self::DownloadNetwork => locale.text("下载网络", "Download Network"),
-            Self::Advanced => locale.text("高级", "Advanced"),
-            Self::About => locale.text("关于", "About"),
-        }
+        let entry = Self::NAVIGATION
+            .iter()
+            .flat_map(|(_, links)| *links)
+            .find(|entry| entry.section == self)
+            .expect("every settings section has a navigation entry");
+        locale.text(entry.labels.0, entry.labels.1)
     }
 
     fn visible(self, entries: &feature_entries::Visibility) -> bool {
@@ -369,40 +442,6 @@ impl Section {
             Self::Skills => false,
             Self::ChatIntegrations => entries.shows(Entry::Chat),
             _ => true,
-        }
-    }
-
-    fn search_terms(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Appearance => "appearance",
-            Self::Notifications => "notification",
-            Self::Configuration => {
-                "配置 configuration 供应商管理 服务商管理 模型 API 密钥 Base URL provider management key"
-            }
-            Self::Shortcuts => "快捷键 shortcut keyboard",
-            Self::Archives => "归档 恢复 archive",
-            Self::Skills => "skill",
-            Self::ResourceCatalog => {
-                "技能 扩展 插件 软件包 skill extension package packages plugin"
-            }
-            Self::ResourceConfiguration => {
-                "项目资源配置 会话资源配置 扩展 导入技能 主包 project resource configuration conversation resources package packages extension import skill"
-            }
-            Self::FeatureEntries => {
-                "目标模式 goal 功能开关 菜单 Host 模式 共享宿主 持久化 area Agent native-host"
-            }
-            Self::ChatIntegrations => "飞书 企业微信 机器人 feishu lark wecom im-message",
-            Self::Collaboration => {
-                "节点 地址 局域网 连接 分享 二维码 下载 App Android APK node connection download"
-            }
-            Self::DownloadNetwork => {
-                "代理 CDN 加速源 镜像 下载网络 gh-proxy GitHub proxy CDN mirror accelerator"
-            }
-            Self::Advanced => "高级设置 advanced",
-            Self::About => {
-                "WorkrPi 仓库 捐赠 赞助 支持项目 repositories donate donation sponsor rpi 宿主 路径 可执行文件 host runtime executable path"
-            }
         }
     }
 
@@ -658,14 +697,9 @@ fn search_destinations(query: &str) -> Vec<Destination> {
             .all(|word| chinese.contains(word) || english.contains(word) || terms.contains(word))
     };
     let mut results = Vec::new();
-    let sections = Section::NAVIGATION
-        .into_iter()
-        .flat_map(|(_, links)| links.iter().map(|&(section, _, _)| section));
-    for section in sections {
-        if matches(
-            Locale::OPTIONS.map(|locale| section.label(locale)),
-            section.search_terms(),
-        ) {
+    for entry in Section::NAVIGATION.iter().flat_map(|(_, links)| *links) {
+        let section = entry.section;
+        if matches([entry.labels.0, entry.labels.1], entry.terms) {
             results.push(Destination {
                 section,
                 field: None,
@@ -802,7 +836,7 @@ impl Panel {
                 .flat_map(|(_, links)| std::iter::once(None).chain(links.iter().map(Some)))
                 .enumerate()
                 .filter_map(|(index, link)| {
-                    link.map(|(section, _, _)| (*section, index, cx.focus_handle().tab_stop(true)))
+                    link.map(|entry| (entry.section, index, cx.focus_handle().tab_stop(true)))
                 })
                 .collect(),
             navigation_container: cx.focus_handle(),
@@ -1469,19 +1503,20 @@ impl Shell {
                         .pb_1()
                         .when(index > 0, |heading| heading.pt_3()),
                 );
-                list = list.children(links.iter().copied().zip(focus.by_ref()).map(
-                    |((tab, id, shape), (_, _, focus))| {
+                list = list.children(links.iter().zip(focus.by_ref()).map(
+                    |(entry, (_, _, focus))| {
+                        let tab = entry.section;
                         if !tab.visible(&self.preferences.entries) {
                             return div().into_any_element();
                         }
-                        self.setting_navigation_button(id)
+                        self.setting_navigation_button(entry.id)
                             .track_focus(focus)
                             .when(
                                 self.plugin_ui.settings.is_none() && section == tab,
                                 |button| button.bg(palette.hover),
                             )
                             .child(icon(
-                                shape,
+                                entry.glyph,
                                 16.0,
                                 if section == tab {
                                     palette.text
@@ -3489,9 +3524,10 @@ impl Shell {
                 &["↑", "↓"],
             ),
         ];
-        super::WorkbenchShortcut::BINDINGS
-            .into_iter()
-            .map(|(_, key, shift, (chinese, english))| {
+        super::workbench_search::COMMANDS
+            .iter()
+            .filter_map(|command| command.shortcut.map(|binding| (command.label, binding)))
+            .map(|((chinese, english), (key, shift))| {
                 let keys = [
                     super::PRIMARY_MODIFIER_LABEL,
                     if shift { "Shift" } else { "" },

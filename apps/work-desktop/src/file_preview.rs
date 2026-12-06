@@ -29,9 +29,9 @@ pub(super) enum TextPreview {
 
 impl TextPreview {
     pub(super) fn for_path(path: &str) -> Option<Self> {
-        match extension(path)?.as_str() {
-            "md" | "markdown" | "mkd" | "mdown" => Some(Self::Markdown),
-            "html" | "htm" => Some(Self::Html),
+        match work_viewmodel::source_language::from_path(path)? {
+            "markdown" => Some(Self::Markdown),
+            "html" => Some(Self::Html),
             _ => None,
         }
     }
