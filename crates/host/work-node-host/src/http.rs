@@ -339,18 +339,19 @@ pub(crate) fn start(
 ) -> Vec<HttpServer> {
     let web_port_file = data.join("web-port.json");
     let discovery_preference = data.join("discovery-sharing.json");
-    let discovery_pref = match std::fs::symlink_metadata(&discovery_preference) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        _ => preference::load(&discovery_preference),
-    };
-    let saved_web_port = read_web_port(&web_port_file);
-    let startup_web_port = saved_web_port.clone();
+    let startup_web_port = read_web_port(&web_port_file);
     let mut web_port = WebPort {
         configured: startup_web_port.as_ref().copied().unwrap_or_default(),
         overridden: std::env::var_os("RPI_WORK_WEB_LISTEN_PORT").is_some(),
         ..WebPort::default()
     };
-    let result = prepare(client, data, options, saved_web_port, collaboration);
+    let result = prepare(
+        client,
+        data,
+        options,
+        startup_web_port.clone(),
+        collaboration,
+    );
     match result {
         Ok(PreparedSharing {
             servers,
@@ -359,17 +360,13 @@ pub(crate) fn start(
             preference,
             configuration,
         }) => {
-            let control = servers
-                .first()
-                .filter(|_| info.listening)
-                .map(HttpServer::sharing_control);
-            let web_control = servers
-                .last()
-                .filter(|_| info.web.listening)
-                .map(HttpServer::sharing_control);
-            let discovery = collaboration
-                .then(|| start_discovery(client, &servers, &mut info, discovery_pref))
-                .flatten();
+            let control = sharing_control(servers.first(), info.listening);
+            let web_control = sharing_control(servers.last(), info.web.listening);
+            let discovery = if collaboration {
+                start_saved_discovery(client, &servers, &mut info, &discovery_preference)
+            } else {
+                None
+            };
             web_port.listening = servers
                 .last()
                 .filter(|_| info.web.listening)
@@ -430,17 +427,41 @@ pub(crate) fn start(
                 mobile_issuer: Err(mobile_error),
                 preference: None,
                 configuration_file: data.join("http-component.json"),
-                configuration: configuration::load(&data.join("http-component.json"))
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.configuration)
-                    .unwrap_or_default(),
+                configuration: load_sharing_configuration(data),
                 restart_required: false,
             }));
             Vec::new()
         }
     }
 }
+
+fn sharing_control(server: Option<&HttpServer>, listening: bool) -> Option<SharingControl> {
+    server
+        .filter(|_| listening)
+        .map(HttpServer::sharing_control)
+}
+
+fn start_saved_discovery(
+    client: &NodeConnection,
+    servers: &[HttpServer],
+    info: &mut Sharing,
+    path: &Path,
+) -> Option<MdnsState> {
+    let preference = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        _ => preference::load(path),
+    };
+    start_discovery(client, servers, info, preference)
+}
+
+fn load_sharing_configuration(data: &Path) -> Configuration {
+    configuration::load(&data.join("http-component.json"))
+        .ok()
+        .flatten()
+        .and_then(|saved| saved.configuration)
+        .unwrap_or_default()
+}
+
 pub(crate) fn node_identity(data: &Path) -> Result<String, String> {
     let identity = data.join("node-id");
     if identity.exists() {

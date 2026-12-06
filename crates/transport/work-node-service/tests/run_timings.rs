@@ -35,7 +35,11 @@ async fn run_timings_reads_native_records_locally_and_over_authenticated_http() 
             json!({"kind":"entry","type":"message","id":"final","lane":"main","message":{"role":"assistant","content":"done","timestamp":3300}}),
             json!({"kind":"record","type":"operation_finished","id":"finish","runId":"run","timestamp":4567,"lane":"main","outcome":"completed"}),
         ]);
-        let original: String = records.iter().map(|row| format!("{row}\n")).collect();
+        let mut original = String::new();
+        for row in &records {
+            use std::fmt::Write as _;
+            writeln!(original, "{row}").unwrap();
+        }
         std::fs::write(&transcript, &original).unwrap();
         let registry = data.join("rpc/projects").join(&project.id).join("sessions.json");
         let registry_before = std::fs::read(&registry).unwrap();

@@ -3988,7 +3988,8 @@ impl Shell {
         let status = ["failed", "cancelled", "unknown"]
             .into_iter()
             .find(|status| tools.iter().any(|tool| tool.status == *status));
-        let categories: [(fn(&str) -> bool, &str, &str); 5] = [
+        type ToolCategory<'a> = (fn(&str) -> bool, &'static str, &'a str);
+        let categories: [ToolCategory<'_>; 5] = [
             (
                 tool_display::is_read,
                 "folder",

@@ -13,10 +13,12 @@ use work_core::ConnectionState;
 use super::Shell;
 use crate::data::{AbortRead, HistoryPage, HistoryQuery, SessionFrame};
 
+type SharedHistory = Weak<Vec<Value>>;
+
 #[derive(Default)]
 pub(super) struct History {
     earlier: Vec<Value>,
-    merged: Option<(Weak<Vec<Value>>, Weak<Vec<Value>>)>,
+    merged: Option<(SharedHistory, SharedHistory)>,
     boundary: Option<String>,
     has_more: bool,
     request: Option<(Task<()>, AbortRead)>,

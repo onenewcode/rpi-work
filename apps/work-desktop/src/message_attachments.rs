@@ -1259,7 +1259,7 @@ mod tests {
             image.clone(),
         ] {
             let preview = live_tool_images(&result.to_string()).unwrap();
-            assert_eq!(preview.blocks, [image.clone()]);
+            assert_eq!(preview.blocks, std::slice::from_ref(&image));
             assert_eq!(preview.text, if result == image { "" } else { "Caption" });
         }
         let metadata = json!({"content":"Caption", "details":image});

@@ -152,7 +152,7 @@ async fn portal_ports_share_owner_and_fail_closed_before_network_or_native_execu
                     .kind,
                 NodeErrorKind::AccessDenied
             );
-            assert!(local.projects().await.unwrap().is_empty());
+            assert_eq!(local.projects().await.unwrap(), []);
             let remote = WorkspaceClient::Remote(http.clone());
             assert!(matches!(
                 remote.portal_install_global(request()).await,

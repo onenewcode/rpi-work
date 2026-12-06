@@ -218,6 +218,27 @@ pub(crate) fn extension_command(runtime: &Path, library: &Path) -> Result<Comman
     Ok(command)
 }
 
+fn prepare_desktop_agent(
+    directory: &Path,
+    extension: &[u8],
+) -> Result<(PathBuf, PathBuf), StartError> {
+    #[cfg(unix)]
+    let endpoint = directory.join("work.sock");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\workrpi-{}",
+        work_http_runtime::random_secret()?
+    ));
+    let extension_path = directory.join(format!(
+        "{}work_desktop_agent{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX,
+    ));
+    std::fs::write(&extension_path, extension)
+        .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
+    Ok((endpoint, extension_path))
+}
+
 struct Process {
     child: Option<Child>,
     tree: Option<process_tree::Tree>,
@@ -237,20 +258,7 @@ impl Process {
             .prefix("rpiw-")
             .tempdir()
             .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
-        #[cfg(unix)]
-        let endpoint = desktop_agent.path().join("work.sock");
-        #[cfg(windows)]
-        let endpoint = PathBuf::from(format!(
-            r"\\.\pipe\workrpi-{}",
-            work_http_runtime::random_secret()?
-        ));
-        let extension_path = desktop_agent.path().join(format!(
-            "{}work_desktop_agent{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX,
-        ));
-        std::fs::write(&extension_path, extension)
-            .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
+        let (endpoint, extension_path) = prepare_desktop_agent(desktop_agent.path(), extension)?;
         let mut command = if let Some(library) = library {
             let mut command = extension_command(runtime, library)?;
             command

@@ -18,6 +18,42 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+async fn assert_public_git_unavailable(address: std::net::SocketAddr, project_id: &str) {
+    let raw = reqwest::Client::builder()
+        .cookie_store(true)
+        .no_proxy()
+        .build()
+        .unwrap();
+    assert_eq!(
+        raw.post(format!("http://{address}/api/v1/auth"))
+            .header("x-rpi-web", "1")
+            .json(&json!({"password": "public-git-fixture"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let url = format!("http://{address}/api/v1/local/projects/{project_id}/git");
+    for request in [
+        raw.get(&url),
+        raw.post(format!("{url}/action"))
+            .json(&json!({"type": "branch", "name": "forbidden"})),
+        raw.post(format!("{url}/draft"))
+            .json(&json!({"model": null})),
+    ] {
+        assert_eq!(
+            request
+                .header("x-rpi-web", "1")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+}
+
 #[tokio::test]
 async fn git_actions_use_the_authenticated_private_ipc_entrance() {
     let temp = tempfile::tempdir().unwrap();
@@ -59,43 +95,7 @@ async fn git_actions_use_the_authenticated_private_ipc_entrance() {
         WorkspaceClient::from(WorkClient::local_control_ipc(&endpoint, capability).unwrap());
     assert!(local.is_local());
 
-    let raw = reqwest::Client::builder()
-        .cookie_store(true)
-        .no_proxy()
-        .build()
-        .unwrap();
-    assert_eq!(
-        raw.post(format!("http://{}/api/v1/auth", public.address()))
-            .header("x-rpi-web", "1")
-            .json(&json!({"password": "public-git-fixture"}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-    let url = format!(
-        "http://{}/api/v1/local/projects/{}/git",
-        public.address(),
-        project.id
-    );
-    for request in [
-        raw.get(&url),
-        raw.post(format!("{url}/action"))
-            .json(&json!({"type": "branch", "name": "forbidden"})),
-        raw.post(format!("{url}/draft"))
-            .json(&json!({"model": null})),
-    ] {
-        assert_eq!(
-            request
-                .header("x-rpi-web", "1")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            404
-        );
-    }
+    assert_public_git_unavailable(public.address(), &project.id).await;
 
     let initial = local.project_git(&project.id).await.unwrap();
     assert_eq!(initial.branch.as_deref(), Some("main"));

@@ -377,7 +377,7 @@ fn desktop_resolves_tool_arguments_from_the_original_history_only_when_needed() 
         let ActivityItem::Tool { block, .. } = item else {
             panic!("expected a tool call");
         };
-        assert!(block.arguments.is_empty());
+        assert_eq!(block.arguments, "");
         assert_eq!(block.display_arguments(&history), expected);
     }
     let wire = view(&history, &[], RunPhase::Ready, PendingRequests::default());
