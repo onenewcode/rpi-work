@@ -133,23 +133,44 @@ impl<'a> Snapshot<'a> {
         options: &[&str],
         limit: usize,
     ) -> Result<Vec<u8>, WorkspaceError> {
-        let output = run(
-            self.command(true)
-                .args([
-                    "diff",
-                    "--cached",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--find-renames",
-                    "--ignore-submodules=none",
-                ])
-                .args(options)
-                .args([base, "--"]),
-            GIT_TIMEOUT,
-            limit,
-        )
-        .await?;
-        checked("diff", output)
+        self.diff_snapshot(base, None, options, limit).await
+    }
+
+    pub(super) async fn diff_tree(
+        &self,
+        base: &str,
+        tree: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        self.diff_snapshot(base, Some(tree), &["--patch"], limit)
+            .await
+    }
+
+    async fn diff_snapshot(
+        &self,
+        base: &str,
+        tree: Option<&str>,
+        options: &[&str],
+        limit: usize,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        let mut command = self.command(true);
+        command
+            .arg("diff")
+            .args([
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--find-renames",
+                "--ignore-submodules=none",
+            ])
+            .args(options);
+        if let Some(tree) = tree {
+            // Compare object contents, without Git's index-to-worktree stat shortcut.
+            command.args([base, tree]);
+        } else {
+            command.args(["--cached", base]);
+        }
+        command.arg("--");
+        checked("diff", run(&mut command, GIT_TIMEOUT, limit).await?)
     }
 }

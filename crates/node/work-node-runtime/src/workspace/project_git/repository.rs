@@ -117,7 +117,7 @@ impl<'a> Repository<'a> {
         let snapshot = Snapshot::copy(self)?;
         let tree = snapshot.tree().await?;
         let base = snapshot.base(head.as_deref()).await?;
-        let patch = snapshot.diff(&base, &["--patch"], PATCH_LIMIT).await?;
+        let patch = snapshot.diff_tree(&base, &tree, PATCH_LIMIT).await?;
         if patch.is_empty() {
             return Err(git_error("Stage changes before drafting a Git commit"));
         }
