@@ -2593,12 +2593,6 @@ impl Shell {
                             ),
                         )
                     })
-                    .child(
-                        self.text(crate::PRODUCT_NAME, 12.0, palette.muted)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_none()
-                            .ml_1(),
-                    )
             })
     }
 

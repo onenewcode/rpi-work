@@ -1,0 +1,942 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>WorkrPi · 消息区动效原型</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #fff; --side: #fafafa; --titlebar: #f0f0f0; --subtle: #f2f2f2; --hover: #eaeaea;
+    --line: #e3e3e3; --strong-line: #d8d8d8; --text: #202020; --muted: #626262;
+    --info: #285f90; --danger: #a03c35; --success: #2d694d;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #202020; --side: #1b1b1b; --titlebar: #191919; --subtle: #2c2c2c; --hover: #353535;
+    --line: #373737; --strong-line: #505050; --text: #ececec; --muted: #b5b5b5;
+    --info: #a8c7e4; --danger: #e7a5a5; --success: #9dcba8;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; color: var(--text); background: var(--bg); }
+  button, textarea { color: inherit; font: inherit; }
+  button { border: 0; padding: 0; cursor: pointer; background: transparent; }
+  button:disabled { cursor: default; }
+  button:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  .sr-only { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .shell { display: grid; grid-template: 38px minmax(0, 1fr) / 42px 275px minmax(0, 1fr); height: 100vh; height: 100dvh; }
+  .app-header { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; padding: 0 14px; background: var(--titlebar); }
+  .header-start, .header-end { display: flex; align-items: center; gap: 6px; }
+  .header-start { padding-left: 63px; }
+  .header-end { grid-column: 3; justify-content: flex-end; }
+  .app-header h1 { position: absolute; left: 50%; max-width: calc(100% - 320px); transform: translateX(-50%); margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
+  .icon-button { display: inline-grid; place-items: center; width: 27px; height: 27px; flex: none; color: var(--muted); border-radius: 6px; }
+  .icon-button:hover, .toolbar-button:hover, .toolbar-button[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+  .icon-button:disabled { opacity: .4; }
+  .panel-icon { position: relative; width: 13px; height: 13px; border: 1px solid currentColor; border-radius: 2px; }
+  .panel-icon::before { content: ""; position: absolute; inset: 0 auto 0 4px; border-left: 1px solid currentColor; }
+  .panel-right { transform: scaleX(-1); }
+  .laptop-icon { position: relative; width: 12px; height: 9px; border: 1px solid currentColor; border-radius: 2px 2px 0 0; }
+  .laptop-icon::after { position: absolute; content: ""; bottom: -3px; left: -3px; right: -3px; height: 3px; border: 1px solid currentColor; border-radius: 0 0 2px 2px; }
+  .window-icon { width: 12px; height: 12px; background: linear-gradient(currentColor,currentColor) left top / 4px 1px, linear-gradient(currentColor,currentColor) right top / 4px 1px, linear-gradient(currentColor,currentColor) left bottom / 4px 1px, linear-gradient(currentColor,currentColor) right bottom / 4px 1px, linear-gradient(currentColor,currentColor) left top / 1px 4px, linear-gradient(currentColor,currentColor) right top / 1px 4px, linear-gradient(currentColor,currentColor) left bottom / 1px 4px, linear-gradient(currentColor,currentColor) right bottom / 1px 4px; background-repeat: no-repeat; }
+  .toolbar-button { padding: 3px 8px; border-radius: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .rail { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 9px 0; background: var(--titlebar); color: var(--muted); }
+  .rail .icon-button:last-child { margin-top: auto; }
+  .terminal-symbol { font: 14px/1 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .sidebar { display: flex; flex-direction: column; min-width: 0; overflow: auto; padding: 8px 10px; background: var(--side); border-right: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 8px; padding: 0 8px; height: 31px; font-size: 16px; font-weight: 680; }
+  .logo { width: 24px; height: 24px; }
+  .brand .icon-button { margin-left: auto; }
+  .new-chat { display: flex; align-items: center; gap: 8px; padding: 5px 8px; text-align: left; border-radius: 5px; min-height: 30px; margin-bottom: 15px; }
+  .new-chat:hover, .thread:hover { background: var(--hover); }
+  .side-section { display: flex; flex-direction: column; gap: 3px; }
+  .sidebar h2 { padding: 0 7px; margin: 5px 0 5px; color: var(--muted); font-size: 12px; font-weight: 500; }
+  .sidebar h2 span { margin-right: 4px; }
+  .project { padding: 4px 8px 4px 22px; display: flex; align-items: center; gap: 7px; font-size: 13px; }
+  .project.nested { padding-left: 37px; }
+  .project-symbol { color: var(--muted); }
+  .folder { display: inline-block; width: 13px; height: 9px; border: 1px solid currentColor; border-radius: 2px; }
+  .folder::before { content: ""; display: block; width: 6px; height: 3px; border: 1px solid currentColor; border-bottom: 0; border-radius: 2px 2px 0 0; margin: -3px 0 0 -1px; }
+  .recent-heading { margin-top: 15px !important; }
+  .thread { display: flex; width: 100%; align-items: center; gap: 7px; text-align: left; padding: 5px 8px 5px 22px; min-height: 29px; border-radius: 5px; font-size: 13px; position: relative; }
+  .thread[aria-current="true"] { background: var(--hover); }
+  .thread[aria-current="true"]::before { content: ""; position: absolute; left: 2px; top: 6px; bottom: 6px; width: 2px; background: var(--text); border-radius: 2px; }
+  .chat-icon { display: inline-block; width: 11px; height: 9px; border: 1px solid currentColor; border-radius: 4px; position: relative; flex: none; color: var(--muted); }
+  .chat-icon::after { content: ""; position: absolute; left: 2px; bottom: -2px; width: 3px; height: 3px; border-left: 1px solid currentColor; transform: skewY(-30deg); }
+  .side-footer { margin-top: auto; padding: 5px 8px; color: var(--muted); font-size: 12px; }
+  .mobile-tools { display: none; }
+  .workspace { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) auto; min-width: 0; min-height: 0; }
+  .transcript, .compose-area { grid-column: 1; }
+  .workbench-panel { grid-column: 2; grid-row: 1 / -1; width: min(300px, 42vw); min-width: 0; overflow: auto; padding: 14px 12px; background: var(--side); border-left: 1px solid var(--line); }
+  .workbench-panel h2 { font-size: 13px; margin: 0 0 9px; }
+  .workbench-panel p { font-size: 12px; color: var(--muted); }
+  .workbench-panel .thread { padding-left: 7px; overflow-wrap: anywhere; }
+  .header-end button[aria-pressed="true"], .header-end button[aria-expanded="true"] { background: var(--hover); }
+  .shell[data-immersive="true"] { grid-template-columns: minmax(0, 1fr); }
+  .shell[data-immersive="true"] :is(.rail, .sidebar, .header-start, #inspector) { display: none; }
+  .shell[data-immersive="true"] .workspace { grid-column: 1 / -1; }
+  .transcript { overflow: auto; overscroll-behavior: contain; overflow-anchor: none; }
+  .reading { max-width: 720px; width: calc(100% - 48px); margin-inline: auto; }
+  .messages { padding-block: 36px 20px; min-height: 100%; }
+  .user { display: flex; justify-content: flex-end; margin: 0 0 20px; }
+  .user p { margin: 0; padding: 12px 16px; max-width: min(100%, max(68%, 320px)); border-radius: 16px; background: var(--subtle); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.6; }
+  .assistant { margin: 0 0 27px; }
+  .assistant p { margin: 0 0 7px; font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
+  .assistant p:last-child { margin-bottom: 0; }
+  .assistant-content { min-width: 0; }
+  .active-reply { margin-bottom: 0; }
+  .reply-line { min-height: 24px; }
+  .status { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 23px; color: var(--muted); font-size: 13px; }
+  .status-time { font-variant-numeric: tabular-nums; font-size: 11px; }
+  .pulses { display: inline-flex; align-items: center; justify-content: center; gap: 4px; width: 20px; }
+  .pulses i { width: 4px; height: 4px; background: currentColor; border-radius: 50%; animation: pulse 1440ms ease-in-out infinite; }
+  .pulses i:nth-child(1) { animation-delay: -360ms; }
+  .pulses i:nth-child(2) { animation-delay: -180ms; }
+  @keyframes pulse { 0%, 74%, 100% { opacity: .36; } 38% { opacity: 1; } }
+  .state-icon { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; vertical-align: middle; }
+  .state-icon::before { content: ""; display: block; }
+  .state-icon[data-state="running"]::before { width: 11px; height: 11px; border: 1.3px solid var(--strong-line); border-top-color: currentColor; border-right-color: currentColor; border-radius: 50%; animation: spin 1150ms linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .state-icon[data-state="completed"] { color: var(--success); }
+  .state-icon[data-state="completed"]::before { width: 9px; height: 5px; border-left: 1.4px solid; border-bottom: 1.4px solid; transform: translateY(-1px) rotate(-45deg); }
+  .state-icon[data-state="paused"]::before { width: 8px; height: 8px; border: 1.4px solid; border-radius: 1.5px; }
+  .state-icon[data-state="failed"] { color: var(--danger); }
+  .state-icon[data-state="failed"]::before { content: "!"; display: grid; place-items: center; width: 13px; height: 13px; border: 1px solid; border-radius: 50%; font-size: 9px; font-weight: 700; line-height: 1; }
+  .retry { font-size: 16px; line-height: 1; }
+  .search-icon { position: relative; display: inline-block; flex: none; width: 10px; height: 10px; margin-right: 2px; border: 1px solid currentColor; border-radius: 50%; }
+  .search-icon::after { content: ""; position: absolute; right: -3px; bottom: -2px; width: 4px; border-top: 1px solid currentColor; transform: rotate(45deg); }
+  .download-icon { display: inline-block; position: relative; width: 12px; height: 12px; flex: none; border-bottom: 1px solid currentColor; }
+  .download-icon::before { content: ""; position: absolute; left: 5.5px; top: 0; height: 8px; border-left: 1px solid currentColor; }
+  .download-icon::after { content: ""; position: absolute; left: 3px; top: 3px; width: 6px; height: 6px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(45deg); }
+  .tool-log { color: var(--muted); font-size: 12px; }
+  .tool-log:not([hidden], .no-visible-tools) + .reply-line:not([hidden]) { margin-top: 7px; }
+  .tool-log summary { display: flex; align-items: center; gap: 7px; width: fit-content; min-height: 24px; cursor: pointer; padding: 3px 7px; border-radius: 5px; list-style: none; }
+  .tool-name { color: var(--text); font-weight: 550; overflow-wrap: anywhere; }
+  .tool-time, .progress-value { min-width: 4ch; white-space: nowrap; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .group-progress, .tool-progress { display: flex; align-items: center; gap: 6px; }
+  .progress-ring { width: 14px; height: 14px; flex: none; border-radius: 50%; background: conic-gradient(currentColor var(--filled, 0%), var(--strong-line) 0); mask: radial-gradient(farthest-side, transparent 64%, #000 69%); }
+  .tool-progress { margin-top: 5px; }
+  .tool-progress progress { width: min(190px, 70%); height: 5px; border: 0; border-radius: 5px; overflow: hidden; accent-color: var(--muted); background: var(--line); }
+  .tool-progress progress::-webkit-progress-bar { background: var(--line); }
+  .tool-progress progress::-webkit-progress-value { background: var(--muted); }
+  .tool-progress progress::-moz-progress-bar { background: var(--muted); }
+  .tool-log summary::-webkit-details-marker { display: none; }
+  .tool-log summary::after { content: "›"; font-size: 15px; line-height: 1; }
+  .tool-log[open] summary::after { transform: rotate(90deg); }
+  .tool-log summary:hover, .tool-log[open] summary { background: var(--hover); }
+  .tool-output { padding: 4px 0 3px 10px; border-left: 1px solid var(--line); margin: 4px 0 0 13px; }
+  .tool-output header { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-height: 18px; }
+  .tool-output code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+  .tool-output pre { margin: 4px 0 0; padding: 5px 7px; border-radius: 5px; background: var(--subtle); font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow: auto; }
+  .shell[data-tool-layout="flat"] .tool-log summary,
+  .shell[data-show-native-tools="false"] .tool-output[data-native],
+  .tool-log.no-visible-tools { display: none; }
+  .shell[data-tool-layout="flat"] .tool-output { margin: 0 0 7px; }
+  .reply-copy { white-space: pre-wrap; }
+  .active-reply[data-phase="stream"] .reply-copy::after { content: ""; display: inline-block; width: 1px; height: 1em; margin-left: 2px; vertical-align: -.10em; background: var(--muted); animation: pulse 980ms ease-in-out infinite; }
+  .compose-area { position: relative; padding-block: 4px 9px; background: var(--bg); }
+  .composer { border: 1px solid var(--strong-line); border-radius: 22px; padding: 12px 10px 9px; background: var(--bg); }
+  .composer:focus-within { border-color: var(--muted); }
+  textarea { display: block; width: 100%; min-height: 53px; max-height: 120px; border: 0; padding: 1px 4px; background: transparent; outline: none; resize: none; }
+  textarea::placeholder { color: var(--muted); }
+  .compose-actions { display: flex; justify-content: space-between; align-items: center; gap: 9px; padding-left: 4px; color: var(--muted); font-size: 12px; }
+  .composer-controls { display: flex; align-items: center; gap: 12px; }
+  .composer-controls b { font-size: 15px; font-weight: 400; }
+  .model-label { white-space: nowrap; }
+  .composer-note { margin: 7px 5px 0; text-align: right; color: var(--muted); font-size: 11px; }
+  .compose-buttons { display: flex; align-items: center; gap: 6px; }
+  .send, .stop { display: grid; place-items: center; border-radius: 50%; width: 29px; height: 29px; }
+  .send { font-size: 17px; color: var(--bg); background: var(--text); }
+  .send:disabled { color: var(--muted); background: var(--hover); }
+  .stop { color: var(--bg); background: var(--text); }
+  .stop::before { content: ""; width: 8px; height: 8px; border-radius: 1.5px; background: currentColor; }
+  .stop:not([hidden]) + .send:disabled { display: none; }
+  .latest { position: absolute; z-index: 1; bottom: calc(100% + 7px); left: 50%; transform: translateX(-50%); padding: 5px 9px; border: 1px solid var(--strong-line); border-radius: 7px; background: var(--bg); color: var(--muted); font-size: 12px; }
+  .preview { inset: 115px auto auto 46px; margin: 0; width: min(265px, calc(100vw - 20px)); max-height: calc(100dvh - 54px); overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); color: var(--text); box-shadow: 0 5px 21px #0002; }
+  .preview h2 { margin: 0 0 3px; font-size: 14px; }
+  .preview p { color: var(--muted); font-size: 12px; margin: 0; }
+  .replay { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; min-height: 32px; margin: 10px 0 8px; border: 1px solid var(--strong-line); border-radius: 6px; background: var(--subtle); font-size: 13px; }
+  .replay:hover, .phase:hover { background: var(--hover); }
+  .play { width: 0; height: 0; border-top: 4px solid transparent; border-bottom: 4px solid transparent; border-left: 6px solid currentColor; }
+  .phases { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; margin: 0; padding: 0; list-style: none; }
+  .phase { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 27px; padding: 3px 6px; border-radius: 5px; color: var(--muted); font-size: 12px; }
+  .phase[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+  .phase-dot { width: 6px; height: 6px; border: 1px solid currentColor; border-radius: 50%; }
+  .phase[aria-pressed="true"] .phase-dot { background: currentColor; }
+  .tool-layout { border: 0; border-top: 1px solid var(--line); margin: 8px 0 0; padding: 5px 0 0; display: flex; align-items: center; gap: 9px; font-size: 12px; color: var(--muted); }
+  .tool-layout legend { padding: 0 5px 0 0; }
+  .tool-layout label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+  .tool-layout input { margin: 0; accent-color: var(--muted); }
+  .motion { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 5px; }
+  .motion-toggle, .theme-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 25px; color: var(--muted); font-size: 12px; }
+  .motion-toggle:disabled { opacity: .75; }
+  .shell[data-page="settings"] > :is(.app-header, .rail, .sidebar, .workspace) { display: none; }
+  .settings-view { position: relative; grid-column: 1 / -1; grid-row: 1 / -1; display: grid; grid-template-columns: clamp(218px, 20.5vw, 320px) minmax(0, 1fr); }
+  .settings-navigation { overflow: auto; padding: 50px 12px 16px; background: var(--side); border-right: 1px solid var(--line); }
+  .settings-navigation h1 { margin: 2px 8px 12px; font-size: 16px; font-weight: 650; }
+  .settings-search { display: flex; align-items: center; gap: 9px; padding: 0 12px; min-height: 31px; border: 1px solid var(--line); border-radius: 18px; color: var(--muted); }
+  .settings-search input { min-width: 0; width: 100%; border: 0; background: transparent; color: var(--text); font: inherit; }
+  .settings-navigation h2 { margin: 11px 8px 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+  .settings-nav-row { display: flex; align-items: center; gap: 9px; padding: 6px 9px; width: 100%; min-height: 32px; font-size: 13px; }
+  .settings-nav-row[aria-current="page"], button.settings-nav-row:hover { border-radius: 6px; background: var(--hover); }
+  .settings-nav-row[aria-current="page"] { font-weight: 600; }
+  .settings-mobile-nav { display: none; }
+  .settings-nav-row > span { width: 15px; text-align: center; color: var(--muted); }
+  .settings-search-empty { padding-inline: 8px; color: var(--muted); font-size: 12px; }
+  .settings-close { position: absolute; z-index: 1; top: 12px; right: 12px; font-size: 19px; }
+  .settings-content { min-width: 0; overflow: auto; }
+  .settings-panel { width: calc(100% - 56px); max-width: 720px; margin-inline: auto; padding-block: 68px 28px; }
+  .settings-page-header { display: flex; align-items: center; gap: 10px; margin-bottom: 26px; }
+  .settings-panel h2 { font-size: 28px; font-weight: 650; margin: 0; }
+  .settings-panel h3 { font-size: 15px; font-weight: 650; margin: 0 0 7px; }
+  .settings-panel p { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  .settings-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-block: 1px solid var(--line); padding: 14px 0; }
+  .settings-row label { display: inline-flex; align-items: center; font-weight: 550; cursor: pointer; }
+  .settings-layout { margin: 0; min-width: 0; padding: 0; border: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .settings-layout label { min-height: 32px; font-size: 12px; border: 1px solid var(--line); }
+  .settings-layout label:has(input:checked) { background: var(--hover); border-color: var(--muted); }
+  .settings-layout label:focus-within { outline: 2px solid var(--text); outline-offset: 2px; }
+  .native-switch { appearance: none; flex: none; width: 33px; height: 19px; margin: 0 8px; border: 1px solid var(--strong-line); border-radius: 20px; background: var(--hover); display: grid; align-items: center; padding-inline: 2px; cursor: pointer; }
+  .native-switch::before { content: ""; width: 13px; height: 13px; border-radius: 50%; background: var(--bg); }
+  .native-switch:checked { justify-items: end; background: var(--muted); }
+  .settings-footer { display: flex; justify-content: flex-end; padding-top: 14px; }
+  .settings-action { padding: 5px 9px; border: 1px solid var(--strong-line); border-radius: 6px; background: var(--subtle); font-size: 12px; }
+  .settings-action:hover { background: var(--hover); }
+  .settings-json { margin: 10px 0 0; padding: 9px; overflow: auto; border-radius: 5px; background: var(--subtle); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .switch { display: inline-flex; align-items: center; width: 26px; height: 15px; border-radius: 20px; padding: 2px; background: var(--strong-line); }
+  .switch::after { content: ""; width: 11px; height: 11px; border-radius: 50%; background: var(--bg); }
+  [aria-checked="true"] .switch { justify-content: flex-end; background: var(--muted); }
+  .shell[data-navigation="closed"] { grid-template-columns: 42px minmax(0, 1fr); }
+  .shell[data-navigation="closed"] .sidebar { display: none; }
+  :root[data-reduced="true"] .pulses i,
+  :root[data-reduced="true"] .state-icon::before,
+  :root[data-reduced="true"] .reply-copy::after { animation: none !important; }
+  @media (prefers-reduced-motion: reduce) {
+    .pulses i, .state-icon::before, .reply-copy::after { animation: none !important; }
+  }
+  @media (max-width: 1199px) {
+    .shell:not([data-navigation="open"]) { grid-template-columns: 42px minmax(0, 1fr); }
+    .shell:not([data-navigation="open"]) .sidebar { display: none; }
+  }
+  @media (max-width: 699px) {
+    .shell, .shell[data-navigation="closed"], .shell:not([data-navigation="open"]) { grid-template-columns: minmax(0, 1fr); }
+    .shell[data-navigation="open"] .sidebar { position: absolute; z-index: 2; top: 38px; bottom: 0; left: 0; width: min(275px, 82vw); box-shadow: 3px 0 14px #0002; }
+    .shell .rail { display: none; }
+    .app-header { padding-inline: 7px; }
+    .header-start { padding-left: 0; }
+    .header-start .history-button { display: none; }
+    .mobile-tools { display: flex; margin-top: 4px; gap: 5px; }
+    .preview { inset: 44px auto auto 12px; }
+    .settings-view { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+    .settings-navigation { display: none; }
+    .settings-mobile-nav { display: flex; gap: 4px; padding: 10px 48px 6px 18px; border-bottom: 1px solid var(--line); }
+    .settings-mobile-nav .settings-nav-row { width: auto; }
+    .settings-panel { width: calc(100% - 36px); padding-block: 22px; }
+    .settings-panel h2 { font-size: 22px; }
+    .settings-page-header { margin-bottom: 15px; }
+    .settings-row:has(.settings-layout) { flex-direction: column; align-items: flex-start; }
+    .app-header h1 { grid-column: 2; grid-row: 1; position: static; max-width: 100%; margin-inline: 4px; transform: none; text-align: center; }
+    .header-end { gap: 0; }
+    .workbench-panel { position: absolute; z-index: 1; right: 0; top: 38px; bottom: 0; width: min(280px, 78vw); box-shadow: -3px 0 12px #0002; }
+    .reading { width: calc(100% - 30px); }
+    .messages { padding-block: 24px 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell" id="shell" data-tool-layout="grouped">
+  <header class="app-header">
+    <div class="header-start">
+      <button class="icon-button history-button" id="back" type="button" aria-label="上一个会话" disabled>←</button>
+      <button class="icon-button history-button" id="forward" type="button" aria-label="下一个会话" disabled>→</button>
+      <button class="icon-button" id="navigation-toggle" type="button" aria-label="切换会话侧栏" aria-controls="sidebar" aria-expanded="true"><span class="panel-icon" aria-hidden="true"></span></button>
+    </div>
+    <h1 id="session-title">优化消息区的等待反馈</h1>
+    <div class="header-end">
+      <span class="icon-button" title="本机节点" aria-label="本机节点"><span class="laptop-icon" aria-hidden="true"></span></span>
+      <button class="icon-button conversation-control" id="immersive" type="button" aria-label="全屏查看" title="全屏查看" aria-pressed="false"><span class="window-icon" aria-hidden="true"></span></button>
+      <button class="icon-button conversation-control" id="message-history" data-workbench-panel="history" type="button" aria-label="用户消息历史" title="用户消息历史" aria-controls="workbench-panel" aria-expanded="false"><span class="chat-icon" aria-hidden="true"></span></button>
+      <button class="icon-button conversation-control" id="inspector" data-workbench-panel="inspector" type="button" aria-label="右侧边栏" title="右侧边栏" aria-controls="workbench-panel" aria-expanded="false"><span class="panel-icon panel-right" aria-hidden="true"></span></button>
+    </div>
+  </header>
+  <div class="rail" aria-label="快捷入口">
+    <button class="icon-button" id="rail-chat" type="button" title="会话" aria-label="会话"><span class="terminal-symbol" aria-hidden="true">›_</span></button>
+    <button class="icon-button" id="rail-project" type="button" title="项目" aria-label="项目"><span class="folder" aria-hidden="true"></span></button>
+    <button class="icon-button" id="preview-toggle" type="button" title="动效预览（原型）" aria-label="动效预览" popovertarget="preview"><span class="play" aria-hidden="true"></span></button>
+    <button class="icon-button" data-open-settings type="button" title="设置" aria-label="设置"><span aria-hidden="true">⚙</span></button>
+  </div>
+  <aside class="sidebar" id="sidebar" aria-label="项目与会话">
+    <div class="brand"><img class="logo" src="../../assets/branding/rpi-256.png" alt="">WorkrPi<button class="icon-button" id="sidebar-close" type="button" title="收起会话侧栏" aria-label="收起会话侧栏"><span class="panel-icon" aria-hidden="true"></span></button></div>
+    <button class="new-chat" id="new-chat" type="button"><span aria-hidden="true">＋</span>新对话</button>
+    <section class="side-section"><h2><span aria-hidden="true">⌄</span>项目</h2>
+      <div class="project"><span class="project-symbol" aria-hidden="true">⌄</span> 本机</div>
+      <div class="project nested"><span class="folder project-symbol" aria-hidden="true"></span> rpi-work</div>
+    </section>
+    <nav class="side-section" aria-label="最近会话"><h2 class="recent-heading"><span aria-hidden="true">⌄</span>最近</h2>
+      <button class="thread" id="sample-thread" type="button" aria-current="true"><span class="chat-icon" aria-hidden="true"></span>优化消息区的等待反馈</button>
+      <button class="thread" id="review-thread" type="button"><span class="chat-icon" aria-hidden="true"></span>检查窄窗口代码块</button>
+    </nav>
+    <div class="side-footer">本地演示<div class="mobile-tools"><button class="toolbar-button" data-open-settings type="button">设置</button><button class="toolbar-button" type="button" popovertarget="preview">动效预览</button></div></div>
+  </aside>
+  <main class="workspace" aria-labelledby="session-title">
+    <section class="transcript" id="transcript" aria-label="消息区" tabindex="0">
+      <div class="messages reading" id="messages"><div id="history"></div><div id="turns"></div></div>
+    </section>
+    <div class="compose-area">
+      <button class="latest" id="latest" type="button" hidden>↓ 回到最新消息</button>
+      <form class="composer reading" id="composer">
+        <label class="sr-only" for="draft">消息</label>
+        <textarea id="draft" rows="2" placeholder="输入消息"></textarea>
+        <div class="compose-actions"><div class="composer-controls" aria-hidden="true"><b>＋</b><span class="model-label">模型 ⌄</span></div><div class="compose-buttons"><button class="stop" id="stop" aria-label="停止生成" title="停止生成" type="button" hidden></button><button class="send" id="send" title="发送消息" aria-label="发送消息" type="submit" disabled>↑</button></div></div>
+      </form>
+      <div class="composer-note reading">Enter 发送 · Shift + Enter 换行</div>
+    </div>
+    <aside id="workbench-panel" class="workbench-panel" aria-labelledby="workbench-panel-title" hidden><h2 id="workbench-panel-title"></h2><div id="workbench-panel-content"></div></aside>
+  </main>
+  <main class="settings-view" id="settings-page" aria-label="设置" hidden>
+    <nav class="settings-navigation" aria-labelledby="settings-title">
+      <h1 id="settings-title">设置</h1>
+      <label class="settings-search"><span class="search-icon" aria-hidden="true"></span><input id="settings-search" type="search" placeholder="搜索设置" aria-label="搜索设置"></label>
+      <section class="settings-nav-group"><h2>应用</h2>
+        <button class="settings-nav-row" type="button" data-settings-section="general" aria-current="page" data-search="显示原生工具 高级设置"><span aria-hidden="true">☷</span>常规</button>
+        <button class="settings-nav-row" type="button" data-settings-section="appearance" data-search="工具活动 分组摘要 全部展开"><span aria-hidden="true">◐</span>外观</button>
+        <div class="settings-nav-row"><span aria-hidden="true">♧</span>通知</div>
+        <div class="settings-nav-row"><span aria-hidden="true">‹›</span>模型</div>
+        <div class="settings-nav-row"><span aria-hidden="true">⌨</span>键盘快捷键</div>
+        <div class="settings-nav-row"><span aria-hidden="true">▣</span>工作协同</div>
+        <div class="settings-nav-row"><span aria-hidden="true">◎</span>下载网络</div>
+      </section>
+      <section class="settings-nav-group"><h2>数据与隐私</h2><div class="settings-nav-row"><span aria-hidden="true">▤</span>已归档的聊天</div></section>
+      <section class="settings-nav-group"><h2>集成</h2>
+        <div class="settings-nav-row"><span aria-hidden="true">❖</span>资源目录</div>
+        <div class="settings-nav-row"><span class="folder" aria-hidden="true"></span>资源配置</div>
+        <div class="settings-nav-row"><span aria-hidden="true">☷</span>扩展功能入口</div>
+        <div class="settings-nav-row"><span class="chat-icon" aria-hidden="true"></span>接入聊天软件</div>
+        <div class="settings-nav-row"><span aria-hidden="true">ⓘ</span>关于</div>
+      </section>
+      <p class="settings-search-empty" role="status" hidden>没有匹配的设置</p>
+    </nav>
+    <nav class="settings-mobile-nav" aria-label="设置分类">
+      <button class="settings-nav-row" type="button" data-settings-section="general" aria-current="page">常规</button>
+      <button class="settings-nav-row" type="button" data-settings-section="appearance">外观</button>
+    </nav>
+    <button class="icon-button settings-close" id="close-settings" type="button" aria-label="关闭设置" title="返回会话">×</button>
+    <div class="settings-content">
+      <section class="settings-panel" id="settings-general" aria-labelledby="settings-general-title">
+        <header class="settings-page-header"><h2 id="settings-general-title" tabindex="-1">常规</h2></header>
+        <h3>聊天</h3>
+        <div class="settings-row">
+          <div><label for="show-native-tools">显示原生工具</label><p id="native-tools-description">在消息区显示内置工具的调用和输出。</p></div>
+          <input class="native-switch" type="checkbox" id="show-native-tools" aria-describedby="native-tools-description">
+        </div>
+        <footer class="settings-footer"><button class="settings-action" type="button" id="open-advanced">高级设置 <span aria-hidden="true">›</span></button></footer>
+      </section>
+      <section class="settings-panel" id="settings-appearance" aria-labelledby="settings-appearance-title" hidden>
+        <header class="settings-page-header"><h2 id="settings-appearance-title" tabindex="-1">外观</h2></header>
+        <h3>消息显示</h3>
+        <div class="settings-row">
+          <div><strong id="settings-layout-label">工具活动</strong><p>选择在会话中如何显示工具调用和输出。</p></div>
+          <fieldset class="settings-layout" aria-labelledby="settings-layout-label">
+            <label class="settings-action"><input class="sr-only" type="radio" name="settings-tool-layout" value="grouped" data-tool-layout-choice checked>分组摘要</label>
+            <label class="settings-action"><input class="sr-only" type="radio" name="settings-tool-layout" value="flat" data-tool-layout-choice>全部展开</label>
+          </fieldset>
+        </div>
+      </section>
+      <section class="settings-panel" id="settings-advanced" aria-labelledby="settings-advanced-title" hidden>
+        <header class="settings-page-header"><h2 id="settings-advanced-title" tabindex="-1">高级设置</h2><button class="settings-action" type="button" id="back-general">返回常规</button></header>
+        <h3>设置 JSON</h3><pre class="settings-json" id="settings-json"></pre>
+      </section>
+    </div>
+  </main>
+</div>
+<aside class="preview" id="preview" popover aria-labelledby="preview-title">
+  <h2 id="preview-title">动效预览</h2><p>选择状态查看，或连续播放。</p>
+  <button class="replay" type="button" id="replay"><span class="play" aria-hidden="true"></span>播放完整流程</button>
+  <ol class="phases" aria-label="预览阶段">
+    <li><button class="phase" type="button" data-select="waiting" aria-pressed="true"><span class="phase-dot" aria-hidden="true"></span>等待回复</button></li>
+    <li><button class="phase" type="button" data-select="tool" aria-pressed="false"><span class="phase-dot" aria-hidden="true"></span>工具运行</button></li>
+    <li><button class="phase" type="button" data-select="stream" aria-pressed="false"><span class="phase-dot" aria-hidden="true"></span>输出回复</button></li>
+    <li><button class="phase" type="button" data-select="done" aria-pressed="false"><span class="phase-dot" aria-hidden="true"></span>回复完成</button></li>
+    <li><button class="phase" type="button" data-select="paused" aria-pressed="false"><span class="phase-dot" aria-hidden="true"></span>已停止</button></li>
+    <li><button class="phase" type="button" data-select="failed" aria-pressed="false"><span class="phase-dot" aria-hidden="true"></span>回复失败</button></li>
+  </ol>
+  <fieldset class="tool-layout">
+    <legend>工具活动</legend>
+    <label><input type="radio" name="tool-layout" value="grouped" data-tool-layout-choice checked>分组摘要</label>
+    <label><input type="radio" name="tool-layout" value="flat" data-tool-layout-choice>全部展开</label>
+  </fieldset>
+  <div class="motion"><button class="motion-toggle" id="motion-toggle" type="button" role="switch" aria-checked="false">减少动效<span class="switch" aria-hidden="true"></span></button><p id="motion-note" hidden></p><button class="theme-toggle" id="theme" type="button" aria-label="深色模式" aria-pressed="false">外观<span>浅色</span></button></div>
+</aside>
+<div class="sr-only" role="status" id="announcement" aria-atomic="true"></div>
+<template id="user-message"><article class="user" aria-label="你"><p></p></article></template>
+<template id="assistant-message">
+  <article class="assistant active-reply" aria-label="助手回复">
+    <div class="assistant-content">
+      <details class="tool-log" data-state="completed" hidden>
+        <summary aria-label="read，已完成" title="read，已完成">
+          <span class="summary-icon folder" aria-hidden="true"></span><span class="tool-name">read</span>
+          <span class="state-icon tool-state" data-state="completed" aria-hidden="true"></span>
+          <span class="group-progress" aria-hidden="true" hidden><span class="progress-ring"></span><span class="progress-value"></span></span>
+          <time class="tool-time" aria-hidden="true"></time>
+        </summary>
+        <div class="tool-output" data-state="completed" data-icon="folder" data-tool-id="read" data-native>
+          <header><span class="folder" aria-hidden="true"></span><span class="tool-name">read</span><code>apps/work-desktop/src/shell.rs</code><span class="state-icon tool-result" data-state="completed" role="img" aria-label="已完成" title="已完成"></span><time class="tool-time"></time></header>
+          <pre>已定位消息区和等待状态的渲染入口。</pre>
+        </div>
+        <div class="tool-output" data-state="completed" data-icon="search-icon" data-tool-id="grep" data-native hidden>
+          <header><span class="search-icon" aria-hidden="true"></span><span class="tool-name">grep</span><code>reply_wait_indicator</code><span class="state-icon tool-result" data-state="completed" role="img" aria-label="已完成" title="已完成"></span><time class="tool-time"></time></header>
+          <pre>找到等待提示的定义和调用位置。</pre>
+        </div>
+        <div class="tool-output" data-state="completed" data-icon="download-icon" data-tool-id="resource_download" hidden>
+          <header><span class="download-icon" aria-hidden="true"></span><span class="tool-name">resource_download</span><code>workbench-theme.zip</code><span class="state-icon tool-result" data-state="completed" role="img" aria-label="已完成" title="已完成"></span><time class="tool-time"></time></header>
+          <div class="tool-progress" hidden><progress max="100" value="0" aria-label="resource_download 进度"></progress><span class="progress-value" aria-hidden="true"></span></div>
+          <pre>已下载 workbench-theme.zip。</pre>
+        </div>
+      </details>
+      <div class="reply-line">
+        <div class="status"><span class="pulses" role="img" aria-label="等待回复" title="等待回复"><i></i><i></i><i></i></span><span class="state-icon reply-state" role="img" hidden></span><time class="status-time" aria-hidden="true" hidden></time><button class="retry icon-button" type="button" aria-label="重试" title="重试" hidden>↻</button></div>
+        <p class="reply-copy" hidden></p>
+      </div>
+    </div>
+  </article>
+</template>
+<script>
+  const $ = (selector, parent = document) => parent.querySelector(selector);
+  const shell = $('#shell');
+  const transcript = $('#transcript');
+  const history = $('#history');
+  const turns = $('#turns');
+  const draft = $('#draft');
+  const send = $('#send');
+  const stop = $('#stop');
+  const latest = $('#latest');
+  const announcement = $('#announcement');
+  const phaseButtons = [...document.querySelectorAll('[data-select]')];
+  const systemMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const motionToggle = $('#motion-toggle');
+  const preview = $('#preview');
+  const settingsPage = $('#settings-page');
+  const settingsSearch = $('#settings-search');
+  const composeArea = $('.compose-area');
+  const workbenchPanel = $('#workbench-panel');
+  const panelButtons = [...document.querySelectorAll('[data-workbench-panel]')];
+  const nativeToolsToggle = $('#show-native-tools');
+  const toolLayoutChoices = [...document.querySelectorAll('[data-tool-layout-choice]')];
+  const settingsTabs = [...settingsPage.querySelectorAll('[data-settings-section]')];
+  const settingsPanels = [...settingsPage.querySelectorAll('.settings-panel')];
+  let settingsScrollPosition;
+  let settingsTrigger;
+  const settingsKey = 'workrpi.message-waiting.preferences';
+  const settings = readToolSettings();
+  const narrow = matchMedia('(max-width: 699px)');
+  const compactNavigation = matchMedia('(max-width: 1199px)');
+  const navigationToggle = $('#navigation-toggle');
+  const back = $('#back');
+  const forward = $('#forward');
+  const phases = {
+    waiting: '等待回复', tool: '工具运行中', stream: '正在输出回复',
+    done: '回复完成', paused: '已停止生成', failed: '回复失败',
+  };
+  const toolStates = { running: '运行中', completed: '已完成', paused: '已停止', failed: '执行失败' };
+  const toolStart = 2100;
+  const downloadStart = 4400;
+  const replyStart = 6900;
+  const replyEnd = 9800;
+  const toolBoundaries = [toolStart, 3200, downloadStart, replyStart];
+  const downloadEvents = [[0, 0], [250, 12], [550, 28], [850, 41], [1250, 64], [1650, 81], [2150, 96]];
+  const previewPositions = { waiting: 1000, tool: 5750, stream: replyStart, done: replyEnd };
+  const samplePrompt = '给我一个完整会话原型。我想看从发送消息到开始回复时，等待动画怎么过渡。';
+  const answer = '工具记录按执行顺序留在当前轮。执行结束后，正文接在工具记录下面。\n\n如果正在上翻阅读，视口会留在当前消息。回到底部后，可以继续跟随新回复。';
+  const followUp = '这是本地演示的一条回复。当前轮的工具调用与输出显示在上方。';
+  let timer;
+  let generation = 0;
+  let phase;
+  let waitingSeconds = 0;
+  let current;
+  let currentAnswer = answer;
+  let follow = true;
+  let view;
+  let reduce = false;
+  const recent = { sample: $('#sample-thread'), review: $('#review-thread') };
+  const savedDrafts = new Map();
+  const visits = [];
+  let visitIndex = -1;
+
+  function setMotion() {
+    const reduced = reduce || systemMotion.matches;
+    document.documentElement.dataset.reduced = reduced;
+    motionToggle.setAttribute('aria-checked', reduced);
+    motionToggle.disabled = systemMotion.matches;
+    const note = $('#motion-note');
+    note.hidden = !systemMotion.matches;
+    note.textContent = '已采用系统的减少动效设置。';
+    if (reduced && current && phase === 'stream') $('.reply-copy', current).textContent = currentAnswer;
+  }
+  setMotion();
+  systemMotion.addEventListener('change', setMotion);
+  motionToggle.addEventListener('click', () => { reduce = !reduce; setMotion(); });
+
+  function formatSeconds(seconds) {
+    return [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+  }
+  function setToolTime(time, milliseconds) {
+    const seconds = (milliseconds / 1000).toFixed(1);
+    const duration = `PT${seconds}S`;
+    time.dataset.milliseconds = milliseconds;
+    if (time.dateTime === duration) return;
+    time.dateTime = duration;
+    time.textContent = `${seconds}s`;
+    time.title = `执行耗时 ${seconds}s`;
+  }
+  function updateScroll() {
+    if (transcript.hidden) return;
+    if (follow) transcript.scrollTop = transcript.scrollHeight;
+    latest.hidden = follow;
+  }
+  function captureConversationPosition() {
+    if (follow || transcript.hidden) return null;
+    const top = transcript.getBoundingClientRect().top;
+    const message = [...transcript.querySelectorAll('.user, .assistant')]
+      .find(item => item.getBoundingClientRect().bottom > top);
+    return { message, offset: message?.getBoundingClientRect().top - top, scrollTop: transcript.scrollTop };
+  }
+  function restoreConversationPosition(position) {
+    if (position) {
+      if (position.message?.isConnected) {
+        const offset = position.message.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+        transcript.scrollTop += offset - position.offset;
+      } else {
+        transcript.scrollTop = position.scrollTop;
+      }
+    }
+    updateScroll();
+  }
+  transcript.addEventListener('scroll', () => {
+    if (transcript.hidden) return;
+    follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 24;
+    latest.hidden = follow;
+  });
+  latest.addEventListener('click', () => { follow = true; updateScroll(); transcript.focus({ preventScroll: true }); });
+
+  function readToolSettings() {
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(settingsKey)); } catch { /* Use defaults. */ }
+    return {
+      showNativeTools: saved?.showNativeTools !== false,
+      expandToolActivity: saved?.expandToolActivity === true,
+    };
+  }
+  function applyToolSettings() {
+    const position = captureConversationPosition();
+    const flat = settings.expandToolActivity;
+    const layout = flat ? 'flat' : 'grouped';
+    const layoutChanged = shell.dataset.toolLayout !== layout;
+    shell.dataset.showNativeTools = settings.showNativeTools;
+    shell.dataset.toolLayout = layout;
+    for (const log of transcript.querySelectorAll('.tool-log')) {
+      if (layoutChanged) {
+        if (flat) log.dataset.groupOpen = String(log.open);
+        log.open = flat || log.dataset.groupOpen === 'true';
+      }
+      renderToolLog(log);
+    }
+    toolLayoutChoices.forEach(choice => { choice.checked = choice.value === layout; });
+    $('#settings-json').textContent = JSON.stringify(settings, null, 2);
+    restoreConversationPosition(position);
+  }
+  function saveToolSettings() {
+    try { localStorage.setItem(settingsKey, JSON.stringify(settings)); } catch { /* Keep this window's settings. */ }
+    applyToolSettings();
+  }
+  function filterSettingsNavigation() {
+    const query = settingsSearch.value.trim().toLowerCase();
+    let hasResults = false;
+    for (const group of settingsPage.querySelectorAll('.settings-nav-group')) {
+      const rows = [...group.querySelectorAll('.settings-nav-row')];
+      rows.forEach(row => {
+        const terms = `${row.textContent} ${row.dataset.search ?? ''}`.toLowerCase();
+        row.hidden = !terms.includes(query);
+      });
+      group.hidden = rows.every(row => row.hidden);
+      hasResults ||= !group.hidden;
+    }
+    $('.settings-search-empty', settingsPage).hidden = hasResults;
+  }
+  function showSettingsPage(section) {
+    settingsPanels.forEach(panel => { panel.hidden = panel.id !== `settings-${section}`; });
+    settingsTabs.forEach(tab => {
+      if (tab.dataset.settingsSection === section) tab.setAttribute('aria-current', 'page');
+      else tab.removeAttribute('aria-current');
+    });
+    $('.settings-content', settingsPage).scrollTop = 0;
+    $(`#settings-${section}-title`).focus();
+  }
+  settingsSearch.addEventListener('input', filterSettingsNavigation);
+  settingsTabs.forEach(tab => tab.addEventListener('click', () => showSettingsPage(tab.dataset.settingsSection)));
+  function closeSettings(restoreFocus = true) {
+    if (settingsPage.hidden) return;
+    settingsPage.hidden = true;
+    delete shell.dataset.page;
+    transcript.hidden = false;
+    composeArea.hidden = false;
+    restoreConversationPosition(settingsScrollPosition);
+    settingsScrollPosition = null;
+    if (restoreFocus) {
+      const target = settingsTrigger?.getClientRects().length ? settingsTrigger : navigationToggle;
+      target.focus();
+    }
+  }
+  document.querySelectorAll('[data-open-settings]').forEach(button => button.addEventListener('click', () => {
+    settingsTrigger = button;
+    settingsSearch.value = '';
+    filterSettingsNavigation();
+    setWorkbenchPanel();
+    settingsScrollPosition = captureConversationPosition();
+    transcript.hidden = true;
+    composeArea.hidden = true;
+    shell.dataset.page = 'settings';
+    settingsPage.hidden = false;
+    nativeToolsToggle.checked = settings.showNativeTools;
+    if (narrow.matches) setNavigation(false);
+    showSettingsPage('general');
+  }));
+  $('#close-settings').addEventListener('click', () => closeSettings());
+  nativeToolsToggle.addEventListener('change', () => {
+    settings.showNativeTools = nativeToolsToggle.checked;
+    saveToolSettings();
+  });
+  $('#open-advanced').addEventListener('click', () => showSettingsPage('advanced'));
+  $('#back-general').addEventListener('click', () => showSettingsPage('general'));
+  settingsPage.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if ($('#settings-advanced').hidden) closeSettings();
+    else showSettingsPage('general');
+  });
+  toolLayoutChoices.forEach(choice => choice.addEventListener('change', () => {
+    settings.expandToolActivity = choice.value === 'flat';
+    saveToolSettings();
+  }));
+
+  function addUser(parent, text) {
+    const message = $('#user-message').content.firstElementChild.cloneNode(true);
+    $('p', message).textContent = text;
+    parent.append(message);
+  }
+  function addHistory(prompt, reply, path) {
+    addUser(history, prompt);
+    const message = $('#assistant-message').content.firstElementChild.cloneNode(true);
+    message.classList.remove('active-reply');
+    $('.status', message).remove();
+    const log = $('.tool-log', message);
+    log.hidden = false;
+    log.open = shell.dataset.toolLayout === 'flat';
+    $('.tool-output code', log).textContent = path;
+    $('.tool-output pre', log).textContent = '已查看文件。';
+    log.querySelectorAll('.tool-output + .tool-output').forEach(entry => entry.remove());
+    setToolTime($('.tool-output .tool-time', log), 800);
+    renderToolLog(log);
+    const copy = $('.reply-copy', message);
+    copy.hidden = false;
+    copy.textContent = reply;
+    history.append(message);
+  }
+  function addTurn(text, response) {
+    if (current) $('.retry', current).hidden = true;
+    const turn = document.createElement('section');
+    addUser(turn, text);
+    current = $('#assistant-message').content.firstElementChild.cloneNode(true);
+    $('.tool-log', current).open = shell.dataset.toolLayout === 'flat';
+    currentAnswer = response;
+    turn.append(current);
+    turns.append(turn);
+    $('.retry', current).addEventListener('click', () => { if (current === turn.lastElementChild) play(); });
+  }
+  function setStateIcon(icon, state, label) {
+    icon.dataset.state = state;
+    icon.setAttribute('aria-label', label);
+    icon.title = label;
+  }
+  function renderToolLog(log) {
+    const entries = [...log.querySelectorAll('.tool-output')];
+    const visible = entries.filter(entry => !entry.hidden && (settings.showNativeTools || !entry.hasAttribute('data-native')));
+    log.classList.toggle('no-visible-tools', !visible.length);
+    const assistant = log.closest('.assistant');
+    if (assistant.dataset.phase === 'tool') {
+      $('.reply-line', assistant).hidden = visible.length > 0;
+      const status = $('.status', assistant);
+      status.hidden = visible.length > 0;
+      $('.pulses', status).hidden = false;
+    }
+    if (!visible.length) return;
+
+    const running = visible.find(entry => entry.dataset.state === 'running');
+    const focusedTool = running ?? visible[0];
+    const toolLabel = (running ? [running] : visible).map(entry => entry.dataset.toolId).join(' · ');
+    const state = running?.dataset.state ?? visible.at(-1).dataset.state;
+    const progress = running ? $('.tool-progress:not([hidden]) progress', running)?.value : undefined;
+    const summary = $('summary', log);
+    const toolTime = $('.tool-time', summary);
+    setToolTime(toolTime, visible.reduce((sum, entry) => sum + Number($('.tool-time', entry).dataset.milliseconds ?? 0), 0));
+    $('.tool-name', summary).textContent = toolLabel;
+    $('.summary-icon', summary).className = `summary-icon ${focusedTool.dataset.icon}`;
+    const progressLabel = progress === undefined ? '' : `，进度 ${progress}%`;
+    const label = `${toolLabel}，${toolStates[state]}${progressLabel}，耗时 ${toolTime.textContent}`;
+    summary.setAttribute('aria-label', label);
+    summary.title = label;
+    const toolState = $('.tool-state', summary);
+    toolState.hidden = progress !== undefined;
+    toolState.dataset.state = state;
+    const ring = $('.group-progress', summary);
+    ring.hidden = progress === undefined;
+    if (progress !== undefined) {
+      $('.progress-ring', ring).style.setProperty('--filled', `${progress}%`);
+      $('.progress-value', ring).textContent = `${progress}%`;
+    }
+  }
+  function showPhase(next, position = previewPositions[next] ?? 0, partial) {
+    const previous = phase;
+    const seconds = Math.floor(position / 1000);
+    phase = next;
+    current.dataset.phase = phase;
+    const active = phase === 'waiting' || phase === 'tool' || phase === 'stream';
+    const copy = $('.reply-copy', current);
+    const keepPartial = phase === 'paused' && previous === 'stream';
+    const showingText = phase === 'stream' || phase === 'done';
+    const runningTool = phase === 'tool';
+    const log = $('.tool-log', current);
+    const entries = [...log.querySelectorAll('.tool-output')];
+    let progress = null;
+    if (runningTool || showingText) {
+      const toolPosition = Math.min(position, replyStart);
+      log.hidden = false;
+      log.dataset.state = runningTool ? 'running' : 'completed';
+      entries.forEach((entry, index) => {
+        const start = toolBoundaries[index];
+        const end = toolBoundaries[index + 1];
+        entry.hidden = toolPosition < start;
+        if (entry.hidden) return;
+        const running = runningTool && toolPosition < end;
+        entry.dataset.state = running ? 'running' : 'completed';
+        const milliseconds = Math.min(toolPosition, end) - start;
+        setToolTime($('.tool-time', entry), milliseconds);
+        if (running && $('.tool-progress', entry)) {
+          progress = downloadEvents.findLast(([after]) => milliseconds >= after)[1];
+        }
+      });
+    } else if (phase === 'waiting') {
+      waitingSeconds = seconds;
+      log.hidden = true;
+    } else if (log.dataset.state === 'running') {
+      log.dataset.state = phase;
+      entries.filter(entry => entry.dataset.state === 'running').forEach(entry => { entry.dataset.state = phase; });
+    }
+    entries.forEach(entry => {
+      const state = entry.dataset.state;
+      const result = $('.tool-result', entry);
+      const bar = $('.tool-progress', entry);
+      const showProgress = bar && progress !== null;
+      result.hidden = Boolean(showProgress);
+      setStateIcon(result, state, toolStates[state]);
+      $('pre', entry).hidden = state !== 'completed';
+      if (bar) bar.hidden = !showProgress;
+      if (showProgress) {
+        $('progress', bar).value = progress;
+        $('.progress-value', bar).textContent = `${progress}%`;
+      }
+    });
+    $('.reply-line', current).hidden = runningTool;
+    const status = $('.status', current);
+    status.hidden = showingText || runningTool;
+    $('.pulses', status).hidden = phase !== 'waiting';
+    const replyState = $('.reply-state', status);
+    replyState.hidden = active || showingText;
+    if (!replyState.hidden) setStateIcon(replyState, phase, phases[phase]);
+    const clock = $('.status-time', status);
+    clock.hidden = phase !== 'waiting' || seconds < 3;
+    clock.textContent = formatSeconds(seconds);
+    copy.hidden = !showingText && !keepPartial;
+    if (!keepPartial) copy.textContent = showingText ? partial ?? currentAnswer : '';
+    $('.retry', status).hidden = phase !== 'failed' && phase !== 'paused';
+    stop.hidden = !active;
+    phaseButtons.forEach(button => button.setAttribute('aria-pressed', button.dataset.select === phase));
+    if (previous !== next) announcement.textContent = phases[phase];
+    renderToolLog(log);
+    updateScroll();
+  }
+  function cancel() {
+    clearInterval(timer);
+    generation++;
+  }
+  function play() {
+    cancel();
+    const run = generation;
+    const started = performance.now();
+    showPhase('waiting', 0);
+    timer = setInterval(() => {
+      if (run !== generation) return;
+      const now = performance.now() - started;
+      if (now < toolStart) {
+        if (Math.floor(now / 1000) !== waitingSeconds) showPhase('waiting', now);
+      } else if (now < replyStart) {
+        showPhase('tool', now);
+      } else if (now < replyEnd) {
+        const reduced = document.documentElement.dataset.reduced === 'true';
+        const length = Math.floor((now - replyStart) / (replyEnd - replyStart) * currentAnswer.length) + 3;
+        showPhase('stream', now, reduced ? currentAnswer : currentAnswer.slice(0, length));
+      } else {
+        cancel();
+        showPhase('done', now);
+      }
+    }, 75);
+  }
+  function syncNavigation() {
+    const open = shell.dataset.navigation === 'open' || (!shell.dataset.navigation && !compactNavigation.matches);
+    navigationToggle.setAttribute('aria-expanded', open);
+    return open;
+  }
+  function setNavigation(open) {
+    shell.dataset.navigation = open ? 'open' : 'closed';
+    syncNavigation();
+    updateScroll();
+  }
+  function switchView(next, focus = false, record = true) {
+    closeSettings(false);
+    setWorkbenchPanel();
+    if (view) savedDrafts.set(view, draft.value);
+    if (record) {
+      visits.splice(++visitIndex);
+      visits.push(next);
+    }
+    back.disabled = visitIndex <= 0;
+    forward.disabled = visitIndex >= visits.length - 1;
+    cancel();
+    current = undefined;
+    phase = undefined;
+    phaseButtons.forEach(button => button.setAttribute('aria-pressed', 'false'));
+    announcement.textContent = '';
+    view = next;
+    follow = true;
+    history.replaceChildren();
+    turns.replaceChildren();
+    Object.entries(recent).forEach(([key, button]) => button.setAttribute('aria-current', key === next));
+    $('#session-title').textContent = { sample: '优化消息区的等待反馈', review: '检查窄窗口代码块', new: '新对话' }[next];
+    if (narrow.matches && syncNavigation()) setNavigation(false);
+    if (next === 'sample') {
+      addHistory('先看看现在的会话布局，等回复时的提示可以再轻一点。', '我先查看了消息区。用户消息靠右，助手正文沿阅读列排版。等待提示可以落在下一条回复的起点，让视线停在同一个位置。', 'apps/work-desktop/src/shell.rs');
+      addTurn(samplePrompt, answer);
+      showPhase('waiting');
+    } else if (next === 'review') {
+      addHistory('帮我检查窄窗口里，消息中的代码块是否易读。', '代码行可以在块内横向滚动，外层消息列仍保持原来的宽度。我会在窄窗口里复核键盘焦点。', 'design/reui-message-layout/layout.css');
+    }
+    draft.value = savedDrafts.get(view) ?? '';
+    send.disabled = !draft.value.trim();
+    stop.hidden = !current;
+    updateScroll();
+    if (focus) draft.focus();
+  }
+  function prepareSample() {
+    closeSettings(false);
+    if (view !== 'sample') switchView('sample');
+  }
+  function setWorkbenchPanel(panel) {
+    panelButtons.forEach(button => button.setAttribute('aria-expanded', button.dataset.workbenchPanel === panel));
+    workbenchPanel.hidden = !panel;
+    if (!panel) return;
+    const content = $('#workbench-panel-content');
+    content.replaceChildren();
+    $('#workbench-panel-title').textContent = panel === 'history' ? '用户消息历史' : '项目';
+    if (panel === 'history') {
+      const messages = [...transcript.querySelectorAll('.user')].reverse();
+      for (const message of messages) {
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.className = 'thread';
+        link.textContent = message.textContent;
+        link.addEventListener('click', () => {
+          if (narrow.matches) setWorkbenchPanel();
+          message.scrollIntoView({ block: 'nearest' });
+        });
+        content.append(link);
+      }
+      if (!messages.length) content.textContent = '暂无消息';
+    } else {
+      const project = document.createElement('p');
+      project.textContent = '本机 / rpi-work';
+      content.append(project);
+    }
+    updateScroll();
+  }
+  panelButtons.forEach(button => button.addEventListener('click', () => {
+    setWorkbenchPanel(button.getAttribute('aria-expanded') === 'true' ? undefined : button.dataset.workbenchPanel);
+  }));
+  $('#immersive').addEventListener('click', event => {
+    const button = event.currentTarget;
+    const active = shell.dataset.immersive !== 'true';
+    shell.dataset.immersive = active;
+    button.setAttribute('aria-pressed', active);
+    button.setAttribute('aria-label', active ? '退出全屏查看' : '全屏查看');
+    button.title = button.getAttribute('aria-label');
+    setWorkbenchPanel();
+    updateScroll();
+  });
+  preview.addEventListener('toggle', event => {
+    if (event.newState === 'open' && narrow.matches) setNavigation(false);
+  });
+  $('#replay').addEventListener('click', () => { prepareSample(); preview.hidePopover(); play(); });
+  phaseButtons.forEach(button => button.addEventListener('click', () => {
+    prepareSample();
+    cancel();
+    const selection = button.dataset.select;
+    const reduced = document.documentElement.dataset.reduced === 'true';
+    const partial = selection === 'stream' && !reduced ? currentAnswer.split('。')[0] + '。' : undefined;
+    showPhase(selection, undefined, partial);
+    if (narrow.matches) preview.hidePopover();
+  }));
+  navigationToggle.addEventListener('click', () => setNavigation(!syncNavigation()));
+  $('#sidebar-close').addEventListener('click', () => { setNavigation(false); navigationToggle.focus(); });
+  $('#rail-project').addEventListener('click', () => setNavigation(!syncNavigation()));
+  $('#rail-chat').addEventListener('click', prepareSample);
+  compactNavigation.addEventListener('change', syncNavigation);
+  back.addEventListener('click', () => switchView(visits[--visitIndex], false, false));
+  forward.addEventListener('click', () => switchView(visits[++visitIndex], false, false));
+  $('#new-chat').addEventListener('click', () => switchView('new', true));
+  Object.entries(recent).forEach(([key, button]) => button.addEventListener('click', () => {
+    if (key !== view) switchView(key);
+    else closeSettings();
+  }));
+  stop.addEventListener('click', () => { cancel(); showPhase('paused'); });
+  draft.addEventListener('input', () => { send.disabled = !draft.value.trim(); });
+  draft.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      if (!send.disabled) $('#composer').requestSubmit();
+    }
+  });
+  $('#composer').addEventListener('submit', event => {
+    event.preventDefault();
+    const text = draft.value.trim();
+    if (!text) return;
+    cancel();
+    if (current && ['waiting', 'tool', 'stream'].includes(phase)) showPhase('paused');
+    follow = true;
+    addTurn(text, followUp);
+    draft.value = '';
+    send.disabled = true;
+    draft.focus({ preventScroll: true });
+    play();
+  });
+  $('#theme').addEventListener('click', event => {
+    const dark = document.documentElement.dataset.theme !== 'dark';
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    event.currentTarget.setAttribute('aria-pressed', dark);
+    $('span', event.currentTarget).textContent = dark ? '深色' : '浅色';
+  });
+  syncNavigation();
+  applyToolSettings();
+  switchView('sample');
+</script>
+</body>
+</html>
