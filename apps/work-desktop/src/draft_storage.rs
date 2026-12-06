@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use gpui::BackgroundExecutor;
@@ -145,6 +146,21 @@ impl Shell {
         }
     }
 
+    pub(super) fn persist_active_draft(&mut self, executor: &BackgroundExecutor) {
+        let key = self.draft_key();
+        if let Some(entry) = self
+            .draft_storage
+            .as_mut()
+            .and_then(|storage| storage.entries.get_mut(&key))
+        {
+            entry.save(
+                self.drafts.get(&key),
+                enqueue_unconfirmed(&self.queue, key),
+                Some(executor),
+            );
+        }
+    }
+
     pub(super) fn persist_drafts(&mut self, executor: &BackgroundExecutor) {
         if let Some(storage) = &mut self.draft_storage {
             for (&key, entry) in &mut storage.entries {
@@ -211,7 +227,8 @@ impl Checkpoint {
         self.requested = next;
         let value = (text.to_owned(), next.1);
         if let Some(executor) = executor {
-            self.writer.enqueue(value, executor);
+            self.writer
+                .enqueue_after(value, executor, Duration::from_millis(250));
             true
         } else {
             self.writer.write_now(value)

@@ -7,17 +7,17 @@ tasks:
       - task: desktop
 
   dev:
-    desc: 启动 GPUI 工作台
+    desc: 启动 WorkrPi 桌面工作台
     cmds:
       - task: desktop
 
   dev:desktop:
-    desc: 启动 GPUI 工作台
+    desc: 启动 WorkrPi 桌面工作台
     cmds:
       - task: desktop
 
   desktop:
-    desc: 启动 GPUI 工作台（可选 -- --connect HTTP(S)_ORIGIN）
+    desc: 启动 WorkrPi 桌面工作台（可选 -- --connect HTTP(S)_ORIGIN）
     dir: '{{.TASKFILE_DIR}}'
     dotenv: ['{{.TASKFILE_DIR}}/.env.local']
     cmds:

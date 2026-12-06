@@ -32,6 +32,7 @@ impl work_http_component::RemoteAccessOwner for SharingOwner {
             web_hosted: false,
             web: work_http_component::WebAccess::default(),
             configuration: None,
+            web_public_url: None,
             restart_required: false,
             discovery_enabled: Some(self.discovery.load(Ordering::Relaxed)),
             web_port: Some(work_http_component::WebPort {

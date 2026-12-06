@@ -227,6 +227,62 @@ async fn supervised_local_client_uses_the_same_owner_over_private_http_and_ws() 
     f.finish().await;
 }
 
+#[tokio::test]
+async fn supervised_local_client_uses_ipc_for_requests_and_realtime() {
+    let f = Fixture::new().await;
+    let capability = "private-ipc-integration-0123456789abcdef";
+    #[cfg(unix)]
+    let endpoint = f.root.path().join("work.sock");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\workrpi-{}",
+        work_node_service::random_secret().unwrap()
+    ));
+    let mut private = HttpServer::start_control_ipc(
+        f.owner.clone(),
+        ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            password: capability.into(),
+            allowed_hosts: vec![],
+            node_id: "isolated-client-hub-node".into(),
+            assets: None,
+            web_proxy: false,
+            allow_sharing: false,
+        },
+        capability.into(),
+        endpoint.clone(),
+    )
+    .unwrap();
+    assert!(private.tcp_address().is_none());
+    let unauthorized =
+        WorkClient::local_control_ipc(&endpoint, "incorrect-capability-0123456789abcdef").unwrap();
+    assert!(
+        matches!(unauthorized.projects().await, Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 401)
+    );
+    let local = WorkClient::local_control_ipc(&endpoint, capability).unwrap();
+    assert!(local.is_local_control());
+    assert!(local.auth().await.unwrap().authenticated);
+    f.server.sharing_control().set_enabled(false);
+    for projects in join_all((0..8).map(|_| local.projects())).await {
+        assert!(
+            projects
+                .unwrap()
+                .iter()
+                .any(|p| p.name == "client hub fixture")
+        );
+    }
+    assert!(
+        local
+            .command::<Value>(&f.sessions[0], json!({"type": "get_state"}))
+            .await
+            .unwrap()
+            .success
+    );
+    verify_private_session_with_history(&f, &local).await;
+    private.drain().await.unwrap();
+    f.finish().await;
+}
+
 async fn verify_private_session_with_history(f: &Fixture, local: &WorkClient) {
     let id = &f.sessions[0];
     let mut history = f

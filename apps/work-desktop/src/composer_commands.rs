@@ -73,6 +73,11 @@ fn command_query(text: &str, head: usize) -> Option<(Range<usize>, &str)> {
     Some((head - token.len()..head, name))
 }
 
+pub(super) fn btw_args(text: &str) -> Option<&str> {
+    let (name, args) = split_command(text)?;
+    (name == "btw").then_some(args)
+}
+
 fn split_command(text: &str) -> Option<(&str, &str)> {
     let text = text.trim().strip_prefix('/')?;
     let end = text.find(char::is_whitespace).unwrap_or(text.len());
@@ -122,16 +127,29 @@ impl Shell {
             .is_some_and(|access| access.supports_command(kind))
     }
 
+    pub(super) fn has_btw_command(&self) -> bool {
+        self.slash_catalog.result.as_ref().is_some_and(|catalog| {
+            catalog
+                .commands
+                .iter()
+                .any(|command| command.name == "btw" && command.kind == SlashCommandKind::Extension)
+        })
+    }
+
     pub(super) fn send_slash_command(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.session else {
-            return false;
-        };
         let key = self.draft_key();
         let Some(draft) = self
             .drafts
             .get(&key)
             .filter(|draft| draft.input.is_committed())
         else {
+            return false;
+        };
+        if let Some(args) = btw_args(&draft.input.text) {
+            self.submit_btw_draft(args.to_owned(), cx);
+            return true;
+        }
+        let Some(index) = self.session else {
             return false;
         };
         let Some((name, args)) = split_command(&draft.input.text) else {
@@ -344,7 +362,14 @@ impl Shell {
             if !options.iter().any(|option| option.1 == token)
                 && (command_name.starts_with(&name) || skill_matches)
             {
-                let label = if entry.description.is_empty() {
+                let is_btw = entry.name == "btw" && entry.kind == SlashCommandKind::Extension;
+                let label = if is_btw {
+                    self.tr(
+                        "旁问，不打断当前回复",
+                        "Ask a side question while the reply continues",
+                    )
+                    .to_owned()
+                } else if entry.description.is_empty() {
                     match entry.kind {
                         SlashCommandKind::Skill => self.tr("调用会话技能", "Invoke session skill"),
                         SlashCommandKind::Extension => self.tr("扩展命令", "Extension command"),
@@ -354,7 +379,12 @@ impl Shell {
                 } else {
                     entry.description.clone()
                 };
-                options.push((Command::Native(index), token, label, "blocks"));
+                options.push((
+                    Command::Native(index),
+                    token,
+                    label,
+                    if is_btw { "circle-help" } else { "blocks" },
+                ));
             }
         }
         for prompt in self.desktop_plugins.prompts() {
@@ -614,7 +644,15 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_query, split_command};
+    use super::{btw_args, command_query, split_command};
+
+    #[test]
+    fn btw_only_matches_the_standalone_slash_command() {
+        assert_eq!(btw_args(" /btw 问题\n下一行 "), Some("问题\n下一行"));
+        assert_eq!(btw_args("/btw"), Some(""));
+        assert_eq!(btw_args("/btw-other question"), None);
+        assert_eq!(btw_args("请解释 /btw"), None);
+    }
 
     #[test]
     fn commands_only_suggest_for_a_standalone_token() {

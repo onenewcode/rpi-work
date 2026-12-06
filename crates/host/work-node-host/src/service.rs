@@ -1,5 +1,8 @@
 //! Private Work service started by the official rpi-node supervisor.
-use crate::{LaunchOverrides, LocalGuard, StartupFailure};
+use crate::{
+    LOCAL_CONTROL_ENDPOINT_ENV, LOCAL_CONTROL_IPC, LOCAL_CONTROL_ORIGIN, LaunchOverrides,
+    LocalGuard, StartupFailure,
+};
 use rpi_node::{NodeExtension, NodeFuture, NodeHost, NodeHostContext, NodeInstance};
 use rpi_node_core::{
     CapabilityBinding, EventCursor, NodeError, NodeErrorCode, NodeEventStream, NodeIdentity,
@@ -45,18 +48,17 @@ pub async fn run(collaboration: bool, options: LaunchOverrides) -> Result<(), St
     let Some(capability) = handoff(&mut input).await? else {
         return Ok(());
     };
+    let endpoint = std::env::var_os(LOCAL_CONTROL_ENDPOINT_ENV)
+        .map(std::path::PathBuf::from)
+        .ok_or("Work node IPC endpoint is missing")?;
     crate::claim_start(&crate::STARTED)?;
-    let guard = crate::start_claimed(options, Some(capability), collaboration)
+    let guard = crate::start_claimed(options, Some((capability, endpoint)), collaboration)
         .map_err(|error: StartupFailure| error.message)?;
-    let control = guard
-        .http
-        .last()
-        .ok_or("Work node control listener is missing")?;
     let identity = NodeIdentity {
         node_id: guard.node_id.clone(),
         owner_epoch: guard.client.remote_operations().owner_epoch().into(),
     };
-    let manifest = manifest(format!("http://{}/", control.address()), collaboration);
+    let manifest = manifest(collaboration);
     let extension = WorkExtension {
         manifest,
         guard: Mutex::new(Some(guard)),
@@ -89,10 +91,10 @@ pub async fn run(collaboration: bool, options: LaunchOverrides) -> Result<(), St
     result.and_then(|()| shutdown.map_err(|error| error.to_string()))
 }
 
-fn manifest(origin: String, collaboration: bool) -> NodeManifest {
-    let mut http = NodeTransport::http(origin.clone());
+fn manifest(collaboration: bool) -> NodeManifest {
+    let mut http = NodeTransport::http(LOCAL_CONTROL_ORIGIN);
     http.path = Some("/api/v1".into());
-    let mut websocket = NodeTransport::websocket(origin, "/api/v1/realtime");
+    let mut websocket = NodeTransport::websocket(LOCAL_CONTROL_ORIGIN, "/api/v1/realtime");
     websocket.subprotocol = Some(work_node_api::api::realtime::SUBPROTOCOL.into());
     NodeManifest {
         extension_id: crate::WORK_NODE_EXTENSION.into(),
@@ -106,7 +108,7 @@ fn manifest(origin: String, collaboration: bool) -> NodeManifest {
                 protocol: crate::WORK_NODE_PROTOCOL.into(),
                 version: "1".into(),
                 transport,
-                descriptor: None,
+                descriptor: Some(LOCAL_CONTROL_IPC.into()),
             })
             .collect(),
         capabilities: crate::WORK_NODE_OPERATIONS
@@ -186,7 +188,7 @@ fn use_bound_transport() -> NodeFuture<'static, NodeResponse> {
     Box::pin(async {
         Err(NodeError::new(
             NodeErrorCode::Unsupported,
-            "Use the advertised Work HTTP or WebSocket binding",
+            "Use the advertised Work IPC binding",
         ))
     })
 }

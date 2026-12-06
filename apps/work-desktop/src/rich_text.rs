@@ -8,7 +8,10 @@ use gpui::{
     TextAlign, TextRun, TextStyle, UnderlineStyle, Window, combine_highlights, div, prelude::*, px,
     relative,
 };
-use work_viewmodel::conversation::markdown::{CodeToken, Element as Tag, MarkdownView, Node};
+use work_viewmodel::conversation::{
+    code_tokens,
+    markdown::{CodeToken, Element as Tag, MarkdownView, Node},
+};
 
 use super::{
     Shell,
@@ -22,6 +25,18 @@ pub(super) const CODE_FONT: &str = "Menlo";
 pub(super) const CODE_FONT: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(super) const CODE_FONT: &str = "DejaVu Sans Mono";
+
+enum MarkdownStyle {
+    Body,
+    Progress,
+    Reasoning,
+}
+
+impl MarkdownStyle {
+    fn reply(progress: bool) -> Self {
+        if progress { Self::Progress } else { Self::Body }
+    }
+}
 
 impl Shell {
     pub(super) fn rich_answer(
@@ -54,7 +69,7 @@ impl Shell {
         self.render_markdown_with_code(
             key,
             view,
-            progress,
+            MarkdownStyle::reply(progress),
             self.navigation_keyboard_enabled() && self.overlay.is_none(),
             Some(&code_outlet),
         )
@@ -67,19 +82,42 @@ impl Shell {
         progress: bool,
         keyboard: bool,
     ) -> impl IntoElement {
-        self.render_markdown_with_code(key, view, progress, keyboard, None)
+        self.render_markdown_with_code(key, view, MarkdownStyle::reply(progress), keyboard, None)
+    }
+
+    pub(super) fn render_reasoning(&self, key: &str, source: &str) -> impl IntoElement {
+        let view = work_viewmodel::conversation::markdown::present(source);
+        self.render_markdown_with_code(
+            key,
+            &view,
+            MarkdownStyle::Reasoning,
+            self.navigation_keyboard_enabled() && self.overlay.is_none(),
+            None,
+        )
     }
 
     fn render_markdown_with_code(
         &self,
         key: &str,
         view: &MarkdownView,
-        progress: bool,
+        style: MarkdownStyle,
         keyboard: bool,
         code_outlet: Option<&CodeOutlet<'_>>,
     ) -> gpui::Stateful<Div> {
         let index = std::cell::Cell::new(0);
-        let font_size = self.preferences.font_size();
+        let (font_size, line_height, spacing) = if matches!(style, MarkdownStyle::Reasoning) {
+            (
+                self.preferences.activity_size(),
+                self.preferences.line_height() - 2.0,
+                6.0,
+            )
+        } else {
+            (
+                self.preferences.font_size(),
+                self.preferences.line_height(),
+                if self.preferences.compact { 10.0 } else { 15.0 },
+            )
+        };
         let selection = SelectableRegion::new(self.palette.info.opacity(0.24), |fragments| {
             let render = Markdown {
                 palette: self.palette,
@@ -88,7 +126,7 @@ impl Shell {
                 code_numbers: self.preferences.code_numbers,
                 keyboard,
                 keyboard_focus: self.reading_keyboard_focus,
-                spacing: if self.preferences.compact { 10.0 } else { 15.0 },
+                spacing,
                 fragments,
                 code_outlet,
                 code_index: &index,
@@ -100,13 +138,12 @@ impl Shell {
         div()
             .id(SharedString::from(key.to_owned()))
             .min_w_0()
-            .text_color(if progress {
-                self.palette.muted
-            } else {
-                self.palette.text
+            .text_color(match style {
+                MarkdownStyle::Body => self.palette.text,
+                MarkdownStyle::Progress | MarkdownStyle::Reasoning => self.palette.muted,
             })
             .text_size(px(font_size))
-            .line_height(px(self.preferences.line_height()))
+            .line_height(px(line_height))
             .child(selection)
             .when(view.plain, |answer| {
                 answer.child(self.text("内容较复杂，已按原文显示。", 12.0, self.palette.muted))
@@ -114,51 +151,41 @@ impl Shell {
     }
 
     pub(super) fn selectable_message(&self, text: &str) -> impl IntoElement {
-        SelectableRegion::new(self.palette.info.opacity(0.24), |fragments| {
-            SelectableCode {
-                text: text.to_owned().into(),
-                block: TextBlock::Plain,
-                highlights: Vec::new(),
-                fragments,
+        selectable_plain(text, self.palette)
+    }
+
+    pub(super) fn user_message_text(&self, key: &str, text: &str, keyboard: bool) -> AnyElement {
+        if text.contains("```") || text.contains("~~~") {
+            let view = work_viewmodel::conversation::markdown::present(text);
+            if contains_code_block(&view.nodes) {
+                return self
+                    .render_markdown(key, &view, false, keyboard)
+                    .into_any_element();
             }
-            .into_any_element()
-        })
+        }
+        self.selectable_message(text).into_any_element()
     }
 
     pub(super) fn tool_output(
         &self,
         id: &'static str,
         source: &str,
-        path: Option<&str>,
+        syntax: ToolSyntax<'_>,
         wrap: bool,
     ) -> impl IntoElement {
         let palette = self.palette;
-        let mut display = String::new();
-        let mut highlights = Vec::new();
-        if let Some(path) = path {
-            for (index, line) in
-                work_viewmodel::conversation::code_tokens::tokenize_file(source, path)
-                    .into_iter()
-                    .enumerate()
-            {
-                if index > 0 {
-                    display.push('\n');
-                }
-                for token in line {
-                    let start = display.len();
-                    display.push_str(token.text);
-                    highlights.push((
-                        start..display.len(),
-                        HighlightStyle {
-                            color: Some(palette.code_token(token.class)),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
-        } else {
-            display.push_str(source.strip_suffix('\n').unwrap_or(source));
-        }
+        let display = source
+            .strip_suffix("\r\n")
+            .or_else(|| source.strip_suffix('\n'))
+            .unwrap_or(source);
+        let display = SharedString::from(
+            if matches!(syntax, ToolSyntax::File(_)) && display.contains("\r\n") {
+                display.replace("\r\n", "\n")
+            } else {
+                display.to_owned()
+            },
+        );
+        let highlights = tool_highlights(&display, syntax, palette);
         ReadingScroll {
             id,
             keyboard: self.navigation_keyboard_enabled() && self.overlay.is_none(),
@@ -177,8 +204,8 @@ impl Shell {
                 .border_color(gpui::transparent_black())
                 .font_family(CODE_FONT)
                 .text_color(palette.text)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(self.preferences.activity_size()))
+                .line_height(px(self.preferences.line_height() - 2.0))
                 .when(!wrap, |viewport| viewport.whitespace_nowrap())
                 .child(
                     div()
@@ -188,7 +215,7 @@ impl Shell {
                             palette.info.opacity(0.24),
                             |fragments| {
                                 SelectableCode {
-                                    text: display.into(),
+                                    text: display,
                                     block: TextBlock::Code,
                                     highlights,
                                     fragments,
@@ -199,6 +226,106 @@ impl Shell {
                 ),
         }
     }
+}
+
+pub(super) fn selectable_plain(text: &str, palette: Palette) -> impl IntoElement {
+    SelectableRegion::new(palette.info.opacity(0.24), |fragments| {
+        SelectableCode {
+            text: text.to_owned().into(),
+            block: TextBlock::Plain,
+            highlights: Vec::new(),
+            fragments,
+        }
+        .into_any_element()
+    })
+}
+
+fn contains_code_block(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::CodeBlock { .. } => true,
+        Node::Element { children, .. } => contains_code_block(children),
+        _ => false,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ToolSyntax<'a> {
+    Output,
+    Shell,
+    File(&'a str),
+}
+
+fn detected_code_language(text: &str) -> &str {
+    let text = text.trim_start();
+    if text.starts_with("diff --git ")
+        || text.starts_with("*** Begin Patch\n")
+        || text.starts_with("*** Begin Patch\r\n")
+        || (text.starts_with("--- ")
+            && text
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.starts_with("+++ ")))
+    {
+        "diff"
+    } else if text.len() <= 64 * 1024
+        && text.starts_with(['{', '['])
+        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    {
+        "json"
+    } else {
+        "text"
+    }
+}
+
+fn tool_highlights(
+    source: &str,
+    syntax: ToolSyntax<'_>,
+    palette: Palette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let tokens = match syntax {
+        ToolSyntax::Shell => code_tokens::tokenize(source, "shell"),
+        ToolSyntax::File(path) => code_tokens::tokenize_path(source, path),
+        ToolSyntax::Output => code_tokens::tokenize(source, detected_code_language(source)),
+    };
+    code_highlights(
+        tokens.into_iter().map(|token| (token.text, token.class)),
+        source.len(),
+        palette,
+    )
+}
+
+fn code_highlights<'a>(
+    tokens: impl IntoIterator<Item = (&'a str, &'static str)>,
+    display_len: usize,
+    palette: Palette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut offset = 0;
+    tokens
+        .into_iter()
+        .filter_map(|(text, class)| {
+            let start = offset;
+            offset += text.len();
+            let end = offset.min(display_len);
+            if class.is_empty() || start >= end {
+                return None;
+            }
+            let color = match class {
+                "code-token-keyword" | "code-token-diff-meta" => palette.markdown_keyword,
+                "code-token-number" | "code-token-literal" => palette.warning,
+                "code-token-function" | "code-token-type" => palette.info,
+                "code-token-diff-add" => palette.success,
+                "code-token-diff-remove" => palette.danger,
+                class => palette.code_token(class),
+            };
+            Some((
+                start..end,
+                HighlightStyle {
+                    color: Some(color),
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect()
 }
 
 type CodeOutlet<'a> = dyn Fn(&str, usize, AnyElement) -> Vec<AnyElement> + 'a;
@@ -390,8 +517,8 @@ impl Markdown<'_> {
             .collect();
         let columns = rows.iter().map(|row| row.len()).max().unwrap_or(0).max(1);
         let cell_width = relative(1.0 / columns as f32);
-        let row_count = rows.len();
         let cell_font_size = self.font_size - 2.0;
+        let cell_line_height = cell_font_size * 1.55;
         let border = self.palette.line;
         let focus = if self.keyboard_focus {
             self.palette.muted
@@ -415,8 +542,8 @@ impl Markdown<'_> {
                             .id(("row", row))
                             .flex()
                             .flex_none()
-                            .when(row + 1 < row_count, |row| {
-                                row.border_b_1().border_color(self.palette.line)
+                            .when(row > 0, |row| {
+                                row.border_t_1().border_color(self.palette.line)
                             })
                             .when(row == 0, |row| {
                                 row.rounded_t(px(8.0)).bg(self.palette.subtle)
@@ -430,10 +557,11 @@ impl Markdown<'_> {
                                         .flex_none()
                                         .w(cell_width)
                                         .min_w_0()
+                                        .min_h(px(cell_line_height + 16.0))
                                         .px(px(12.0))
                                         .py(px(8.0))
                                         .text_size(px(cell_font_size))
-                                        .line_height(px(cell_font_size * 1.55))
+                                        .line_height(px(cell_line_height))
                                         .when(*tag == Tag::Th, |cell| {
                                             cell.font_weight(FontWeight::SEMIBOLD)
                                         })
@@ -464,27 +592,17 @@ impl Markdown<'_> {
                 .collect::<Vec<_>>()
                 .join("\n")
         });
-        let mut offset = 0;
-        let highlights: Vec<_> = tokens
-            .iter()
-            .filter_map(|token| {
-                let start = offset;
-                offset += token.text.len();
-                let end = offset.min(display.len());
-                (start < end).then_some((
-                    start..end,
-                    HighlightStyle {
-                        color: Some(match token.class {
-                            "code-token-keyword" => self.palette.markdown_keyword,
-                            "code-token-number" | "code-token-literal" => self.palette.warning,
-                            "code-token-function" | "code-token-type" => self.palette.info,
-                            class => self.palette.code_token(class),
-                        }),
-                        ..Default::default()
-                    },
-                ))
-            })
-            .collect();
+        let highlights = if language.is_empty() || language.eq_ignore_ascii_case("text") {
+            tool_highlights(display, ToolSyntax::Output, self.palette)
+        } else {
+            code_highlights(
+                tokens
+                    .iter()
+                    .map(|token| (token.text.as_str(), token.class)),
+                display.len(),
+                self.palette,
+            )
+        };
         let display = SharedString::from(display.to_owned());
         let code_font_size = self.code_size;
         let language = match language {
@@ -676,8 +794,30 @@ impl RenderOnce for ReadingScroll {
         let scroll = state.read(cx).clone();
         self.viewport
             .id(self.id)
-            .overflow_scroll()
+            .overflow_hidden()
             .track_scroll(&scroll)
+            .on_scroll_wheel({
+                let scroll = scroll.clone();
+                move |event, window, cx| {
+                    let mut delta = event.delta.pixel_delta(window.line_height());
+                    if delta.x.abs() > delta.y.abs() {
+                        delta.y = px(0.0);
+                    } else {
+                        delta.x = px(0.0);
+                    }
+                    let current = scroll.offset();
+                    let max = scroll.max_offset();
+                    let mut next = current + delta;
+                    next.x = next.x.clamp(-max.width, px(0.0));
+                    next.y = next.y.clamp(-max.height, px(0.0));
+                    // Pass wheel events to the containing scroller at the edge.
+                    if next != current {
+                        scroll.set_offset(next);
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                }
+            })
             .tab_index(0)
             .tab_stop(self.keyboard)
             .focus(|style| style.border_color(self.focus))
@@ -786,9 +926,21 @@ impl Inline {
         match node {
             Node::Text { text } => self.write(text, style),
             Node::Task { checked } => self.write(if *checked { "☑ " } else { "☐ " }, style),
-            Node::Image { alt } => {
-                style.highlight.color = Some(palette.muted);
-                self.write(&format!("图片（未加载）：{alt}"), style);
+            Node::Image { alt, href } => {
+                let start = self.text.len();
+                if let Some(url) = href {
+                    style.highlight.color = Some(palette.info);
+                    let label = if alt.trim().is_empty() {
+                        "打开图片"
+                    } else {
+                        alt
+                    };
+                    self.write(label, style);
+                    self.links.push((start..self.text.len(), url.clone()));
+                } else {
+                    style.highlight.color = Some(palette.muted);
+                    self.write(&format!("图片（未加载）：{alt}"), style);
+                }
             }
             Node::Link { href, children } => {
                 if href.is_some() {
@@ -800,12 +952,14 @@ impl Inline {
                     });
                 }
                 let start = self.text.len();
+                let links = self.links.len();
                 for child in children {
                     self.push(child, style, palette);
                 }
                 if let Some(url) = href
                     && self.text.len() > start
                 {
+                    self.links.truncate(links);
                     self.links.push((start..self.text.len(), url.clone()));
                 }
             }
@@ -871,6 +1025,66 @@ mod tests {
     use work_viewmodel::conversation::markdown;
 
     #[test]
+    fn code_colors_match_between_messages_and_tool_files() {
+        let view = markdown::present("```rust\nfn main() { let 名称 = \"界\"; }\n```");
+        let Node::CodeBlock { code, tokens, .. } = &view.nodes[0] else {
+            panic!("expected code block");
+        };
+        let source = code.strip_suffix('\n').unwrap();
+        for dark in [false, true] {
+            let palette = Palette::from_theme(crate::theme::preset("codex").unwrap(), dark, false);
+            let message = code_highlights(
+                tokens
+                    .iter()
+                    .map(|token| (token.text.as_str(), token.class)),
+                source.len(),
+                palette,
+            );
+            let tool = tool_highlights(source, ToolSyntax::File("src/main.RS"), palette);
+            assert_eq!(message, tool);
+            assert!(message.iter().any(|(range, style)| {
+                &source[range.clone()] == "fn" && style.color == Some(palette.markdown_keyword)
+            }));
+            assert!(message.iter().any(|(range, style)| {
+                &source[range.clone()] == "\"界\"" && style.color == Some(palette.string)
+            }));
+        }
+    }
+
+    #[test]
+    fn tool_commands_structured_results_and_diffs_get_colors() {
+        let palette = Palette::from_theme(crate::theme::preset("codex").unwrap(), false, false);
+        let cases = [
+            (
+                "cargo test --locked",
+                ToolSyntax::Shell,
+                "cargo",
+                palette.info,
+            ),
+            ("{\"exit\": 0}", ToolSyntax::Output, "0", palette.warning),
+            (
+                "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new",
+                ToolSyntax::Output,
+                "+new",
+                palette.success,
+            ),
+        ];
+        for (source, syntax, expected, color) in cases {
+            let highlights = tool_highlights(source, syntax, palette);
+            assert!(highlights.iter().any(|(range, style)| {
+                &source[range.clone()] == expected && style.color == Some(color)
+            }));
+        }
+        for source in [
+            "Running tests\n3 passed",
+            "[INFO] ready",
+            "--- heading\n+ item",
+        ] {
+            assert!(tool_highlights(source, ToolSyntax::Output, palette).is_empty());
+        }
+    }
+
+    #[test]
     fn inline_ranges_follow_utf8_and_only_validated_links_are_clickable() {
         let view = markdown::present(
             "中文 **加粗** [安全 `路径` ](https://example.com/) [原文](file:///tmp/x) ![示例](https://example.com/image.png)",
@@ -883,10 +1097,12 @@ mod tests {
         for node in children {
             inline.push(node, InlineStyle::default(), palette);
         }
-        assert_eq!(inline.links.len(), 1);
+        assert_eq!(inline.links.len(), 2);
         assert_eq!(&inline.text[inline.links[0].0.clone()], "安全 路径 ");
         assert_eq!(inline.links[0].1, "https://example.com/");
-        assert!(inline.text.contains("原文 图片（未加载）：示例"));
+        assert_eq!(&inline.text[inline.links[1].0.clone()], "示例");
+        assert_eq!(inline.links[1].1, "https://example.com/image.png");
+        assert!(inline.text.contains("原文 示例"));
         assert!(inline.highlights.iter().any(|(range, style)| {
             &inline.text[range.clone()] == "加粗"
                 && style.highlight.font_weight == Some(FontWeight::SEMIBOLD)

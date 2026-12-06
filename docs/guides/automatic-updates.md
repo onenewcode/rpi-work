@@ -1,8 +1,8 @@
 # 应用更新
 
-[最新正式版](https://github.com/pi-rust/rpi-work/releases/latest)同时提供 GPUI 桌面包和 Flutter Android APK。桌面和 Android 使用各自的更新入口。
+[最新正式版](https://github.com/pi-rust/rpi-work/releases/latest)同时提供 WorkrPi 桌面安装包和 Android APK。桌面和 Android 使用各自的更新入口。
 
-## GPUI 桌面端
+## 桌面端
 
 桌面客户端从配置的更新源读取 `gpui-update.json` 和 `gpui-update.json.sig`，用内置公钥验证 Ed25519 签名，再按系统和架构下载更新包并校验 SHA-256。原地更新沿用当前安装的应用包或可执行文件名称。手动安装时下载与系统和架构匹配的 `WorkrPi-<平台>-<架构>` 桌面包，解压后打开应用。
 

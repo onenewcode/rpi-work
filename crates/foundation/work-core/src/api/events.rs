@@ -22,7 +22,6 @@ impl WireEventProjection for WireEvent {
     fn into_core_event(self) -> Result<Event, EventDecodeError> {
         let id = self
             .id
-            .clone()
             .or_else(|| self.seq.map(|seq| format!("seq-{seq}")))
             .unwrap_or_else(|| {
                 let fingerprint = serde_json::to_string(&self.data).unwrap_or_default();
@@ -32,6 +31,14 @@ impl WireEventProjection for WireEvent {
         let kind = normalize_event(&self.event_type, &self.data)?;
         Ok(Event { id, seq, kind })
     }
+}
+
+/// Read the update kind from either the compact or wrapped message event.
+#[must_use]
+pub fn message_update_kind(data: &Value) -> Option<&str> {
+    data.get("eventType")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("assistantMessageEvent")?.get("type")?.as_str())
 }
 
 /// Convert agent wire event names to the transport-neutral core model.
@@ -125,12 +132,7 @@ pub fn normalize_event(event_type: &str, data: &Value) -> Result<EventKind, Even
             })
         }
         "message_update" => {
-            let event_kind = string("eventType").or_else(|| {
-                object
-                    .and_then(|map| map.get("assistantMessageEvent"))
-                    .and_then(|value| value.get("type"))
-                    .and_then(Value::as_str)
-            });
+            let event_kind = message_update_kind(data);
             if matches!(event_kind, Some("text_delta")) {
                 return Ok(EventKind::TextDelta {
                     block_id: format!(

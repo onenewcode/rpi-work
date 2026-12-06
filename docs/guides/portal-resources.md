@@ -7,7 +7,7 @@
 - 浏览与筛选：类型、分类、关键词、排序、中文/英文、本页数量和分页。
 - 在线安装：具有精确语义版本、HTTPS GitHub 仓库和预编译分发协议的 **Extension**。
 - 单动态库扩展可安装；包含运行时附属文件（sidecars）的扩展会明确拒绝导入，避免只复制 DLL 后看似成功却无法运行。
-- Package 支持从发行清单在线安装。Skills 支持在线浏览，已有技能可从本地资源安装，Package 也可包含 Skills。
+- Package 和官网 Skills 领域包通过版本化发行清单安装。选择节点、项目和范围后，节点将技能领域包登记为 Package。单个本地技能仍可按目录安装。
 - portal 当前的 `sort=downloads` 实际由后端按 stars 排序，因此界面标为「热度（portal 排序）」，不冒充下载量排序。
 - 语言切换使用目录返回的本地化字段；portal API 当前不以 `lang` 改写返回内容。
 
@@ -30,7 +30,7 @@
 
 ## 安全与诊断边界
 
-- 不读取执行 portal 的 `install` 字符串。只向节点已配置的原生可执行文件传递固定 `install <name> --github <owner/repo> --version <version>` 参数，不经过 shell，不允许 `--build`、`--path` 或 `--force`。
+- 节点根据用户确认的仓库、名称和版本生成固定的安装参数。扩展使用 `install <name> --github <owner/repo> --version <version>`，Package 和 Skills 领域包使用 `package install <name> --manifest <url>`。
 - 获取阶段使用节点自有 `artifacts/portal/acquire-*` 隔离目录，不修改用户现有全局 CLI 扩展。实际安装范围仍由原生管理器决定。
 - HTTP 接口保留节点鉴权、写入标记、Host/Origin 检查和请求准入；目录元数据不是安装授权。
 - 元数据有请求超时、1 MiB 响应上限和无重定向策略；浏览器不能提交任意下载 URL。
@@ -79,7 +79,7 @@ POST /api/v1/projects/{project}/portal/install
 | `RPI_WORK_RUNTIME_METADATA_URL` / `RPI_WORK_RUNTIME_RELEASES_URL` | `rpi` 正式版本元数据及下载根地址 |
 | `RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS` | Android 构建时配置的下载重定向主机，逗号分隔 |
 
-目录服务须提供 `/api/packages` 和 `/api/packages/<name>`。Package 镜像须提供 `<owner>/<repo>/releases/download/<name>-v<version>/release.json` 以及同目录的归档。扩展清单仍由 `rpi` 根据审核过的 GitHub 仓库和版本读取。归档按所用 `rpi` 版本支持的 CDN 仓库规则下载及回退。
+目录服务须提供 `/api/packages` 和 `/api/packages/<name>`。Package 镜像须提供 `<owner>/<repo>/releases/download/<name>-v<version>/release.json` 以及同目录的归档。Skills 领域包使用 `<owner>/<repo>/releases/download/v<version>/<name>.json` 和同目录的归档。扩展清单由 `rpi` 根据审核过的 GitHub 仓库和版本读取。归档按所用 `rpi` 版本支持的 CDN 仓库规则下载及回退。
 
 更新元数据使用 GitHub Releases API 的响应格式，更新下载根地址须保留 `download/v<version>/<asset>` 布局。桌面清单签名、归档摘要和 Android APK 签名继续校验。目录允许 HTTP 或 HTTPS，发行和镜像使用 HTTPS。Package 也支持回环地址上的 HTTP，与 `rpi` 的 Package 安装器一致。
 

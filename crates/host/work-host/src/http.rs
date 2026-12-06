@@ -29,6 +29,8 @@ struct SharingView {
     discovery_enabled: Option<bool>,
     #[serde(default)]
     web_port: Option<work_node_host::http::WebPort>,
+    #[serde(default)]
+    web_public_url: Option<work_node_host::http::WebPublicUrl>,
 }
 /// Compatibility projection for pairing. Policy lives in the extension.
 pub async fn sharing() -> Sharing {
@@ -67,6 +69,7 @@ pub async fn sharing() -> Sharing {
         web: snapshot.web,
         discovery_enabled: snapshot.discovery_enabled,
         web_port: snapshot.web_port,
+        web_public_url: snapshot.web_public_url,
         ..Sharing::default()
     }
 }

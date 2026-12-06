@@ -38,6 +38,8 @@ pub enum Node {
     },
     Image {
         alt: String,
+        #[serde(skip)]
+        href: Option<String>,
     },
     CodeBlock {
         code: String,
@@ -152,7 +154,7 @@ fn start_node(tag: Tag<'_>, stack: &[Node]) -> Node {
         Tag::Emphasis => Element::Em,
         Tag::Strong => Element::Strong,
         Tag::Strikethrough => Element::Del,
-        Tag::Link { dest_url, .. } => {
+        Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
             return Node::Link {
                 href: safe_href(&dest_url),
                 children: Vec::new(),
@@ -192,7 +194,6 @@ fn start_node(tag: Tag<'_>, stack: &[Node]) -> Node {
                 Element::Td
             }
         }
-        // Images use a temporary container, converted to inert alt text at End.
         // Other extension tags are not enabled; future text stays escaped.
         _ => Element::Span,
     };
@@ -200,9 +201,12 @@ fn start_node(tag: Tag<'_>, stack: &[Node]) -> Node {
 }
 
 fn finish_node(mut node: Node, end: TagEnd) -> Node {
-    if end == TagEnd::Image {
+    if end == TagEnd::Image
+        && let Node::Link { href, children } = node
+    {
         return Node::Image {
-            alt: copy_node(&node),
+            alt: copy_children(&children),
+            href,
         };
     }
     if let Node::CodeBlock {
@@ -273,13 +277,51 @@ fn fallback(source: &str) -> MarkdownView {
 /// renderer, heading attributes, math, diagrams, embeds or executable extensions.
 /// Excess complexity falls back to the full source, not truncated output.
 pub fn present(source: &str) -> MarkdownView {
+    parse(source, false)
+}
+
+/// Keep unfinished block delimiters from briefly taking up a line during a reply.
+#[must_use]
+pub fn present_streaming(source: &str) -> MarkdownView {
+    parse(source, true)
+}
+
+fn parse(source: &str, streaming: bool) -> MarkdownView {
     if source.len() > MAX_BYTES {
         return fallback(source);
     }
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut stack = vec![Node::element(Element::Div)];
-    for (count, event) in Parser::new_ext(source, options).enumerate() {
+    let mut fence = None;
+    let tail = streaming
+        .then(|| source.rsplit_once('\n'))
+        .flatten()
+        .filter(|(_, line)| !line.trim().is_empty());
+    let visible = if let Some((before, line)) = tail
+        && line
+            .trim()
+            .chars()
+            .all(|ch| matches!(ch, '|' | '-' | ':' | ' ' | '\t'))
+        && before
+            .rsplit('\n')
+            .next()
+            .is_some_and(|row| row.contains('|'))
+        && !Parser::new_ext(source, options)
+            .into_offset_iter()
+            .any(|(event, range)| {
+                matches!(event, Event::Start(Tag::CodeBlock(_)))
+                    && range.contains(&(before.len() + 1))
+            }) {
+        // An unfinished separator can switch a paragraph to a table more than once.
+        &source[..=before.len()]
+    } else {
+        source
+    };
+    for (count, (event, range)) in Parser::new_ext(visible, options)
+        .into_offset_iter()
+        .enumerate()
+    {
         if count >= MAX_EVENTS {
             return fallback(source);
         }
@@ -288,6 +330,9 @@ pub fn present(source: &str) -> MarkdownView {
                 if stack.len() >= MAX_DEPTH {
                     return fallback(source);
                 }
+                if streaming && matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))) {
+                    fence = visible[range].trim_start().chars().next();
+                }
                 let node = start_node(tag, &stack);
                 stack.push(node);
             }
@@ -295,11 +340,25 @@ pub fn present(source: &str) -> MarkdownView {
                 let Some(node) = stack.pop() else {
                     return fallback(source);
                 };
+                if end == TagEnd::CodeBlock {
+                    fence = None;
+                }
                 push(&mut stack, finish_node(node, end));
             }
             Event::Text(text) => {
                 if let Some(Node::CodeBlock { code, .. }) = stack.last_mut() {
-                    code.push_str(&text);
+                    if let Some(marker) = fence
+                        && range.end == source.len()
+                        && let Some((_, line)) = tail
+                        && line.trim().chars().all(|ch| ch == marker)
+                    {
+                        if let Some((complete, _)) = text.rsplit_once('\n') {
+                            code.push_str(complete);
+                            code.push('\n');
+                        }
+                    } else {
+                        code.push_str(&text);
+                    }
                 } else {
                     push(
                         &mut stack,
@@ -396,7 +455,7 @@ fn copy_node(node: &Node) -> String {
     match node {
         Node::Text { text } => text.clone(),
         Node::CodeBlock { code, .. } => code.trim_end_matches('\n').to_owned(),
-        Node::Image { alt } => format!("图片（未加载）：{alt}"),
+        Node::Image { alt, .. } => format!("图片（未加载）：{alt}"),
         Node::Task { checked } => if *checked { "[x] " } else { "[ ] " }.into(),
         Node::Link { children, .. } => copy_children(children),
         Node::Element { tag, children, .. } => match tag {
@@ -492,6 +551,49 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn a_partial_closing_fence_does_not_add_a_live_code_line() {
+        for marker in ["`", "~"] {
+            let opening = format!("{marker}{marker}{marker}rust\nlet x = 1;\n");
+            for length in 0..=3 {
+                let source = format!("{opening}{}", marker.repeat(length));
+                let output = present_streaming(&source);
+                assert!(matches!(
+                    output.nodes.as_slice(),
+                    [Node::CodeBlock { code, .. }] if code == "let x = 1;\n"
+                ));
+            }
+            let literal = present(&format!("{opening}{marker}"));
+            assert!(literal.copy_text.ends_with(marker));
+        }
+    }
+
+    #[test]
+    fn a_streamed_table_separator_waits_for_the_end_of_its_line() {
+        let header = "| Item | Result |\n";
+        for separator in ["|", "| -", "| --- | --- |"] {
+            let live = present_streaming(&format!("{header}{separator}"));
+            assert_eq!(live.copy_text.trim(), header.trim());
+            assert!(matches!(
+                live.nodes.as_slice(),
+                [Node::Element {
+                    tag: Element::P,
+                    ..
+                }]
+            ));
+        }
+        let complete = present_streaming(&format!("{header}| --- | --- |\n"));
+        assert!(matches!(
+            complete.nodes.as_slice(),
+            [Node::Element {
+                tag: Element::Table,
+                ..
+            }]
+        ));
+        let code = present_streaming(&format!("```text\n{header}| --- | --- |"));
+        assert!(code.copy_text.contains("| --- | --- |"));
     }
 
     #[test]

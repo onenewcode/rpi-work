@@ -129,7 +129,6 @@ async fn portal_ports_share_owner_and_fail_closed_before_network_or_native_execu
                     .unwrap(),
             );
             let owner = local.node_owner();
-            let project = local.create_project("portal", None, false).await.unwrap();
             let local_port = WorkspaceClient::Local(local.clone());
             let mut server = HttpServer::start(
                 owner.clone(),
@@ -153,15 +152,33 @@ async fn portal_ports_share_owner_and_fail_closed_before_network_or_native_execu
                     .kind,
                 NodeErrorKind::AccessDenied
             );
+            assert!(local.projects().await.unwrap().is_empty());
+            let remote = WorkspaceClient::Remote(http.clone());
+            assert!(matches!(
+                remote.portal_install_global(request()).await,
+                Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 401
+            ));
             assert_eq!(
-                NodeApi::portal_install(&http, &project.id, request())
+                NodeApi::portal_install(&http, "no-project", request())
                     .await
                     .unwrap_err()
                     .kind,
                 NodeErrorKind::AccessDenied
             );
             http.login("portal-fixture-only").await.unwrap();
-            let remote = WorkspaceClient::Remote(http.clone());
+            let mut project_scope = request();
+            project_scope.trusted = true;
+            for client in [&local_port, &remote] {
+                let error = client
+                    .portal_install_global(project_scope.clone())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("requires global scope"),
+                    "{error}"
+                );
+            }
+            let project = local.create_project("portal", None, false).await.unwrap();
             for port in [
                 &local_port as &dyn NodeApi,
                 &remote,

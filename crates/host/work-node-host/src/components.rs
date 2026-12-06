@@ -23,6 +23,7 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             restart_required,
             discovery_enabled: s.discovery_enabled,
             web_port: s.web_port,
+            web_public_url: s.web_public_url,
         }
     }
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {

@@ -237,6 +237,19 @@ impl Catalog {
         self.nested.register(registrations);
     }
 
+    pub(super) fn has_transcript_outlets(&self) -> bool {
+        self.has_host_slots
+            || [
+                UiSlot::ConversationMessageActions,
+                UiSlot::ConversationTurnAfter,
+                UiSlot::ConversationToolResult,
+                UiSlot::MarkdownCodeBlock,
+                UiSlot::MarkdownCodeAfter,
+            ]
+            .iter()
+            .any(|slot| self.outlets.contains_key(slot))
+    }
+
     pub(in crate::shell) fn begin_frame(&mut self) {
         self.nested.begin_frame();
     }

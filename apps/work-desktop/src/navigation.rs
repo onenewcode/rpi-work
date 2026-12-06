@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use work_core::api::SessionActivity;
 use work_viewmodel::connection::normalize_address;
 
-use super::{DraftKey, Overlay, Shell};
+use super::{Overlay, Shell};
 use crate::{
     data::SessionItem,
     icons::{icon, remote_node_icon},
@@ -1434,9 +1434,14 @@ impl Shell {
         )
     }
 
-    pub(super) fn project_welcome(&self, index: usize, cx: &Context<Self>) -> Div {
+    pub(super) fn conversation_welcome(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
+        let draft_key = self.draft_key();
+        let project = self
+            .project
+            .and_then(|index| self.snapshot.projects.get(index));
+        let choose_project = self.session.is_none() && project.is_some();
         let suggestions = [
             (
                 "folder",
@@ -1457,51 +1462,56 @@ impl Shell {
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
+            .flex_none()
             .items_center()
-            .justify_center()
-            .gap_4()
+            .gap_3()
             .px_4()
+            .pb_3()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .items_center()
-                    .gap_2()
-                    .child(self.text(
-                        self.tr("你想在", "What would you like to build in"),
-                        22.0,
-                        palette.text,
-                    ))
-                    .child(
+                self.text(
+                    self.tr("开始一段新对话", "Start a conversation"),
+                    22.0,
+                    palette.text,
+                )
+                .text_center()
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .when_some(project, |welcome, project| {
+                let name = self
+                    .text(project.name.clone(), 13.0, palette.muted)
+                    .min_w_0()
+                    .line_clamp(1)
+                    .truncate();
+                if choose_project {
+                    welcome.child(
                         self.button("welcome-project-picker", "")
-                            .h(px(34.0))
                             .max_w(px(262.0))
                             .gap_2()
-                            .bg(palette.hover)
                             .tab_index(0)
                             .tab_stop(keyboard)
-                            .focus(|button| button.border_1().border_color(palette.strong_line))
-                            .child(
-                                self.text(
-                                    self.snapshot.projects[index].name.clone(),
-                                    22.0,
-                                    palette.text,
-                                )
-                                .min_w(px(0.0))
-                                .truncate(),
-                            )
-                            .child(icon("chevron-down", 14.0, palette.muted))
+                            .focus(|button| button.bg(palette.hover))
+                            .child(icon("folder", 14.0, palette.muted).flex_none())
+                            .child(name)
+                            .child(icon("chevron-down", 13.0, palette.muted).flex_none())
                             .on_click(cx.listener(|shell, _, _, cx| {
                                 shell.welcome_project_picker = !shell.welcome_project_picker;
                                 cx.notify();
                             })),
                     )
-                    .child(self.text(self.tr("中构建什么？", "?"), 22.0, palette.text)),
-            )
-            .when(self.welcome_project_picker, |welcome| {
+                } else {
+                    welcome.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .max_w_full()
+                            .gap_2()
+                            .child(icon("folder", 14.0, palette.muted).flex_none())
+                            .child(name),
+                    )
+                }
+            })
+            .when(choose_project && self.welcome_project_picker, |welcome| {
                 welcome.child(
                     div()
                         .id("welcome-projects")
@@ -1521,7 +1531,9 @@ impl Shell {
                                     .gap_2()
                                     .tab_index(0)
                                     .tab_stop(keyboard)
-                                    .when(candidate == index, |row| row.bg(palette.hover))
+                                    .when(Some(candidate) == self.project, |row| {
+                                        row.bg(palette.hover)
+                                    })
                                     .focus(|row| row.bg(palette.hover))
                                     .child(icon("folder", 13.0, palette.muted))
                                     .child(
@@ -1536,27 +1548,40 @@ impl Shell {
                         )),
                 )
             })
-            .child(div().flex().flex_wrap().justify_center().gap_2().children(
-                suggestions.into_iter().map(|(shape, label, text)| {
-                    self.button(label, "")
-                        .h(px(32.0))
-                        .gap_2()
-                        .border_1()
-                        .border_color(palette.line)
-                        .child(icon(shape, 14.0, palette.muted))
-                        .child(self.text(label, 13.0, palette.text))
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            let draft = shell
-                                .drafts
-                                .entry(DraftKey::NewConversation(Some(index)))
-                                .or_default();
-                            draft.input.append_paragraphs(text);
-                            shell.welcome_project_picker = false;
-                            shell.focus_composer(window);
-                            cx.notify();
-                        }))
-                }),
-            ))
+            .when(project.is_some(), |welcome| {
+                welcome.child(div().flex().flex_wrap().justify_center().gap_2().children(
+                    suggestions.into_iter().map(|(shape, label, text)| {
+                        self.button(label, "")
+                            .h(px(32.0))
+                            .gap_2()
+                            .border_1()
+                            .border_color(palette.line)
+                            .tab_index(0)
+                            .tab_stop(keyboard)
+                            .focus(|button| button.bg(palette.hover))
+                            .child(icon(shape, 14.0, palette.muted))
+                            .child(self.text(label, 13.0, palette.text))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if shell.draft_key() != draft_key
+                                    || !shell.conversation_is_empty()
+                                    || shell.composer_is_marked()
+                                {
+                                    return;
+                                }
+                                let input = &mut shell.drafts.entry(draft_key).or_default().input;
+                                let end = input.text.len();
+                                if end == 0 {
+                                    input.replace_completion(end..end, text);
+                                } else {
+                                    input.replace_completion(end..end, &format!("\n\n{text}"));
+                                }
+                                shell.welcome_project_picker = false;
+                                shell.focus_composer(window);
+                                cx.notify();
+                            }))
+                    }),
+                ))
+            })
     }
 
     pub(super) fn dismiss_project_menu(&mut self, window: &mut Window) -> bool {
@@ -1589,7 +1614,6 @@ impl Shell {
         }
         self.close_resource_catalog();
         self.dismiss_drawer(window);
-        self.inspector_full = false;
         self.open_project_welcome(index, window, cx);
         self.create_session(source, cx);
     }

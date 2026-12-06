@@ -1,6 +1,6 @@
 # ACP 执行后端与会话绑定
 
-在 GPUI 桌面点击会话顶部的 Agent 入口，可以查看节点公布的 RPI、Claude、Codex 或 OpenCode 等执行后端，并选择切换。可用后端取决于所连节点公布的目录。
+在 WorkrPi 桌面端点击会话顶部的 Agent 入口，可以查看节点公布的 RPI、Claude、Codex 或 OpenCode 等执行后端，并选择切换。可用后端取决于所连节点公布的目录。
 
 原有「会话配置 → 执行后端」Tab 保留，用于查看当前绑定、选择后端及调整 Agent 实际提供的协商配置。两个入口共用同一份节点后端目录与创建回调。
 
@@ -77,7 +77,7 @@ $env:RPI_WORK_CODEX_ACP_ARGS = ConvertTo-Json -InputObject @("$adapters/codex-ac
 
 Codex 本机登录检查成功；OpenCode 未发现已保存的 provider 凭据，但握手和默认模型目录可以返回。两次超时的具体原因尚未确定，不能仅凭握手判断模型可用，也不能将无保存凭据认定为超时的唯一原因。原始本机证据见 `artifacts/acp-live-handshake.json`、`artifacts/acp-live-prompt.json`；这些是本地验收产物，不是内置演示响应。
 
-按 [测试入口](../../tests/README.md) 构建 `acp-fixture`，再运行 Rust 节点、客户端及 HTTP 服务测试。用 GPUI workspace 测试验证桌面状态与输入。真实后端握手工具为 [smoke-acp-agents.mjs](../../tools/review/smoke-acp-agents.mjs)，发送模型提示需显式指定 `--prompt`。
+按 [测试入口](../../tests/README.md) 构建 `acp-fixture`，再运行 Rust 节点、客户端及 HTTP 服务测试。用桌面端测试验证桌面状态与输入。真实后端握手工具为 [smoke-acp-agents.mjs](../../tools/review/smoke-acp-agents.mjs)，发送模型提示需显式指定 `--prompt`。
 
 此前浏览器证据：`artifacts/agent-backends-validation.json`、`artifacts/agent-backends-320.png`、`artifacts/agent-backends-390.png`，以及 `artifacts/agent-backends-resource-tab-desktop.png`、`artifacts/agent-backends-resource-tab-390.png`、`artifacts/agent-backends-resource-tab-320.png`。这些本机产物只说明各次测试的范围，不构成当前功能或远程能力的完整清单。当前会话能力和配置边界以 `SessionAccess` / `SessionConfiguration` 及节点的真实响应为准；HTTP 隔离测试见 `crates/transport/work-node-service/tests/session_access_acp.rs`、`session_configuration.rs` 和 `session_services.rs`。fixture 通过不等于真实桌面 WebView、Android 或模型端到端验收。
 

@@ -377,6 +377,13 @@ impl LocalWorkspace {
         let service = self.project_service(project)?;
         self.catalog_for(&service).await
     }
+    pub async fn native_global_catalog(&self) -> Result<NativeCatalog, WorkspaceError> {
+        let _lease = self.inner.lifecycle.read().await;
+        let service = self.service_for_root(&self.inner.control_root)?;
+        self.catalog_for_scopes(&service, &[NativeScope::Global])
+            .await
+    }
+
     fn resolve<'a>(
         catalog: &'a NativeCatalog,
         reference: &str,
@@ -497,18 +504,39 @@ impl LocalWorkspace {
         request: NativeManagement,
         retry_after_idle_release: bool,
     ) -> Result<NativeReceipt, WorkspaceError> {
+        self.manage_resource_at(Some(project), request, retry_after_idle_release)
+            .await
+    }
+
+    pub(super) async fn manage_resource_at(
+        &self,
+        project: Option<&str>,
+        request: NativeManagement,
+        retry_after_idle_release: bool,
+    ) -> Result<NativeReceipt, WorkspaceError> {
+        if project.is_none()
+            && !matches!(
+                request,
+                NativeManagement::Install {
+                    scope: NativeScope::Global,
+                    ..
+                }
+            )
+        {
+            return Err(invalid("node-only installation requires global scope"));
+        }
         if matches!(request, NativeManagement::Inspect { .. }) {
             let _lease = self.inner.lifecycle.read().await;
             return self.manage_resource(project, request, false).await;
         }
         let lease = self.inner.lifecycle.clone().write_owned().await;
         let owner = self.clone();
-        let project = project.to_owned();
+        let project = project.map(str::to_owned);
         // Keep the lease until the native worker settles, even if the caller disconnects.
         tokio::spawn(async move {
             let _lease = lease;
             owner
-                .manage_resource(&project, request, retry_after_idle_release)
+                .manage_resource(project.as_deref(), request, retry_after_idle_release)
                 .await
         })
         .await
@@ -520,12 +548,25 @@ impl LocalWorkspace {
     #[allow(clippy::too_many_lines)]
     async fn manage_resource(
         &self,
-        project: &str,
+        project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
     ) -> Result<NativeReceipt, WorkspaceError> {
-        let service = self.project_service(project)?;
-        let catalog = self.catalog_for(&service).await?;
+        let (service, catalog, project) = if let Some(project) = project {
+            let service = self.project_service(project)?;
+            let catalog = self.catalog_for(&service).await?;
+            (service, catalog, project.to_owned())
+        } else {
+            let service = self.service_for_root(&self.inner.control_root)?;
+            let catalog = self
+                .catalog_for_scopes(&service, &[NativeScope::Global])
+                .await?;
+            let control = workspace::Project::new(&service.config.project)
+                .map_err(LocalError::from)?
+                .id;
+            (service, catalog, control)
+        };
+        let project = project.as_str();
         let (s, operation) = match request {
             NativeManagement::ImportSkill { files } => {
                 return self.import_skill(project, &service, &catalog, files).await;

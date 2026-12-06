@@ -1,7 +1,7 @@
 //! Workbench data from an authenticated Work node or the layout sample.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -9,7 +9,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use work_client::{
     ClientError, MessagePage, MessagePageInfo, MessageSummaryPage, MessageSummaryQuery,
     MessageWindowPage, MessageWindowQuery, Project, ProjectFolders, SessionAccess,
-    SessionConnection, WorkspaceClient,
+    SessionConnection, SessionEvent, WorkspaceClient,
 };
 use work_core::api::realtime::{OperationRef, OperationStatus};
 use work_core::api::{
@@ -17,7 +17,7 @@ use work_core::api::{
     SessionActivity, SessionSlashCommands, SessionSummary,
 };
 use work_core::{ApplyResult, MessageBlock, RunProjection, ToolStatus};
-use work_viewmodel::observability::metrics::{Context, Metrics};
+use work_viewmodel::observability::metrics::{Context, MessageUsage, Metrics};
 
 #[path = "resource_skill_files.rs"]
 mod resource_skill_files;
@@ -593,19 +593,27 @@ impl Node {
         })
     }
 
-    pub(super) fn save_sharing_password(&self, password: String) -> JoinHandle<Result<(), String>> {
+    pub(super) fn save_sharing_settings(
+        &self,
+        password: Option<String>,
+        web_public_url: Option<String>,
+    ) -> JoinHandle<Result<work_host::http::Sharing, String>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
+            let mut args = serde_json::json!({});
+            if let Some(password) = password {
+                args["newPassword"] = password.into();
+            }
+            if let Some(url) = web_public_url {
+                args["webPublicUrl"] = url.into();
+            }
             work_viewmodel::config_requests::bounded(
-                "保存共享密码",
-                client.component_capability(
-                    "node.sharing.configure",
-                    serde_json::json!({"newPassword": password}),
-                ),
+                "保存共享设置",
+                client.component_capability("node.sharing.configure", args),
             )
             .await
             .map_err(|error| error.to_string())?;
-            Ok(())
+            Ok(work_host::http::sharing().await)
         })
     }
 
@@ -728,6 +736,19 @@ impl Node {
         })
     }
 
+    pub(super) fn read_global_install_catalog(
+        &self,
+        client: WorkspaceClient,
+    ) -> JoinHandle<Result<work_core::api::NativeCatalog, ClientError>> {
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "读取节点全局资源目录",
+                client.native_global_catalog(),
+            )
+            .await
+        })
+    }
+
     pub(super) fn read_portal_catalog(
         &self,
         query: work_core::api::PortalQuery,
@@ -770,7 +791,7 @@ impl Node {
     pub(super) fn install_portal_resource(
         &self,
         client: WorkspaceClient,
-        project: String,
+        project: Option<String>,
         request: work_core::api::PortalInstall,
         checking: oneshot::Sender<()>,
     ) -> JoinHandle<(
@@ -778,12 +799,17 @@ impl Node {
         Option<work_core::api::NativeCatalog>,
     )> {
         self.runtime.spawn(async move {
-            let receipt = client.portal_install(&project, request).await;
+            let receipt = match project.as_deref() {
+                Some(project) => client.portal_install(project, request).await,
+                None => client.portal_install_global(request).await,
+            };
             let _ = checking.send(());
-            let observed = work_viewmodel::config_requests::bounded(
-                "回读资源目录",
-                client.native_catalog(&project),
-            )
+            let observed = work_viewmodel::config_requests::bounded("回读资源目录", async {
+                match project.as_deref() {
+                    Some(project) => client.native_catalog(project).await,
+                    None => client.native_global_catalog().await,
+                }
+            })
             .await
             .ok();
             (receipt, observed)
@@ -979,6 +1005,21 @@ impl Node {
                     None => return results,
                 }
             }
+        })
+    }
+
+    pub(super) fn read_turn_timings(
+        &self,
+        session: String,
+        entries: Vec<String>,
+    ) -> JoinHandle<Result<Vec<work_client::RunTiming>, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "读取回复耗时",
+                client.run_timings(&session, &entries),
+            )
+            .await
         })
     }
 
@@ -1239,6 +1280,36 @@ impl Node {
         })
     }
 
+    pub(super) fn btw(&self, id: String, args: String) -> JoinHandle<Result<String, String>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            let reply: HostResponse<Value> = work_viewmodel::config_requests::bounded(
+                "执行旁问命令",
+                client.command(
+                    &id,
+                    json!({"type":"execute_command", "command":"btw", "args":args}),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if reply.response_type != "response" || reply.command != "execute_command" {
+                return Err("无法核对旁问命令的回执。".into());
+            }
+            if !reply.success {
+                return Err(reply.error.unwrap_or_else(|| "旁问命令执行失败。".into()));
+            }
+            let data = reply.data.ok_or("节点没有返回旁问内容。")?;
+            let text = data["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .ok_or("节点没有返回旁问内容。")?;
+            if text.starts_with("Unable to run /btw:") {
+                return Err(text.to_owned());
+            }
+            Ok(text.to_owned())
+        })
+    }
+
     pub fn prompt(
         &self,
         id: String,
@@ -1308,6 +1379,44 @@ impl Node {
         })
     }
 
+    pub(super) fn read_model_context_window(
+        &self,
+        id: String,
+        provider: String,
+        model_id: String,
+    ) -> JoinHandle<Result<Option<u64>, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded("读取模型上下文窗口", async {
+                Ok(client.models(&id).await?.into_iter().find_map(|model| {
+                    (model.id == model_id && model.provider == provider)
+                        .then_some(model.context_window.filter(|window| *window > 0))
+                        .flatten()
+                }))
+            })
+            .await
+        })
+    }
+
+    pub(super) fn read_usage_prefix(
+        &self,
+        id: String,
+        before: String,
+    ) -> JoinHandle<Result<Option<MessageUsage>, ClientError>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "读取历史 Token 用量",
+                read_message_usage(before, async |cursor| {
+                    client
+                        .message_page(&id, work_client::MESSAGE_PAGE_SIZE, &cursor)
+                        .await
+                }),
+            )
+            .await
+        })
+    }
+
     pub fn read_queue(
         &self,
         id: String,
@@ -1364,6 +1473,37 @@ impl Node {
     }
 }
 
+async fn read_message_usage<F>(
+    mut before: String,
+    mut fetch: impl FnMut(String) -> F,
+) -> Result<Option<MessageUsage>, ClientError>
+where
+    F: std::future::Future<Output = Result<MessagePage, ClientError>>,
+{
+    const MAX_PAGES: usize = 16;
+    let mut usage = MessageUsage::default();
+    let mut seen = std::collections::HashSet::from([before.clone()]);
+    for _ in 0..MAX_PAGES {
+        let page = fetch(before).await?;
+        if page.messages.iter().any(|message| {
+            message["entryId"]
+                .as_str()
+                .is_none_or(|id| !seen.insert(id.to_owned()))
+        }) {
+            return Ok(None);
+        }
+        usage.extend(&page.messages);
+        if !page.has_more {
+            return Ok(Some(usage));
+        }
+        let Some(first) = page.first_id else {
+            return Ok(None);
+        };
+        before = first;
+    }
+    Ok(None)
+}
+
 // Read only the catalog's newly observed cursor range, without loading a transcript.
 async fn replay_settlement(
     client: &WorkspaceClient,
@@ -1400,10 +1540,24 @@ pub struct SessionFrame {
     pub pending_resume: bool,
     pub event: String,
     pub tool_call_id: Option<String>,
+    pub compaction_active: Option<bool>,
     pub observed_at: Instant,
 }
 
 impl SessionFrame {
+    pub(super) fn stream_frame_interval(&self) -> Duration {
+        // A growing paragraph is reshaped by GPUI each time its text changes.
+        // Give large replies more time between draws while retaining the regular
+        // cadence for short replies and all control frames.
+        const LARGE_REPLY_BYTES: usize = 32 * 1024;
+        match self.projection.blocks.last() {
+            Some(MessageBlock::Text { text, .. }) if text.len() >= LARGE_REPLY_BYTES => {
+                Duration::from_millis(100)
+            }
+            _ => Duration::from_millis(33),
+        }
+    }
+
     // Connection has already applied every event. Consecutive text snapshots can
     // share one render, while phase boundaries and control events keep their order.
     pub(super) async fn coalesce_updates(
@@ -1435,10 +1589,11 @@ impl SessionFrame {
         Self {
             observed_at: Instant::now(),
             tool_call_id: None,
+            compaction_active: None,
             session_id: connection.session_id().into(),
-            history: Arc::new(connection.messages().to_vec()),
+            history: connection.shared_messages(),
             message_page: connection.message_page_info().clone(),
-            projection: connection.projection().clone(),
+            projection: connection.projection().display_snapshot(),
             access: access.cloned(),
             dialogs: connection.pending_dialogs().to_vec(),
             pending_resume: connection.pending_resume(),
@@ -1469,13 +1624,24 @@ async fn watch_session(
     {
         return Ok(());
     }
-    while let Some(event) = connection.next().await? {
+    const TEXT_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(16);
+    let mut next_text_snapshot = tokio::time::Instant::now();
+    while let Some(mut event) = connection.next().await? {
         if matches!(
             event.applied,
             ApplyResult::IgnoredStale | ApplyResult::IgnoredDuplicate
         ) {
             continue;
         }
+        let streaming =
+            event.is_text_delta() && connection.projection().phase == work_core::RunPhase::Text;
+        let batch_error = if streaming {
+            coalesce_text_deltas(&mut connection, &mut event, next_text_snapshot)
+                .await
+                .err()
+        } else {
+            None
+        };
         let kind = event.wire.event_type;
         let refresh = kind == "agent_settled";
         match kind.as_str() {
@@ -1489,6 +1655,9 @@ async fn watch_session(
             _ => {}
         }
         let mut frame = SessionFrame::capture(&connection, access.as_ref(), kind);
+        if frame.event == "compaction_progress" {
+            frame.compaction_active = event.wire.data["active"].as_bool();
+        }
         if matches!(
             frame.event.as_str(),
             "tool_execution_start" | "tool_execution_end"
@@ -1500,6 +1669,12 @@ async fn watch_session(
         }
         if output.send(Ok(frame)).await.is_err() {
             return Ok(());
+        }
+        if let Some(error) = batch_error {
+            return Err(error);
+        }
+        if streaming {
+            next_text_snapshot = tokio::time::Instant::now() + TEXT_SNAPSHOT_INTERVAL;
         }
         if refresh {
             access = bounded("读取会话能力", client.session_access(id))
@@ -1521,6 +1696,32 @@ async fn watch_session(
     Err(ClientError::Protocol("会话事件流已结束".into()))
 }
 
+// Apply every delta on the connection before cloning the latest projection.
+// A control event remains queued for watch_session to deliver in order.
+async fn coalesce_text_deltas(
+    connection: &mut SessionConnection,
+    last: &mut SessionEvent,
+    deadline: tokio::time::Instant,
+) -> Result<(), ClientError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(());
+    }
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut timer => return Ok(()),
+            next = connection.next_text_delta() => {
+                let Some(event) = next? else { return Ok(()); };
+                if event.applied == ApplyResult::Applied {
+                    *last = event;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,8 +1739,55 @@ mod tests {
             pending_resume: false,
             event: event.into(),
             tool_call_id: None,
+            compaction_active: None,
             observed_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn message_usage_walks_back_from_the_loaded_window_and_rejects_overlap() {
+        fn page(before: &str, id: &str, tokens: u64, has_more: bool) -> MessagePage {
+            let page = MessagePage {
+                messages: vec![json!({
+                    "entryId": id, "role": "assistant", "usage": {"totalTokens": tokens}
+                })],
+                total: 4,
+                first_id: Some(id.into()),
+                last_id: Some(id.into()),
+                before_id: Some(before.into()),
+                has_more,
+            };
+            page.validate_before(before).unwrap();
+            page
+        }
+
+        Node::runtime().unwrap().block_on(async {
+            let mut usage = read_message_usage("tail".into(), async |cursor| {
+                Ok(match cursor.as_str() {
+                    "tail" => page(&cursor, "middle", 20, true),
+                    "middle" => page(&cursor, "first", 10, false),
+                    _ => panic!("unexpected cursor {cursor}"),
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            usage.extend(&[json!({
+                "entryId": "tail", "role": "assistant", "usage": {"totalTokens": 30}
+            })]);
+            assert_eq!(usage.into_metrics().total, Some(60.0));
+
+            let overlap = read_message_usage("tail".into(), async |cursor| {
+                Ok(match cursor.as_str() {
+                    "tail" => page(&cursor, "middle", 20, true),
+                    "middle" => page(&cursor, "tail", 30, false),
+                    _ => panic!("unexpected cursor {cursor}"),
+                })
+            })
+            .await
+            .unwrap();
+            assert!(overlap.is_none());
+        });
     }
 
     #[test]
@@ -1575,5 +1823,24 @@ mod tests {
             assert_eq!(update.projection.cursor, Some(1));
             assert!(boundary.is_none());
         });
+    }
+
+    #[test]
+    fn streaming_interval_only_slows_for_a_large_tail() {
+        let mut frame = frame("message_update", 1);
+        frame.projection.blocks.push(MessageBlock::Text {
+            id: "older".into(),
+            text: "x".repeat(40 * 1024),
+        });
+        frame.projection.blocks.push(MessageBlock::Text {
+            id: "streaming".into(),
+            text: "short".into(),
+        });
+        assert_eq!(frame.stream_frame_interval(), Duration::from_millis(33));
+        let Some(MessageBlock::Text { text, .. }) = frame.projection.blocks.last_mut() else {
+            panic!("missing streaming block");
+        };
+        text.push_str(&"流".repeat(12 * 1024));
+        assert_eq!(frame.stream_frame_interval(), Duration::from_millis(100));
     }
 }

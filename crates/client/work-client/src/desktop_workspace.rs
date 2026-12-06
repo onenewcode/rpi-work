@@ -27,7 +27,7 @@ impl WorkClient {
         id: &str,
     ) -> Result<SessionAgentBinding, ClientError> {
         match self
-            .get(&format!("api/v1/sessions/{id}/agent-binding"))
+            .get_url(self.session_url(id, &["agent-binding"])?)
             .await
         {
             Ok(reply) => Ok(reply),

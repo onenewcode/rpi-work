@@ -110,6 +110,12 @@ async fn scenario(stage: &Cell<&'static str>) {
     let remote = WorkspaceClient::Remote(http.clone());
     assert!(remote.session_access(&id).await.is_err());
     http.login("fixture-password").await.unwrap();
+    for client in [&native, &remote] {
+        assert!(matches!(
+            client.run_timings(&id, &["final".into()]).await,
+            Err(work_client::ClientError::Unsupported { operation, .. }) if operation == "run_timings"
+        ));
+    }
     let access = remote.session_access(&id).await.unwrap();
     assert_eq!(access, native.session_access(&id).await.unwrap());
     assert_eq!(access.supported_commands, ["prompt", "abort", "cancel"]);

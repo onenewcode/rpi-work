@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 use work_client::WorkClient;
-use work_node_host::{WORK_NODE_EXTENSION, WORK_NODE_OPERATIONS, WORK_NODE_PROTOCOL};
+use work_node_host::{
+    LOCAL_CONTROL_ENDPOINT_ENV, LOCAL_CONTROL_IPC, LOCAL_CONTROL_ORIGIN, WORK_NODE_EXTENSION,
+    WORK_NODE_OPERATIONS, WORK_NODE_PROTOCOL,
+};
 
 mod process_tree;
 
@@ -47,10 +50,10 @@ impl LocalNode {
         })
         .await
         .map_err(|_| "无法启动本机节点")??;
-        let address = control_address(&ready, collaboration)?;
+        validate_control_binding(&ready, collaboration)?;
         let connect = || {
-            WorkClient::local_control(address, &capability)
-                .map_err(|_| "本机节点发布了无效的私有入口")
+            WorkClient::local_control_ipc(&process.endpoint, &capability)
+                .map_err(|_| "本机节点私有 IPC 入口无效")
         };
         let probe = connect()?;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -183,9 +186,14 @@ fn installed_library_at(agent: &Path) -> Result<PathBuf, StartError> {
     }
 }
 
-pub(crate) fn extension_command(runtime: &Path, library: &Path) -> Command {
+pub(crate) fn extension_command(runtime: &Path, library: &Path) -> Result<Command, String> {
+    // Finder can launch the desktop from `/`, where rpi cannot create its resource lease.
+    let directory = work_update::native::rpi_runtime::install_dir()?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法准备节点扩展工作目录：{error}"))?;
     let mut command = Command::new(runtime);
     command
+        .current_dir(directory)
         .args([
             "--local-only",
             "--no-session",
@@ -207,12 +215,13 @@ pub(crate) fn extension_command(runtime: &Path, library: &Path) -> Command {
         .arg("--extension")
         .arg(library);
 
-    command
+    Ok(command)
 }
 
 struct Process {
     child: Option<Child>,
     tree: Option<process_tree::Tree>,
+    endpoint: PathBuf,
     _desktop_agent: tempfile::TempDir,
 }
 
@@ -225,9 +234,16 @@ impl Process {
         let capability = work_http_runtime::random_secret()?;
         let desktop = std::env::current_exe().map_err(|_| "无法定位 RpiWork 程序")?;
         let desktop_agent = tempfile::Builder::new()
-            .prefix("rpi-work-desktop-")
+            .prefix("rpiw-")
             .tempdir()
             .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
+        #[cfg(unix)]
+        let endpoint = desktop_agent.path().join("work.sock");
+        #[cfg(windows)]
+        let endpoint = PathBuf::from(format!(
+            r"\\.\pipe\workrpi-{}",
+            work_http_runtime::random_secret()?
+        ));
         let extension_path = desktop_agent.path().join(format!(
             "{}work_desktop_agent{}",
             std::env::consts::DLL_PREFIX,
@@ -236,7 +252,7 @@ impl Process {
         std::fs::write(&extension_path, extension)
             .map_err(|error| format!("无法准备内置桌面扩展：{error}"))?;
         let mut command = if let Some(library) = library {
-            let mut command = extension_command(runtime, library);
+            let mut command = extension_command(runtime, library)?;
             command
                 .arg("--node=service")
                 .env("RPI_NODE_SERVICE_EXECUTABLE", desktop);
@@ -251,6 +267,7 @@ impl Process {
         }
         command
             .env("RPI_WORK_RPI_BIN", runtime)
+            .env(LOCAL_CONTROL_ENDPOINT_ENV, &endpoint)
             .env(crate::DESKTOP_AGENT_LIBRARY_ENV, extension_path)
             // Desktop checks the managed runtime version independently of rpi startup.
             .env("RPI_DISABLE_UPDATE_CHECK", "1")
@@ -272,6 +289,7 @@ impl Process {
         let mut process = Self {
             child: Some(child),
             tree: Some(tree),
+            endpoint,
             _desktop_agent: desktop_agent,
         };
         let mut stdout = BufReader::new(stdout.ok_or("本机节点缺少就绪管道")?);
@@ -387,7 +405,7 @@ fn read_frame<R: BufRead, T>(
     }
 }
 
-fn control_address(ready: &NodeReady, collaboration: bool) -> Result<&str, String> {
+fn validate_control_binding(ready: &NodeReady, collaboration: bool) -> Result<(), String> {
     if ready.extension.extension_id != WORK_NODE_EXTENSION
         || !WORK_NODE_OPERATIONS
             .iter()
@@ -403,25 +421,23 @@ fn control_address(ready: &NodeReady, collaboration: bool) -> Result<&str, Strin
     {
         return Err("所选节点扩展缺少 Work 工作区能力".into());
     }
-    let mut bindings = ready.bindings.iter().filter(|binding| {
-        binding.protocol.as_str() == WORK_NODE_PROTOCOL && binding.version == "1"
+    let bindings = ready.bindings.iter().filter(|binding| {
+        binding.protocol.as_str() == WORK_NODE_PROTOCOL
+            && binding.version == "1"
+            && binding.descriptor.as_deref() == Some(LOCAL_CONTROL_IPC)
+            && binding.transport.origin.as_deref() == Some(LOCAL_CONTROL_ORIGIN)
     });
-    let address = bindings
-        .clone()
-        .find(|binding| {
-            binding.transport.kind == NodeTransportKind::Http
-                && binding.transport.path.as_deref() == Some("/api/v1")
-        })
-        .and_then(|binding| binding.transport.origin.as_deref())
-        .ok_or("本机节点缺少 Work 私有入口")?;
-    if !bindings.any(|binding| {
-        binding.transport.kind == NodeTransportKind::WebSocket
-            && binding.transport.origin.as_deref() == Some(address)
-            && binding.transport.path.as_deref() == Some("/api/v1/realtime")
-    }) {
-        return Err("本机节点缺少 Work 实时连接入口".into());
+    for (kind, path) in [
+        (NodeTransportKind::Http, "/api/v1"),
+        (NodeTransportKind::WebSocket, "/api/v1/realtime"),
+    ] {
+        if !bindings.clone().any(|binding| {
+            binding.transport.kind == kind && binding.transport.path.as_deref() == Some(path)
+        }) {
+            return Err("本机节点缺少 Work 私有 IPC 入口".into());
+        }
     }
-    Ok(address)
+    Ok(())
 }
 
 #[cfg(test)]

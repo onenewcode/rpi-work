@@ -2,7 +2,7 @@
 //! Socket loss closes streams; the existing snapshot/cursor recovery owns replay.
 use crate::{ClientError, EventStream, WorkClient};
 use futures_core::Stream;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use reqwest::cookie::CookieStore;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -21,10 +21,13 @@ use tokio::{
     time::Instant,
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
-    connect_async_tls_with_config,
+    Connector, WebSocketStream, client_async_tls_with_config, connect_async_tls_with_config,
     tungstenite::{
-        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
+        Message,
+        client::IntoClientRequest,
+        handshake::client::{Request, Response},
+        http::HeaderValue,
+        protocol::WebSocketConfig,
     },
 };
 use work_core::api::{
@@ -35,7 +38,35 @@ use work_core::api::{
     },
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = Pin<Box<dyn RealtimeSocket + Send>>;
+
+type SocketError = tokio_tungstenite::tungstenite::Error;
+trait RealtimeSocket:
+    Stream<Item = Result<Message, SocketError>> + Sink<Message, Error = SocketError>
+{
+}
+impl<T> RealtimeSocket for T where
+    T: Stream<Item = Result<Message, SocketError>> + Sink<Message, Error = SocketError>
+{
+}
+
+fn connected_socket<S>(
+    result: Result<(WebSocketStream<S>, Response), SocketError>,
+) -> Result<(Socket, Response), ClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match result {
+        Ok((socket, response)) => Ok((Box::pin(socket), response)),
+        Err(error) => {
+            let status = match error {
+                SocketError::Http(response) => Some(response.status().as_u16()),
+                _ => None,
+            };
+            Err(ClientError::WebSocket { status })
+        }
+    }
+}
 const MAX_PENDING: usize = 16;
 const MAX_SUBSCRIPTIONS: usize = 16;
 const QUEUE_ITEMS: usize = 32;
@@ -608,29 +639,25 @@ async fn connect(client: &WorkClient) -> Result<(Socket, Hello), ClientError> {
         .max_frame_size(Some(realtime::MAX_MESSAGE_BYTES))
         .write_buffer_size(0)
         .max_write_buffer_size(realtime::MAX_MESSAGE_BYTES + 64 * 1024);
-    let connector = client.pinned_tls.clone().map(Connector::Rustls);
-    let connected = if let Some((proxy, token)) = &client.node_proxy {
-        let host = ws_url.host_str().ok_or_else(unavailable)?;
-        let port = ws_url.port_or_known_default().ok_or_else(unavailable)?;
-        let target = (host.trim_start_matches('[').trim_end_matches(']'), port);
-        let tcp =
-            tokio_socks::tcp::Socks5Stream::connect_with_password(*proxy, target, "work", token)
-                .await
-                .map_err(|_| unavailable())?
-                .into_inner();
-        client_async_tls_with_config(request, tcp, Some(config), connector).await
+    #[cfg(any(unix, windows))]
+    let (mut socket, response) = if let Some(endpoint) = &client.local_ipc {
+        #[cfg(unix)]
+        let stream = tokio::net::UnixStream::connect(endpoint.as_ref()).await;
+        #[cfg(windows)]
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint.as_ref());
+        connected_socket(
+            tokio_tungstenite::client_async_with_config(
+                request,
+                stream.map_err(|_| unavailable())?,
+                Some(config),
+            )
+            .await,
+        )?
     } else {
-        connect_async_tls_with_config(request, Some(config), false, connector).await
+        connect_network(client, &ws_url, request, config).await?
     };
-    let (mut socket, response) = connected.map_err(|error| {
-        let status = match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => {
-                Some(response.status().as_u16())
-            }
-            _ => None,
-        };
-        ClientError::WebSocket { status }
-    })?;
+    #[cfg(not(any(unix, windows)))]
+    let (mut socket, response) = connect_network(client, &ws_url, request, config).await?;
     if response.status().as_u16() != 101
         || response
             .headers()
@@ -668,6 +695,29 @@ async fn connect(client: &WorkClient) -> Result<(Socket, Hello), ClientError> {
             _ => return Err(unavailable()),
         }
     }
+}
+
+async fn connect_network(
+    client: &WorkClient,
+    url: &reqwest::Url,
+    request: Request,
+    config: WebSocketConfig,
+) -> Result<(Socket, Response), ClientError> {
+    let connector = client.pinned_tls.clone().map(Connector::Rustls);
+    let connected = if let Some((proxy, token)) = &client.node_proxy {
+        let host = url.host_str().ok_or_else(unavailable)?;
+        let port = url.port_or_known_default().ok_or_else(unavailable)?;
+        let target = (host.trim_start_matches('[').trim_end_matches(']'), port);
+        let tcp =
+            tokio_socks::tcp::Socks5Stream::connect_with_password(*proxy, target, "work", token)
+                .await
+                .map_err(|_| unavailable())?
+                .into_inner();
+        client_async_tls_with_config(request, tcp, Some(config), connector).await
+    } else {
+        connect_async_tls_with_config(request, Some(config), false, connector).await
+    };
+    connected_socket(connected)
 }
 
 async fn write(
@@ -806,5 +856,5 @@ async fn run(
     while let Ok(packet) = rx.try_recv() {
         let _ = packet.reply.send(Err(unavailable()));
     }
-    let _ = tokio::time::timeout(Duration::from_millis(100), socket.close(None)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(100), socket.close()).await;
 }

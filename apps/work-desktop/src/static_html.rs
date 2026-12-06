@@ -17,7 +17,7 @@ fn visible(node: &Node) -> bool {
     match node {
         Node::Text { text } => !text.trim().is_empty(),
         Node::Element { tag, children, .. } => *tag == Element::Hr || children.iter().any(visible),
-        Node::Image { alt } => !alt.trim().is_empty(),
+        Node::Image { alt, .. } => !alt.trim().is_empty(),
         Node::CodeBlock { code, .. } => !code.trim().is_empty(),
         Node::Link { children, .. } => children.iter().any(visible),
         Node::Task { .. } => true,
@@ -102,6 +102,7 @@ fn nodes(handle: &Handle, depth: usize, remaining: &mut usize, allow_links: bool
                 },
                 "img" => Node::Image {
                     alt: attr("alt").unwrap_or_default(),
+                    href: None,
                 },
                 _ => {
                     let kind = match tag {

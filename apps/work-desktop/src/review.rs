@@ -191,7 +191,6 @@ impl Shell {
 
     fn finish_comment(&mut self, cx: &mut Context<Self>) {
         self.cancel_comment();
-        self.inspector_full = false;
         if self.overlay == Some(Overlay::Inspector) {
             self.overlay = None;
         }

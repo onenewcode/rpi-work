@@ -1,12 +1,12 @@
 # 主题视觉规格（Theme Design v2）
 
-主题是设备的外观设置。共享契约保存配色和视觉规格，客户端按各自的渲染能力消费字段。GPUI 当前应用配色、对话字号、代码块字号和消息行高，并保留其他 v2 视觉字段。
+主题是设备的外观设置。共享契约保存配色和视觉规格，客户端按各自的渲染能力消费字段。桌面端当前应用配色、对话字号、代码块字号和消息行高，并保留其他 v2 视觉字段。
 
 ## 使用方式
 
 可直接导入的完整示例：[Codex 阅读](../../examples/themes/codex-reading.json)。
 
-1. 在 GPUI 的「设置 → 外观 → 主题方案」点击「导入主题」，选择 JSON 文件。
+1. 在桌面端的「设置 → 外观 → 主题方案」点击「导入主题」，选择 JSON 文件。
 2. 导入后立即应用并保存。可以在「主题方案」中切回其他已保存的主题。
 3. 「导出主题」保存当前主题定义、明暗模式和密度。
 
@@ -17,13 +17,13 @@
 - `kind: "rpi-work-theme"`，`schemaVersion: 1`：旧格式，仅有 `font` / `headingFont` / `shape` 和 palette；继续按原样导入、导出，不静默升级。
 - `schemaVersion: 2`：必须包含完整 `theme.design`；`font` / `headingFont` / `shape` 仍是必填的旧兼容描述，但实际视觉值由 `design` 优先决定。
 - v1 不能夹带 `design`，v2 不能缺少它，未知版本或未知字段均拒绝。
-- GPUI 偏好和自定义主题保存在 `gpui-settings.json`。已保存的有效主题选择在升级后继续使用。
+- 桌面端偏好和自定义主题保存在 `gpui-settings.json`。已保存的有效主题选择在升级后继续使用。
 
 完整字段结构见示例，下面给出 `theme.design` 的规格。
 
 ### toolRendering：简单 / 详情
 
-以下记录 v2 字段和旧 Web 界面的呈现方式。GPUI 能解析该字段，并在导出主题定义时保留它。
+以下记录 v2 字段和旧 Web 界面的呈现方式。桌面端能解析该字段，并在导出主题定义时保留它。
 
 - **跟随主题**（默认）：使用 `theme.design.toolRendering`；该字段缺省为 `simple`。
 - **简单 · Codex 紧凑摘要**：透明、无边框的单行工具名 / 参数摘要 / 状态；长摘要省略，完整内容仍可展开，输出仍可复制。
@@ -97,7 +97,7 @@
 ## 开发入口
 
 - [主题契约](../../crates/client/work-viewmodel/src/theme/theme_contract.rs) 定义主题文档、颜色及视觉规格的解析规则。
-- [GPUI 桌面设置](../../apps/work-desktop/README.md) 说明主题导入导出和已应用的字段。
+- [桌面设置](../../apps/work-desktop/README.md) 说明主题导入导出和已应用的字段。
 - [Flutter 主题测试](../../apps/work-mobile/test/theme_ui_test.dart) 验证移动端主题切换。
 
 按 [测试入口](../../tests/README.md) 运行受影响客户端的测试。原型样式和客户端当前实际消费的字段应分别核对。

@@ -324,6 +324,14 @@ impl work_core::api::NodeApi for LocalWorkspace {
         work_core::api::NodeApi::snapshot_with_limit(self.owner.as_ref(), session_id, limit)
     }
 
+    fn run_timings_page<'a>(
+        &'a self,
+        session: &'a str,
+        query: work_core::api::RunTimingsQuery,
+    ) -> work_core::api::NodeFuture<'a, work_core::api::RunTimingsPage> {
+        work_core::api::NodeApi::run_timings_page(self.owner.as_ref(), session, query)
+    }
+
     fn session_access<'a>(
         &'a self,
         id: &'a str,

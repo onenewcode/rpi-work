@@ -70,13 +70,14 @@ impl Shell {
         }
 
         let controls = self.session_controls();
+        let can_choose_model = self.can_choose_config(ConfigField::Model);
         let revision = self.composer_config.observation_revision();
         let menu = self
             .provider_settings
             .switching
             .menu(revision)
-            .filter(|_| controls.model);
-        let observed = self.composer_config.observed.as_ref();
+            .filter(|_| can_choose_model);
+        let observed = self.composer_config.displayed_observation();
         let provider = observed
             .and_then(|observed| observed.runtime.provider.as_deref())
             .filter(|provider| !provider.trim().is_empty());
@@ -84,7 +85,11 @@ impl Shell {
             .and_then(|observed| observed.runtime.model_id.as_deref())
             .filter(|model| !model.trim().is_empty());
         let status = match observed {
-            Some(_) if provider.is_some() && model.is_some() => {
+            Some(_)
+                if self.composer_config.observed.is_some()
+                    && provider.is_some()
+                    && model.is_some() =>
+            {
                 self.tr("会话模型已读取", "Session model read")
             }
             _ if self.composer_config.observing() => {
@@ -94,12 +99,7 @@ impl Shell {
         };
         let reload = self.provider_settings.reload_status;
         let notice = self.config_notice().or_else(|| {
-            if controls.busy {
-                Some(self.tr(
-                    "会话空闲后可切换模型。",
-                    "Model switching is available when the session is idle.",
-                ))
-            } else if observed.is_some() && !controls.model {
+            if observed.is_some() && !can_choose_model {
                 Some(self.tr(
                     "当前会话暂时无法切换模型。",
                     "Model switching is currently unavailable for this session.",
@@ -202,7 +202,7 @@ impl Shell {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .when(controls.model, |actions| {
+                    .when(can_choose_model, |actions| {
                         let label = if menu.is_some() {
                             self.tr("关闭模型选项", "Close Model Options")
                         } else {
@@ -269,7 +269,8 @@ impl Shell {
     }
 
     fn toggle_provider_session_models(&mut self, revision: u64, cx: &mut Context<Self>) {
-        if self.composer_config.observation_revision() != revision || !self.session_controls().model
+        if self.composer_config.observation_revision() != revision
+            || !self.can_choose_config(ConfigField::Model)
         {
             return;
         }
@@ -283,25 +284,40 @@ impl Shell {
     }
 
     fn load_provider_session_models(&mut self, revision: u64, cx: &mut Context<Self>) {
-        if self.composer_config.observation_revision() != revision || !self.session_controls().model
+        if self.composer_config.observation_revision() != revision
+            || !self.can_choose_config(ConfigField::Model)
         {
             return;
         }
-        let Some((node, frame)) = self.node.as_ref().zip(self.frame.as_ref()) else {
+        let cached = self.cached_config_choices(ConfigField::Model).cloned();
+        let Some((node, id)) = self.config_observation_target() else {
+            if let Some(items) = cached {
+                self.provider_settings.switching.menu = Some(Menu {
+                    revision,
+                    catalog: Catalog::Ready(Ok(items)),
+                    visible_models: SESSION_MODEL_PAGE,
+                });
+                cx.notify();
+            }
             return;
         };
-        let work = node.config_choices(frame.session_id.clone(), ConfigField::Model);
+        let work = node.config_choices(id.to_owned(), ConfigField::Model);
         let task = cx.spawn(async move |this, cx| {
             let result = work
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result.map_err(|error| error.to_string()));
             let _ = this.update(cx, |shell, cx| {
-                if shell.composer_config.observation_revision() == revision
-                    && let Some(menu) = shell.provider_settings.switching.menu.as_mut()
+                if shell.composer_config.observation_revision() != revision {
+                    return;
+                }
+                if let Ok(items) = &result {
+                    shell.remember_config_choices(ConfigField::Model, items);
+                }
+                if let Some(menu) = shell.provider_settings.switching.menu.as_mut()
                     && menu.revision == revision
                 {
-                    menu.catalog = Catalog::Ready(result);
+                    menu.catalog = Catalog::Ready(result.or_else(|error| cached.ok_or(error)));
                     cx.notify();
                 }
             });
@@ -420,11 +436,10 @@ impl Shell {
                                 } else {
                                     format!("{provider} · {name} ({id})")
                                 };
-                                let selected = self
-                                    .composer_config
-                                    .observed
-                                    .as_ref()
-                                    .is_some_and(|observed| choice.matches(&observed.runtime));
+                                let selected = self.composer_config.pending_choice(self.session, ConfigField::Model).map_or_else(
+                                    || self.composer_config.displayed_observation().is_some_and(|observed| choice.matches(&observed.runtime)),
+                                    |pending| pending == choice,
+                                );
                                 let row = self
                                     .setting_choice(
                                         ("provider-session-model-option", index),
@@ -500,7 +515,8 @@ impl Shell {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_config.observation_revision() != revision || !self.session_controls().model
+        if self.composer_config.observation_revision() != revision
+            || !self.can_choose_config(ConfigField::Model)
         {
             return;
         }
@@ -571,7 +587,8 @@ impl Shell {
         choice: &Choice,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_config.observation_revision() != revision || !self.session_controls().model
+        if self.composer_config.observation_revision() != revision
+            || !self.can_choose_config(ConfigField::Model)
         {
             return;
         }

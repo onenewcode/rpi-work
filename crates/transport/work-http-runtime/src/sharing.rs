@@ -35,6 +35,11 @@ impl SharingControl {
             true
         });
     }
+    /// Invalidate current credentials while preserving the sharing switch.
+    pub fn revoke_access(&self) {
+        self.0
+            .send_modify(|access| access.generation = access.generation.wrapping_add(1));
+    }
     pub fn snapshot(&self) -> Access {
         *self.0.borrow()
     }

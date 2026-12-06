@@ -260,7 +260,7 @@ impl WorkClient {
         endpoint: &str,
         query: &Q,
     ) -> Result<Value, ClientError> {
-        let mut url = self.url(&format!("api/v1/sessions/{session}/{endpoint}"))?;
+        let mut url = self.session_url(session, &[endpoint])?;
         // The same camelCase, null-free object is used by native command_data.
         let data = serde_json::to_value(query)?;
         for (key, value) in data.as_object().ok_or_else(|| invalid("parameters"))? {
@@ -580,6 +580,42 @@ mod message_queries_tests {
         assert!(request.contains("limit=48"));
         assert!(!request.contains("beforeId="));
         assert!(!request.contains("afterId="));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn remote_read_queries_keep_the_session_id_in_one_path_segment() {
+        let (client, server) = http_fixture(200, summaries());
+        client
+            .message_summaries("team/会议 #2", &sq())
+            .await
+            .unwrap();
+        let request = server.join().unwrap();
+        let target = request.lines().next().unwrap();
+        assert!(
+            target.starts_with(
+                "GET /api/v1/sessions/team%2F%E4%BC%9A%E8%AE%AE%20%232/message-summaries?"
+            ),
+            "{target}"
+        );
+    }
+
+    #[test]
+    fn session_urls_keep_the_node_prefix_and_require_a_session_identifier() {
+        let client = WorkClient::new("http://127.0.0.1/node").unwrap();
+        let url = client
+            .session_url("100%", &["tool-program", "snapshot"])
+            .unwrap();
+        assert_eq!(
+            url.path(),
+            "/node/api/v1/sessions/100%25/tool-program/snapshot"
+        );
+        for id in ["", ".", ".."] {
+            assert!(matches!(
+                client.session_url(id, &[]),
+                Err(ClientError::Protocol(_))
+            ));
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

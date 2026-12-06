@@ -20,39 +20,50 @@ pub fn history_id(message: &Value, index: usize) -> String {
 }
 
 pub fn history_has_block(messages: &[Value], block: &MessageBlock) -> bool {
-    messages.iter().any(|message| {
-        if let MessageBlock::Failure { id, .. } = block {
-            return message_id(message)
-                .is_some_and(|owner| id.strip_suffix("-failure") == Some(owner))
-                && work_core::api::events::assistant_failure(message).is_some();
-        }
-        let owned_message_block = message_id(message).is_some_and(|id| {
-            block.id() == id
-                || block.id().starts_with(&format!("{id}-text-"))
-                || block.id().starts_with(&format!("{id}-thinking-"))
-        });
-        owned_message_block
-            || message.get("toolCallId").and_then(Value::as_str) == Some(block.id())
-            || message_has_tool_call(message, block.id())
-    })
+    messages.iter().any(|message| owns_block(message, block))
 }
 
-pub fn message_has_tool_call(message: &Value, id: &str) -> bool {
+fn owns_block(message: &Value, block: &MessageBlock) -> bool {
+    if let MessageBlock::Failure { id, .. } = block {
+        return message_id(message).is_some_and(|owner| id.strip_suffix("-failure") == Some(owner))
+            && work_core::api::events::assistant_failure(message).is_some();
+    }
+    let owned_message_block = message_id(message)
+        .and_then(|id| block.id().strip_prefix(id))
+        .is_some_and(|suffix| suffix.is_empty() || is_message_block_suffix(suffix));
+    owned_message_block || message_tool_call_ids(message).any(|id| id == block.id())
+}
+
+fn is_message_block_suffix(suffix: &str) -> bool {
+    suffix.starts_with("-text-") || suffix.starts_with("-thinking-")
+}
+
+fn message_tool_call_ids(message: &Value) -> impl Iterator<Item = &str> {
+    let result = message.get("toolCallId").and_then(Value::as_str);
+    result.into_iter().chain(tool_calls_in_content(message))
+}
+
+fn tool_calls_in_content(message: &Value) -> impl Iterator<Item = &str> {
     message
         .get("content")
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("toolCall" | "tool_use" | "tool_call")
-                ) && item
-                    .get("id")
-                    .or_else(|| item.get("toolCallId"))
-                    .and_then(Value::as_str)
-                    == Some(id)
-            })
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            if !matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("toolCall" | "tool_use" | "tool_call")
+            ) {
+                return None;
+            }
+            item.get("id")
+                .or_else(|| item.get("toolCallId"))
+                .and_then(Value::as_str)
         })
+}
+
+pub fn message_has_tool_call(message: &Value, id: &str) -> bool {
+    tool_calls_in_content(message).any(|call| call == id)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +125,7 @@ impl TranscriptOrder {
             // Never recycle a DOM key, including across scope changes.
         }
 
-        let (candidates, projection_candidates) = build_candidates(history, blocks);
+        let (mut candidates, projection_candidates) = build_candidates(history, blocks);
         let mut projection_indices = HashMap::new();
         for (index, block) in blocks.iter().enumerate() {
             projection_indices
@@ -221,8 +232,8 @@ impl TranscriptOrder {
             .into_iter()
             .map(|(index, key)| Slot {
                 key,
-                history_id: candidates[index].history_id.clone(),
-                projections: candidates[index].projections.clone(),
+                history_id: candidates[index].history_id.take(),
+                projections: std::mem::take(&mut candidates[index].projections),
                 optimistic: optimistic.contains(&key)
                     || (index < history.len() && history[index]["__rpiPendingUser"] == true),
             })
@@ -241,6 +252,43 @@ impl TranscriptOrder {
     }
 }
 
+struct HistoryOwners<'a> {
+    messages: HashMap<&'a str, usize>,
+    tools: HashMap<&'a str, usize>,
+}
+
+impl<'a> HistoryOwners<'a> {
+    fn new(history: &'a [Value]) -> Self {
+        let mut messages = HashMap::with_capacity(history.len());
+        let mut tools = HashMap::new();
+        for (index, message) in history.iter().enumerate() {
+            if let Some(id) = message_id(message) {
+                messages.entry(id).or_insert(index);
+            }
+            for id in message_tool_call_ids(message) {
+                tools.entry(id).or_insert(index);
+            }
+        }
+        Self { messages, tools }
+    }
+
+    fn owner(&self, id: &str) -> Option<usize> {
+        // A block can match an exact ID, an earlier message prefix or a tool call.
+        // Preserve the first historical match even when several prefixes overlap.
+        let prefixes = id
+            .match_indices('-')
+            .filter(|(index, _)| is_message_block_suffix(&id[*index..]))
+            .filter_map(|(index, _)| self.messages.get(&id[..index]));
+        self.messages
+            .get(id)
+            .into_iter()
+            .chain(self.tools.get(id))
+            .chain(prefixes)
+            .copied()
+            .min()
+    }
+}
+
 fn build_candidates(history: &[Value], blocks: &[MessageBlock]) -> (Vec<Candidate>, Vec<usize>) {
     let mut candidates: Vec<_> = history
         .iter()
@@ -252,12 +300,20 @@ fn build_candidates(history: &[Value], blocks: &[MessageBlock]) -> (Vec<Candidat
         })
         .collect();
     let mut projection_candidates = Vec::with_capacity(blocks.len());
+    // A single pass is cheaper for short streams and small history windows.
+    let owners = (history.len() >= 32 && blocks.len() >= 4).then(|| HistoryOwners::new(history));
     for (index, block) in blocks.iter().enumerate() {
         // Calls and results can share a tool ID. Assign a block only to the
         // first owner, never use that ID to merge two distinct historical rows.
-        let owner = history
-            .iter()
-            .position(|message| history_has_block(std::slice::from_ref(message), block));
+        let owner = if let Some(owners) = &owners
+            && !matches!(block, MessageBlock::Failure { .. })
+        {
+            owners.owner(block.id())
+        } else {
+            history
+                .iter()
+                .position(|message| owns_block(message, block))
+        };
         let candidate_index = if let Some(owner) = owner {
             candidates[owner].projections.push(index);
             owner
@@ -309,7 +365,7 @@ mod tests {
         session_controls::PendingRequests,
     };
 
-    use super::{OrderedRow, RowSource, TranscriptOrder};
+    use super::{HistoryOwners, OrderedRow, RowSource, TranscriptOrder, owns_block};
     use serde_json::{Value, json};
     use work_core::{MessageBlock, ToolStatus};
 
@@ -326,6 +382,34 @@ mod tests {
 
     fn sources(rows: &[OrderedRow]) -> Vec<RowSource> {
         rows.iter().map(|row| row.source).collect()
+    }
+
+    #[test]
+    fn indexed_ownership_preserves_the_first_history_match() {
+        let history = [
+            json!({"role":"toolResult","toolCallId":"shared"}),
+            message("msg-text"),
+            message("msg"),
+            message("msg-text-text-0"),
+            json!({"id":"nested","content":[{"type":"tool_use","toolCallId":"shared"},{"type":"toolCall","id":"nested-call"}]}),
+        ];
+        let owners = HistoryOwners::new(&history);
+        for (id, expected) in [
+            ("shared", Some(0)),
+            ("msg-text-text-0", Some(1)),
+            ("msg-thinking-0", Some(2)),
+            ("nested-call", Some(4)),
+            ("missing", None),
+        ] {
+            assert_eq!(owners.owner(id), expected, "{id}");
+            assert_eq!(
+                history
+                    .iter()
+                    .position(|entry| owns_block(entry, &block(id))),
+                expected,
+                "{id}"
+            );
+        }
     }
 
     #[test]

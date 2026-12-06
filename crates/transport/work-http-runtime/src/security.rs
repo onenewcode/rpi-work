@@ -14,7 +14,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -94,8 +94,30 @@ impl AuthLease {
     }
 }
 
+/// Owner-side handle to a listener's password verifier.
+#[derive(Clone)]
+pub struct PasswordVerifier(Arc<RwLock<[u8; 32]>>);
+
+impl PasswordVerifier {
+    /// Replace the verifier before revoking access on its sharing policy.
+    pub fn replace(&self, digest: [u8; 32]) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = digest;
+    }
+
+    fn matches(&self, digest: &[u8; 32]) -> bool {
+        let current = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bool::from(current.ct_eq(digest))
+    }
+}
+
 pub struct Security {
-    password: [u8; 32],
+    password: PasswordVerifier,
     cookie_name: String,
     hosts: HashSet<String>,
     sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
@@ -110,11 +132,6 @@ impl Security {
         hosts: Vec<String>,
         node_id: &str,
     ) -> Result<Self, String> {
-        let mut security = Self::new("", hosts, node_id)?;
-        security.password = digest;
-        Ok(security)
-    }
-    pub fn new(password: &str, hosts: Vec<String>, node_id: &str) -> Result<Self, String> {
         let hosts: HashSet<_> = hosts.into_iter().map(|s| s.to_ascii_lowercase()).collect();
         if hosts
             .iter()
@@ -123,7 +140,7 @@ impl Security {
             return Err("invalid HTTP Host allowlist".into());
         }
         Ok(Self {
-            password: Sha256::digest(password.as_bytes()).into(),
+            password: PasswordVerifier(Arc::new(RwLock::new(digest))),
             cookie_name: format!(
                 "rpi_work_desktop_{}",
                 crate::hex(&Sha256::digest(node_id.as_bytes())[..8])
@@ -134,6 +151,14 @@ impl Security {
             control: None,
         })
     }
+    pub fn new(password: &str, hosts: Vec<String>, node_id: &str) -> Result<Self, String> {
+        Self::from_password_digest(Sha256::digest(password.as_bytes()).into(), hosts, node_id)
+    }
+
+    pub fn password_verifier(&self) -> Option<PasswordVerifier> {
+        (!self.is_control()).then(|| self.password.clone())
+    }
+
     pub fn new_control(
         secret: &str,
         hosts: Vec<String>,
@@ -399,18 +424,19 @@ pub async fn login(
     attempts.push(now);
     drop(attempts);
     let digest: [u8; 32] = Sha256::digest(body.password.as_bytes()).into();
-    if !bool::from(state.security.password.ct_eq(&digest))
-        || body.username.as_deref().is_some_and(|name| name != "work")
-    {
+    if body.username.as_deref().is_some_and(|name| name != "work") {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(token) = crate::random_secret() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let mut sessions = state.security.sessions.lock().await;
-    let inserted = state
-        .sharing
-        .while_current(access, || issue_session(&mut sessions, &token, access, now));
+    let inserted = state.sharing.while_current(access, || {
+        if !state.security.password.matches(&digest) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        issue_session(&mut sessions, &token, access, now)
+    });
     match inserted {
         Some(Ok(())) => {}
         Some(Err(status)) => return status.into_response(),

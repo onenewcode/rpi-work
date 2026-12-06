@@ -105,7 +105,7 @@ impl History {
         })
     }
 
-    fn clear_context(&mut self) {
+    pub(super) fn clear_context(&mut self) {
         self.context_read = None;
         self.context_error = None;
         self.context = None;
@@ -414,6 +414,16 @@ impl Shell {
         self.transcript_focus.focus(window);
     }
 
+    fn load_older_user_ticks(&mut self, cx: &mut Context<Self>) {
+        if self.user_history.open
+            && self.user_history.list_read.is_none()
+            && self.user_history.list_error.is_none()
+            && let Some(query) = self.older_user_messages()
+        {
+            self.read_user_history(query, false, cx);
+        }
+    }
+
     fn read_user_history(&mut self, query: HistoryQuery, context: bool, cx: &mut Context<Self>) {
         let Some((node, frame)) = self.node.as_ref().zip(self.frame.as_ref()) else {
             return;
@@ -650,12 +660,12 @@ impl Shell {
             return None;
         }
         let ticks = self.history_ticks();
-        let earlier = self.older_user_messages();
+        let has_earlier = self.older_user_messages().is_some();
         let interactive = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let history = &mut self.user_history;
         let busy = history.list_read.is_some();
         let failure = history.list_error.clone();
-        if ticks.is_empty() && earlier.is_none() && failure.is_none() && !busy {
+        if ticks.is_empty() && !has_earlier && failure.is_none() && !busy {
             return None;
         }
         let context = history.context.as_deref();
@@ -706,52 +716,44 @@ impl Shell {
             .when(busy, |rail| {
                 rail.child(self.text("…", 12.0, palette.muted).h(px(24.0)))
             })
-            .when_some(
-                failure
-                    .as_ref()
-                    .map(|(query, _)| query.clone())
-                    .or(earlier)
-                    .filter(|_| !busy),
-                |rail, query| {
-                    let label = failure.as_ref().map_or_else(
-                        || {
-                            self.tr("加载更早的用户消息", "Load Earlier User Messages")
-                                .to_owned()
-                        },
-                        |(_, error)| format!("{} · {error}", self.tr("重试", "Retry")),
-                    );
-                    rail.child(
-                        self.navigation_tooltip(
-                            self.navigation_control(
-                                self.button(
-                                    "history-earlier-list",
-                                    if failure.is_some() { "!" } else { "↑" },
-                                ),
-                                true,
-                            )
+            .when_some(failure.filter(|_| !busy), |rail, (query, error)| {
+                let label = format!("{} · {error}", self.tr("重试", "Retry"));
+                rail.child(
+                    self.navigation_tooltip(
+                        self.navigation_control(self.button("history-retry-list", "!"), true)
                             .w(px(24.0))
                             .h(px(24.0))
                             .px_0()
                             .border_color(palette.line)
-                            .on_click(cx.listener(
-                                move |shell, _, _, cx| {
-                                    if shell.user_history.list_read.is_none() {
-                                        shell.read_user_history(query.clone(), false, cx);
-                                    }
-                                },
-                            )),
-                            label,
-                        ),
-                    )
-                },
-            );
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                if shell.user_history.list_read.is_none() {
+                                    shell.read_user_history(query.clone(), false, cx);
+                                }
+                            })),
+                        label,
+                    ),
+                )
+            });
         let rail = div()
             .id("user-history-ticks")
             .overflow_y_scroll()
             .track_scroll(&self.user_history.list_scroll)
             .max_h(px(TICK_HEIGHT * 10.0))
-            .min_h_0()
+            .min_h(px(if has_earlier { TICK_HEIGHT } else { 0.0 }))
             .w(px(30.0))
+            .when(interactive && has_earlier, |rail| {
+                rail.on_scroll_wheel(cx.listener(
+                    |shell, event: &gpui::ScrollWheelEvent, window, cx| {
+                        let delta = event.delta.pixel_delta(window.line_height());
+                        if delta.y > px(0.0)
+                            && delta.y >= delta.x.abs()
+                            && shell.user_history.list_scroll.offset().y + delta.y >= px(0.0)
+                        {
+                            shell.load_older_user_ticks(cx);
+                        }
+                    },
+                ))
+            })
             .on_hover(cx.listener(|shell, hovered, _, cx| {
                 if !hovered && shell.user_history.hovered.take().is_some() {
                     cx.notify();
@@ -921,6 +923,9 @@ impl Shell {
                     history.list_scroll.scroll_to_item(next);
                     shell.user_history.hovered = None;
                     shell.reading_keyboard_focus = true;
+                }
+                if index == 0 && event.keystroke.key == "up" {
+                    shell.load_older_user_ticks(cx);
                 }
                 window.prevent_default();
                 cx.stop_propagation();

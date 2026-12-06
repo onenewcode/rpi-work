@@ -444,6 +444,18 @@ impl NodeApi for LocalWorkspace {
         })
     }
 
+    fn run_timings_page<'a>(
+        &'a self,
+        session: &'a str,
+        query: work_node_api::api::RunTimingsQuery,
+    ) -> NodeFuture<'a, work_node_api::api::RunTimingsPage> {
+        Box::pin(async move {
+            LocalWorkspace::run_timings_page(self, session, query)
+                .await
+                .map_err(node_error)
+        })
+    }
+
     fn snapshot_with_limit<'a>(
         &'a self,
         session_id: &'a str,

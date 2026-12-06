@@ -25,6 +25,9 @@ pub use headless::{run_headless, run_headless_with};
 pub use ready_output::report_error;
 pub use service::{LOCAL_SERVICE_FLAG, SERVICE_FLAG, run as run_node_service};
 pub use startup::{StartupFailure, StartupFailureKind};
+pub use work_node_api::api::{LOCAL_CONTROL_IPC, LOCAL_CONTROL_ORIGIN};
+
+pub const LOCAL_CONTROL_ENDPOINT_ENV: &str = "RPI_WORK_LOCAL_CONTROL_ENDPOINT";
 
 pub const WORK_NODE_EXTENSION: &str = "rpi-work-node";
 pub const WORK_NODE_PROTOCOL: &str = "rpi-work";
@@ -48,6 +51,7 @@ fn start_control(
     client: &NodeConnection,
     node_id: &str,
     capability: String,
+    endpoint: std::path::PathBuf,
 ) -> Result<work_node_service::HttpServer, StartupFailure> {
     let config = work_node_service::ServerConfig {
         bind: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
@@ -58,7 +62,7 @@ fn start_control(
         web_proxy: false,
         allow_sharing: false,
     };
-    work_node_service::HttpServer::start_control(client.clone(), config, capability)
+    work_node_service::HttpServer::start_control_ipc(client.clone(), config, capability, endpoint)
         .map_err(StartupFailure::internal)
 }
 
@@ -127,7 +131,7 @@ fn try_start(options: LaunchOverrides, collaboration: bool) -> Result<LocalGuard
 
 fn start_claimed(
     options: LaunchOverrides,
-    control: Option<String>,
+    control: Option<(String, std::path::PathBuf)>,
     collaboration: bool,
 ) -> Result<LocalGuard, StartupFailure> {
     let runtime = LocalRuntime::prepare_with(options.rpi_bin, options.data)
@@ -149,7 +153,7 @@ fn start_claimed(
     );
     components::register(&client).map_err(StartupFailure::internal)?;
     let private = control
-        .map(|capability| start_control(&client, &node_id, capability))
+        .map(|(capability, endpoint)| start_control(&client, &node_id, capability, endpoint))
         .transpose()?;
     let mut guard = LocalGuard {
         lock: Some(runtime),

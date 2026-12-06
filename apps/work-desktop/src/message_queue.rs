@@ -2,7 +2,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use gpui::{Context, Div, Stateful, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Corner, Div, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui_component::{
+    Icon, Sizable,
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+};
+use rpi_extcore::prompt::PromptBlock;
 use serde_json::{Value, json};
 use tokio::task::AbortHandle;
 use work_client::{ClientError, QueueSnapshot};
@@ -16,11 +22,11 @@ use work_viewmodel::session_receipts::{
     ResumeAdmission, command_admission, interpret_receipt, resume_admission,
 };
 
-use super::{Shell, rejected};
+use super::{DraftKey, Shell, attachments::Attachment, message_attachments, rejected};
 use crate::{
-    data::{Prompt, SessionFrame},
+    data::SessionFrame,
     icons::icon,
-    prompt::SubmittedDraft,
+    prompt::{Draft, SubmittedDraft},
 };
 
 #[derive(Clone, Copy)]
@@ -33,8 +39,8 @@ enum RowAction {
 impl RowAction {
     fn appearance(self) -> (&'static str, &'static str) {
         match self {
-            Self::Send => ("play", "立即发送 · 引导本轮"),
-            Self::Edit => ("pencil", "放回草稿编辑"),
+            Self::Send => ("play", "立即发送 · 下一轮"),
+            Self::Edit => ("pencil", "撤回编辑"),
             Self::Remove => ("x", "移除排队消息"),
         }
     }
@@ -42,13 +48,12 @@ impl RowAction {
 
 enum Cancellation {
     Remove,
-    Restore(String),
-    Steered,
+    Restore(QueuedMessage),
+    SendNext(QueuedMessage),
 }
 
 enum Action {
     Enqueue(SubmittedDraft),
-    Steer(String),
     Cancel {
         entry: String,
         purpose: Cancellation,
@@ -59,7 +64,7 @@ enum Action {
 impl Action {
     fn command(&self) -> &'static str {
         match self {
-            Self::Enqueue(_) | Self::Steer(_) => "queue_message",
+            Self::Enqueue(_) => "queue_message",
             Self::Cancel { .. } => "cancel_queued",
             Self::Resume => "resume_pending",
         }
@@ -75,8 +80,7 @@ impl Action {
             });
         }
         let data = reply.data.clone();
-        let requires_acceptance =
-            reply.success && matches!(self, Self::Enqueue(_) | Self::Steer(_));
+        let requires_acceptance = reply.success && matches!(self, Self::Enqueue(_));
         if let Err(error) = command_admission(reply, Some(self.command()), requires_acceptance)? {
             return Some(Err(error));
         }
@@ -87,7 +91,7 @@ impl Action {
             }
             return match data["outcome"].as_str()? {
                 "cancelled" => Some(Ok(Admission::Complete)),
-                "alreadycleared" if matches!(purpose, Cancellation::Restore(_)) => {
+                "alreadycleared" if !matches!(purpose, Cancellation::Remove) => {
                     Some(Err("这条消息已从队列移除。".into()))
                 }
                 "alreadycleared" => Some(Ok(Admission::Complete)),
@@ -132,13 +136,117 @@ struct Request {
     checking: bool,
 }
 
-// The native queue accepts text. Keep ordered content in the window until its
-// session is idle, then send it through the same prompt path as direct input.
+// The native queue accepts text. Keep attachments with the local entry until
+// its session admits the prompt or the user takes it back into the composer.
+struct QueuedMessage {
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
+impl QueuedMessage {
+    fn from_node(item: &QueueItem) -> Option<Self> {
+        if !can_take_node_item(item) {
+            return None;
+        }
+        let content = node_item_content(item);
+        let text = if !item.text.trim().is_empty() {
+            item.text.clone()
+        } else if let Some(text) = content.and_then(Value::as_str) {
+            text.to_owned()
+        } else {
+            content
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let attachments = content
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "image")
+            .map(message_attachments::draft_attachment)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { text, attachments })
+    }
+
+    fn images(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.attachments
+            .iter()
+            .filter_map(|attachment| match &attachment.block {
+                PromptBlock::Image { mime_type, data }
+                    if message_attachments::image_format(mime_type).is_some()
+                        && !data.is_empty() =>
+                {
+                    Some((mime_type.as_str(), data.as_str()))
+                }
+                _ => None,
+            })
+    }
+
+    fn restore(&mut self, draft: &mut Draft) -> Result<(), String> {
+        draft.try_add_attachments(&mut self.attachments)?;
+        draft.input.append_paragraphs(&self.text);
+        draft.attachment_notice = None;
+        draft.notice = Some("排队消息已放回草稿。".into());
+        Ok(())
+    }
+}
+
+fn node_item_content(item: &QueueItem) -> Option<&Value> {
+    let message = item.message.as_ref()?;
+    message
+        .get("content")
+        .or_else(|| message.get("message")?.get("content"))
+}
+
+fn node_item_preview(item: &QueueItem) -> Option<&str> {
+    queue_preview_line(&item.text).or_else(|| {
+        let content = node_item_content(item)?;
+        if let Some(text) = content.as_str() {
+            queue_preview_line(text)
+        } else {
+            content
+                .as_array()?
+                .iter()
+                .find_map(|block| queue_preview_line(block.get("text")?.as_str()?))
+        }
+    })
+}
+
+fn can_take_node_item(item: &QueueItem) -> bool {
+    let Some(content) = node_item_content(item) else {
+        return item.message.as_ref().is_none_or(Value::is_null) && !item.text.trim().is_empty();
+    };
+    if content.is_string() {
+        return node_item_preview(item).is_some();
+    }
+    content.as_array().is_some_and(|blocks| {
+        let mut image = false;
+        blocks.iter().all(|block| match block["type"].as_str() {
+            Some("text") => block["text"].is_string(),
+            Some("image")
+                if block["data"].as_str().is_some_and(|data| !data.is_empty())
+                    && block["mimeType"]
+                        .as_str()
+                        .or_else(|| block["mediaType"].as_str())
+                        .is_some() =>
+            {
+                image = true;
+                true
+            }
+            _ => false,
+        }) && (image || node_item_preview(item).is_some())
+    })
+}
+
 struct DeferredPrompt {
     id: u64,
-    input: Prompt,
+    message: QueuedMessage,
     label: String,
-    has_attachments: bool,
+    priority: bool,
     stage: DeferredStage,
 }
 
@@ -149,13 +257,40 @@ enum DeferredStage {
     Paused,
 }
 
+#[derive(Clone)]
+enum QueueEntry {
+    Node(String),
+    Deferred(u64),
+}
+
+fn queue_preview_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn queued_images(content: &Value) -> impl Iterator<Item = (&str, &str)> {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            if block["type"] != "image" {
+                return None;
+            }
+            let mime = block["mimeType"]
+                .as_str()
+                .or_else(|| block["mediaType"].as_str())?;
+            let data = block["data"].as_str()?;
+            (message_attachments::image_format(mime).is_some() && !data.is_empty())
+                .then_some((mime, data))
+        })
+}
+
 const MAX_DEFERRED_PROMPTS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct Panel {
     deferred: HashMap<usize, VecDeque<DeferredPrompt>>,
     next_deferred_id: u64,
-    steered: HashMap<usize, HashSet<String>>,
     collapsed: bool,
     requests: HashMap<usize, Request>,
     notices: HashMap<usize, String>,
@@ -167,6 +302,97 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn node_item(&self, id: &str) -> Option<&QueueItem> {
+        self.snapshot
+            .as_ref()?
+            .items
+            .iter()
+            .find(|item| item.entry_id == id)
+    }
+
+    fn entry_image(
+        &self,
+        index: usize,
+        entry: &QueueEntry,
+        ordinal: usize,
+    ) -> Option<(&str, &str)> {
+        match entry {
+            QueueEntry::Node(id) => {
+                queued_images(node_item_content(self.node_item(id)?)?).nth(ordinal)
+            }
+            QueueEntry::Deferred(id) => self
+                .deferred
+                .get(&index)?
+                .iter()
+                .find(|entry| entry.id == *id)?
+                .message
+                .images()
+                .nth(ordinal),
+        }
+    }
+
+    fn push_deferred(
+        &mut self,
+        index: usize,
+        message: QueuedMessage,
+        label: String,
+        priority: bool,
+        stage: DeferredStage,
+    ) {
+        self.next_deferred_id = self.next_deferred_id.wrapping_add(1);
+        let entry = DeferredPrompt {
+            id: self.next_deferred_id,
+            message,
+            label,
+            priority,
+            stage,
+        };
+        let queue = self.deferred.entry(index).or_default();
+        if priority {
+            let position = usize::from(
+                queue
+                    .front()
+                    .is_some_and(|first| first.stage == DeferredStage::Sending),
+            );
+            queue.insert(position, entry);
+        } else {
+            queue.push_back(entry);
+        }
+    }
+
+    fn prioritize(&mut self, index: usize, id: u64) -> bool {
+        let Some(queue) = self.deferred.get_mut(&index) else {
+            return false;
+        };
+        let Some(position) = queue
+            .iter()
+            .position(|entry| entry.id == id && entry.stage != DeferredStage::Sending)
+        else {
+            return false;
+        };
+        let mut entry = queue.remove(position).expect("queue position was checked");
+        entry.priority = true;
+        entry.stage = DeferredStage::Waiting;
+        let position = usize::from(
+            queue
+                .front()
+                .is_some_and(|first| first.stage == DeferredStage::Sending),
+        );
+        queue.insert(position, entry);
+        true
+    }
+
+    fn take_deferred(&mut self, index: usize, position: usize) -> Option<DeferredPrompt> {
+        let entries = self.deferred.get_mut(&index)?;
+        let entry = entries.remove(position)?;
+        if entries.is_empty() {
+            self.deferred.remove(&index);
+        } else if position == 0 && entry.stage == DeferredStage::Paused && !entries[0].priority {
+            entries[0].stage = DeferredStage::Paused;
+        }
+        Some(entry)
+    }
+
     pub(super) fn has_deferred(&self, index: usize) -> bool {
         self.deferred.contains_key(&index)
     }
@@ -324,14 +550,6 @@ impl Shell {
                 shell.queue.read = None;
                 shell.queue.read_failed = match result {
                     Ok(Ok(snapshot)) => {
-                        if let Some(entries) = shell.queue.steered.get_mut(&index) {
-                            entries.retain(|entry| {
-                                snapshot.items.iter().any(|item| &item.entry_id == entry)
-                            });
-                            if entries.is_empty() {
-                                shell.queue.steered.remove(&index);
-                            }
-                        }
                         shell.queue.snapshot = Some(snapshot);
                         false
                     }
@@ -381,45 +599,35 @@ impl Shell {
         };
         let message = draft.message();
         let submitted = draft.submitted();
-        if draft.attachments.is_empty() && !self.queue.has_deferred(index) {
+        if draft.attachments.is_empty()
+            && !self.queue.has_deferred(index)
+            && !self.composer_config.has_pending_choices(Some(index))
+        {
             let action = Action::Enqueue(submitted);
             let payload = json!({"type":action.command(),"message":message,"deliverAs":"followUp"});
             self.start_queue_operation(index, action, payload, cx);
             return;
         }
-        let deferred_count = self.queue.deferred.get(&index).map_or(0, VecDeque::len);
-        let input = if deferred_count >= MAX_DEFERRED_PROMPTS {
-            Err(self
-                .tr("本机后续消息已满。", "The desktop queue is full.")
-                .to_owned())
-        } else {
-            self.attachment_prompt(index, message.clone(), &draft.attachments)
+        let result =
+            if self.queue.deferred.get(&index).map_or(0, VecDeque::len) >= MAX_DEFERRED_PROMPTS {
+                Err(self
+                    .tr("本机后续消息已满。", "The desktop queue is full.")
+                    .to_owned())
+            } else {
+                self.attachment_prompt(index, message.clone(), &draft.attachments)
+            };
+        if let Err(error) = result {
+            self.drafts.entry(key).or_default().attachment_notice = Some(error);
+            cx.notify();
+            return;
+        }
+        let label = self.queued_label(&message);
+        let message = QueuedMessage {
+            text: message,
+            attachments: draft.attachments.clone(),
         };
-        let input = match input {
-            Ok(input) => input,
-            Err(error) => {
-                self.drafts.entry(key).or_default().attachment_notice = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        let label = message
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.tr("附件", "Attachments").to_owned());
-        self.queue.next_deferred_id = self.queue.next_deferred_id.wrapping_add(1);
         self.queue
-            .deferred
-            .entry(index)
-            .or_default()
-            .push_back(DeferredPrompt {
-                id: self.queue.next_deferred_id,
-                input,
-                label,
-                has_attachments: !draft.attachments.is_empty(),
-                stage: DeferredStage::Waiting,
-            });
+            .push_deferred(index, message, label, false, DeferredStage::Waiting);
         let draft = self.drafts.entry(key).or_default();
         draft.clear_submitted(submitted);
         draft.attachment_notice = None;
@@ -430,34 +638,77 @@ impl Shell {
         cx.notify();
     }
 
+    fn queued_label(&self, text: &str) -> String {
+        queue_preview_line(text)
+            .unwrap_or_else(|| self.tr("附件", "Attachments"))
+            .to_owned()
+    }
+
     pub(super) fn send_deferred_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.session.filter(|&index| self.queue.has_deferred(index)) else {
-            return;
-        };
-        let controls = self.session_controls();
-        if !controls.send
-            || (controls.resume_pending.is_some() && !self.queue.skipped_resume.contains(&index))
-            || (controls.queue_read
-                && (self.queue.read.is_some() || self.queue.pending_count() != Some(0)))
-        {
-            return;
-        }
+        self.apply_pending_config(cx);
+        let Some(index) = self.session else { return };
         let Some(entry) = self
             .queue
             .deferred
-            .get_mut(&index)
-            .and_then(VecDeque::front_mut)
+            .get(&index)
+            .and_then(VecDeque::front)
             .filter(|entry| entry.stage == DeferredStage::Waiting)
         else {
             return;
         };
-        entry.stage = DeferredStage::Sending;
-        let input = entry.input.clone();
-        self.submit_prompt(index, input, false, cx);
+        let controls = self.session_controls();
+        if !controls.send
+            || (!entry.priority
+                && ((controls.resume_pending.is_some()
+                    && !self.queue.skipped_resume.contains(&index))
+                    || (controls.queue_read
+                        && (self.queue.read.is_some() || self.queue.pending_count() != Some(0)))))
+        {
+            return;
+        }
+        // A priority entry is an explicit new prompt. Normal follow-ups still
+        // respect the node's queue and the option to resume a stopped run.
+        let input = self.attachment_prompt(
+            index,
+            entry.message.text.clone(),
+            &entry.message.attachments,
+        );
+        let entry = self
+            .queue
+            .deferred
+            .get_mut(&index)
+            .and_then(VecDeque::front_mut)
+            .expect("queue head was checked");
+        match input {
+            Ok(input) => {
+                entry.stage = DeferredStage::Sending;
+                self.submit_prompt(index, input, false, cx);
+            }
+            Err(error) => {
+                entry.stage = DeferredStage::Paused;
+                self.queue.notices.insert(index, error);
+                cx.notify();
+            }
+        }
     }
 
-    fn deferred_row_action(&mut self, index: usize, id: u64, resume: bool, cx: &mut Context<Self>) {
+    fn deferred_row_action(
+        &mut self,
+        index: usize,
+        id: u64,
+        action: RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.session != Some(index) {
+            return;
+        }
+        if matches!(action, RowAction::Send) {
+            if self.queue.prioritize(index, id) {
+                self.queue.clear_notice(index);
+                self.send_deferred_prompt(cx);
+                cx.notify();
+            }
             return;
         }
         let Some(entries) = self.queue.deferred.get_mut(&index) else {
@@ -469,18 +720,21 @@ impl Shell {
         else {
             return;
         };
-        if resume {
-            entries[position].stage = DeferredStage::Waiting;
-        } else {
-            let paused = entries
-                .remove(position)
-                .is_some_and(|entry| entry.stage == DeferredStage::Paused);
-            if entries.is_empty() {
-                self.queue.deferred.remove(&index);
-            } else if position == 0 && paused {
-                entries[0].stage = DeferredStage::Paused;
+        if matches!(action, RowAction::Edit) {
+            let key = DraftKey::Session(index);
+            let draft = self.drafts.entry(key).or_default();
+            if let Err(error) = entries[position].message.restore(draft) {
+                self.queue.notices.insert(index, error);
+                cx.notify();
+                return;
+            }
+            self.focus_composer(window);
+            if let Some(storage) = &mut self.draft_storage {
+                storage.persist(key, &self.drafts, &self.queue);
             }
         }
+        self.queue.take_deferred(index, position);
+        self.queue.clear_notice(index);
         self.send_deferred_prompt(cx);
         cx.notify();
     }
@@ -497,69 +751,42 @@ impl Shell {
             && matches!(item.status.as_deref(), None | Some("queued" | "pending"))
     }
 
-    fn can_edit_queued_text(&self, index: usize, item: &QueueItem) -> bool {
-        matches!(
-            item.queue.as_str(),
-            "followUp" | "follow_up" | "nextRun" | "nextTurn" | "steer"
-        ) && !item.text.trim().is_empty()
-            && !self
-                .queue
-                .steered
-                .get(&index)
-                .is_some_and(|entries| entries.contains(&item.entry_id))
-            && item.message.as_ref().is_none_or(|message| {
-                let content = &message["content"];
-                content.is_string()
-                    || content.as_array().is_some_and(|blocks| {
-                        blocks
-                            .iter()
-                            .all(|block| block["type"] == "text" && block["text"].is_string())
-                    })
-            })
-    }
-
-    fn can_steer_queued(&self, index: usize, item: &QueueItem, controls: &SessionControls) -> bool {
-        controls.queue
-            && self.queue_active()
-            && item.queue != "steer"
-            && self.can_edit_queued_text(index, item)
-    }
-
     fn queue_row_action(
         &mut self,
         index: usize,
-        entry: String,
+        entry: QueueEntry,
         action: RowAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = match entry {
+            QueueEntry::Deferred(id) => {
+                self.deferred_row_action(index, id, action, window, cx);
+                return;
+            }
+            QueueEntry::Node(id) => id,
+        };
         let controls = self.session_controls();
-        let Some(item) = self
-            .queue
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.items.iter().find(|item| item.entry_id == entry))
-            .filter(|item| {
-                self.session == Some(index) && self.queued_row_available(index, item, &controls)
-            })
-        else {
+        let Some(item) = self.queue.node_item(&id).filter(|item| {
+            self.session == Some(index) && self.queued_row_available(index, item, &controls)
+        }) else {
             return;
         };
-        match action {
-            RowAction::Send if self.can_steer_queued(index, item, &controls) => {
-                let action = Action::Steer(entry);
-                let payload =
-                    json!({"type":action.command(),"message":item.text,"deliverAs":"steer"});
-                self.start_queue_operation(index, action, payload, cx);
+        let purpose = match action {
+            RowAction::Remove => Cancellation::Remove,
+            RowAction::Edit | RowAction::Send => {
+                let Some(message) = QueuedMessage::from_node(item) else {
+                    return;
+                };
+                if matches!(action, RowAction::Edit) {
+                    self.focus_composer(window);
+                    Cancellation::Restore(message)
+                } else {
+                    Cancellation::SendNext(message)
+                }
             }
-            RowAction::Edit if self.can_edit_queued_text(index, item) => {
-                let text = item.text.clone();
-                self.focus_composer(window);
-                self.cancel_queued(index, entry, Cancellation::Restore(text), cx);
-            }
-            RowAction::Remove => self.cancel_queued(index, entry, Cancellation::Remove, cx),
-            _ => {}
-        }
+        };
+        self.cancel_queued(index, id, purpose, cx);
     }
 
     fn cancel_queued(
@@ -657,16 +884,6 @@ impl Shell {
                         .or_default()
                         .clear_submitted(submitted);
                 }
-                Action::Steer(entry) => {
-                    // Keep the original until the node confirms it accepted the steering message.
-                    self.queue
-                        .steered
-                        .entry(index)
-                        .or_default()
-                        .insert(entry.clone());
-                    self.cancel_queued(index, entry, Cancellation::Steered, cx);
-                    return;
-                }
                 Action::Cancel { entry, purpose } => {
                     if self.session == Some(index)
                         && let Some(snapshot) = &mut self.queue.snapshot
@@ -678,14 +895,42 @@ impl Shell {
                         snapshot.items.remove(position);
                         snapshot.count = snapshot.count.saturating_sub(1);
                     }
-                    if let Cancellation::Restore(text) = purpose {
-                        let key = super::DraftKey::Session(index);
-                        let draft = self.drafts.entry(key).or_default();
-                        draft.input.append_paragraphs(&text);
-                        draft.notice = Some("排队消息已放回草稿。".into());
-                        if let Some(storage) = &mut self.draft_storage {
-                            storage.persist(key, &self.drafts, &self.queue);
+                    match purpose {
+                        Cancellation::Restore(mut message) => {
+                            let key = DraftKey::Session(index);
+                            match message.restore(self.drafts.entry(key).or_default()) {
+                                Ok(()) => {
+                                    if let Some(storage) = &mut self.draft_storage {
+                                        storage.persist(key, &self.drafts, &self.queue);
+                                    }
+                                }
+                                Err(error) => {
+                                    let label = self.queued_label(&message.text);
+                                    self.queue.push_deferred(
+                                        index,
+                                        message,
+                                        label,
+                                        true,
+                                        DeferredStage::Paused,
+                                    );
+                                    self.queue.notices.insert(
+                                        index,
+                                        format!("已撤回到本机队列，暂时无法放回草稿。{error}"),
+                                    );
+                                }
+                            }
                         }
+                        Cancellation::SendNext(message) => {
+                            let label = self.queued_label(&message.text);
+                            self.queue.push_deferred(
+                                index,
+                                message,
+                                label,
+                                true,
+                                DeferredStage::Waiting,
+                            );
+                        }
+                        Cancellation::Remove => {}
                     }
                 }
                 Action::Resume => {}
@@ -705,22 +950,12 @@ impl Shell {
                 }
             }
             Err(error) => {
-                let error = if matches!(
-                    request.action,
-                    Action::Cancel {
-                        purpose: Cancellation::Steered,
-                        ..
-                    }
-                ) {
-                    format!("引导消息已受理，原排队消息的移除未完成。{error}")
-                } else {
-                    error
-                };
                 self.queue.notices.insert(index, error);
             }
         }
         if self.session == Some(index) {
             self.refresh_queue(cx);
+            self.send_deferred_prompt(cx);
         }
         cx.notify();
     }
@@ -770,16 +1005,15 @@ impl Shell {
     fn queue_row_button(
         &self,
         index: usize,
-        item: &QueueItem,
+        entry: QueueEntry,
         action: RowAction,
         enabled: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette;
         let (shape, label) = action.appearance();
-        let id = item.entry_id.clone();
         let button = div()
-            .id(gpui::SharedString::from(format!("queue-{shape}-{id}")))
+            .id(shape)
             .flex()
             .flex_none()
             .items_center()
@@ -798,10 +1032,168 @@ impl Shell {
                     .hover(move |style| style.bg(palette.hover))
                     .focus(|style| style.bg(palette.hover))
                     .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.queue_row_action(index, id.clone(), action, window, cx);
+                        shell.queue_row_action(index, entry.clone(), action, window, cx);
                     }))
             });
         self.navigation_tooltip(button, label)
+    }
+
+    fn preview_queued_image(
+        &self,
+        index: usize,
+        entry: QueueEntry,
+        ordinal: usize,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session != Some(index) {
+            return;
+        }
+        let Some((mime, data)) = self.queue.entry_image(index, &entry, ordinal) else {
+            return;
+        };
+        Self::preview_encoded_image(
+            label,
+            mime,
+            data.to_owned(),
+            move |shell| {
+                shell.session == Some(index)
+                    && shell.queue.entry_image(index, &entry, ordinal).is_some()
+            },
+            cx,
+        );
+    }
+
+    fn queue_image_button(
+        &self,
+        index: usize,
+        entry: QueueEntry,
+        count: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let label = self.tr("预览图片", "Preview image");
+        let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
+        match count {
+            0 => None,
+            1 => Some(
+                self.navigation_tooltip(
+                    self.navigation_control(
+                        self.icon_button("preview-queued-image", "image", 26.0),
+                        keyboard,
+                    )
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.preview_queued_image(index, entry.clone(), 0, label.into(), cx);
+                    })),
+                    label,
+                )
+                .into_any_element(),
+            ),
+            _ => {
+                let shell = cx.weak_entity();
+                let image = self.tr("图片", "Image");
+                Some(
+                    Button::new("preview-queued-images")
+                        .icon(Icon::empty().path("image"))
+                        .tooltip(self.tr("预览图片", "Preview images"))
+                        .tab_stop(keyboard)
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
+                            (0..count).fold(menu, |menu, ordinal| {
+                                let shell = shell.clone();
+                                let entry = entry.clone();
+                                let label = format!("{image} {}", ordinal + 1);
+                                menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                    move |_, _, cx| {
+                                        let _ = shell.update(cx, |shell, cx| {
+                                            shell.preview_queued_image(
+                                                index,
+                                                entry.clone(),
+                                                ordinal,
+                                                label.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                            })
+                        })
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    fn deferred_queue_row(
+        &self,
+        index: usize,
+        entry: &DeferredPrompt,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.palette;
+        let id = entry.id;
+        let target = QueueEntry::Deferred(id);
+        let preview =
+            self.queue_image_button(index, target.clone(), entry.message.images().count(), cx);
+        let show_attachment_icon = preview.is_none() && !entry.message.attachments.is_empty();
+        div()
+            .id(("deferred-prompt", id))
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .min_h(px(34.0))
+            .px_2()
+            .rounded(px(6.0))
+            .bg(palette.bg)
+            .children(preview)
+            .when(show_attachment_icon, |row| {
+                row.child(icon("paperclip", 14.0, palette.muted))
+            })
+            .child(
+                self.text(entry.label.clone(), 13.0, palette.text)
+                    .flex_1()
+                    .min_w_0()
+                    .line_clamp(1)
+                    .truncate(),
+            )
+            .when(entry.stage == DeferredStage::Sending, |row| {
+                row.child(icon("clock", 14.0, palette.muted))
+            })
+            .when(entry.stage != DeferredStage::Sending, |row| {
+                row.when(
+                    entry.priority && entry.stage == DeferredStage::Waiting,
+                    |row| {
+                        row.child(
+                            self.text(self.tr("下一轮", "Next turn"), 11.0, palette.muted)
+                                .flex_none(),
+                        )
+                    },
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(self.queue_row_button(
+                            index,
+                            target.clone(),
+                            RowAction::Send,
+                            true,
+                            cx,
+                        ))
+                        .child(self.queue_row_button(
+                            index,
+                            target.clone(),
+                            RowAction::Edit,
+                            true,
+                            cx,
+                        ))
+                        .child(self.queue_row_button(index, target, RowAction::Remove, true, cx)),
+                )
+            })
     }
 
     pub(super) fn queue_panel(&self, controls: &SessionControls, cx: &mut Context<Self>) -> Div {
@@ -817,9 +1209,16 @@ impl Shell {
         let count = snapshot
             .map_or(0, |snapshot| snapshot.count)
             .saturating_add(deferred.map_or(0, |queue| queue.len() as u64));
-        let first = snapshot
-            .and_then(|snapshot| snapshot.items.first())
-            .map(|item| item.text.as_str())
+        let non_text = self.tr("非文本消息", "Non-text message");
+        let first = deferred
+            .and_then(VecDeque::front)
+            .filter(|entry| entry.priority)
+            .map(|entry| entry.label.as_str())
+            .or_else(|| {
+                snapshot
+                    .and_then(|snapshot| snapshot.items.first())
+                    .map(|item| node_item_preview(item).unwrap_or(non_text))
+            })
             .or_else(|| {
                 deferred
                     .and_then(VecDeque::front)
@@ -862,6 +1261,7 @@ impl Shell {
                     heading.child(
                         self.text(preview.to_owned(), 12.0, palette.muted)
                             .min_w_0()
+                            .line_clamp(1)
                             .truncate(),
                     )
                 },
@@ -956,22 +1356,27 @@ impl Shell {
                         .overflow_y_scroll()
                         .max_h(px(132.0))
                         .children(
+                            deferred
+                                .into_iter()
+                                .flatten()
+                                .filter(|entry| entry.priority)
+                                .map(|entry| self.deferred_queue_row(index, entry, cx)),
+                        )
+                        .children(
                             snapshot
                                 .into_iter()
                                 .flat_map(|snapshot| &snapshot.items)
                                 .map(|item| {
                                     let available =
                                         self.queued_row_available(index, item, controls);
-                                    let editable =
-                                        available && self.can_edit_queued_text(index, item);
-                                    let send =
-                                        available && self.can_steer_queued(index, item, controls);
-                                    let text = item
-                                        .text
-                                        .lines()
-                                        .find(|line| !line.trim().is_empty())
-                                        .unwrap_or("非文本消息");
+                                    let editable = available && can_take_node_item(item);
+                                    let text = node_item_preview(item).unwrap_or(non_text);
+                                    let entry = QueueEntry::Node(item.entry_id.clone());
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "queue-entry:{}",
+                                            item.entry_id
+                                        )))
                                         .flex()
                                         .w_full()
                                         .min_h(px(34.0))
@@ -981,10 +1386,19 @@ impl Shell {
                                         .pr_1()
                                         .rounded(px(6.0))
                                         .bg(palette.bg)
+                                        .children(self.queue_image_button(
+                                            index,
+                                            entry.clone(),
+                                            node_item_content(item).map_or(0, |content| {
+                                                queued_images(content).count()
+                                            }),
+                                            cx,
+                                        ))
                                         .child(
                                             self.text(text.to_owned(), 13.0, palette.text)
                                                 .flex_1()
                                                 .min_w_0()
+                                                .line_clamp(1)
                                                 .truncate(),
                                         )
                                         .when(item.queue == "steer", |row| {
@@ -1001,21 +1415,21 @@ impl Shell {
                                                 .gap(px(2.0))
                                                 .child(self.queue_row_button(
                                                     index,
-                                                    item,
+                                                    entry.clone(),
                                                     RowAction::Send,
-                                                    send,
+                                                    editable,
                                                     cx,
                                                 ))
                                                 .child(self.queue_row_button(
                                                     index,
-                                                    item,
+                                                    entry.clone(),
                                                     RowAction::Edit,
                                                     editable,
                                                     cx,
                                                 ))
                                                 .child(self.queue_row_button(
                                                     index,
-                                                    item,
+                                                    entry,
                                                     RowAction::Remove,
                                                     available,
                                                     cx,
@@ -1023,63 +1437,13 @@ impl Shell {
                                         )
                                 }),
                         )
-                        .children(deferred.into_iter().flatten().map(|entry| {
-                            let id = entry.id;
-                            div()
-                                .id(("deferred-prompt", id))
-                                .flex()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .min_h(px(34.0))
-                                .px_2()
-                                .rounded(px(6.0))
-                                .bg(palette.bg)
-                                .when(entry.has_attachments, |row| {
-                                    row.child(icon("image", 14.0, palette.muted))
-                                })
-                                .child(
-                                    self.text(entry.label.clone(), 13.0, palette.text)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate(),
-                                )
-                                .when(entry.stage == DeferredStage::Sending, |row| {
-                                    row.child(icon("clock", 14.0, palette.muted))
-                                })
-                                .when(entry.stage == DeferredStage::Paused, |row| {
-                                    row.child(
-                                        self.navigation_tooltip(
-                                            self.navigation_control(
-                                                self.icon_button("retry-deferred", "play", 26.0),
-                                                true,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |shell, _, _, cx| {
-                                                    shell.deferred_row_action(index, id, true, cx)
-                                                }),
-                                            ),
-                                            self.tr("继续发送", "Resume sending"),
-                                        ),
-                                    )
-                                })
-                                .when(entry.stage != DeferredStage::Sending, |row| {
-                                    row.child(
-                                        self.navigation_tooltip(
-                                            self.navigation_control(
-                                                self.icon_button("remove-deferred", "x", 26.0),
-                                                true,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |shell, _, _, cx| {
-                                                    shell.deferred_row_action(index, id, false, cx)
-                                                }),
-                                            ),
-                                            self.tr("移除排队消息", "Remove queued message"),
-                                        ),
-                                    )
-                                })
-                        })),
+                        .children(
+                            deferred
+                                .into_iter()
+                                .flatten()
+                                .filter(|entry| !entry.priority)
+                                .map(|entry| self.deferred_queue_row(index, entry, cx)),
+                        ),
                 )
             })
     }
@@ -1102,35 +1466,64 @@ mod tests {
     }
 
     #[test]
+    fn queue_preview_skips_blank_lines_and_uses_one_line() {
+        assert_eq!(
+            queue_preview_line("\n \t\r\n 第一行 \r\n第二行"),
+            Some("第一行")
+        );
+        assert_eq!(queue_preview_line("\n \t\n"), None);
+    }
+
+    #[test]
+    fn queued_preview_lists_only_supported_images_in_message_order() {
+        let content = json!([
+            {"type": "text", "text": "Two screenshots"},
+            {"type": "image", "mimeType": "image/png", "data": "first"},
+            {"type": "image", "mimeType": "image/webp", "data": ""},
+            {"type": "image", "mimeType": "image/svg+xml", "data": "unsupported"},
+            {"type": "image", "mediaType": "image/jpeg", "data": "second"},
+        ]);
+        let images: Vec<_> = queued_images(&content).collect();
+        assert_eq!(images, [("image/png", "first"), ("image/jpeg", "second")]);
+    }
+
+    #[test]
     fn deferred_prompt_keeps_its_picture_until_the_node_accepts_it() {
         let mut panel = Panel::default();
-        let image = json!({"type":"image", "mimeType":"image/png", "data":"fixture"});
-        panel.deferred.insert(
+        let image = Attachment::inline(
+            "Screenshot.png".into(),
+            PromptBlock::Image {
+                mime_type: "image/png".into(),
+                data: "fixture".into(),
+            },
+        );
+        panel.push_deferred(
             0,
-            VecDeque::from([
-                DeferredPrompt {
-                    id: 1,
-                    input: Prompt::Attachments {
-                        content: json!([image.clone()]),
-                        project_files: None,
-                    },
-                    label: "Screenshot".into(),
-                    has_attachments: true,
-                    stage: DeferredStage::Sending,
-                },
-                DeferredPrompt {
-                    id: 2,
-                    input: Prompt::Text("Next message".into()),
-                    label: "Next message".into(),
-                    has_attachments: false,
-                    stage: DeferredStage::Waiting,
-                },
-            ]),
+            QueuedMessage {
+                text: String::new(),
+                attachments: vec![image],
+            },
+            "Screenshot".into(),
+            false,
+            DeferredStage::Sending,
+        );
+        panel.push_deferred(
+            0,
+            QueuedMessage {
+                text: "Next message".into(),
+                attachments: vec![],
+            },
+            "Next message".into(),
+            false,
+            DeferredStage::Waiting,
         );
         panel.finish_deferred(0, false);
         let entry = &mut panel.deferred.get_mut(&0).unwrap()[0];
         assert_eq!(entry.stage, DeferredStage::Paused);
-        assert!(matches!(&entry.input, Prompt::Attachments { content, .. } if content[0] == image));
+        assert_eq!(
+            entry.message.images().next(),
+            Some(("image/png", "fixture"))
+        );
         entry.stage = DeferredStage::Sending;
         panel.pause_deferred(0);
         panel.finish_deferred(0, true);
@@ -1138,6 +1531,95 @@ mod tests {
         assert_eq!(panel.deferred[&0][0].stage, DeferredStage::Paused);
         panel.finish_deferred(0, true);
         assert_eq!(panel.deferred[&0].len(), 1);
+    }
+
+    #[test]
+    fn node_withdrawal_restores_nested_text_and_images_after_cancel() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            &[20, 40, 60, 255],
+            1,
+            1,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        let item: QueueItem = serde_json::from_value(json!({
+            "entryId":"q", "queue":"followUp", "text":"", "status":"queued",
+            "message":{"type":"message", "message":{"role":"user", "content":[
+                {"type":"text", "text":"Queued text"},
+                {"type":"image", "mimeType":"image/png", "data":STANDARD.encode(png)}
+            ]}}
+        }))
+        .unwrap();
+        let message = QueuedMessage::from_node(&item).unwrap();
+        assert_eq!(node_item_preview(&item), Some("Queued text"));
+        let action = Action::Cancel {
+            entry: item.entry_id,
+            purpose: Cancellation::Restore(message),
+        };
+        for outcome in ["alreadyconsumed", "alreadycleared"] {
+            assert!(matches!(
+                action.admission(response(
+                    "cancel_queued",
+                    json!({"entryId":"q", "outcome":outcome})
+                )),
+                Some(Err(_))
+            ));
+        }
+        assert_eq!(
+            action.admission(response(
+                "cancel_queued",
+                json!({"entryId":"q", "outcome":"cancelled"})
+            )),
+            Some(Ok(Admission::Complete))
+        );
+        let Action::Cancel {
+            purpose: Cancellation::Restore(mut message),
+            ..
+        } = action
+        else {
+            unreachable!()
+        };
+        let mut draft = Draft::default();
+        draft.input.replace(None, "Existing draft");
+        message.restore(&mut draft).unwrap();
+        assert_eq!(draft.input.text, "Existing draft\n\nQueued text");
+        assert_eq!(draft.attachments.len(), 1);
+    }
+
+    #[test]
+    fn next_turn_priority_keeps_inflight_head_and_reorders_waiting_messages() {
+        let mut panel = Panel::default();
+        for (text, stage) in [
+            ("In flight", DeferredStage::Sending),
+            ("First", DeferredStage::Waiting),
+            ("Selected", DeferredStage::Paused),
+        ] {
+            panel.push_deferred(
+                0,
+                QueuedMessage {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+                text.into(),
+                false,
+                stage,
+            );
+        }
+        assert!(!panel.prioritize(0, 1));
+        assert!(panel.prioritize(0, 3));
+        assert_eq!(
+            panel.deferred[&0]
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
+        panel.finish_deferred(0, true);
+        assert!(panel.deferred[&0][0].priority);
+        assert_eq!(panel.deferred[&0][0].stage, DeferredStage::Waiting);
     }
 
     #[test]
@@ -1210,6 +1692,7 @@ mod tests {
             pending_resume: true,
             event: "connection_online".into(),
             tool_call_id: None,
+            compaction_active: None,
             observed_at: std::time::Instant::now(),
         };
         frame.projection.phase = RunPhase::Settled(SettlementOutcome::Interrupted);

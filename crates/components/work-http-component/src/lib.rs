@@ -107,12 +107,21 @@ pub struct Snapshot {
     pub discovery_enabled: Option<bool>,
     #[serde(default)]
     pub web_port: Option<WebPort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_public_url: Option<WebPublicUrl>,
 }
 #[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebPort {
     pub configured: Option<u16>,
     pub listening: Option<u16>,
+    pub overridden: bool,
+    pub restart_required: bool,
+}
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPublicUrl {
+    pub configured: String,
     pub overridden: bool,
     pub restart_required: bool,
 }
@@ -146,6 +155,8 @@ impl Default for Configuration {
 pub struct Configure {
     pub configuration: Option<Configuration>,
     pub new_password: Option<String>,
+    /// Omitted preserves the setting. An empty string clears the saved domain.
+    pub web_public_url: Option<String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -253,7 +264,7 @@ pub fn register(
         true,
         std::sync::Arc::new(move |args, local| {
             let request: Configure = serde_json::from_value(args)
-                .map_err(|_| "Expected listener configuration or newPassword")?;
+                .map_err(|_| "Expected listener configuration, webPublicUrl or newPassword")?;
             configure.configure(request)?;
             let mut snapshot = configure.snapshot();
             snapshot.can_configure = local;

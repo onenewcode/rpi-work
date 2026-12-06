@@ -497,6 +497,19 @@ pub trait NodeApi {
 
     fn snapshot<'a>(&'a self, session_id: &'a str) -> NodeFuture<'a, Snapshot>;
 
+    fn run_timings_page<'a>(
+        &'a self,
+        _session: &'a str,
+        _query: super::RunTimingsQuery,
+    ) -> NodeFuture<'a, super::RunTimingsPage> {
+        Box::pin(async {
+            Err(NodeError::new(
+                NodeErrorKind::Unsupported,
+                "run timings unavailable",
+            ))
+        })
+    }
+
     fn snapshot_with_limit<'a>(
         &'a self,
         session_id: &'a str,

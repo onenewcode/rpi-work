@@ -307,7 +307,7 @@ impl Shell {
             }
         } else if self.editing_sharing_password() {
             if select {
-                self.save_sharing_password(cx);
+                self.save_sharing_settings(cx);
             }
         } else if self.editing_web_port() {
             if select {
@@ -356,14 +356,12 @@ impl Shell {
         match target {
             Target::Session(index) => {
                 self.dismiss_drawer(window);
-                self.inspector_full = false;
                 if self.session != Some(index) {
                     self.select_session(index, cx);
                 }
             }
             Target::Project(index) => {
                 self.dismiss_drawer(window);
-                self.inspector_full = false;
                 self.open_project_welcome(index, window, cx);
             }
             Target::Command(command) => (command.execute)(self, window, cx),

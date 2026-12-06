@@ -13,7 +13,7 @@ use work_core::{ConnectionState, RunPhase};
 use work_viewmodel::session_controls::{PendingRequests, SessionControls};
 use work_viewmodel::session_receipts::{command_admission, interpret_receipt};
 
-use super::{READING_WIDTH, Shell, question::Question, rejected};
+use super::{Shell, question::Question, rejected};
 use crate::data::SessionFrame;
 
 #[derive(Clone)]
@@ -119,7 +119,7 @@ impl Request {
         !self.checking && matches!(self.stage, Stage::Unknown(Some(_)))
     }
 
-    fn stopping(&self) -> bool {
+    pub(super) fn stopping(&self) -> bool {
         !self.settled
             && matches!(self.action, Action::Abort)
             && matches!(self.stage, Stage::Sending | Stage::Accepted)
@@ -202,6 +202,14 @@ impl Shell {
                     RunPhase::Ready | RunPhase::Settled(_)
                 )
             })
+    }
+
+    pub(super) fn stop_from_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.navigation_keyboard_enabled() || !self.can_abort(&self.session_controls()) {
+            return false;
+        }
+        self.start_control(self.session, Action::Abort, cx);
+        true
     }
 
     pub(super) fn start_control(
@@ -372,14 +380,15 @@ impl Shell {
 
     pub(super) fn run_button(
         &self,
+        has_content: bool,
         can_send: bool,
         controls: &SessionControls,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
-        let can_abort = self.can_abort(controls);
-        let enabled = can_send || can_abort;
-        let stop = controls.busy && !can_send;
+        let stop = controls.busy && !has_content;
+        let can_abort = stop && self.can_abort(controls);
+        let enabled = if stop { can_abort } else { can_send };
         let session = self.session;
         let stopping = stop
             && (self
@@ -397,11 +406,7 @@ impl Shell {
             .justify_center()
             .size(px(28.0))
             .rounded_full()
-            .bg(if can_send {
-                palette.text
-            } else {
-                palette.hover
-            })
+            .bg(if stop { palette.hover } else { palette.text })
             .when(stopping, |button| {
                 button.child(
                     crate::icons::icon("spinner", 15.0, palette.muted).with_animation(
@@ -419,7 +424,7 @@ impl Shell {
                 button.child(crate::icons::icon(
                     if stop { "square" } else { "arrow-up" },
                     15.0,
-                    if can_send {
+                    if !stop {
                         palette.bg
                     } else if can_abort {
                         palette.text
@@ -443,11 +448,11 @@ impl Shell {
                     }))
             });
         let label = if stopping {
-            "正在停止…"
+            self.tr("正在停止…", "Stopping…")
         } else if stop {
-            "停止运行"
+            self.tr("停止运行（Esc）", "Stop Run (Esc)")
         } else {
-            "发送"
+            self.tr("发送", "Send")
         };
         self.navigation_tooltip(button, label)
     }
@@ -465,12 +470,23 @@ impl Shell {
             .max_h(px(158.0))
             .overflow_y_scroll()
             .w_full()
-            .max_w(px(READING_WIDTH))
             .children(
                 self.frame
                     .iter()
                     .flat_map(|frame| &frame.dialogs)
+                    .filter(|dialog| {
+                        !self
+                            .question
+                            .as_ref()
+                            .zip(session)
+                            .is_some_and(|(question, session)| {
+                                question.current(session, std::slice::from_ref(dialog))
+                            })
+                    })
                     .map(|dialog| {
+                        if let Some(preview) = Question::preview(dialog) {
+                            return self.pending_question_card(dialog, preview, reply, cx);
+                        }
                         let ui = &dialog.ui;
                         let title = ui
                             .question
@@ -478,7 +494,6 @@ impl Shell {
                             .or(ui.message.as_deref())
                             .unwrap_or("等待会话回复");
                         let mut options = options(dialog).peekable();
-                        let question = Question::supported(dialog);
                         div()
                             .id(gpui::SharedString::from(format!(
                                 "approval-{}",
@@ -502,18 +517,7 @@ impl Shell {
                                     card.child(self.text(detail.clone(), 12.0, palette.muted))
                                 },
                             )
-                            .when(question, |card| {
-                                let dialog = dialog.clone();
-                                card.child(self.button("answer-question", "编辑回答").when(
-                                    reply,
-                                    |button| {
-                                        button.on_click(cx.listener(move |shell, _, window, cx| {
-                                            shell.open_question(dialog.clone(), window, cx);
-                                        }))
-                                    },
-                                ))
-                            })
-                            .when(!question && options.peek().is_none(), |card| {
+                            .when(options.peek().is_none(), |card| {
                                 card.child(self.text(
                                     "此请求暂无可直接提交的单选项",
                                     12.0,
@@ -611,6 +615,7 @@ mod tests {
             pending_resume: false,
             event: "agent_end".into(),
             tool_call_id: None,
+            compaction_active: None,
             observed_at: std::time::Instant::now(),
         };
         let mut request = Request {

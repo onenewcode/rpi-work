@@ -369,14 +369,21 @@ async fn perform(
         )
         .into_response());
     }
+    let parts: Vec<_> = path.split('/').collect();
+    let w = &state.workspace;
+    if let ("POST", ["sessions", id, "run-timings", "query"]) = (method.as_str(), parts.as_slice())
+    {
+        let request: work_node_api::api::RunTimingsQuery = serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid run timings query".into()))?;
+        let page = w.run_timings_page(id, request).await?;
+        return Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response());
+    }
     let body: Value = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid JSON".into()))?
     };
-    let parts: Vec<_> = path.split('/').collect();
-    let w = &state.workspace;
     let path_query = query.get("path").map_or("", String::as_str);
     let value = match (method.as_str(), parts.as_slice()) {
         ("POST", ["local", "control-session"]) if state.security.is_control() => {
@@ -388,6 +395,20 @@ async fn perform(
         ("POST", ["local", "projects", id, "file"]) if state.security.is_control() => {
             w.save_project_file(id, typed_body(&body)?).await?;
             return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        ("GET", ["local", "projects", id, "git"]) if state.security.is_control() => {
+            json!(w.project_git(id).await?)
+        }
+        ("POST", ["local", "projects", id, "git", "action"]) if state.security.is_control() => {
+            json!(w.project_git_action(id, typed_body(&body)?).await?)
+        }
+        ("POST", ["local", "projects", id, "git", "draft"]) if state.security.is_control() => {
+            #[derive(serde::Deserialize)]
+            struct DraftRequest {
+                model: Option<(String, String)>,
+            }
+            let request: DraftRequest = typed_body(&body)?;
+            json!(w.project_git_draft(id, request.model).await?)
         }
         ("GET", ["health"]) => {
             json!({"ok":true,"service":"rpi-work-desktop","version":env!("CARGO_PKG_VERSION"),"protocol":"rpi","nodeId":state.node_id,"sharingEnabled":state.sharing.enabled()})
@@ -564,6 +585,10 @@ async fn perform(
                     .await?
             )
         }
+        ("POST", ["portal", "install"]) => {
+            json!(w.portal_install_global(typed_body(&body)?).await?)
+        }
+        ("GET", ["native-resources"]) => json!(w.native_global_catalog().await?),
         ("POST", ["projects", id, "portal", "install"]) => {
             json!(w.portal_install(id, typed_body(&body)?).await?)
         }

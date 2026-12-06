@@ -2,7 +2,7 @@ use super::{ResourceTab, Shell, install::resource_install_rejected};
 use crate::shell::InstallFeedback;
 use crate::shell::feature_entries::matches_extension_name;
 use gpui::prelude::*;
-use gpui::{Context, Div, FocusHandle, FontWeight, Task, Window, div, point, px};
+use gpui::{Context, Div, FocusHandle, FontWeight, Pixels, Point, Task, Window, div, point, px};
 use work_core::api::{
     NativeCatalog, NativeKind, NativeResource, NativeScope, PortalCatalog, PortalInstall,
     PortalPackage, PortalQuery,
@@ -27,22 +27,33 @@ pub(super) struct Install {
 #[derive(Clone)]
 struct InstallTarget {
     node: String,
-    project: String,
+    project: Option<String>,
     scope: NativeScope,
     kind: NativeKind,
-    release: String,
+    entry: PortalPackage,
     destination: String,
 }
 
 impl InstallTarget {
+    fn matches(&self, entry: &PortalPackage) -> bool {
+        self.entry.kind == entry.kind
+            && self.entry.name == entry.name
+            && self.entry.version == entry.version
+            && self.entry.repository == entry.repository
+    }
+
+    fn release(&self) -> String {
+        format!("{} v{}", self.entry.name, self.entry.version)
+    }
+
     fn visible_from(&self, shell: &Shell) -> bool {
         self.node == shell.navigation_node_key()
-            && shell
-                .project
-                .and_then(|index| shell.snapshot.projects.get(index))
-                .is_some_and(|selected| {
-                    self.scope == NativeScope::Global || selected.id == self.project
-                })
+            && self.project.as_deref().is_none_or(|project| {
+                shell
+                    .project
+                    .and_then(|index| shell.snapshot.projects.get(index))
+                    .is_some_and(|selected| selected.id == project)
+            })
     }
 }
 
@@ -51,6 +62,8 @@ pub(super) struct Review {
     back: FocusHandle,
     kind: NativeKind,
     scope: NativeScope,
+    submitted: bool,
+    list_offset: Point<Pixels>,
 }
 
 impl ResourceTab {
@@ -61,10 +74,6 @@ impl ResourceTab {
             Self::Skills => Some("skill"),
             Self::Plugins => None,
         }
-    }
-
-    fn portal_install_kind(self) -> Option<NativeKind> {
-        self.kind().filter(|kind| *kind != NativeKind::Skill)
     }
 }
 
@@ -220,16 +229,15 @@ impl Shell {
         if catalog.items.is_empty() {
             body = body.child(self.text("官网目录没有匹配的资源。", 14.0, palette.muted));
         }
-        body.when(
-            self.project.is_some() && self.resource_tab != Some(ResourceTab::Skills),
-            |body| match &self.resource_settings.catalog {
+        body.when(self.project.is_some(), |body| {
+            match &self.resource_settings.catalog {
                 None => body.child(self.text("正在核对已安装资源…", 13.0, palette.muted)),
                 Some(Err(())) => {
                     body.child(self.text("无法确认已安装资源。", 13.0, palette.danger))
                 }
                 Some(Ok(_)) => body,
-            },
-        )
+            }
+        })
         .child({
             let columns = (width / 510.0).floor().clamp(1.0, 3.0);
             let gap = 8.0;
@@ -239,7 +247,12 @@ impl Shell {
                 .flex_wrap()
                 .gap(px(gap))
                 .children(catalog.items.iter().map(|entry| {
-                    self.portal_row(entry, cx)
+                    div()
+                        .id(gpui::SharedString::from(entry.name.clone()))
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(self.portal_row(entry, cx).flex_grow())
                         .when(columns == 1.0, |card| card.w_full())
                         .when(columns > 1.0, |card| card.w(px(card_width)))
                 }))
@@ -294,94 +307,124 @@ impl Shell {
     fn portal_row(&self, entry: &PortalPackage, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let description = portal_description(entry, self.tr("zh", "en") == "zh");
-        let install_kind = self.resource_tab.and_then(ResourceTab::portal_install_kind);
+        let install_kind = self.resource_tab.and_then(ResourceTab::kind);
         let installed = install_kind.and_then(|kind| self.portal_installed(entry, kind));
-        let header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x_2()
-            .gap_y_1()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_baseline()
-                    .gap_2()
-                    .child(
-                        self.text(entry.name.clone(), 15.0, palette.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
-                    )
-                    .child(self.text(format!("v{}", entry.version), 12.0, palette.muted)),
+        let available = entry.build_mode == "prebuilt"
+            && self.resource_tab.and_then(ResourceTab::portal_kind) == Some(entry.kind.as_str());
+        let can_install = self.portal_install_ready();
+        let install = &self.resource_settings.portal_install;
+        let feedback = if install
+            .pending
+            .as_ref()
+            .is_some_and(|(target, _)| target.matches(entry))
+        {
+            Some(InstallFeedback::Working)
+        } else {
+            install
+                .result
+                .as_ref()
+                .filter(|(target, _, _)| target.matches(entry))
+                .map(|(_, feedback, _)| *feedback)
+        };
+        let action = (available && feedback != Some(InstallFeedback::Working)).then(|| {
+            let (label, shape) = if installed.is_some() {
+                (self.tr("安装位置", "Locations"), "chevron-right")
+            } else {
+                (self.tr("安装", "Install"), "plus")
+            };
+            let reviewed = entry.clone();
+            self.catalog_action_button(
+                gpui::SharedString::from(format!("portal-install-{}", entry.name)),
+                label,
+                shape,
+                can_install,
             )
-            .when_some(installed, |row, resource| {
-                let label = match resource.facts["version"].as_str() {
-                    Some(version) if !version.is_empty() && version != entry.version => {
-                        format!("已安装 v{version}")
-                    }
-                    _ => "已安装".into(),
-                };
-                row.child(self.text(label, 13.0, palette.success).flex_none())
+            .when(can_install, |button| {
+                button.on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.review_portal(reviewed.clone(), false, window, cx);
+                }))
             })
-            .when(
-                install_kind.is_some() && entry.build_mode != "prebuilt" && installed.is_none(),
-                |row| row.child(self.text("无在线安装包", 13.0, palette.muted)),
+        });
+        let progress = feedback.map(|feedback| {
+            let entry = entry.clone();
+            self.catalog_progress_button("portal-progress", feedback, install.checking)
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.review_portal(entry.clone(), true, window, cx);
+                }))
+        });
+        let actions = (action.is_some() || progress.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .children(progress)
+                .children(action)
+                .into_any_element()
+        });
+        self.catalog_card(
+            &entry.name,
+            &entry.version,
+            installed.map(|resource| resource.facts["version"].as_str().unwrap_or_default()),
+            actions,
+        )
+        .when_some(description, |card, description| {
+            card.child(
+                self.navigation_tooltip(
+                    div().id("catalog-description").child(
+                        self.text(description.to_owned(), 13.0, palette.muted)
+                            .line_height(px(19.0))
+                            .line_clamp(2),
+                    ),
+                    description.to_owned(),
+                ),
             )
-            .when(
-                install_kind.is_some()
-                    && entry.build_mode == "prebuilt"
-                    && self.portal_install_ready(),
-                |row| {
-                    let reviewed = entry.clone();
-                    row.child(
-                        self.button(
-                            gpui::SharedString::from(format!("portal-install-{}", entry.name)),
-                            if installed.is_some() {
-                                "选择安装位置"
-                            } else {
-                                "安装"
-                            },
-                        )
-                        .flex_none()
-                        .tab_index(0)
-                        .on_click(cx.listener(
-                            move |shell, _, window, cx| {
-                                shell.review_portal(reviewed.clone(), window, cx)
-                            },
-                        )),
-                    )
-                },
-            );
-        div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(palette.line)
-            .child(header)
-            .when_some(description, |card, description| {
-                card.child(self.text(description.to_owned(), 13.0, palette.muted))
-            })
+        })
+        .when(!available && installed.is_none(), |card| {
+            card.child(self.text(
+                self.tr("无在线安装包", "No online release"),
+                12.0,
+                palette.muted,
+            ))
+        })
     }
 
-    fn review_portal(&mut self, entry: PortalPackage, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self.resource_tab.and_then(ResourceTab::portal_install_kind) else {
+    fn review_portal(
+        &mut self,
+        entry: PortalPackage,
+        details: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.resource_tab else {
             return;
         };
-        if !self.portal_install_ready() || entry.build_mode != "prebuilt" {
+        let Some(kind) = tab.kind() else {
+            return;
+        };
+        let install = &self.resource_settings.portal_install;
+        let target = install
+            .pending
+            .as_ref()
+            .map(|(target, _)| target)
+            .or_else(|| install.result.as_ref().map(|(target, _, _)| target))
+            .filter(|target| target.matches(&entry));
+        if tab.portal_kind() != Some(entry.kind.as_str()) {
             return;
         }
-        self.begin_resource_destination(window, cx);
-        let scope = if kind == NativeKind::Package {
-            NativeScope::Global
+        let scope = if details {
+            let Some(target) = target else { return };
+            target.scope
         } else {
-            NativeScope::Project
+            if entry.build_mode != "prebuilt" || !self.portal_install_ready() {
+                return;
+            }
+            let scope = match kind {
+                NativeKind::Extension if self.project.is_some() => NativeScope::Project,
+                _ => NativeScope::Global,
+            };
+            self.begin_resource_destination_for(scope, window, cx);
+            scope
         };
         let back = cx.focus_handle();
         back.focus(window);
@@ -390,6 +433,8 @@ impl Shell {
             back,
             kind,
             scope,
+            submitted: details,
+            list_offset: self.resource_settings.scroll.offset(),
         });
         self.resource_settings
             .scroll
@@ -402,10 +447,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.resource_settings.portal.form.take().is_none() {
+        let Some(form) = self.resource_settings.portal.form.take() else {
             return false;
-        }
+        };
         self.resource_settings.destination = None;
+        self.resource_settings.scroll.set_offset(form.list_offset);
         self.resource_search.focus.focus(window);
         cx.notify();
         true
@@ -418,11 +464,12 @@ impl Shell {
             .resource_settings
             .destination
             .as_ref()
-            .and_then(|picker| picker.selected());
+            .and_then(|picker| picker.portal_target(form.scope));
         let installed = target.as_ref().is_some_and(|target| {
             installed_offer(target.catalog, &form.entry, form.kind, Some(form.scope)).is_some()
         });
-        let can_install = self.portal_install_ready() && target.is_some() && !installed;
+        let can_install =
+            !form.submitted && self.portal_install_ready() && target.is_some() && !installed;
         let form_kind = form.kind;
         let body = div()
             .flex()
@@ -430,58 +477,80 @@ impl Shell {
             .gap_4()
             .min_w_0()
             .child(
-                self.button("portal-back", "返回官网目录")
-                    .track_focus(&form.back)
-                    .tab_index(0)
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        shell.cancel_portal_install(window, cx);
-                    })),
-            )
-            .child(
                 self.text(format!("安装 {}", form.entry.name), 23.0, palette.text)
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(self.text(format!("版本 {}", form.entry.version), 14.0, palette.text))
             .child(self.text(form.entry.repository.clone(), 14.0, palette.muted))
-            .children(self.resource_destination(cx))
-            .child(
-                div().flex().gap_2().children(
-                    [
-                        (NativeScope::Project, "所选项目"),
-                        (NativeScope::Global, "节点全局"),
-                    ]
-                    .map(|(scope, label)| {
+            .when(!form.submitted, |body| {
+                let scope_control = div().flex().items_center().gap_2()
+                    .child(self.text(self.tr("安装范围", "Install Scope"), 13.0, palette.text).w(px(100.0)).flex_none())
+                    .children([
+                        (NativeScope::Project, self.tr("所选项目", "Selected Project")),
+                        (NativeScope::Global, self.tr("节点全局", "Node Global")),
+                    ].map(|(scope, label)| {
                         self.button(label, label)
                             .tab_index(0)
                             .when(form.scope == scope, |button| button.bg(palette.subtle))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 if let Some(review) = &mut shell.resource_settings.portal.form {
                                     review.scope = scope;
+                                    shell.set_destination_scope(scope, cx);
                                     cx.notify();
                                 }
                             }))
-                    }),
-                ),
-            )
+                    }));
+                body.children(self.resource_destination_with_scope(Some(scope_control), cx))
+            })
+            .when(form.submitted, |body| {
+                body.children(self.portal_install_status(|target| target.matches(&form.entry)))
+            })
             .when(installed, |form| {
                 form.child(self.text("此安装位置已有同名资源。", 13.0, palette.success))
             })
             .when(can_install, |form| {
-                let guidance = if form_kind == NativeKind::Extension {
-                    "确认信任此来源后，节点将下载并安装该版本。安装可能重新连接空闲会话，旧版运行时未保存的模型和思考等级可能恢复为默认值。"
-                } else {
-                    "确认信任此来源后，节点将下载并安装该版本。"
+                let guidance = match form_kind {
+                    NativeKind::Extension => "确认信任此来源后，节点将下载并安装该版本。安装可能重新连接空闲会话，旧版运行时未保存的模型和思考等级可能恢复为默认值。",
+                    NativeKind::Skill => self.tr(
+                        "节点将下载并安装此技能包。安装后可在「Packages → 已安装」查看。",
+                        "The node will download and install this skill bundle. Find it under Packages → Installed.",
+                    ),
+                    NativeKind::Package => "确认信任此来源后，节点将下载并安装该版本。",
                 };
                 form.child(self.text(guidance, 13.0, palette.muted))
             });
-        let actions = self.resource_form_actions().child(
-            self.resource_confirm_button("portal-confirm", "信任并安装", can_install)
+        let actions = self
+            .resource_form_actions()
+            .child(
+                self.dialog_button(
+                    "portal-back",
+                    self.tr("返回官网目录", "Back to Online Catalog"),
+                    true,
+                    false,
+                )
+                .h(px(32.0))
+                .px_3()
+                .track_focus(&form.back)
+                .tab_index(0)
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.cancel_portal_install(window, cx);
+                })),
+            )
+            .child(
+                self.resource_confirm_button(
+                    "portal-confirm",
+                    self.tr("信任并安装", "Trust and Install"),
+                    can_install,
+                )
+                .h(px(32.0))
+                .px_3()
+                .text_xs()
                 .when(can_install, |button| {
                     button.on_click(
                         cx.listener(|shell, _, window, cx| shell.submit_portal_install(window, cx)),
                     )
                 }),
-        );
+            );
         (body, actions)
     }
 
@@ -490,42 +559,47 @@ impl Shell {
             return;
         }
         let panel = &mut self.resource_settings;
-        let (Some(node), Some(review), Some(selected)) = (
-            &self.node,
-            panel.portal.form.as_ref(),
-            panel
-                .destination
-                .as_ref()
-                .and_then(|picker| picker.selected()),
-        ) else {
+        let (Some(node), Some(review)) = (&self.node, panel.portal.form.as_ref()) else {
             return;
         };
-        if installed_offer(
-            selected.catalog,
-            &review.entry,
-            review.kind,
-            Some(review.scope),
-        )
-        .is_some()
+        let Some(selected) = panel
+            .destination
+            .as_ref()
+            .and_then(|picker| picker.portal_target(review.scope))
+        else {
+            return;
+        };
+        if review.submitted
+            || installed_offer(
+                selected.catalog,
+                &review.entry,
+                review.kind,
+                Some(review.scope),
+            )
+            .is_some()
         {
             return;
         }
-        let project = selected.project.to_owned();
+        let project = selected.project.map(str::to_owned);
         let node_key = selected.node.to_owned();
         let client = selected.client.clone();
-        let destination = selected.label(review.scope);
-        let review = panel.portal.form.take().unwrap();
-        panel.destination = None;
+        let destination = selected.label;
         let kind = review.kind;
         let scope = review.scope;
-        let name = review.entry.name;
-        let version = review.entry.version;
+        let entry = review.entry.clone();
+        let name = entry.name.clone();
+        let version = entry.version.clone();
+        let repository = entry.repository.clone();
+        let review = panel.portal.form.as_mut().unwrap();
+        review.submitted = true;
+        review.back.focus(window);
+        panel.destination = None;
         let target = InstallTarget {
             node: node_key,
             project: project.clone(),
             scope,
             kind,
-            release: format!("{name} v{version}"),
+            entry,
             destination,
         };
         let (checking, phase) = tokio::sync::oneshot::channel();
@@ -535,9 +609,9 @@ impl Shell {
             PortalInstall {
                 name: name.clone(),
                 version: version.clone(),
-                repository: review.entry.repository,
+                repository,
                 scope,
-                kind: (kind == NativeKind::Package).then_some(kind),
+                kind: (kind != NativeKind::Extension).then_some(kind),
                 trusted: true,
             },
             checking,
@@ -554,7 +628,7 @@ impl Shell {
                 Ok((receipt, observed)) => (Some(receipt), observed),
                 Err(_) => (None, None),
             };
-            let release = &target.release;
+            let release = target.release();
             let (feedback, message) = match receipt.as_ref() {
                 Some(Ok(receipt))
                     if receipt.native.observation["data"]["outcome"] == "inUse"
@@ -589,7 +663,12 @@ impl Shell {
                         && observed.as_ref().is_some_and(|catalog| {
                             catalog.resources.iter().any(|resource| {
                                 resource.scope == scope
-                                    && matches_release(resource, kind, &name, &version)
+                                    && matches_release(
+                                        resource,
+                                        installed_kind(kind),
+                                        &name,
+                                        &version,
+                                    )
                             })
                         }) =>
                 {
@@ -609,7 +688,9 @@ impl Shell {
                 let same_project = shell
                     .project
                     .and_then(|index| shell.snapshot.projects.get(index))
-                    .is_some_and(|selected| selected.id == target.project);
+                    .is_some_and(|selected| {
+                        target.project.as_deref() == Some(selected.id.as_str())
+                    });
                 let released = receipt.as_ref().and_then(|receipt| receipt.as_ref().ok());
                 if target.node == shell.navigation_node_key()
                     && released.is_some_and(|receipt| {
@@ -635,13 +716,31 @@ impl Shell {
             pending: Some((pending_target, task)),
             ..Install::default()
         };
-        self.resource_search.focus.focus(window);
         cx.notify();
     }
 
     pub(super) fn portal_install_notice(&self) -> Option<Div> {
+        self.portal_install_status(|target| {
+            self.resource_tab.and_then(ResourceTab::kind) == Some(target.kind)
+                && (!self.portal_open()
+                    || !self
+                        .resource_settings
+                        .portal
+                        .catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.as_ref().ok())
+                        .is_some_and(|catalog| {
+                            catalog.items.iter().any(|entry| target.matches(entry))
+                        }))
+        })
+        .map(|notice| notice.mb_3())
+    }
+
+    fn portal_install_status(&self, matches: impl Fn(&InstallTarget) -> bool) -> Option<Div> {
         let install = &self.resource_settings.portal_install;
-        let (target, message, feedback) = if let Some((target, _)) = &install.pending {
+        let (target, message, feedback) = if let Some((target, _)) = &install.pending
+            && matches(target)
+        {
             let stage = if install.checking {
                 "正在核对节点目录"
             } else {
@@ -649,21 +748,21 @@ impl Shell {
             };
             (
                 target,
-                format!("{stage} · {}", target.release),
+                format!("{stage} · {}", target.release()),
                 InstallFeedback::Working,
             )
         } else {
             let (target, feedback, message) = install.result.as_ref()?;
-            if self.resource_tab.and_then(ResourceTab::kind) != Some(target.kind) {
-                return None;
-            }
             (target, message.clone(), *feedback)
         };
-        let message = format!("{message}\n{}", target.destination);
-        Some(
-            self.install_feedback("portal-install-status", message, feedback)
-                .mb_3(),
-        )
+        matches(target).then(|| {
+            self.resource_install_progress(
+                "portal-install-status",
+                format!("{message}\n{}", target.destination),
+                feedback,
+                install.checking,
+            )
+        })
     }
 }
 
@@ -708,12 +807,20 @@ fn portal_description(entry: &PortalPackage, chinese: bool) -> Option<&str> {
         .find(|description| !description.is_empty())
 }
 
+fn installed_kind(kind: NativeKind) -> NativeKind {
+    match kind {
+        NativeKind::Skill | NativeKind::Package => NativeKind::Package,
+        NativeKind::Extension => NativeKind::Extension,
+    }
+}
+
 fn installed_offer<'a>(
     catalog: &'a NativeCatalog,
     entry: &PortalPackage,
     kind: NativeKind,
     scope: Option<NativeScope>,
 ) -> Option<&'a NativeResource> {
+    let kind = installed_kind(kind);
     let normalized_name = entry.name.replace('_', "-").to_ascii_lowercase();
     catalog.resources.iter().find(|resource| {
         resource.kind == kind
@@ -741,6 +848,49 @@ fn matches_release(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn skill_offer_matches_an_installed_bundle_in_the_selected_scope() {
+        let entry: PortalPackage = serde_json::from_value(json!({
+            "name": "rpi-skills-rust",
+            "version": "0.1.4",
+            "type": "skill",
+            "repository": "https://github.com/pi-rust/rpi-skills"
+        }))
+        .unwrap();
+        let mut catalog = NativeCatalog {
+            protects_saved_references: true,
+            profile: json!({}),
+            diagnostics: vec![],
+            resources: vec![NativeResource {
+                reference: "bundle".into(),
+                scope: NativeScope::Global,
+                kind: NativeKind::Package,
+                name: entry.name.clone(),
+                facts: json!({"installed": true, "version": entry.version}),
+            }],
+        };
+        assert!(
+            installed_offer(
+                &catalog,
+                &entry,
+                NativeKind::Skill,
+                Some(NativeScope::Global)
+            )
+            .is_some()
+        );
+        assert!(
+            installed_offer(
+                &catalog,
+                &entry,
+                NativeKind::Skill,
+                Some(NativeScope::Project)
+            )
+            .is_none()
+        );
+        catalog.resources[0].kind = NativeKind::Skill;
+        assert!(installed_offer(&catalog, &entry, NativeKind::Skill, None).is_none());
+    }
 
     #[test]
     fn installed_extension_description_prefers_node_copy_and_matches_legacy_names() {

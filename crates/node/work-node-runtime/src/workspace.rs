@@ -1239,6 +1239,24 @@ impl LocalWorkspace {
         let service = self.session_service(session_id)?;
         decode(service::snapshot(&service, session_id.into()).await)
     }
+    pub async fn run_timings_page(
+        &self,
+        session: &str,
+        query: work_node_api::api::RunTimingsQuery,
+    ) -> Result<work_node_api::api::RunTimingsPage, WorkspaceError> {
+        let _lease = self.inner.lifecycle.read().await;
+        local(self.lock().map(|_| ()))?;
+        if self.contains_agent_session(session)? {
+            return Err(unsupported("run_timings", "acp"));
+        }
+        let service = self.session_service(session)?;
+        let query = service::RunTimingsQuery {
+            entry_ids: query.entry_ids,
+            cursor: query.cursor,
+        };
+        decode(service::run_timings(&service, session.into(), query).await)
+    }
+
     pub async fn tool_program_children(
         &self,
         session_id: &str,

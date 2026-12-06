@@ -35,8 +35,8 @@ impl WorkClient {
         session_id: &str,
         query: ToolProgramChildrenQuery,
     ) -> Result<ToolProgramChildPage, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{session_id}/tool-program/children/query"),
+        self.post_url(
+            self.session_url(session_id, &["tool-program", "children", "query"])?,
             serde_json::to_value(children_query(query))?,
         )
         .await
@@ -47,8 +47,8 @@ impl WorkClient {
         session_id: &str,
         query: ToolProgramPhasesQuery,
     ) -> Result<ToolProgramPhasePage, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{session_id}/tool-program/phases/query"),
+        self.post_url(
+            self.session_url(session_id, &["tool-program", "phases", "query"])?,
             serde_json::to_value(ToolProgramPhasesQuery {
                 children: children_query(query.children),
                 ..query
@@ -71,8 +71,8 @@ impl WorkClient {
             },
             ..query
         };
-        self.post(
-            &format!("api/v1/sessions/{session_id}/tool-program/body/query"),
+        self.post_url(
+            self.session_url(session_id, &["tool-program", "body", "query"])?,
             serde_json::to_value(query)?,
         )
         .await
@@ -91,8 +91,8 @@ impl WorkClient {
             }),
             phase_limit: DEFAULT_CHILD_LIMIT,
         };
-        self.post(
-            &format!("api/v1/sessions/{session_id}/tool-program/snapshot"),
+        self.post_url(
+            self.session_url(session_id, &["tool-program", "snapshot"])?,
             serde_json::to_value(request)?,
         )
         .await

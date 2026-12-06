@@ -20,10 +20,18 @@ pub(super) struct Share {
     pub(super) open: bool,
     pub(super) trigger: FocusHandle,
     pub(super) scope: FocusHandle,
+    #[cfg(target_os = "macos")]
+    background: Option<BackgroundEntry>,
     pending: Option<Task<()>>,
     ready: Option<(String, Qr)>,
     expiry: Option<Task<()>>,
     error: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+struct BackgroundEntry {
+    previous_focus: Option<gpui::WeakFocusHandle>,
+    waiting_for_status: bool,
 }
 
 impl Share {
@@ -32,10 +40,23 @@ impl Share {
             open: false,
             trigger: cx.focus_handle(),
             scope: cx.focus_handle(),
+            #[cfg(target_os = "macos")]
+            background: None,
             pending: None,
             ready: None,
             expiry: None,
             error: None,
+        }
+    }
+
+    pub(super) fn is_background(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.background.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
         }
     }
 }
@@ -251,6 +272,79 @@ fn authorization_payload(
 }
 
 impl Shell {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_local_workbench(&self) -> bool {
+        self.node.as_ref().is_some_and(crate::data::Node::is_local)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show_background_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.node_share.is_background() {
+            self.node_share.scope.focus(window);
+            return;
+        }
+        self.reset_node_share();
+        self.node_share.open = true;
+        self.node_share.background = Some(BackgroundEntry {
+            previous_focus: window.focused(cx).map(|focus| focus.downgrade()),
+            waiting_for_status: self.is_local_workbench() && !self.local_node_unavailable(),
+        });
+        self.input_dragging = false;
+        self.node_share.scope.focus(window);
+        self.refresh_local_sharing(None, cx);
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn background_sharing_loaded(&mut self, cx: &mut Context<Self>) {
+        if self
+            .node_share
+            .background
+            .as_mut()
+            .is_some_and(|entry| std::mem::take(&mut entry.waiting_for_status))
+        {
+            self.request_node_qr(cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn enter_background_mode(
+        &mut self,
+        open_web: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.node_share.is_background()
+            || !self.is_local_workbench()
+            || self.local_node_unavailable()
+        {
+            return;
+        }
+        let web = if open_web {
+            let Ok(url) = self.local_web_address() else {
+                return;
+            };
+            Some(url)
+        } else {
+            None
+        };
+        if crate::macos::enter_background(window) {
+            self.close_node_share(window, cx);
+            if let Some(url) = web {
+                cx.open_url(&url);
+            }
+        } else {
+            self.node_share.error = Some(
+                self.tr(
+                    "系统菜单栏入口不可用，工作窗口仍保持打开。",
+                    "The menu bar item is unavailable. The workbench remains open.",
+                )
+                .into(),
+            );
+            cx.notify();
+        }
+    }
+
     pub(super) fn show_node_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_node_share();
         self.node_share.open = true;
@@ -261,6 +355,10 @@ impl Shell {
     pub(super) fn reset_node_share(&mut self) {
         let share = &mut self.node_share;
         share.open = false;
+        #[cfg(target_os = "macos")]
+        {
+            share.background = None;
+        }
         share.pending = None;
         share.ready = None;
         share.expiry = None;
@@ -272,6 +370,18 @@ impl Shell {
     }
 
     pub(super) fn close_node_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(entry) = self.node_share.background.take() {
+            self.reset_node_share();
+            self.input_dragging = false;
+            if let Some(focus) = entry.previous_focus.and_then(|focus| focus.upgrade()) {
+                focus.focus(window);
+            } else {
+                self.focus_composer(window);
+            }
+            cx.notify();
+            return;
+        }
         self.reset_node_share();
         self.input_dragging = false;
         self.node_share.trigger.focus(window);
@@ -279,6 +389,12 @@ impl Shell {
     }
 
     fn generate_node_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.prevent_default();
+        self.node_share.scope.focus(window);
+        self.request_node_qr(cx);
+    }
+
+    fn request_node_qr(&mut self, cx: &mut Context<Self>) {
         if !self.node_share.open || self.node_share.ready.is_some() || self.node_share_busy() {
             return;
         }
@@ -289,9 +405,7 @@ impl Shell {
         let expected = expected.to_owned();
         let issuance = node.issue_mobile_authorization(address.clone());
         self.node_share.error = None;
-        window.prevent_default();
-        self.node_share.scope.focus(window);
-        self.node_share.pending = Some(cx.spawn_in(window, async move |this, cx| {
+        self.node_share.pending = Some(cx.spawn(async move |this, cx| {
             let result = issuance
                 .await
                 .unwrap_or_else(|_| Err("无法签发授权。".into()))
@@ -303,29 +417,32 @@ impl Shell {
                         .map(|code| (code, expiry))
                         .map_err(|_| "无法生成授权二维码。".into())
                 });
-            let _ = cx.update(|window, cx| {
-                let _ = this.update(cx, |shell, cx| {
-                    shell.node_share.pending = None;
-                    match result {
-                        Ok((code, expiry)) => {
-                            shell.node_share.ready = Some((address, code));
-                            shell.node_share.scope.focus(window);
-                            let delay = Duration::from_secs(expiry.saturating_sub(unix_seconds()));
-                            let timer = cx.background_executor().timer(delay);
-                            shell.node_share.expiry = Some(cx.spawn(async move |this, cx| {
-                                timer.await;
-                                let _ = this.update(cx, |shell, cx| {
-                                    shell.node_share.ready = None;
-                                    shell.node_share.error =
-                                        Some("授权已过期，请重新签发。".into());
-                                    cx.notify();
-                                });
-                            }));
-                        }
-                        Err(error) => shell.node_share.error = Some(error),
+            let _ = this.update(cx, |shell, cx| {
+                shell.node_share.pending = None;
+                match result {
+                    Ok((code, expiry)) => {
+                        shell.node_share.ready = Some((address, code));
+                        let delay = Duration::from_secs(expiry.saturating_sub(unix_seconds()));
+                        let timer = cx.background_executor().timer(delay);
+                        shell.node_share.expiry = Some(cx.spawn(async move |this, cx| {
+                            timer.await;
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.node_share.ready = None;
+                                shell.node_share.error = Some(
+                                    shell
+                                        .tr(
+                                            "授权已过期，请重新签发。",
+                                            "The code expired. Generate a new one.",
+                                        )
+                                        .into(),
+                                );
+                                cx.notify();
+                            });
+                        }));
                     }
-                    cx.notify();
-                });
+                    Err(error) => shell.node_share.error = Some(error),
+                }
+                cx.notify();
             });
         }));
         cx.notify();
@@ -336,12 +453,20 @@ impl Shell {
         let share = &self.node_share;
         let busy = self.node_share_busy();
         let ready = share.ready.is_some();
+        let background = share.is_background();
         let target = self.app_authorization_target();
         let can_issue = target.is_some() && !busy;
-        let summary = self.tr(
+        let summary = if background {
+            self.tr(
+                "隐藏工作窗口后，本机节点和当前任务会继续运行。可从系统菜单栏恢复桌面。",
+                "The local node and current tasks continue while the window is hidden. Restore the desktop from the menu bar.",
+            )
+        } else {
+            self.tr(
             "用手机 WorkrPi 扫码，或在桌面 WorkrPi 导入二维码图片。授权仅可使用一次，最多有效两分钟。",
             "Scan in WorkrPi on your phone, or import a QR image in WorkrPi on desktop. The code can be used once and expires within two minutes.",
-        );
+        )
+        };
         let dialog = div()
             .id("node-share-dialog")
             .track_focus(&share.scope)
@@ -350,6 +475,32 @@ impl Shell {
             .tab_group()
             .on_key_down(
                 cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
+                    if shell.node_share.is_background() && event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        shell.close_node_share(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if shell.node_share.is_background() && event.keystroke.key == "tab"
+                        && !event.keystroke.modifiers.platform
+                        && !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.alt
+                    {
+                        let initial = window.focused(cx);
+                        loop {
+                            if event.keystroke.modifiers.shift {
+                                window.focus_prev();
+                            } else {
+                                window.focus_next();
+                            }
+                            if shell.node_share.scope.contains_focused(window, cx) || window.focused(cx) == initial {
+                                break;
+                            }
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     if shell.node_share.scope.is_focused(window)
                         && event.keystroke.key == "enter"
                         && !event.is_held
@@ -374,16 +525,24 @@ impl Shell {
             .bg(palette.bg)
             .shadow_lg()
             .child(
-                self.text(self.tr("扫码授权", "QR Authorization"), 17.0, palette.text)
+                self.text(if background {
+                    self.tr("后台模式", "Background Mode")
+                } else {
+                    self.tr("扫码授权", "QR Authorization")
+                }, 17.0, palette.text)
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(self.text(summary, 13.0, palette.muted))
             .when_some(share.ready.as_ref(), |dialog, (address, code)| {
                 dialog
+                    .when(background, |dialog| dialog.child(self.text(self.tr(
+                        "用手机 WorkrPi 扫码连接。授权仅可使用一次，最多有效两分钟。",
+                        "Scan in WorkrPi on your phone. This single-use code expires within two minutes.",
+                    ), 13.0, palette.muted)))
                     .child(code.element(px(208.0)))
                     .child(self.text(address.clone(), 12.0, palette.muted).truncate())
             })
-            .when(!ready, |dialog| match target {
+            .when(!ready && !background, |dialog| match target {
                 Some((address, _)) => dialog
                     .child(self.text(
                         self.tr("授权 HTTPS 地址", "Authorization HTTPS Address"),
@@ -403,7 +562,7 @@ impl Shell {
             .when_some(share.error.as_ref(), |dialog, error| {
                 dialog.child(self.text(error.clone(), 13.0, palette.danger))
             })
-            .child(
+            .when(!background, |dialog| dialog.child(
                 div()
                     .flex()
                     .justify_end()
@@ -439,7 +598,11 @@ impl Shell {
                                 }),
                         )
                     }),
-            );
+            ));
+        #[cfg(target_os = "macos")]
+        let dialog = dialog.when(background, |dialog| {
+            dialog.child(self.background_controls(cx))
+        });
         div()
             .id("node-share-scrim")
             .absolute()
@@ -451,6 +614,154 @@ impl Shell {
             .justify_center()
             .p_4()
             .child(dialog)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn background_controls(&self, cx: &Context<Self>) -> gpui::Div {
+        let palette = self.palette;
+        let local = self.is_local_workbench() && !self.local_node_unavailable();
+        let checking = self.sharing_status_pending();
+        let issuing = self.node_share_busy();
+        let target = self.app_authorization_target();
+        let web = self.local_web_address();
+        let web_qr = web
+            .as_ref()
+            .ok()
+            .filter(|url| !checking && target.is_none() && normalize_address(url, true).is_ok())
+            .and_then(|url| Qr::encode(url).ok());
+        let unavailable = if checking || issuing {
+            Some(self.tr("正在准备连接入口…", "Preparing connection options…"))
+        } else if !local {
+            Some(self.tr(
+                "请在本机节点的工作窗口中进入后台模式。",
+                "Enter Background Mode from the local workbench.",
+            ))
+        } else if target.is_none() && web_qr.is_none() {
+            Some(self.tr(
+                "手机扫码需要在「工作协同」中开启「允许 WorkrPi 连接」。",
+                "Enable Allow WorkrPi Connections in Collaboration to connect by phone.",
+            ))
+        } else {
+            None
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(unavailable, |body, message| {
+                body.child(self.text(message, 13.0, palette.muted))
+            })
+            .when_some(web_qr, |body, code| {
+                body.child(self.text(
+                    self.tr(
+                        "用手机相机扫码，在浏览器打开工作台。",
+                        "Scan with your phone camera to open the workbench in a browser.",
+                    ),
+                    13.0,
+                    palette.muted,
+                ))
+                .child(code.element(px(208.0)))
+            })
+            .when_some(web.as_ref().ok().filter(|_| !checking), |body, url| {
+                body.child(
+                    self.text(url.clone(), 12.0, palette.muted)
+                        .line_clamp(1)
+                        .truncate(),
+                )
+            })
+            .when_some(
+                web.as_ref().err().filter(|_| local && !checking),
+                |body, reason| body.child(self.text((*reason).to_owned(), 12.0, palette.muted)),
+            )
+            .when(
+                local && !checking && (target.is_none() || web.is_err()),
+                |body| {
+                    body.child(
+                        div().flex().child(
+                            self.button(
+                                "background-collaboration-settings",
+                                self.tr("工作协同设置", "Collaboration Settings"),
+                            )
+                            .tab_index(0)
+                            .focus(|button| button.bg(palette.hover))
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| {
+                                    shell.close_node_share(window, cx);
+                                    shell.open_collaboration_settings(window, cx);
+                                },
+                            )),
+                        ),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        self.dialog_button(
+                            "cancel-background-mode",
+                            self.tr("取消", "Cancel"),
+                            true,
+                            false,
+                        )
+                        .tab_index(0)
+                        .on_click(
+                            cx.listener(|shell, _, window, cx| shell.close_node_share(window, cx)),
+                        ),
+                    )
+                    .when(
+                        target.is_some() && !issuing && self.node_share.ready.is_none(),
+                        |row| {
+                            row.child(
+                                self.dialog_button(
+                                    "refresh-background-qr",
+                                    self.tr("生成二维码", "Generate QR Code"),
+                                    true,
+                                    false,
+                                )
+                                .tab_index(0)
+                                .on_click(cx.listener(
+                                    |shell, _, window, cx| shell.generate_node_qr(window, cx),
+                                )),
+                            )
+                        },
+                    )
+                    .when(web.is_ok() && !checking, |row| {
+                        row.child(
+                            self.dialog_button(
+                                "background-open-web",
+                                self.tr("打开 Web 并进入后台", "Open Web and Go to Background"),
+                                true,
+                                false,
+                            )
+                            .tab_index(0)
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| {
+                                    shell.enter_background_mode(true, window, cx)
+                                },
+                            )),
+                        )
+                    })
+                    .when(local, |row| {
+                        row.child(
+                            self.dialog_button(
+                                "confirm-background-mode",
+                                self.tr("进入后台", "Go to Background"),
+                                true,
+                                true,
+                            )
+                            .tab_index(0)
+                            .on_click(cx.listener(
+                                |shell, _, window, cx| {
+                                    shell.enter_background_mode(false, window, cx)
+                                },
+                            )),
+                        )
+                    }),
+            )
     }
 }
 

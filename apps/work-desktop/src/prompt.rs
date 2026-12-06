@@ -1,7 +1,7 @@
 use rpi_extcore::prompt::{PromptBlock, PromptContent};
 use serde_json::Value;
 use work_core::api::realtime::OperationRef;
-use work_core::{ConnectionState, RunPhase};
+use work_core::{ConnectionState, RunPhase, SettlementOutcome};
 use work_viewmodel::{diff_view::DraftFeedback, session_controls::PendingRequests};
 
 use crate::shell::{
@@ -48,6 +48,7 @@ pub struct Draft {
     pub notice: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct SubmittedDraft {
     revision: u64,
     last_feedback: Option<u64>,
@@ -71,38 +72,56 @@ enum Stage {
 
 impl Draft {
     pub fn add_attachments(&mut self, mut files: Vec<Attachment>) {
+        self.attachment_notice = self.try_add_attachments(&mut files).err();
+    }
+
+    pub(crate) fn try_add_attachments(
+        &mut self,
+        files: &mut Vec<Attachment>,
+    ) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
         if self.attachments.len() + files.len() >= rpi_extcore::prompt::MAX_CONTENT_BLOCKS {
-            self.attachment_notice = Some("每条消息最多添加 63 个附件。".into());
-            return;
+            return Err("每条消息最多添加 63 个附件。".into());
         }
         if self
             .attachments
             .iter()
-            .chain(&files)
+            .chain(files.iter())
             .map(Attachment::project_bytes)
             .sum::<usize>()
             > MAX_PROJECT_TOTAL
         {
-            self.attachment_notice = Some("项目附件总大小超过 48 MiB。".into());
-            return;
+            return Err("项目附件总大小超过 48 MiB。".into());
         }
-        // Ensure the whole selection fits the real ordered content contract before editing the draft.
         let blocks = self
             .attachments
             .iter()
-            .chain(&files)
+            .chain(files.iter())
             .map(|file| file.block.clone())
             .collect();
-        if let Err(error) = PromptContent::new(blocks) {
-            self.attachment_notice = Some(error);
-            return;
-        }
-        for file in &mut files {
+        PromptContent::new(blocks)?;
+        for file in files.iter_mut() {
             self.next_attachment += 1;
             file.id = self.next_attachment;
         }
-        self.attachments.append(&mut files);
+        self.attachments.append(files);
+        Ok(())
+    }
+
+    pub(crate) fn load_sent_message(&mut self, text: &str, attachments: Vec<Attachment>) {
+        let end = self.input.text.encode_utf16().count();
+        self.input.replace(Some(0..end), text);
+        self.attachments.clear();
+        self.references.clear();
+        self.feedback.clear();
         self.attachment_notice = None;
+        if !attachments.is_empty() {
+            self.add_attachments(attachments);
+        }
+        self.confirm_restored_delivery = false;
+        self.notice = None;
     }
 
     pub(crate) fn restore_queued(&mut self, data: &Value) -> bool {
@@ -232,13 +251,17 @@ impl Draft {
             && self.message_size() > MAX_DRAFT
     }
 
+    pub fn has_content(&self) -> bool {
+        self.input.has_content()
+            || !self.references.is_empty()
+            || !self.feedback.is_empty()
+            || !self.attachments.is_empty()
+    }
+
     pub fn can_send(&self) -> bool {
         !self.confirm_restored_delivery
             && self.input.is_committed()
-            && (self.input.can_send()
-                || !self.references.is_empty()
-                || !self.feedback.is_empty()
-                || !self.attachments.is_empty())
+            && self.has_content()
             && !self.message_over_limit()
     }
 
@@ -350,7 +373,14 @@ impl Draft {
             return;
         }
         let terminal = matches!(phase, RunPhase::Settled(_));
-        if request.saw_activity
+        // Native /compact can settle without an assistant message or agent_start.
+        let compact_settled = request.kind == "compact"
+            && event == "agent_settled"
+            && matches!(
+                phase,
+                RunPhase::Settled(SettlementOutcome::Compacted | SettlementOutcome::Declined)
+            );
+        if (request.saw_activity || compact_settled)
             && terminal
             && matches!(event, "agent_settled" | "connection_online" | "")
         {
@@ -373,6 +403,28 @@ mod tests {
 
     const ONLINE: ConnectionState = ConnectionState::Online;
     const COMPLETED: RunPhase = RunPhase::Settled(SettlementOutcome::Completed);
+
+    #[test]
+    fn draft_content_is_independent_of_send_admission() {
+        let mut draft = Draft::default();
+        draft.input.replace(None, " \n\t");
+        assert!(!draft.has_content());
+        draft.input.replace(None, "next message");
+        draft.confirm_restored_delivery = true;
+        assert!(draft.has_content());
+        assert!(!draft.can_send());
+    }
+
+    #[test]
+    fn manual_compaction_can_settle_without_streamed_activity() {
+        for outcome in [SettlementOutcome::Compacted, SettlementOutcome::Declined] {
+            let mut draft = Draft::default();
+            draft.begin(false, "compact");
+            draft.observe("agent_settled", &RunPhase::Settled(outcome), &ONLINE);
+            draft.accept();
+            assert!(draft.request_kind().is_none());
+        }
+    }
 
     #[test]
     fn acceptance_requires_new_activity_and_settlement() {
@@ -443,6 +495,23 @@ mod tests {
         draft.accept();
         assert_eq!(draft.attachments.len(), 1);
         assert_eq!(draft.attachments[0].name, "later");
+    }
+
+    #[test]
+    fn loading_a_sent_text_message_replaces_the_draft_without_an_attachment_error() {
+        let mut draft = Draft::default();
+        draft.input.replace(None, "另一个草稿");
+        assert!(draft.add_file_reference("src/old.rs"));
+        draft.attachment_notice = Some("old error".into());
+        draft.confirm_restored_delivery = true;
+
+        draft.load_sent_message("发送过的消息", vec![]);
+
+        assert_eq!(draft.message(), "发送过的消息");
+        assert!(draft.references.is_empty());
+        assert!(draft.attachment_notice.is_none());
+        assert!(draft.can_send());
+        assert!(!draft.pending().submitting);
     }
 
     #[test]

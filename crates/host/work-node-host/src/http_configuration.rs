@@ -9,6 +9,8 @@ use work_http_component::{Configuration, Configure};
 pub(super) struct Saved {
     pub configuration: Option<Configuration>,
     pub password_digest: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_public_url: Option<String>,
 }
 pub(super) fn normalize(mut configuration: Configuration) -> Result<Configuration, String> {
     let bind = configuration
@@ -20,6 +22,23 @@ pub(super) fn normalize(mut configuration: Configuration) -> Result<Configuratio
         configuration.public_url = work_node_service::public_address(&configuration.public_url)?.0;
     }
     Ok(configuration)
+}
+fn normalize_web_public_url(value: &str) -> Result<String, String> {
+    if value.len() > 2048
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("Web 公网地址过长或包含无效字符。".into());
+    }
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let (url, authority) = work_node_service::public_address(value)?;
+    if !url.starts_with("https://") || authority.ends_with(":0") {
+        return Err("Web 公网地址必须使用 HTTPS 和有效端口。".into());
+    }
+    Ok(url)
 }
 fn read(path: &Path) -> Result<Option<Saved>, String> {
     match std::fs::symlink_metadata(path) {
@@ -37,13 +56,36 @@ pub(super) fn load(path: &Path) -> Result<Option<Saved>, String> {
         return Ok(None);
     };
     saved.configuration = saved.configuration.map(normalize).transpose()?;
+    saved.web_public_url = saved
+        .web_public_url
+        .as_deref()
+        .map(normalize_web_public_url)
+        .transpose()?;
     Ok(Some(saved))
 }
-pub(super) fn save(path: &Path, request: Configure) -> Result<Option<Configuration>, String> {
+pub(super) fn save(path: &Path, request: Configure) -> Result<Saved, String> {
+    if request.configuration.is_none()
+        && request.new_password.is_none()
+        && request.web_public_url.is_none()
+    {
+        return Err("请填写要保存的节点设置".into());
+    }
+    let previous = match read(path) {
+        Ok(saved) => saved,
+        Err(_) if request.configuration.is_some() && request.web_public_url.is_none() => None,
+        Err(error) => return Err(error),
+    };
     let configuration = match request.configuration {
         Some(configuration) => Some(normalize(configuration)?),
-        None if request.new_password.is_some() => read(path)?.and_then(|saved| saved.configuration),
-        None => return Err("请填写要保存的节点设置".into()),
+        None => previous
+            .as_ref()
+            .and_then(|saved| saved.configuration.clone()),
+    };
+    let web_public_url = match request.web_public_url {
+        Some(url) => Some(normalize_web_public_url(&url)?).filter(|url| !url.is_empty()),
+        None => previous
+            .as_ref()
+            .and_then(|saved| saved.web_public_url.clone()),
     };
     let password_digest = if let Some(password) = request.new_password {
         if password.is_empty() || password.len() > 512 {
@@ -51,11 +93,12 @@ pub(super) fn save(path: &Path, request: Configure) -> Result<Option<Configurati
         }
         Some(Sha256::digest(password.as_bytes()).into())
     } else {
-        read(path).ok().flatten().and_then(|s| s.password_digest)
+        previous.and_then(|saved| saved.password_digest)
     };
     let saved = Saved {
-        configuration: configuration.clone(),
+        configuration,
         password_digest,
+        web_public_url,
     };
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法定位 HTTP 设置目录")?)
         .map_err(|_| "无法保存 HTTP 设置")?;
@@ -70,7 +113,7 @@ pub(super) fn save(path: &Path, request: Configure) -> Result<Option<Configurati
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|_| "无法保存 HTTP 设置")?;
     temp.persist(path).map_err(|_| "无法更新 HTTP 设置")?;
-    Ok(configuration)
+    Ok(saved)
 }
 #[cfg(test)]
 mod tests {
@@ -89,6 +132,7 @@ mod tests {
             Configure {
                 configuration: Some(config.clone()),
                 new_password: Some("fixture-private-only".into()),
+                web_public_url: None,
             },
         )
         .unwrap();
@@ -102,7 +146,8 @@ mod tests {
                 &path,
                 Configure {
                     configuration: Some(invalid),
-                    new_password: None
+                    new_password: None,
+                    web_public_url: None,
                 }
             )
             .is_err()
@@ -113,10 +158,52 @@ mod tests {
             Configure {
                 configuration: Some(config),
                 new_password: None,
+                web_public_url: None,
             },
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn web_domain_can_be_saved_and_cleared_independently_of_the_password() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("http.json");
+        let configure = |value| save(&path, serde_json::from_value(value).unwrap());
+        configure(
+            serde_json::json!({"newPassword":"fixture-password", "configuration":{
+                "bind":"127.0.0.1", "port":13031, "publicUrl":""
+            }}),
+        )
+        .unwrap();
+        let saved =
+            configure(serde_json::json!({"webPublicUrl":"https://Work.Example.com:443"})).unwrap();
+        assert_eq!(
+            saved.web_public_url.as_deref(),
+            Some("https://work.example.com/")
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        for url in [
+            "http://work.example.com",
+            "https://localhost",
+            "https://work.example.com:0",
+            "https://work.example.com/path",
+            "https://user@work.example.com",
+            "https://work.example.com?token=fixture",
+        ] {
+            assert!(
+                configure(serde_json::json!({"webPublicUrl":url, "newPassword":"other"})).is_err(),
+                "{url}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let replaced =
+            configure(serde_json::json!({"newPassword":"second-fixture-password"})).unwrap();
+        assert_eq!(replaced.web_public_url, saved.web_public_url);
+        let cleared = configure(serde_json::json!({"webPublicUrl":""})).unwrap();
+        assert_eq!(cleared.configuration, saved.configuration);
+        assert_eq!(cleared.password_digest, replaced.password_digest);
+        assert!(load(&path).unwrap().unwrap().web_public_url.is_none());
     }
 
     #[test]
@@ -135,6 +222,7 @@ mod tests {
                     Configure {
                         configuration: Some(config.clone()),
                         new_password: None,
+                        web_public_url: None,
                     },
                 )
                 .unwrap();

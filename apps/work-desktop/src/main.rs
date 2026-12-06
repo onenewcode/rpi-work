@@ -210,7 +210,7 @@ fn help() -> String {
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or(env!("CARGO_BIN_NAME"));
     format!(
-        "{name} —— GPUI 工作台\n\
+        "{PRODUCT_NAME} 桌面工作台\n\
 用法：{name} [--sample | --connect HTTP(S)_ORIGIN]\n\
 默认：检测 rpi 并打开本机工作区。\n\
 --sample：打开布局样例。\n\

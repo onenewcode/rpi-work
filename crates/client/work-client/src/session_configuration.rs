@@ -1,5 +1,5 @@
 //! Typed session configuration access; failures never fall back to native RPC.
-use crate::{ClientError, SessionConfiguration, WorkClient, WorkspaceClient};
+use crate::{ClientError, SessionConfiguration, WorkClient, WorkspaceClient, realtime_mutation};
 use serde_json::{Value, json};
 
 impl WorkClient {
@@ -7,7 +7,7 @@ impl WorkClient {
         &self,
         id: &str,
     ) -> Result<SessionConfiguration, ClientError> {
-        self.get(&format!("api/v1/sessions/{id}/configuration"))
+        self.get_url(self.session_url(id, &["configuration"])?)
             .await
     }
 
@@ -17,19 +17,13 @@ impl WorkClient {
         config_id: &str,
         value: Value,
     ) -> Result<Value, ClientError> {
-        let payload = json!({"configId": config_id, "value": value});
-        if let Some(value) = self
-            .try_realtime_mutation(
-                id,
-                work_core::api::realtime::RealtimeOperationKind::SetConfiguration,
-                &payload,
-            )
-            .await?
-        {
-            return Ok(value);
-        }
-        self.post(&format!("api/v1/sessions/{id}/configuration"), payload)
-            .await
+        realtime_mutation(
+            self,
+            id,
+            work_core::api::realtime::RealtimeOperationKind::SetConfiguration,
+            json!({"configId": config_id, "value": value}),
+        )
+        .await
     }
 }
 

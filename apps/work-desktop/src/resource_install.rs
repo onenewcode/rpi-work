@@ -250,6 +250,7 @@ pub(super) struct Form {
     field: Field,
     query: String,
     error: Option<&'static str>,
+    submitted: Option<gpui::FocusHandle>,
 }
 
 impl Shell {
@@ -295,6 +296,7 @@ impl Shell {
         self.resource_settings
             .install_form
             .as_ref()
+            .filter(|form| form.submitted.is_none())
             .map(|form| form.field.label())
     }
 
@@ -306,7 +308,7 @@ impl Shell {
         let Some(form) = self.resource_settings.install_form.as_ref() else {
             return;
         };
-        if form.action == Action::Remove {
+        if form.action == Action::Remove || form.submitted.is_some() {
             return;
         }
         match form.field {
@@ -325,7 +327,10 @@ impl Shell {
         let Some(form) = self.resource_settings.install_form.as_mut() else {
             return;
         };
-        if !self.resource_search.buffer.is_committed() || form.field == field {
+        if !self.resource_search.buffer.is_committed()
+            || form.field == field
+            || form.submitted.is_some()
+        {
             return;
         }
         form.values[form.field.index()] = self.resource_search.buffer.text.clone();
@@ -378,6 +383,7 @@ impl Shell {
             field: Field::Name,
             query: self.resource_search.buffer.text.clone(),
             error: None,
+            submitted: None,
         });
         self.resource_search.clear();
         self.resource_settings
@@ -423,6 +429,7 @@ impl Shell {
             field: Field::Source,
             query,
             error: None,
+            submitted: None,
         });
         self.resource_settings
             .scroll
@@ -488,7 +495,9 @@ impl Shell {
     }
 
     pub(super) fn resource_install_in_progress(&self) -> bool {
-        self.resource_settings.install.pending.is_some() || self.portal_install_pending()
+        self.resource_settings.install.pending.is_some()
+            || self.portal_install_pending()
+            || self.plugin_install_pending()
     }
 
     fn can_install_resource(&self) -> bool {
@@ -509,6 +518,9 @@ impl Shell {
         let Some(form) = &mut panel.install_form else {
             return;
         };
+        if form.submitted.is_some() {
+            return;
+        }
         let (project, client, catalog, destination) = if let Some(picker) = &panel.destination {
             let Some(target) = picker.selected() else {
                 return;
@@ -611,7 +623,15 @@ impl Shell {
         };
         let (checking, phase) = tokio::sync::oneshot::channel();
         let write = node.manage_native_resource(client, project.id, request, checking);
-        self.cancel_resource_install(window, cx);
+        if form.action == Action::Install {
+            let back = cx.focus_handle();
+            back.focus(window);
+            form.submitted = Some(back);
+            panel.destination = None;
+            panel.scroll.set_offset(point(px(0.0), px(0.0)));
+        } else {
+            self.cancel_resource_install(window, cx);
+        }
         self.resource_settings.install.notice = None;
         self.resource_settings.install.checking = false;
         let pending_target = target.clone();
@@ -759,13 +779,57 @@ impl Shell {
             None => message,
         };
         Some(
-            self.install_feedback("native-install-status", message, feedback)
-                .mb_3(),
+            if target.action == Action::Install {
+                self.resource_install_progress(
+                    "native-install-status",
+                    message,
+                    feedback,
+                    activity.checking,
+                )
+            } else {
+                self.install_feedback("native-install-status", message, feedback)
+            }
+            .mb_3(),
         )
     }
 
     pub(super) fn resource_install_form(&self, form: &Form, cx: &mut Context<Self>) -> (Div, Div) {
         let palette = self.palette;
+        if let Some(back) = &form.submitted {
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .max_w(px(620.0))
+                .child(
+                    self.text(form.action.label(form.kind), 22.0, palette.text)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .children(self.resource_install_notice(Some(form.kind)));
+            let actions = self
+                .resource_form_actions()
+                .child(
+                    self.dialog_button(
+                        "back-after-resource-install",
+                        self.tr("返回", "Back"),
+                        true,
+                        false,
+                    )
+                    .h(px(44.0))
+                    .px_4()
+                    .tab_index(0)
+                    .track_focus(back)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.cancel_resource_install(window, cx);
+                    })),
+                )
+                .child(self.resource_confirm_button(
+                    "confirm-resource-install",
+                    form.action.confirm(),
+                    false,
+                ));
+            return (body, actions);
+        }
         let can_confirm = !self.resource_install_in_progress()
             && self.resource_search.buffer.is_committed()
             && self.resource_settings.destination.as_ref().map_or_else(

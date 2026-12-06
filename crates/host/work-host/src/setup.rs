@@ -808,7 +808,10 @@ async fn supports_node_modes(runtime: &Path, modes: &[&str]) -> bool {
     let Ok(library) = installed_library() else {
         return false;
     };
-    let mut command = Command::from(extension_command(runtime, &library));
+    let Ok(command) = extension_command(runtime, &library) else {
+        return false;
+    };
+    let mut command = Command::from(command);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     command

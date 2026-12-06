@@ -51,6 +51,7 @@ fn native_attachments_keep_order_and_tool_ownership_without_serializing_payloads
     let [ActivityItem::Tool { block, .. }] = items.as_slice() else {
         panic!("expected one tool")
     };
+    assert_eq!(block.result_message, Some(2));
     for (refs, data) in [
         (user, "user-payload"),
         (video, "video-payload"),
@@ -351,6 +352,44 @@ fn history_tools_survive_projection_absorption_and_result_is_not_assistant_prose
     assert_eq!(value["parts"][1]["text"], "explanation");
 }
 #[test]
+fn desktop_resolves_tool_arguments_from_the_original_history_only_when_needed() {
+    let history = [json!({"role":"assistant", "content":[
+        {"type":"toolCall","id":"a","name":"read","arguments":{"path":"README.md"}},
+        {"type":"toolCall","id":"b","name":"bash","input":"pwd"},
+        {"type":"toolCall","id":"c","name":"list"},
+    ]})];
+    let rows = TranscriptOrder::default().update("scope", &history, &[]);
+    let native = present_with_history_refs(
+        &rows,
+        &history,
+        &[],
+        None,
+        None,
+        PendingRequests::default(),
+        |_, _| false,
+    );
+    let [Part::Activity { items, .. }] = native.parts.as_slice() else {
+        panic!("expected one activity group");
+    };
+    let expected = [r#"{"path":"README.md"}"#, "pwd", ""];
+    assert_eq!(items.len(), expected.len());
+    for (item, expected) in items.iter().zip(expected) {
+        let ActivityItem::Tool { block, .. } = item else {
+            panic!("expected a tool call");
+        };
+        assert!(block.arguments.is_empty());
+        assert_eq!(block.display_arguments(&history), expected);
+    }
+    let wire = view(&history, &[], RunPhase::Ready, PendingRequests::default());
+    for (index, expected) in expected.iter().enumerate() {
+        assert_eq!(
+            wire["parts"][0]["items"][index]["block"]["arguments"],
+            *expected
+        );
+    }
+}
+
+#[test]
 fn history_call_without_result_has_unknown_not_running_or_success_status() {
     let history = [
         json!({"id":"message","role":"assistant","content":[{"type":"toolCall","id":"call","name":"read","arguments":{}}]}),
@@ -422,9 +461,10 @@ fn failure_cancellation_unknown_and_running_items_keep_attention_even_after_comp
 }
 
 #[test]
-fn fork_anchors_require_canonical_assistant_history() {
+fn fork_anchors_require_canonical_message_history() {
     let history = [
         json!({"entryId":"prompt","role":"user","content":"question"}),
+        json!({"entryId":"pending-user","__rpiClientAnonymousId":true,"role":"user","content":"unresolved prompt"}),
         json!({"entryId":"pending","__rpiClientAnonymousId":true,"role":"assistant","content":"unresolved"}),
         json!({"entryId":"previous","__rpiClientAnonymousId":true,"__rpiClientCanonicalId":"committed","role":"assistant","content":"reconciled"}),
     ];
@@ -439,10 +479,12 @@ fn fork_anchors_require_canonical_assistant_history() {
         PendingRequests::default(),
     );
     let parts = result["parts"].as_array().unwrap();
-    assert_eq!(parts.len(), 4);
-    assert_eq!(parts[2]["forkEntryId"], "committed");
-    assert_eq!(parts[2]["ratingEntryId"], "committed");
-    for index in [0, 1, 3] {
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts[0]["forkEntryId"], "prompt");
+    assert!(parts[0].get("ratingEntryId").is_none());
+    assert_eq!(parts[3]["forkEntryId"], "committed");
+    assert_eq!(parts[3]["ratingEntryId"], "committed");
+    for index in [1, 2, 4] {
         assert!(parts[index].get("forkEntryId").is_none());
         assert!(parts[index].get("ratingEntryId").is_none());
     }

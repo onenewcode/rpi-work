@@ -138,7 +138,7 @@ impl Shell {
                 .is_some_and(|access| access.descriptor.identity.protocol == "rpi")
     }
 
-    pub(super) fn supports_reply_fork(&self) -> bool {
+    pub(super) fn supports_message_fork(&self) -> bool {
         self.frame
             .as_ref()
             .and_then(|frame| frame.access.as_ref())
@@ -150,12 +150,19 @@ impl Shell {
             return;
         };
         if let Some(id) = anchor.as_deref()
-            && !(self.supports_reply_fork()
-                && self.frame.as_ref().is_some_and(|frame| {
-                    frame.history.iter().any(|entry| {
-                        entry["role"] == "assistant" && canonical_entry_id(entry) == Some(id)
+            && !(self.supports_message_fork()
+                && self
+                    .user_history
+                    .context
+                    .as_deref()
+                    .map_or(self.transcript_history.as_slice(), |page| {
+                        page.messages.as_slice()
                     })
-                }))
+                    .iter()
+                    .any(|entry| {
+                        matches!(entry["role"].as_str(), Some("user" | "assistant"))
+                            && canonical_entry_id(entry) == Some(id)
+                    }))
         {
             return;
         }
@@ -241,7 +248,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn fork_reply_button(
+    pub(super) fn fork_message_button(
         &self,
         key: &str,
         anchor: &str,
@@ -249,18 +256,20 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let anchor = anchor.to_owned();
-        let palette = self.palette;
+        let session = self.session;
         let button = self
-            .reply_action(
-                gpui::SharedString::from(format!("fork-reply/{key}")),
+            .message_action(
+                gpui::SharedString::from(format!("fork-message/{key}")),
                 progress,
             )
-            .child(icon("git-branch", 15.0, palette.muted))
+            .child(icon("git-branch", 15.0, self.palette.muted))
             .on_click(cx.listener(move |shell, _, window, cx| {
-                shell.focus_composer(window);
-                shell.start_fork(Some(anchor.clone()), cx);
+                if shell.session == session {
+                    shell.focus_composer(window);
+                    shell.start_fork(Some(anchor.clone()), cx);
+                }
             }));
-        self.navigation_tooltip(button, "从此处开始新对话")
+        self.navigation_tooltip(button, self.tr("从此处开始新对话", "Fork from Here"))
     }
 
     pub(super) fn fork_status(&self, cx: &Context<Self>) -> Option<Div> {

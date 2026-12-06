@@ -5,6 +5,8 @@
 pub(crate) mod attachments;
 #[path = "browser.rs"]
 mod browser;
+#[path = "btw.rs"]
+mod btw;
 #[path = "changelog.rs"]
 mod changelog;
 #[path = "chat_integrations.rs"]
@@ -15,6 +17,8 @@ mod collaboration;
 mod composer_commands;
 #[path = "composer_config.rs"]
 pub(crate) mod composer_config;
+#[path = "composer_error.rs"]
+mod composer_error;
 #[path = "plugins/mod.rs"]
 mod desktop_plugins;
 #[path = "draft_storage.rs"]
@@ -29,8 +33,8 @@ mod file_format;
 mod file_reference;
 #[path = "git_plugin.rs"]
 pub(crate) mod git_plugin;
-#[path = "help.rs"]
-mod help;
+#[path = "message_actions.rs"]
+mod message_actions;
 #[path = "message_attachments.rs"]
 mod message_attachments;
 #[path = "message_queue.rs"]
@@ -79,12 +83,18 @@ pub(crate) mod startup;
 mod static_html;
 #[path = "text_selection.rs"]
 mod text_selection;
+#[path = "tool_preview.rs"]
+mod tool_preview;
 #[path = "tool_timing.rs"]
 mod tool_timing;
 #[path = "transcript.rs"]
 mod transcript;
+#[path = "transcript_history.rs"]
+mod transcript_history;
 #[path = "transcript_search.rs"]
 mod transcript_search;
+#[path = "turn_timing.rs"]
+mod turn_timing;
 #[path = "user_history.rs"]
 mod user_history;
 #[path = "search.rs"]
@@ -97,9 +107,9 @@ use std::time::{Duration, Instant};
 
 use desktop_plugins::Input as PluginInput;
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
-    FontWeight, Hsla, MouseButton, MouseMoveEvent, ScrollHandle, SharedString, Task, Window,
-    WindowControlArea, div, img, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, AnyView, ClipboardItem, Context, CursorStyle, Div, Entity,
+    FocusHandle, FontWeight, Hsla, MouseButton, MouseMoveEvent, ScrollHandle, SharedString, Task,
+    Window, WindowControlArea, div, img, prelude::*, px, relative,
 };
 use rpi_extcore::reply::ReplyKind;
 use serde_json::Value;
@@ -110,7 +120,7 @@ use work_viewmodel::conversation::transcript_view::{
     self, ActivityItem, ContentRef, Part, ToolView,
 };
 use work_viewmodel::conversation::{markdown, tool_display};
-use work_viewmodel::observability::metrics::{percent, tokens};
+use work_viewmodel::observability::metrics::{grouped, percent, tokens};
 use work_viewmodel::session_controls::{
     PendingRequests, SessionControls, SessionObservation, UNSETTLED_REASON, controls,
 };
@@ -153,6 +163,7 @@ const PROGRESS_REPLY_GROUP: &str = "progress-reply";
 const COMPACT_NAVIGATION_WIDTH: f32 = 700.0;
 const EXPANDED_NAVIGATION_WIDTH: f32 = 1200.0;
 const NAVIGATION_WIDTH: f32 = 275.0;
+const MIN_NAVIGATION_WIDTH: f32 = 220.0;
 const WORKBENCH_RAIL_WIDTH: f32 = 42.0;
 const MIN_DOCKED_CHAT_WIDTH: f32 = 600.0;
 const MIN_INSPECTOR_WIDTH: f32 = 320.0;
@@ -181,6 +192,41 @@ impl NavigationLayout {
 enum Overlay {
     Navigation,
     Inspector,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sidebar {
+    Navigation,
+    Inspector,
+    FileTree,
+}
+
+#[derive(Clone, Copy)]
+struct SidebarResize {
+    side: Sidebar,
+    pointer_x: f32,
+    width: f32,
+}
+
+impl SidebarResize {
+    fn width_at(self, pointer_x: f32) -> f32 {
+        let delta = pointer_x - self.pointer_x;
+        (self.width
+            + match self.side {
+                Sidebar::Navigation | Sidebar::FileTree => delta,
+                Sidebar::Inspector => -delta,
+            })
+        .round()
+    }
+}
+
+fn navigation_width_limit(window_width: f32, keep_inspector: bool) -> f32 {
+    let available = window_width - WORKBENCH_RAIL_WIDTH - MIN_DOCKED_CHAT_WIDTH;
+    if keep_inspector && available >= MIN_NAVIGATION_WIDTH + MIN_INSPECTOR_WIDTH {
+        available - MIN_INSPECTOR_WIDTH
+    } else {
+        available.max(NAVIGATION_WIDTH)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -233,6 +279,7 @@ enum Row {
     User {
         key: String,
         durable_key: bool,
+        entry_id: Option<String>,
         text: String,
         attachments: Vec<ContentRef>,
     },
@@ -240,6 +287,7 @@ enum Row {
         key: String,
         durable_key: bool,
         source: String,
+        streaming: bool,
         view: Rc<markdown::MarkdownView>,
         attachments: Vec<ContentRef>,
         reply: Option<ReplyActions>,
@@ -247,6 +295,9 @@ enum Row {
     Failure {
         key: String,
         detail: String,
+    },
+    Stopped {
+        key: String,
     },
     Activity {
         key: String,
@@ -259,12 +310,21 @@ struct ReplyActions {
     parts: Vec<Rc<markdown::MarkdownView>>,
 }
 
+impl ReplyActions {
+    fn can_copy(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| !part.copy_text.trim().is_empty())
+    }
+}
+
 impl Row {
     fn key(&self) -> &str {
         match self {
             Self::User { key, .. }
             | Self::Assistant { key, .. }
             | Self::Failure { key, .. }
+            | Self::Stopped { key }
             | Self::Activity { key, .. } => key,
         }
     }
@@ -272,21 +332,64 @@ impl Row {
     fn has_durable_key(&self) -> bool {
         match self {
             Self::User { durable_key, .. } | Self::Assistant { durable_key, .. } => *durable_key,
-            Self::Failure { .. } => false,
+            Self::Failure { .. } | Self::Stopped { .. } => false,
             Self::Activity { items, .. } => items.iter().any(
                 |item| matches!(item, ActivityItem::Tool { block, .. } if !block.id.is_empty()),
             ),
         }
     }
 
+    fn is_progress_reply(&self, following: &[Self]) -> bool {
+        self.is_short_reply()
+            && following
+                .iter()
+                .find(|row| !row.is_reasoning_only())
+                .is_some_and(Self::has_tools)
+    }
+
+    fn is_reasoning_only(&self) -> bool {
+        matches!(self, Self::Activity { items, .. } if items.iter().all(|item| matches!(item, ActivityItem::Note { .. })))
+    }
+
+    fn is_reasoning_for(&self, reply_key: &str) -> bool {
+        let Self::Activity { items, .. } = self else {
+            return false;
+        };
+        let owner = reply_key
+            .strip_prefix("text/")
+            .and_then(|key| key.rsplit_once("-text-"))
+            .filter(|(_, part)| part.parse::<usize>().is_ok())
+            .map(|(owner, _)| owner);
+        items.iter().all(|item| match item {
+            ActivityItem::Note { key, .. } => {
+                key.strip_suffix("/thinking") == Some(reply_key)
+                    || key.rsplit_once("-thinking-").is_some_and(|(id, part)| {
+                        Some(id) == owner && part.parse::<usize>().is_ok()
+                    })
+            }
+            ActivityItem::Tool { .. } => false,
+        })
+    }
+
+    fn has_tools(&self) -> bool {
+        matches!(self, Self::Activity { items, .. } if items.iter().any(|item| matches!(item, ActivityItem::Tool { .. })))
+    }
+
+    fn is_short_reply(&self) -> bool {
+        matches!(self, Self::Assistant { view, attachments, .. } if attachments.is_empty()
+            && matches!(view.nodes.as_slice(), [markdown::Node::Element { tag: markdown::Element::P, .. }]))
+    }
+
     fn spacing_before(&self, previous: Option<&Self>, compact: bool) -> f32 {
         let (comfortable, compact_spacing) = match (previous, self) {
             (None, _) => (0.0, 0.0),
-            (Some(_), Self::Failure { .. }) => (6.0, 4.0),
+            (Some(_), Self::Failure { .. } | Self::Stopped { .. }) => (6.0, 4.0),
             (Some(Self::User { .. }), Self::User { .. }) => (14.0, 10.0),
             (Some(_), Self::User { .. }) => (28.0, 18.0),
             (Some(Self::User { .. }), _) => (18.0, 12.0),
-            (Some(Self::Activity { .. }), Self::Activity { .. }) => (8.0, 6.0),
+            (Some(Self::Assistant { .. } | Self::Activity { .. }), Self::Activity { .. }) => {
+                (8.0, 6.0)
+            }
             (Some(Self::Activity { .. }), Self::Assistant { .. }) => (12.0, 8.0),
             _ => (24.0, 14.0),
         };
@@ -309,7 +412,9 @@ pub struct Shell {
     next_action: u64,
     checking_receipts: HashSet<usize>,
     load_error: Option<String>,
+    dismissed_conversation_error: Option<composer_error::DismissedError>,
     run_timing: session_context::RunTiming,
+    turn_timings: turn_timing::TurnTimings,
     tool_timings: tool_timing::ToolTimings,
     palette: Palette,
     preferences: settings::Preferences,
@@ -333,16 +438,17 @@ pub struct Shell {
     dark: bool,
     navigation_layout: NavigationLayout,
     navigation_open: Option<bool>,
+    navigation_width: Option<f32>,
     navigation: navigation::Panel,
     overview_open: bool,
     auto_hide_empty_changes: bool,
-    inspector_full: bool,
     immersive: bool,
     immersive_overlay: Option<Overlay>,
     immersive_toggle: FocusHandle,
     inspector_focus: FocusHandle,
     inspector_width: Option<f32>,
-    resizing_inspector: bool,
+    file_tree_width: Option<f32>,
+    sidebar_resize: Option<SidebarResize>,
     overlay: Option<Overlay>,
     session_history: Vec<(Option<usize>, Option<usize>)>,
     history_position: usize,
@@ -354,6 +460,7 @@ pub struct Shell {
     session_menu: Option<session_menu::Menu>,
     welcome_project_picker: bool,
     question: Option<question::Question>,
+    question_draft: Option<question::Question>,
     session_management: session_management::Panel,
     session_filter: session_filter::Panel,
     session_fork: session_fork::Panel,
@@ -362,6 +469,7 @@ pub struct Shell {
     composer_config: composer_config::Panel,
     composer_commands: composer_commands::Menu,
     slash_catalog: composer_commands::SessionCatalog,
+    btw: btw::Panel,
     desktop_plugins: desktop_plugins::Catalog,
     plugin_ui: desktop_plugins::State,
     file_references: file_reference::Panel,
@@ -373,6 +481,7 @@ pub struct Shell {
     navigation_revision: u64,
     rows: Vec<Row>,
     transcript_history: Arc<Vec<Value>>,
+    earlier_history: transcript_history::History,
     project: Option<usize>,
     session: Option<usize>,
     transcript_session: Option<usize>,
@@ -384,6 +493,8 @@ pub struct Shell {
     reading: transcript::Reading,
     drafts: HashMap<DraftKey, Draft>,
     draft_storage: Option<draft_storage::Storage>,
+    composer_repaint: Entity<()>,
+    transcript_view: Entity<transcript::View>,
     _draft_observer: gpui::Subscription,
     _save_on_release: gpui::Subscription,
     _save_on_quit: gpui::Subscription,
@@ -451,6 +562,7 @@ impl Shell {
             reading_keyboard_focus: false,
             project,
             transcript_history: snapshot.history.clone(),
+            earlier_history: transcript_history::History::default(),
             snapshot,
             node,
             startup: None,
@@ -461,7 +573,9 @@ impl Shell {
             next_action: 0,
             checking_receipts: HashSet::new(),
             load_error: None,
+            dismissed_conversation_error: None,
             run_timing: session_context::RunTiming::default(),
+            turn_timings: turn_timing::TurnTimings::default(),
             tool_timings: tool_timing::ToolTimings::default(),
             palette: Palette::from_theme(
                 preferences.theme_definition(),
@@ -489,16 +603,17 @@ impl Shell {
             dark: false,
             navigation_layout: NavigationLayout::Expanded,
             navigation_open: None,
+            navigation_width: None,
             navigation,
             overview_open: false,
             auto_hide_empty_changes: true,
-            inspector_full: false,
             immersive: false,
             immersive_overlay: None,
             immersive_toggle: cx.focus_handle().tab_stop(true),
             inspector_focus: cx.focus_handle(),
             inspector_width: None,
-            resizing_inspector: false,
+            file_tree_width: None,
+            sidebar_resize: None,
             overlay: None,
             session_history: vec![(project, session)],
             history_position: 0,
@@ -510,6 +625,7 @@ impl Shell {
             session_menu: None,
             welcome_project_picker: false,
             question: None,
+            question_draft: None,
             session_management: session_management::Panel::default(),
             session_filter: session_filter::Panel::new(cx),
             session_fork: session_fork::Panel::default(),
@@ -518,6 +634,7 @@ impl Shell {
             composer_config: composer_config::Panel::default(),
             composer_commands: composer_commands::Menu::default(),
             slash_catalog: composer_commands::SessionCatalog::default(),
+            btw: btw::Panel::default(),
             plugin_ui: desktop_plugins::State::default(),
             desktop_plugins: if load_plugins {
                 desktop_plugins::Catalog::load_local()
@@ -535,8 +652,17 @@ impl Shell {
             reading: transcript::Reading::default(),
             drafts: HashMap::new(),
             draft_storage: (!fixture).then(draft_storage::Storage::new).flatten(),
+            composer_repaint: cx.new(|_| ()),
+            transcript_view: {
+                let shell = cx.weak_entity();
+                cx.new(|_| transcript::View {
+                    shell,
+                    geometry: (0.0, 0.0),
+                })
+            },
             _draft_observer: cx.observe_self(|shell, cx| {
                 shell.persist_drafts(cx.background_executor());
+                gpui::App::notify(cx, shell.transcript_view.entity_id());
             }),
             _save_on_release: cx.on_release(|shell, cx| {
                 shell.persist_drafts(cx.background_executor());
@@ -836,6 +962,7 @@ impl Shell {
         if changed {
             self.navigation.selected_in_project = false;
             self.transcript_search.reset();
+            self.earlier_history = transcript_history::History::default();
             self.plugin_ui.close_message_menu();
             self.user_history.reset();
             self.immersive = false;
@@ -890,13 +1017,19 @@ impl Shell {
     }
 
     fn rebind_session(&mut self, cx: &mut Context<Self>) {
+        self.start_session_clock(cx);
+        self.earlier_history.cancel_read();
         self.slash_catalog = composer_commands::SessionCatalog::default();
+        self.btw = btw::Panel::default();
         self.queue.select();
-        self.composer_config.reset_observation();
+        self.composer_config.reset_session();
         self.frame = None;
         self.run_timing = session_context::RunTiming::default();
+        self.turn_timings = turn_timing::TurnTimings::default();
         self.tool_timings = tool_timing::ToolTimings::default();
         self.load_error = None;
+        self.dismissed_conversation_error = None;
+        self.session_context.clear_observation();
         if let Some((_, request)) = self.watcher.take() {
             request.abort();
         }
@@ -906,6 +1039,7 @@ impl Shell {
             let executor = cx.background_executor().clone();
             let display = cx.spawn(async move |this, cx| {
                 let mut pending = None;
+                let mut next_stream_frame = Instant::now();
                 loop {
                     let result = match pending.take() {
                         Some(result) => result,
@@ -914,15 +1048,22 @@ impl Shell {
                             None => break,
                         },
                     };
-                    let result = match result {
+                    let (result, stream_interval) = match result {
                         Ok(frame) if frame.event == "message_update" => {
-                            let deadline = executor.timer(Duration::from_millis(16));
-                            let (frame, boundary) =
-                                frame.coalesce_updates(&mut updates, deadline).await;
-                            pending = boundary;
-                            Ok(frame)
+                            let wait = next_stream_frame.saturating_duration_since(Instant::now());
+                            let frame = if wait.is_zero() {
+                                frame
+                            } else {
+                                let (frame, boundary) = frame
+                                    .coalesce_updates(&mut updates, executor.timer(wait))
+                                    .await;
+                                pending = boundary;
+                                frame
+                            };
+                            let interval = frame.stream_frame_interval();
+                            (Ok(frame), interval)
                         }
-                        result => result,
+                        result => (result, Duration::ZERO),
                     };
                     let stop = this
                         .update(cx, |shell, cx| {
@@ -939,6 +1080,7 @@ impl Shell {
                                     shell.tool_timings = tool_timing::ToolTimings::default();
                                     shell.composer_config.close_menu();
                                     shell.composer_config.reset_observation();
+                                    shell.session_context.clear_observation();
                                     shell.load_error = Some(error.to_string());
                                     shell.session_fork.invalidate_follow();
                                     shell.send_after_bind = None;
@@ -956,6 +1098,7 @@ impl Shell {
                     if stop {
                         break;
                     }
+                    next_stream_frame = Instant::now() + stream_interval;
                 }
             });
             self.watcher = Some((display, cancel));
@@ -967,7 +1110,7 @@ impl Shell {
         let message = match outcome {
             SettlementOutcome::Completed => "任务已完成",
             SettlementOutcome::Failed => "任务执行失败",
-            SettlementOutcome::Interrupted => "任务已停止",
+            SettlementOutcome::Interrupted => return,
             SettlementOutcome::Suspended => "任务已暂停",
             SettlementOutcome::Declined => "任务已拒绝",
             SettlementOutcome::Compacted | SettlementOutcome::Unknown(_) => return,
@@ -994,8 +1137,15 @@ impl Shell {
     }
 
     fn apply_frame(&mut self, index: usize, frame: SessionFrame, cx: &mut Context<Self>) {
+        if frame.event == "agent_start" {
+            self.dismissed_conversation_error = None;
+        }
+        if frame.event == "agent_start" && self.run_timing.running_duration().is_none() {
+            self.turn_timings.start(&self.rows);
+        }
         self.run_timing.observe(&frame.event, frame.observed_at);
         self.tool_timings.observe(&frame);
+        self.tool_timings.refresh_elapsed(cx);
         if self.preferences.notify_finish
             && frame.event == "agent_settled"
             && !self
@@ -1006,8 +1156,15 @@ impl Shell {
         {
             self.show_finish_notice(outcome, cx);
         }
-        if frame.projection.connection != work_core::ConnectionState::Online {
+        if frame.projection.connection != ConnectionState::Online {
             self.session_fork.invalidate_follow();
+            self.session_context.clear_observation();
+        } else {
+            self.session_context.observe_compaction(
+                frame.compaction_active,
+                &frame.projection.phase,
+                &frame.event,
+            );
         }
         if frame.projection.connection == work_core::ConnectionState::Online
             && self
@@ -1016,6 +1173,14 @@ impl Shell {
                 .is_some_and(|question| !question.current(index, &frame.dialogs))
         {
             self.close_question();
+        }
+        if frame.projection.connection == ConnectionState::Online
+            && self
+                .question_draft
+                .as_ref()
+                .is_some_and(|question| !question.current(index, &frame.dialogs))
+        {
+            self.question_draft = None;
         }
         if self
             .actions
@@ -1032,17 +1197,20 @@ impl Shell {
             &frame.projection.connection,
         );
         let pending = self.pending_session_requests();
+        self.transcript_history = self.earlier_history.merge(&frame, &self.transcript_history);
         let rows = present_rows(
             &mut self.order,
             &frame.session_id,
-            &frame.history,
+            &self.transcript_history,
             &frame.projection.blocks,
             Some(&frame.projection),
             pending,
             &self.rows,
         );
+        if frame.event == "agent_settled" {
+            self.turn_timings.settled(&rows, self.run_timing.duration());
+        }
         self.rows = rows;
-        self.transcript_history = frame.history.clone();
         self.transcript_session = Some(index);
         self.refresh_transcript_search(true);
         if std::env::var_os("RPI_GPUI_TRACE").is_some() {
@@ -1073,7 +1241,13 @@ impl Shell {
         ) {
             self.slash_catalog = composer_commands::SessionCatalog::default();
         }
+        let refresh_usage = final_access
+            || matches!(frame.event.as_str(), "agent_start" | "turn_end")
+            || frame.compaction_active == Some(false);
         self.frame = Some(frame);
+        if refresh_usage {
+            self.refresh_session_usage(cx);
+        }
         if final_access && !clear_config {
             self.observe_slash_commands(cx);
         }
@@ -1112,9 +1286,6 @@ impl Shell {
             self.observe_config(cx);
         } else if clear_config {
             self.composer_config.reset_observation();
-        } else {
-            self.composer_config
-                .close_if_locked(&self.session_controls());
         }
         self.send_deferred_prompt(cx);
     }
@@ -1141,7 +1312,7 @@ impl Shell {
             return SessionControls::default();
         }
         let config = self.composer_config.observed.as_ref();
-        controls(&SessionObservation {
+        let mut controls = controls(&SessionObservation {
             projection: self.frame.as_ref().map(|frame| &frame.projection),
             access: self.frame.as_ref().and_then(|frame| frame.access.as_ref()),
             configuration: config.map(|config| &config.schema),
@@ -1155,7 +1326,12 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|frame| frame.pending_resume),
             pending: self.pending_session_requests(),
-        })
+        });
+        if self.composer_config.has_pending_choices(self.session) {
+            controls.send = false;
+            controls.resume_pending = controls.resume_pending.map(|_| false);
+        }
+        controls
     }
 
     fn can_start_welcome_session(&self) -> bool {
@@ -1549,12 +1725,9 @@ impl Shell {
         } else {
             self.tr("新对话", "New Conversation")
         };
-        div()
-            .flex()
-            .justify_end()
-            .gap(px(4.0))
-            .flex_none()
-            .when(self.node.is_some() && self.project.is_some(), |row| {
+        div().flex().justify_end().gap(px(4.0)).flex_none().when(
+            self.node.is_some() && self.project.is_some(),
+            |row| {
                 row.child(
                     self.navigation_control(self.button("new-session", ""), enabled)
                         .flex_1()
@@ -1568,24 +1741,50 @@ impl Shell {
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .when(enabled, |button| {
-                            button.on_click(cx.listener(move |shell, _, window, cx| {
-                                if checking {
-                                    shell.close_resource_catalog();
-                                    shell.dismiss_drawer(window);
-                                    shell.focus_composer(window);
-                                } else {
-                                    shell.open_new_conversation(window, cx);
-                                }
-                                shell.create_session(SessionCreation::New, cx);
-                            }))
+                            button.on_click(cx.listener(Self::create_sidebar_conversation))
                         })
                         .when(!enabled, |button| button.opacity(0.6).cursor_default()),
                 )
-            })
-            .child(self.sidebar_help_button(cx))
+                .child(
+                    self.navigation_tooltip(
+                        self.navigation_control(
+                            self.icon_button("desktop-help", "circle-help", 30.0),
+                            enabled,
+                        )
+                        .h(px(30.0))
+                        .when(enabled, |button| {
+                            button.on_click(cx.listener(Self::create_sidebar_conversation))
+                        })
+                        .when(!enabled, |button| button.opacity(0.6).cursor_default()),
+                        self.tr("使用帮助", "Help"),
+                    ),
+                )
+            },
+        )
     }
 
-    fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn create_sidebar_conversation(
+        &mut self,
+        _: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.creation_readback.is_some() {
+            self.close_resource_catalog();
+            self.dismiss_drawer(window);
+            self.focus_composer(window);
+        } else {
+            self.open_new_conversation(window, cx);
+        }
+        self.create_session(SessionCreation::New, cx);
+    }
+
+    fn sidebar(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
         let lists = self.navigation_lists(window, cx);
         div()
@@ -1600,7 +1799,7 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .w(px(NAVIGATION_WIDTH))
+            .w(px(width))
             .h_full()
             .min_h(px(0.0))
             .px(px(9.0))
@@ -2016,24 +2215,26 @@ impl Shell {
             .unwrap_or(self.navigation_layout == NavigationLayout::Expanded)
     }
 
-    fn navigation_widths(&self, width: f32) -> (f32, f32) {
+    fn docked_navigation_visible(&self, width: f32) -> bool {
         let layout = NavigationLayout::for_width(width);
-        if layout == NavigationLayout::Drawer || self.immersive {
-            return (0.0, 0.0);
-        }
-        let navigation = if self
-            .navigation_open
-            .unwrap_or(layout == NavigationLayout::Expanded)
-        {
-            NAVIGATION_WIDTH
-        } else {
-            0.0
-        };
-        (WORKBENCH_RAIL_WIDTH, navigation)
+        layout != NavigationLayout::Drawer
+            && !self.immersive
+            && self
+                .navigation_open
+                .unwrap_or(layout == NavigationLayout::Expanded)
     }
 
     fn inspector_uses_drawer(&self, width: f32) -> bool {
-        let (rail, navigation) = self.navigation_widths(width);
+        let rail = if width <= COMPACT_NAVIGATION_WIDTH || self.immersive {
+            0.0
+        } else {
+            WORKBENCH_RAIL_WIDTH
+        };
+        let navigation = if self.docked_navigation_visible(width) {
+            MIN_NAVIGATION_WIDTH
+        } else {
+            0.0
+        };
         width - rail - navigation < MIN_DOCKED_CHAT_WIDTH + MIN_INSPECTOR_WIDTH
     }
 
@@ -2044,7 +2245,6 @@ impl Shell {
         if drawer && self.overlay.is_none() && self.desktop_inspector_open() {
             self.overview_open = false;
             self.overlay = Some(Overlay::Inspector);
-            self.resizing_inspector = false;
         } else if !drawer && self.overlay == Some(Overlay::Inspector) {
             self.overview_open = true;
             self.auto_hide_empty_changes = false;
@@ -2090,17 +2290,12 @@ impl Shell {
         if self.files.tab.browser_id().is_some() {
             self.files.tab
         } else {
-            project_files::Tab::Overview
+            project_files::Tab::Files
         }
     }
 
-    fn transcript_find_available(&self, window: &Window) -> bool {
-        let width = f32::from(window.viewport_size().width);
-        let full = !self.inspector_uses_drawer(width)
-            && !self.immersive
-            && self.desktop_inspector_open()
-            && self.inspector_full;
-        self.transcript_search_visible(full) && !self.user_history.browsing()
+    fn transcript_find_available(&self, _window: &Window) -> bool {
+        self.transcript_search_visible() && !self.user_history.browsing()
     }
 
     fn handle_workbench_shortcut(
@@ -2135,7 +2330,6 @@ impl Shell {
 
     fn open_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_drawer(window);
-        self.inspector_full = false;
         if let Some(project) = self.project {
             self.open_project_welcome(project, window, cx);
         } else {
@@ -2202,9 +2396,6 @@ impl Shell {
         match self.overlay {
             Some(Overlay::Navigation) => self.navigation.first.focus(window),
             Some(Overlay::Inspector) => self.inspector_focus.focus(window),
-            None if self.inspector_full && self.desktop_inspector_open() => {
-                self.inspector_focus.focus(window);
-            }
             None if self.immersive_toggle.is_focused(window) => self.focus_composer(window),
             None => {}
         }
@@ -2459,9 +2650,7 @@ impl Shell {
             )
             .child({
                 let immersive = self.immersive;
-                let show_history = self.transcript_search_visible(
-                    inspector_visible && !self.inspector_uses_drawer(width) && self.inspector_full,
-                );
+                let show_history = self.transcript_search_visible();
                 div()
                     .occlude()
                     .flex()
@@ -2515,6 +2704,9 @@ impl Shell {
                             ),
                         )
                     })
+                    .when(self.session.is_some() && !immersive, |actions| {
+                        actions.child(self.message_width_menu(cx))
+                    })
                     .when(show_history, |actions| {
                         actions.child(self.user_history_button(cx))
                     })
@@ -2542,49 +2734,118 @@ impl Shell {
             })
     }
 
-    fn inspector_divider(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar_divider(
+        &self,
+        side: Sidebar,
+        edge: f32,
+        width: f32,
+        limits: std::ops::RangeInclusive<f32>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = match side {
+            Sidebar::Navigation => "navigation-divider",
+            Sidebar::Inspector => "inspector-divider",
+            Sidebar::FileTree => "file-tree-divider",
+        };
+        let line = self.palette.line.opacity(0.5);
+        let (min_width, max_width) = (*limits.start(), *limits.end());
+        let dragging = self.sidebar_resize.is_some_and(|drag| drag.side == side);
+        let shell = cx.weak_entity();
         div()
-            .id("inspector-divider")
+            .id(id)
             .absolute()
-            .left(px(-4.0))
+            .left(px(edge - 4.0))
             .top_0()
             .bottom_0()
             .w(px(8.0))
+            .occlude()
             .cursor(CursorStyle::ResizeLeftRight)
-            .flex()
-            .justify_center()
-            .hover(|style| style.bg(self.palette.line.opacity(0.5)))
-            .when(self.resizing_inspector, |divider| {
-                // The pointer can pass the divider when the panel reaches its width limit.
-                divider.child(gpui::canvas(
-                    |_, _, _| (),
-                    |_, (), window, _| window.set_window_cursor_style(CursorStyle::ResizeLeftRight),
-                ))
-            })
+            .hover(move |style| style.bg(line))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
-                        this.inspector_width = None;
+                        *shell.sidebar_width_override(side) = None;
+                        shell.sidebar_resize = None;
+                    } else {
+                        shell.sidebar_resize = Some(SidebarResize {
+                            side,
+                            width,
+                            pointer_x: f32::from(event.position.x),
+                        });
                     }
-                    this.resizing_inspector = event.click_count != 2;
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
+            .when(dragging, |divider| divider.bg(line))
+            .child(gpui::canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    if dragging {
+                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                    }
+                    let on_move = shell.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(entity) = on_move.upgrade() else {
+                            return;
+                        };
+                        let Some(drag) = entity
+                            .read(cx)
+                            .sidebar_resize
+                            .filter(|drag| drag.side == side)
+                        else {
+                            return;
+                        };
+                        entity.update(cx, |shell, cx| {
+                            if !event.dragging() {
+                                shell.sidebar_resize = None;
+                                cx.notify();
+                                return;
+                            }
+                            let proposed = drag
+                                .width_at(f32::from(event.position.x))
+                                .clamp(min_width, max_width);
+                            let preferred = shell.sidebar_width_override(side);
+                            if proposed != preferred.unwrap_or(width).clamp(min_width, max_width) {
+                                *preferred = Some(proposed);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        });
+                    });
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture
+                            && event.button == MouseButton::Left
+                            && let Some(entity) = shell.upgrade()
+                            && entity
+                                .read(cx)
+                                .sidebar_resize
+                                .is_some_and(|drag| drag.side == side)
+                        {
+                            entity.update(cx, |shell, cx| {
+                                shell.sidebar_resize = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            });
+                        }
+                    });
+                },
+            ))
     }
 
-    fn finish_inspector_resize(
-        &mut self,
-        _: &gpui::MouseUpEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if std::mem::take(&mut self.resizing_inspector) {
-            cx.notify();
+    fn sidebar_width_override(&mut self, side: Sidebar) -> &mut Option<f32> {
+        match side {
+            Sidebar::Navigation => &mut self.navigation_width,
+            Sidebar::Inspector => &mut self.inspector_width,
+            Sidebar::FileTree => &mut self.file_tree_width,
         }
     }
 
-    fn overview(
+    fn inspector_panel(
         &self,
         width: f32,
         height: f32,
@@ -2593,21 +2854,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
-        let project = self
-            .project
-            .and_then(|index| self.snapshot.projects.get(index));
-        let name = project.map_or(
-            self.tr("未选择项目", "No project selected"),
-            |project| project.name.as_str(),
-        );
-        let session_count = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|session| {
-                !session.deleted && project.is_some_and(|project| project.id == session.project_id)
-            })
-            .count();
         div()
             .id("project-inspector")
             .tab_index(0)
@@ -2651,37 +2897,10 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .when(!overlay, |row| {
-                                row.child(
-                                    self.navigation_tooltip(
-                                        self.navigation_control(
-                                            self.icon_button("inspector-full", "panel-right", 26.0),
-                                            self.project_keyboard_enabled(),
-                                        )
-                                        .when(self.inspector_full, |button| {
-                                            button.bg(palette.subtle)
-                                        }),
-                                        if self.inspector_full {
-                                            self.tr(
-                                                "还原项目面板宽度",
-                                                "Restore Project Panel Width",
-                                            )
-                                        } else {
-                                            self.tr("展开项目面板", "Expand Project Panel")
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.inspector_full = !this.inspector_full;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
                             .children(self.plugin_inspector_menu(cx))
                             .child(
                                 self.navigation_tooltip(
-                                    self.icon_button("close-overview", "x", 26.0),
+                                    self.icon_button("close-inspector", "x", 26.0),
                                     self.tr("关闭项目面板", "Close Project Panel"),
                                 )
                                 .tab_index(0)
@@ -2703,79 +2922,40 @@ impl Shell {
                             ),
                     ),
             )
-            .when(!overlay && self.inspector_full, |panel| {
-                panel.children(
-                    self.local_node_recovery_status(self.navigation_keyboard_enabled(), cx)
-                        .map(|row| row.px_3()),
-                )
-            })
             .child(if let Some(plugin) = self.plugin_inspector(window, cx) {
                 plugin
             } else if let Some(id) = self.files.tab.browser_id() {
                 self.browser_contents(id, cx)
-            } else if self.files.is_overview() {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p(px(28.0))
-                    .child(
-                        self.text(self.snapshot.mode.clone(), 11.0, palette.muted)
-                            .truncate(),
-                    )
-                    .child(
-                        self.text(name.to_owned(), 26.0, palette.text)
-                            .font_weight(FontWeight::BOLD)
-                            .truncate(),
-                    )
-                    .when(project.is_some(), |panel| {
-                        panel.child(self.text(
-                            format!("{session_count} 个会话"),
-                            13.0,
-                            palette.muted,
-                        ))
-                    })
-                    .when_some(self.session, |panel, _| {
-                        panel
-                            .child(div().mt(px(13.0)).border_t_1().border_color(palette.line))
-                            .child(self.text(
-                                self.tr("当前会话", "Current Session"),
-                                12.0,
-                                palette.muted,
-                            ))
-                            .child(
-                                self.text(self.title().to_owned(), 14.0, palette.text)
-                                    .truncate(),
-                            )
-                    })
-                    .into_any_element()
             } else {
                 self.project_contents(width, height, cx)
             })
     }
 
-    fn waiting_for_reply(&self) -> bool {
-        self.frame.as_ref().is_some_and(|frame| {
-            if frame.projection.connection != ConnectionState::Online
-                || !frame.dialogs.is_empty()
-                || matches!(
-                    frame.projection.phase,
-                    RunPhase::AwaitingInput | RunPhase::Cancelling
-                )
-            {
-                return false;
+    fn reply_progress(&self) -> Option<&'static str> {
+        let frame = self.frame.as_ref()?;
+        let run = &frame.projection;
+        if run.connection != ConnectionState::Online || !frame.dialogs.is_empty() {
+            return None;
+        }
+        let (chinese, english) = match run.phase {
+            RunPhase::AwaitingInput | RunPhase::Cancelling => return None,
+            RunPhase::Ready | RunPhase::Settled(_) => {
+                let pending = self.drafts.get(&self.draft_key())?.pending();
+                if !pending.submitting && !pending.awaiting_reply {
+                    return None;
+                }
+                ("等待回复", "Waiting for reply")
             }
-            !matches!(
-                frame.projection.phase,
-                RunPhase::Ready | RunPhase::Settled(_)
-            ) || self.drafts.get(&self.draft_key()).is_some_and(|draft| {
-                let pending = draft.pending();
-                pending.submitting || pending.awaiting_reply
-            })
-        })
+            RunPhase::Text => ("正在回复", "Responding"),
+            RunPhase::AwaitingSettlement => ("正在收尾", "Finishing"),
+            RunPhase::Accepted | RunPhase::Preparing | RunPhase::Tool => {
+                ("等待回复", "Waiting for reply")
+            }
+        };
+        Some(self.tr(chinese, english))
     }
 
-    fn reply_wait_indicator(&self) -> gpui::Stateful<Div> {
+    fn reply_wait_indicator(&self, label: &'static str) -> gpui::Stateful<Div> {
         let color = self.palette.muted;
         self.navigation_tooltip(
             div()
@@ -2783,17 +2963,9 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_1()
-                .children((0..3_u32).map(|index| {
-                    div().size(px(4.0)).rounded_full().bg(color).with_animation(
-                        ("reply-wait-dot", index),
-                        Animation::new(Duration::from_millis(1150)).repeat(),
-                        move |dot, progress| {
-                            let angle = (progress - index as f32 / 3.0) * std::f32::consts::TAU;
-                            dot.opacity(0.55 + 0.45 * angle.cos())
-                        },
-                    )
-                })),
-            self.tr("等待回复", "Waiting for reply"),
+                // The live transcript already redraws as output arrives.
+                .children((0..3).map(|_| div().size(px(4.0)).rounded_full().bg(color))),
+            label,
         )
     }
 
@@ -2801,6 +2973,34 @@ impl Shell {
         self.node.is_some()
             && self.session.is_none()
             && self.snapshot.registered_projects().next().is_none()
+    }
+
+    fn conversation_is_empty(&self) -> bool {
+        if self.startup.is_some()
+            || self.load_error.is_some()
+            || self.local_node_unavailable()
+            || self.transcript_search.open
+            || self.user_history.browsing()
+        {
+            return false;
+        }
+        if self.session.is_none() {
+            return self.project.is_some() && !self.empty_workbench();
+        }
+        self.session == self.transcript_session
+            && self.rows.is_empty()
+            && self.transcript_history.is_empty()
+            && self.send_after_bind.is_none()
+            && self.review_after_bind.is_none()
+            && self.frame.as_ref().is_some_and(|frame| {
+                frame.projection.connection == ConnectionState::Online
+                    && frame.projection.phase == RunPhase::Ready
+                    && !frame.pending_resume
+                    && frame.dialogs.is_empty()
+                    && !frame.message_page.has_more
+                    && frame.message_page.total == 0
+            })
+            && !self.session_controls().busy
     }
 
     fn empty_workbench_view(&self, cx: &Context<Self>) -> Div {
@@ -2853,6 +3053,32 @@ impl Shell {
             ))
     }
 
+    fn transcript_element(
+        &mut self,
+        inset: f32,
+        reading_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Transcript plugin outlets are mounted during the workbench's render pass.
+        if self.session.is_none() || self.desktop_plugins.has_transcript_outlets() {
+            return self
+                .transcript(inset, reading_width, window, cx)
+                .into_any_element();
+        }
+        let geometry = (inset, reading_width);
+        if self.transcript_view.read(cx).geometry != geometry {
+            self.transcript_view.update(cx, |view, cx| {
+                view.geometry = geometry;
+                cx.notify();
+            });
+        }
+        let mut bounds = div().flex_1().min_h_0().min_w_0().w_full();
+        AnyView::from(self.transcript_view.clone())
+            .cached(std::mem::take(bounds.style()))
+            .into_any_element()
+    }
+
     fn transcript(
         &mut self,
         inset: f32,
@@ -2867,14 +3093,7 @@ impl Shell {
                 .children(self.plugin_group("plugin-home-cards", UiSlot::HomeCards, cx))
                 .into_any_element();
         }
-        if self.session.is_none()
-            && let Some(project) = self.project
-        {
-            return self
-                .project_welcome(project, cx)
-                .children(self.plugin_group("plugin-home-cards", UiSlot::HomeCards, cx))
-                .into_any_element();
-        }
+        self.refresh_turn_timings(cx);
         let (history_rail, history_preview) = self
             .user_history_rail(window, cx)
             .map_or((None, None), |(rail, preview)| (Some(rail), preview));
@@ -2906,7 +3125,9 @@ impl Shell {
             ),
             |page| (&page.reading, &page.scroll, &page.messages, &page.highlight),
         );
-        let fork_replies = show_live && !browsing && self.can_fork() && self.supports_reply_fork();
+        let fork_messages = self.can_fork() && self.supports_message_fork();
+        let edit_messages = self.can_edit_sent_message();
+        let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let empty_text = if browsing {
             self.tr("本页暂无可显示的消息", "No messages to show on this page")
         } else {
@@ -2920,35 +3141,103 @@ impl Shell {
                 }
             }
         };
-        let row_keys = rows
+        let row_keys: Vec<_> = rows
             .iter()
             .map(|row| (row.key().to_owned(), row.has_durable_key()))
             .collect();
+        let measurement = (rows.len() >= 32
+            && show_live
+            && !browsing
+            && keyboard
+            && !self.transcript_search.open
+            && !self.transcript_focus.contains_focused(window, cx)
+            && !self.desktop_plugins.has_transcript_outlets()
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.projection.phase == RunPhase::Text))
+        .then(|| {
+            let collapsed_activity =
+                !self.preferences.expand_tool_activity && !reading.any_open_activity(self.session);
+            let stable = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| match row {
+                    Row::User {
+                        durable_key: true,
+                        attachments,
+                        ..
+                    } if attachments.is_empty() => Some(transcript::StableRow::User),
+                    Row::Assistant {
+                        durable_key: true,
+                        streaming: false,
+                        view,
+                        attachments,
+                        reply,
+                        ..
+                    } if attachments.is_empty() => Some(transcript::StableRow::Assistant {
+                        view: Rc::downgrade(view),
+                        progress: row.is_progress_reply(&rows[index + 1..]),
+                        actions: reply.as_ref().is_some_and(|reply| {
+                            reply.can_copy() || (fork_messages && reply.entry_id.is_some())
+                        }),
+                    }),
+                    // Each closed section is one fixed-height disclosure button.
+                    Row::Activity { items, .. } if collapsed_activity => Some(
+                        transcript::StableRow::CollapsedActivity(activity_sections(items).count()),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            Rc::new(transcript::RowMeasurement::new(
+                history,
+                transcript::RowStyle {
+                    width: reading_width,
+                    font_size,
+                    code_size: self.preferences.code_size(),
+                    activity_size: self.preferences.activity_size(),
+                    line_height: self.preferences.line_height(),
+                    classic,
+                    compact,
+                    code_numbers: self.preferences.code_numbers,
+                    avatars: [
+                        self.conversation_avatar_visible(settings::AvatarRole::User),
+                        self.conversation_avatar_visible(settings::AvatarRole::Assistant),
+                    ],
+                    fork_messages,
+                    edit_messages,
+                },
+                stable,
+            ))
+        });
+        let heights = measurement.as_ref().map_or_else(Vec::new, |input| {
+            reading.reusable_row_heights(scroll, input, &row_keys)
+        });
+        let last_placeholder = heights.iter().rposition(Option::is_some);
         let reading_layout = reading.layout(
             scroll.clone(),
             row_keys,
+            measurement,
+            last_placeholder,
             history_rail.is_some(),
             cx.weak_entity(),
         );
         let reading_layout = self.transcript_search_layout(reading_layout, cx);
         let active_find_row = self.transcript_search.active_row();
         let has_messages = !rows.is_empty();
-        let streaming_reply = self.frame.as_ref().is_some_and(|frame| {
-            frame.projection.phase == RunPhase::Text
-                && matches!(rows.last(), Some(Row::Assistant { source, .. }) if !source.trim().is_empty())
-        });
-        let waiting = !browsing && self.waiting_for_reply() && !streaming_reply;
-        let tail_activity = match rows.last() {
-            Some(Row::Activity { items, .. }) => items.as_slice(),
-            _ => &[],
-        };
-        let waiting_in_group =
-            waiting && !self.preferences.expand_tool_activity && !tail_activity.is_empty();
-        let visible_tool_running = tail_activity.iter().any(
-            |item| matches!(item, ActivityItem::Tool { block, .. } if block.status == "running"),
-        );
-        let waiting = waiting && !waiting_in_group && !visible_tool_running;
-        let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
+        let progress_label = (!browsing).then(|| self.reply_progress()).flatten();
+        let grouped_activity = !self.preferences.expand_tool_activity
+            && matches!(rows.last(), Some(Row::Activity { .. }));
+        let inline_progress = progress_label.filter(|_| grouped_activity);
+        let running_tool_visible = self.tool_timings.any_running()
+            && rows.iter().rev().take_while(|row| !matches!(row, Row::User { .. })).any(|row| {
+                matches!(row, Row::Activity { items, .. } if items.iter().any(|item| {
+                    matches!(item, ActivityItem::Tool { block, .. } if matches!(
+                        self.tool_timings.get(&block.id), Some(tool_timing::ToolTiming::Running(_))
+                    ))
+                }))
+            });
+        let footer_progress = progress_label.filter(|_| !grouped_activity && !running_tool_visible);
         let tail_finished = context.map_or_else(
             || {
                 self.frame.as_ref().is_none_or(|frame| {
@@ -2963,14 +3252,21 @@ impl Shell {
             },
             user_history::ContextPage::ends_at_latest_message,
         );
+        let turn_durations = self.turn_timings.for_rows(rows);
         let rendered_rows = rows.iter().enumerate().map(|(index, row)| {
             let previous = index.checked_sub(1).and_then(|index| rows.get(index));
-            let avatar = match row {
-                Row::User { .. } => self.conversation_avatar(settings::AvatarRole::User),
-                Row::Assistant { .. } => self.conversation_avatar(settings::AvatarRole::Assistant),
-                Row::Failure { .. } | Row::Activity { .. } => None,
-            };
-            let message_width = if avatar.is_some() {
+            let outer = div()
+                .id(SharedString::from(row.key().to_owned()))
+                .flex_none()
+                .min_w_0()
+                .mt(px(row.spacing_before(previous, compact)));
+            if let Some(height) = heights.get(index).copied().flatten() {
+                return outer.h(height);
+            }
+            let user_avatar = matches!(row, Row::User { .. })
+                .then(|| self.conversation_avatar(settings::AvatarRole::User))
+                .flatten();
+            let message_width = if user_avatar.is_some() {
                 (reading_width - CONVERSATION_AVATAR_SIZE - CONVERSATION_AVATAR_GAP).max(0.0)
             } else {
                 reading_width
@@ -2978,7 +3274,11 @@ impl Shell {
             let prompt_width = prompt_width.min(message_width);
             let content = match row {
                 Row::User {
-                    text, attachments, ..
+                    key,
+                    entry_id,
+                    text,
+                    attachments,
+                    ..
                 } => div()
                     .flex()
                     .flex_col()
@@ -2989,7 +3289,7 @@ impl Shell {
                             div()
                                 .text_size(px(font_size))
                                 .text_color(palette.text)
-                                .child(self.selectable_message(text))
+                                .child(self.user_message_text(key, text, keyboard))
                                 .line_height(px(self.preferences.line_height()))
                                 .when(!classic, |text| {
                                     text.max_w(px(prompt_width))
@@ -3004,6 +3304,13 @@ impl Shell {
                     .when(!attachments.is_empty(), |row| {
                         row.child(self.attachment_cards(history, attachments, prompt_width))
                     })
+                    .children(self.user_message_actions(
+                        key,
+                        entry_id.as_deref().filter(|_| fork_messages),
+                        text,
+                        edit_messages,
+                        cx,
+                    ))
                     .into_any_element(),
                 Row::Assistant {
                     key,
@@ -3012,87 +3319,90 @@ impl Shell {
                     reply,
                     ..
                 } => {
-                    let following = &rows[index + 1..];
-                    let progress = !classic
-                        && matches!(
-                            view.nodes.as_slice(),
-                            [markdown::Node::Element {
-                                tag: markdown::Element::P,
-                                ..
-                            }]
+                    let progress = row.is_progress_reply(&rows[index + 1..]);
+                    let body = div()
+                        .when_some(
+                            self.conversation_avatar(settings::AvatarRole::Assistant),
+                            |row, avatar| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(CONVERSATION_AVATAR_GAP))
+                                        .mb(px(if compact { 7.0 } else { 10.0 }))
+                                        .child(avatar)
+                                        .child(
+                                            self.text("rpi", 13.0, palette.text)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
+                                )
+                            },
                         )
-                        && matches!(following.first(), Some(Row::Activity { .. }))
-                        && matches!(
-                            following
-                                .iter()
-                                .find(|row| !matches!(row, Row::Activity { .. })),
-                            Some(Row::Assistant { .. })
-                        );
-                    div()
-                        .when(progress, |row| row.group(PROGRESS_REPLY_GROUP))
                         .when(!view.nodes.is_empty(), |row| {
-                            row.child(self.rich_answer(key, view, progress, cx))
+                            row.child(self.rich_answer(key, view, progress && !classic, cx))
                         })
                         .when(!attachments.is_empty(), |row| {
                             row.child(self.attachment_cards(history, attachments, message_width))
-                        })
-                        .when_some(reply.as_ref().filter(|_| !browsing), |row, reply| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .mt(px(if compact || progress { 6.0 } else { 10.0 }))
-                                    .when(
-                                        reply
-                                            .parts
-                                            .iter()
-                                            .any(|part| !part.copy_text.trim().is_empty()),
-                                        |actions| {
-                                            actions.child(self.copy_reply_button(
-                                                key,
-                                                reply.parts.clone(),
-                                                progress,
-                                            ))
-                                        },
-                                    )
-                                    .children(
-                                        reply.entry_id.as_ref().filter(|_| fork_replies).map(
-                                            |entry| {
-                                                self.fork_reply_button(key, entry, progress, cx)
-                                            },
-                                        ),
-                                    ),
-                            )
-                        })
+                        });
+                    let actions = reply.as_ref().and_then(|reply| {
+                        self.reply_actions(key, reply, fork_messages && !browsing, progress, cx)
+                    });
+                    if progress {
+                        div()
+                            .group(PROGRESS_REPLY_GROUP)
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(body.flex_1().min_w_0())
+                            .children(actions)
+                            .into_any_element()
+                    } else {
+                        body.children(
+                            actions.map(|row| row.mt(px(if compact { 4.0 } else { 6.0 }))),
+                        )
                         .into_any_element()
+                    }
                 }
                 Row::Failure { key, detail } => {
                     self.reply_failure(key, detail, cx).into_any_element()
                 }
-                Row::Activity { key, items } => {
-                    self.activity_group(key, items, waiting_in_group && index + 1 == rows.len(), cx)
-                }
+                Row::Stopped { .. } => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette.warning.opacity(0.32))
+                    .bg(palette.warning.opacity(0.1))
+                    .px_3()
+                    .py_2()
+                    .child(icon("square", 16.0, palette.warning).flex_none())
+                    .child(
+                        self.text(self.tr("运行已停止", "Run stopped"), 13.0, palette.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .into_any_element(),
+                Row::Activity { key, items } => self.activity_group(
+                    key,
+                    items,
+                    inline_progress.filter(|_| index + 1 == rows.len()),
+                    turn_durations.get(key.as_str()).copied(),
+                    cx,
+                ),
             };
             // Give wrapped text its final width during height measurement as well as paint.
             let message = div().flex_none().w(px(message_width)).child(content);
-            let content = match avatar {
+            let content = match user_avatar {
                 Some(avatar) => div()
                     .flex()
                     .items_start()
                     .gap(px(CONVERSATION_AVATAR_GAP))
-                    .when(matches!(row, Row::User { .. }) && !classic, |row| {
-                        row.flex_row_reverse()
-                    })
+                    .when(!classic, |row| row.flex_row_reverse())
                     .child(avatar.mt_1())
                     .child(message),
                 None => message,
             };
-            div()
-                .id(SharedString::from(row.key().to_owned()))
-                .flex_none()
-                .min_w_0()
-                .mt(px(row.spacing_before(previous, compact)))
+            outer
                 .when(
                     active_find_row == Some(index) || highlight.as_deref() == Some(row.key()),
                     |row| {
@@ -3124,7 +3434,10 @@ impl Shell {
                 )
                 .when(
                     matches!(row, Row::Assistant { reply: Some(_), .. })
-                        && match rows.get(index + 1) {
+                        && match rows[index + 1..]
+                            .iter()
+                            .find(|row| !matches!(row, Row::Stopped { .. }))
+                        {
                             Some(Row::User { .. }) => true,
                             None => tail_finished,
                             _ => false,
@@ -3190,7 +3503,11 @@ impl Shell {
                                     "end" => bottom,
                                     _ => return,
                                 };
-                                reading.scroll_to(scroll, next.clamp(bottom, px(0.0)));
+                                let next = next.clamp(bottom, px(0.0));
+                                reading.scroll_to(scroll, next);
+                                if matches!(key.key.as_str(), "up" | "pageup" | "home") {
+                                    shell.load_earlier_near_top(next, cx);
+                                }
                                 shell.reading_keyboard_focus = true;
                                 window.prevent_default();
                                 cx.stop_propagation();
@@ -3200,10 +3517,22 @@ impl Shell {
                 })
                 .overflow_y_scroll()
                 .track_scroll(scroll)
+                .when(!browsing && has_messages, |region| {
+                    region.on_scroll_wheel(cx.listener(
+                        move |shell, event: &gpui::ScrollWheelEvent, window, cx| {
+                            if event.delta.pixel_delta(window.line_height()).y > px(0.0) {
+                                if last_placeholder.is_some() {
+                                    cx.notify();
+                                }
+                                shell.load_earlier_near_top(shell.transcript_scroll.offset().y, cx);
+                            }
+                        },
+                    ))
+                })
                 .pl(px(left_inset))
                 .pr(px(inset))
                 .pt(px(if compact { 24.0 } else { 36.0 }))
-                .pb(px(if compact { 12.0 } else { 20.0 }))
+                .pb(px(if compact { 18.0 } else { 28.0 }))
                 .child(
                     div()
                         .on_children_prepainted(reading_layout)
@@ -3213,37 +3542,45 @@ impl Shell {
                         .w(px(reading_width))
                         .mx_auto()
                         .children(rendered_rows)
-                        .when_some(
-                            self.load_error.as_ref().filter(|_| !browsing),
-                            |column, error| {
-                                column
-                                    .child(self.text(
-                                        format!("读取会话失败：{error}"),
-                                        14.0,
-                                        palette.danger,
-                                    ))
-                                    .child(
-                                        self.button("retry", self.tr("重新读取", "Reload"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.change_session(this.session, cx);
-                                            })),
-                                    )
+                        .when(
+                            !browsing
+                                && self
+                                    .load_error
+                                    .as_deref()
+                                    .is_some_and(|detail| self.load_error_dismissed(detail)),
+                            |column| {
+                                column.child(
+                                    div().flex().child(
+                                        self.button(
+                                            "retry",
+                                            self.tr("重新读取会话", "Reload Conversation"),
+                                        )
+                                        .tab_stop(keyboard)
+                                        .tab_index(0)
+                                        .focus(|button| button.bg(palette.hover))
+                                        .on_click(
+                                            cx.listener(|shell, _, _, cx| {
+                                                shell.change_session(shell.session, cx);
+                                            }),
+                                        ),
+                                    ),
+                                )
                             },
                         )
-                        .when(waiting, |column| {
+                        .when_some(footer_progress, |column, label| {
                             column.child(
                                 div()
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
                                     .px(px(4.0))
-                                    .child(self.reply_wait_indicator()),
+                                    .child(self.reply_wait_indicator(label)),
                             )
                         })
                         .when(
                             (context.is_some() || !browsing && self.load_error.is_none())
                                 && !has_messages
-                                && !waiting,
+                                && progress_label.is_none(),
                             |column| column.child(self.text(empty_text, 14.0, palette.muted)),
                         ),
                 );
@@ -3267,7 +3604,16 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .children(history_rail)
-                    .child(transcript),
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(transcript)
+                            .children(self.earlier_history_status(cx)),
+                    ),
             )
             .children(history_preview)
             .when(
@@ -3322,7 +3668,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn reply_action(
+    fn message_action(
         &self,
         id: impl Into<gpui::ElementId>,
         reveal_on_interaction: bool,
@@ -3341,6 +3687,32 @@ impl Shell {
             .focus(|button| button.bg(self.palette.hover).opacity(1.0))
     }
 
+    fn reply_actions(
+        &self,
+        key: &str,
+        reply: &ReplyActions,
+        can_fork: bool,
+        progress: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let fork = reply.entry_id.as_deref().filter(|_| can_fork);
+        let copy = reply.can_copy();
+        (fork.is_some() || copy).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .items_center()
+                .gap(px(5.0))
+                .when_some(fork, |actions, entry| {
+                    actions.child(self.fork_message_button(key, entry, progress, cx))
+                })
+                .when(copy, |actions| {
+                    actions.child(self.copy_reply_button(key, reply.parts.clone(), progress))
+                })
+        })
+    }
+
     fn copy_reply_button(
         &self,
         key: &str,
@@ -3349,7 +3721,7 @@ impl Shell {
     ) -> gpui::Stateful<Div> {
         let palette = self.palette;
         self.navigation_tooltip(
-            self.reply_action(SharedString::from(format!("copy-reply/{key}")), progress)
+            self.message_action(SharedString::from(format!("copy-reply/{key}")), progress)
                 .child(icon("copy", 15.0, palette.muted))
                 .on_click(move |_, _, cx| {
                     let text = parts
@@ -3363,10 +3735,10 @@ impl Shell {
         )
     }
 
-    fn tool_state_icon(&self, status: &str, animate: bool) -> gpui::Stateful<Div> {
+    fn tool_state_icon(&self, status: &str) -> gpui::Stateful<Div> {
         let palette = self.palette;
         let (shape, color, label) = match status {
-            "running" => ("spinner", palette.muted, self.tr("运行中", "Running")),
+            "running" => ("spinner", palette.info, self.tr("运行中", "Running")),
             "completed" => ("check", palette.success, self.tr("已完成", "Completed")),
             "failed" => ("circle-alert", palette.danger, self.tr("失败", "Failed")),
             "cancelled" => ("x", palette.warning, self.tr("已取消", "Cancelled")),
@@ -3376,22 +3748,28 @@ impl Shell {
                 self.tr("结果未观察", "Result unavailable"),
             ),
         };
-        let mark = icon(shape, 14.0, color);
-        let slot = div().id("tool-status").size(px(14.0)).flex_none();
-        let slot = if status == "running" && animate {
-            slot.child(mark.with_animation(
-                "tool-running-spinner",
-                Animation::new(Duration::from_millis(800)).repeat(),
-                |ring, progress| {
-                    ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
-                        progress * std::f32::consts::TAU,
-                    )))
-                },
-            ))
-        } else {
-            slot.child(mark)
-        };
-        self.navigation_tooltip(slot, label)
+        self.navigation_tooltip(
+            div()
+                .id("tool-status")
+                .size(px(14.0))
+                .flex_none()
+                .child(icon(shape, 14.0, color)),
+            label,
+        )
+    }
+
+    fn activity_progress_dot(&self, label: &'static str) -> gpui::Stateful<Div> {
+        self.navigation_tooltip(
+            div()
+                .id("activity-progress")
+                .size(px(12.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(6.0)).rounded_full().bg(self.palette.success)),
+            label,
+        )
     }
 
     fn activity_disclosure(
@@ -3406,7 +3784,7 @@ impl Shell {
         self.button(id, "")
             .max_w_full()
             .min_w_0()
-            .h(px(28.0))
+            .h(px((self.preferences.activity_size() + 8.0).max(28.0)))
             .px(px(4.0))
             .justify_start()
             .gap(px(7.0))
@@ -3465,90 +3843,64 @@ impl Shell {
         &self,
         key: &str,
         items: &[ActivityItem],
-        waiting: bool,
+        progress: Option<&'static str>,
+        duration: Option<Duration>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let timing = (!self.user_history.browsing()).then_some(&self.tool_timings);
-        if self.preferences.expand_tool_activity {
-            return div()
-                .id(SharedString::from(key.to_owned()))
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(items.iter().map(|item| match item {
-                    ActivityItem::Tool { key, block } => {
-                        self.tool_card(None, &format!("expanded/tool/{key}"), block, cx)
-                    }
-                    ActivityItem::Note { key, label, text } => {
-                        let key = format!("expanded/thinking/{key}");
-                        let open = self.reading.is_open(self.session, &key, true);
-                        div()
-                            .id(SharedString::from(key.clone()))
-                            .w_full()
-                            .child(
-                                self.activity_disclosure("thinking-summary", &key, open, cx)
-                                    .child(
-                                        icon("list-checks", 14.0, self.palette.muted).flex_none(),
-                                    )
-                                    .child(self.text(*label, 13.0, self.palette.muted))
-                                    .child(
-                                        icon(
-                                            if open {
-                                                "chevron-down"
-                                            } else {
-                                                "chevron-right"
-                                            },
-                                            11.0,
-                                            self.palette.muted,
-                                        )
-                                        .flex_none(),
-                                    ),
-                            )
-                            .when(open, |note| note.child(self.activity_note(text)))
-                            .into_any_element()
-                    }
-                }))
-                .into_any_element();
+        let expanded = self.preferences.expand_tool_activity;
+        let mut group = div()
+            .id(SharedString::from(key.to_owned()))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let mut sections = activity_sections(items).peekable();
+        while let Some(section) = sections.next() {
+            let last = sections.peek().is_none() && !expanded;
+            let progress = progress.filter(|_| last);
+            let elapsed = duration.filter(|_| last);
+            group = match &section[0] {
+                ActivityItem::Note { key, .. } => {
+                    let key = if expanded {
+                        format!("expanded/thinking/{key}")
+                    } else {
+                        format!("activity/{key}")
+                    };
+                    group.child(self.reasoning_section(&key, section, progress, elapsed, cx))
+                }
+                ActivityItem::Tool { .. } if expanded => {
+                    group.children(section.iter().filter_map(|item| {
+                        let ActivityItem::Tool { key, block } = item else {
+                            return None;
+                        };
+                        Some(self.tool_card(None, &format!("expanded/tool/{key}"), block, cx))
+                    }))
+                }
+                ActivityItem::Tool { key, .. } => group.child(self.tool_activity_group(
+                    &format!("activity/{key}"),
+                    section,
+                    progress,
+                    elapsed,
+                    cx,
+                )),
+            };
         }
+        group.into_any_element()
+    }
+
+    fn reasoning_section(
+        &self,
+        key: &str,
+        items: &[ActivityItem],
+        progress: Option<&'static str>,
+        duration: Option<Duration>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
-        let open = self.reading.is_open(self.session, key, false);
-        let thinking_key = format!("{key}/thinking");
-        let tools: Vec<_> = items
-            .iter()
-            .filter_map(|item| match item {
-                ActivityItem::Tool { block, .. } => Some(block),
-                ActivityItem::Note { .. } => None,
-            })
-            .collect();
-        let has_notes = tools.len() < items.len();
-        let show_notes =
-            tools.is_empty() || self.reading.is_open(self.session, &thinking_key, false);
-        let status = ["running", "failed", "cancelled", "unknown", "completed"]
-            .into_iter()
-            .find(|status| tools.iter().any(|tool| tool.status == *status));
-        let running = status == Some("running");
-        let label = if tools.is_empty() {
-            self.tr("思考过程", "Reasoning").to_owned()
-        } else {
-            let mut seen = HashSet::new();
-            tools
-                .iter()
-                .filter(|tool| !running || tool.status == "running")
-                .map(|tool| tool.name.as_str())
-                .filter(|name| seen.insert(*name))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
-        let now = Instant::now();
-        let elapsed = timing.filter(|_| !tools.is_empty()).and_then(|timing| {
-            tools
-                .iter()
-                .try_fold(Duration::ZERO, |total, tool| {
-                    Some(total + timing.get(&tool.id)?.duration(now)?)
-                })
-                .map(tool_timing::format_elapsed)
-        });
+        let size = self.preferences.activity_size();
+        let open = self
+            .reading
+            .is_open(self.session, key, self.preferences.expand_tool_activity);
         div()
             .id(SharedString::from(key.to_owned()))
             .w_full()
@@ -3556,21 +3908,13 @@ impl Shell {
             .flex_col()
             .gap_1()
             .child(
-                self.activity_disclosure("activity-summary", key, open, cx)
+                self.activity_disclosure("thinking-summary", key, open, cx)
                     .child(icon("list-checks", 14.0, palette.muted).flex_none())
-                    .child(self.text(label, 13.0, palette.text).min_w_0().truncate())
-                    .when_some(status, |button, status| {
-                        button.child(self.tool_state_icon(
-                            status,
-                            timing.is_some_and(|timing| timing.any_running()),
-                        ))
-                    })
-                    .when_some(elapsed, |button, elapsed| {
-                        button.child(self.text(elapsed, 11.0, palette.muted).flex_none())
-                    })
-                    .when(waiting && !running, |button| {
-                        button.child(self.reply_wait_indicator())
-                    })
+                    .child(
+                        self.text(self.tr("思考过程", "Reasoning"), size, palette.muted)
+                            .min_w_0()
+                            .truncate(),
+                    )
                     .child(
                         icon(
                             if open {
@@ -3582,7 +3926,11 @@ impl Shell {
                             palette.muted,
                         )
                         .flex_none(),
-                    ),
+                    )
+                    .when_some(progress, |button, label| {
+                        button.child(self.activity_progress_dot(label))
+                    })
+                    .children(self.activity_duration(duration.filter(|_| !open))),
             )
             .when(open, |group| {
                 group.child(
@@ -3590,61 +3938,160 @@ impl Shell {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .items_start()
-                        .gap(px(2.0))
+                        .gap(px(5.0))
                         .ml(px(10.0))
                         .pl(px(12.0))
                         .border_l_1()
                         .border_color(palette.line)
-                        .when(!tools.is_empty() && has_notes, |details| {
-                            details.child(
-                                self.activity_disclosure(
-                                    "thinking-summary",
-                                    &thinking_key,
-                                    show_notes,
-                                    cx,
-                                )
-                                .child(icon("list-checks", 14.0, palette.muted).flex_none())
-                                .child(self.text(
-                                    self.tr("思考过程", "Reasoning"),
-                                    13.0,
-                                    palette.muted,
-                                ))
-                                .child(
-                                    icon(
-                                        if show_notes {
-                                            "chevron-down"
-                                        } else {
-                                            "chevron-right"
-                                        },
-                                        11.0,
-                                        palette.muted,
-                                    )
-                                    .flex_none(),
-                                ),
-                            )
-                        })
                         .children(items.iter().filter_map(|item| match item {
-                            ActivityItem::Tool {
-                                key: tool_key,
-                                block,
-                            } => Some(self.tool_card(Some(key), tool_key, block, cx)),
-                            ActivityItem::Note { text, .. } if show_notes => {
-                                Some(self.activity_note(text).into_any_element())
+                            ActivityItem::Note { key, text, .. } => {
+                                Some(self.render_reasoning(key, text))
                             }
                             _ => None,
                         })),
                 )
             })
-            .into_any_element()
     }
 
-    fn activity_note(&self, text: &str) -> Div {
-        self.text(text.to_owned(), 12.0, self.palette.muted)
+    fn activity_duration(&self, duration: Option<Duration>) -> Option<Div> {
+        duration.map(|duration| {
+            self.text(
+                format!(
+                    "{} {}",
+                    self.tr("整轮", "Turn"),
+                    session_context::format_run_duration(duration)
+                ),
+                self.preferences.activity_size() - 2.0,
+                self.palette.muted,
+            )
+            .flex_none()
+        })
+    }
+
+    fn tool_activity_group(
+        &self,
+        key: &str,
+        items: &[ActivityItem],
+        progress: Option<&'static str>,
+        duration: Option<Duration>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.palette;
+        let open = self.reading.is_open(self.session, key, false);
+        let tools: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ActivityItem::Tool { block, .. } => Some(block),
+                ActivityItem::Note { .. } => None,
+            })
+            .collect();
+        let status = ["failed", "cancelled", "unknown"]
+            .into_iter()
+            .find(|status| tools.iter().any(|tool| tool.status == *status));
+        let categories: [(fn(&str) -> bool, &str, &str); 5] = [
+            (
+                tool_display::is_read,
+                "folder",
+                self.tr("读取文件", "Read files"),
+            ),
+            (
+                tool_display::is_list,
+                "folder",
+                self.tr("列出文件", "List files"),
+            ),
+            (tool_display::is_search, "search", self.tr("搜索", "Search")),
+            (
+                tool_display::is_shell,
+                "terminal-square",
+                self.tr("运行命令", "Run command"),
+            ),
+            (
+                |name| tool_display::icon(name) == "edit",
+                "pencil",
+                self.tr("编辑文件", "Edit files"),
+            ),
+        ];
+        let mut categories = categories
+            .into_iter()
+            .filter(|(matches, _, _)| tools.iter().any(|tool| matches(&tool.name)))
+            .peekable();
+        let shape = categories
+            .peek()
+            .map_or("list-checks", |(_, shape, _)| *shape);
+        let label = if categories.peek().is_some() {
+            categories
+                .map(|(_, _, label)| label)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            let count = tools.len();
+            match count {
+                1 => self.tr("1 次工具调用", "1 tool call").to_owned(),
+                _ => format!("{count} {}", self.tr("次工具调用", "tool calls")),
+            }
+        };
+        div()
+            .id(SharedString::from(key.to_owned()))
             .w_full()
-            .px(px(9.0))
-            .py(px(5.0))
-            .line_height(px(18.0))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .items_start()
+            .gap_1()
+            .child(
+                self.activity_disclosure("activity-summary", key, open, cx)
+                    .child(icon(shape, 14.0, palette.muted).flex_none())
+                    .child(
+                        self.text(label, self.preferences.activity_size(), palette.muted)
+                            .min_w_0()
+                            .line_clamp(1)
+                            .truncate(),
+                    )
+                    .child(
+                        icon(
+                            if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            11.0,
+                            palette.muted,
+                        )
+                        .flex_none(),
+                    )
+                    .when_some(progress, |button, label| {
+                        let label = if tools.iter().any(|tool| tool.status == "running") {
+                            self.tr("工具运行中", "Tool running")
+                        } else {
+                            label
+                        };
+                        button.child(self.activity_progress_dot(label))
+                    })
+                    .when_some(status, |button, status| {
+                        button.child(self.tool_state_icon(status))
+                    })
+                    .children(self.activity_duration(duration.filter(|_| !open))),
+            )
+            .when(open, |group| {
+                group.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .pl(px(12.0))
+                        .border_l_1()
+                        .border_color(palette.line)
+                        .children(items.iter().filter_map(|item| match item {
+                            ActivityItem::Tool {
+                                key: tool_key,
+                                block,
+                            } => Some(self.tool_card(Some(key), tool_key, block, cx)),
+                            _ => None,
+                        })),
+                )
+            })
     }
 
     fn tool_card(
@@ -3655,103 +4102,205 @@ impl Shell {
         cx: &Context<Self>,
     ) -> AnyElement {
         let palette = &self.palette;
+        let size = self.preferences.activity_size();
         let ToolView {
             name,
-            arguments,
             output,
             status,
             attachments,
+            result_message,
             ..
         } = block;
-        let open = self.reading.is_open(self.session, key, group.is_none());
-        let target = tool_display::target(name, arguments);
         let shell_tool = tool_display::is_shell(name);
         let read_tool = tool_display::is_read(name);
-        let completed = *status == "completed";
         let context = self.user_history.context.as_deref();
         let history = context.map_or(&self.transcript_history, |page| &page.messages);
+        let arguments = block.display_arguments(history);
+        let arguments = arguments.as_ref();
+        let target = tool_display::target(name, arguments);
+        let (live_caption, live_images) = result_message
+            .is_none()
+            .then(|| message_attachments::live_tool_images(output))
+            .flatten()
+            .map_or_else(
+                || (None, Vec::new()),
+                |result| (Some(result.text), result.blocks),
+            );
+        let image_result = !live_images.is_empty()
+            || attachments.iter().any(|reference| {
+                reference
+                    .get(history)
+                    .is_some_and(work_core::api::events::has_image_content)
+            });
+        let result_text = live_caption.as_deref().unwrap_or(output);
+        let observed_patch = (tool_display::icon(name) == "edit")
+            .then(|| {
+                result_message
+                    .and_then(|index| history.get(index))
+                    .and_then(|message| message["details"]["patch"].as_str())
+                    .or_else(|| {
+                        result_text
+                            .starts_with("diff --git ")
+                            .then_some(result_text)
+                    })
+                    .or_else(|| result_text.starts_with("--- ").then_some(result_text))
+            })
+            .flatten();
+        let observed_diff = observed_patch.and_then(tool_preview::ToolDiff::observed);
+        let result_text = if observed_diff.is_some() && observed_patch == Some(result_text) {
+            ""
+        } else {
+            result_text
+        };
+        let diff = observed_diff.or_else(|| tool_preview::ToolDiff::requested(name, arguments));
+        let open = self.reading.is_open(
+            self.session,
+            key,
+            group.is_none() || image_result || diff.is_some(),
+        );
         let timing = context
             .is_none()
             .then(|| self.tool_timings.get(&block.id))
             .flatten();
         let running = *status == "running";
-        let animate = matches!(timing, Some(tool_timing::ToolTiming::Running(_)));
-        let has_output = !output.trim().is_empty() || !attachments.is_empty();
+        let has_attachments = image_result || !attachments.is_empty();
+        let has_output = !result_text.trim().is_empty() || has_attachments;
         let elapsed = timing
             .and_then(|timing| timing.duration(Instant::now()))
             .map(tool_timing::format_elapsed);
         let empty_result = !running && matches!(*status, "completed" | "failed") && !has_output;
-        let expandable = has_output || empty_result || !matches!(arguments.trim(), "" | "{}");
+        let has_raw_arguments = !matches!(arguments.trim(), "" | "{}");
+        let expandable = has_output || empty_result || diff.is_some() || has_raw_arguments;
         let detail = (open && expandable).then(|| {
-            let (primary, other) = tool_detail_arguments(arguments, shell_tool, read_tool);
-            let has_arguments = primary.is_some() || other.is_some();
-            let file_path = read_tool.then(|| primary.as_deref().unwrap_or(&target));
+            let arguments_key = format!("{key}/arguments");
+            let show_arguments =
+                diff.is_none() || self.reading.is_open(self.session, &arguments_key, false);
+            let (primary, other) = if show_arguments {
+                tool_detail_arguments(arguments, shell_tool, read_tool)
+            } else {
+                (None, None)
+            };
+            let has_arguments = (primary.is_some() && !image_result) || other.is_some();
+            let primary_syntax = if shell_tool {
+                rich_text::ToolSyntax::Shell
+            } else {
+                rich_text::ToolSyntax::Output
+            };
+            let output_syntax = if read_tool {
+                rich_text::ToolSyntax::File(primary.as_deref().unwrap_or(&target))
+            } else {
+                rich_text::ToolSyntax::Output
+            };
             div()
                 .flex()
                 .min_w_0()
                 .flex_col()
-                .gap(px(6.0))
-                .ml(px(22.0))
-                .mt(px(3.0))
-                .mb(px(6.0))
-                .px(px(9.0))
-                .py(px(6.0))
+                .gap_2()
+                .m_2()
+                .mt_0()
+                .p_2()
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(palette.line)
-                .bg(palette.subtle)
-                .when_some(primary.as_deref(), |detail, value| {
+                .bg(palette.bg)
+                .when_some(diff.as_ref(), |detail, diff| {
+                    detail.child(self.tool_diff_preview(diff))
+                })
+                .when_some(
+                    primary.as_deref().filter(|_| !image_result),
+                    |detail, value| {
+                        detail.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(self.text(
+                                            if shell_tool {
+                                                self.tr("命令", "Command")
+                                            } else {
+                                                self.tr("路径", "Path")
+                                            },
+                                            size - 2.0,
+                                            palette.muted,
+                                        ))
+                                        .when(shell_tool, |heading| {
+                                            heading.child(rich_text::CopyCode {
+                                                code: SharedString::from(value.to_owned()),
+                                                label: self.tr("复制命令", "Copy Command"),
+                                                keyboard: self.navigation_keyboard_enabled()
+                                                    && self.overlay.is_none(),
+                                                palette: *palette,
+                                            })
+                                        }),
+                                )
+                                .child(self.tool_output(
+                                    "tool-primary",
+                                    value,
+                                    primary_syntax,
+                                    true,
+                                )),
+                        )
+                    },
+                )
+                .when(diff.is_some() && has_raw_arguments, |detail| {
                     detail.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(self.text(
-                                        if shell_tool {
-                                            self.tr("命令", "Command")
+                        self.activity_disclosure(
+                            "tool-diff-arguments",
+                            &arguments_key,
+                            show_arguments,
+                            cx,
+                        )
+                        .h(px(24.0))
+                        .child(self.text(
+                            self.tr("调用参数", "Arguments"),
+                            size - 2.0,
+                            palette.muted,
+                        ))
+                        .child(icon(
+                            if show_arguments {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            11.0,
+                            palette.muted,
+                        )),
+                    )
+                })
+                .when_some(
+                    other.as_deref().filter(|_| show_arguments),
+                    |detail, value| {
+                        detail.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .when(diff.is_none(), |section| {
+                                    section.child(self.text(
+                                        if primary.is_some() && !image_result {
+                                            self.tr("其他参数", "Other Arguments")
                                         } else {
-                                            self.tr("路径", "Path")
+                                            self.tr("调用参数", "Arguments")
                                         },
-                                        11.0,
+                                        size - 2.0,
                                         palette.muted,
                                     ))
-                                    .when(shell_tool, |heading| {
-                                        heading.child(rich_text::CopyCode {
-                                            code: SharedString::from(value.to_owned()),
-                                            label: self.tr("复制命令", "Copy Command"),
-                                            keyboard: self.navigation_keyboard_enabled()
-                                                && self.overlay.is_none(),
-                                            palette: *palette,
-                                        })
-                                    }),
-                            )
-                            .child(self.tool_output("tool-primary", value, None, true)),
-                    )
-                })
-                .when_some(other.as_deref(), |detail, value| {
-                    detail.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(self.text(
-                                if primary.is_some() {
-                                    self.tr("其他参数", "Other Arguments")
-                                } else {
-                                    self.tr("调用参数", "Arguments")
-                                },
-                                11.0,
-                                palette.muted,
-                            ))
-                            .child(self.tool_output("tool-arguments", value, None, true)),
-                    )
-                })
-                .when(has_output || empty_result, |detail| {
+                                })
+                                .child(self.tool_output(
+                                    "tool-arguments",
+                                    value,
+                                    rich_text::ToolSyntax::Output,
+                                    true,
+                                )),
+                        )
+                    },
+                )
+                .when(has_output || (empty_result && diff.is_none()), |detail| {
                     detail.child(
                         div()
                             .flex()
@@ -3760,31 +4309,32 @@ impl Shell {
                             .when(has_arguments, |result| {
                                 result.pt(px(6.0)).border_t_1().border_color(palette.line)
                             })
-                            .child(self.text(
-                                match (completed, has_output) {
-                                    (true, true) => self.tr("输出 · 已完成", "Output · Completed"),
-                                    (true, false) => {
-                                        self.tr("已完成 · 无输出", "Completed · No output")
-                                    }
-                                    (false, true) => self.tr("输出", "Output"),
-                                    (false, false) => self.tr("无输出", "No output"),
-                                },
-                                11.0,
-                                palette.muted,
-                            ))
-                            .when(!output.trim().is_empty(), |result| {
-                                result.child(self.tool_output(
-                                    "tool-result",
-                                    output,
-                                    file_path,
-                                    false,
+                            .when(!image_result, |result| {
+                                result.child(self.text(
+                                    if has_output {
+                                        self.tr("输出", "Output")
+                                    } else {
+                                        self.tr("无输出", "No output")
+                                    },
+                                    size - 2.0,
+                                    palette.muted,
                                 ))
                             })
-                            .when(!attachments.is_empty(), |result| {
-                                result.child(self.attachment_cards(
+                            .when(has_attachments, |result| {
+                                result.child(self.tool_attachment_cards(
                                     history,
                                     attachments,
+                                    live_images,
+                                    read_tool.then(|| primary.as_deref().unwrap_or(&target)),
                                     READING_WIDTH,
+                                ))
+                            })
+                            .when(!result_text.trim().is_empty(), |result| {
+                                result.child(self.tool_output(
+                                    "tool-result",
+                                    result_text,
+                                    output_syntax,
+                                    image_result,
                                 ))
                             }),
                     )
@@ -3796,13 +4346,19 @@ impl Shell {
             .flex()
             .flex_col()
             .min_w_0()
+            .when(group.is_none(), |card| {
+                card.rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette.line)
+                    .bg(palette.subtle)
+            })
             .child(
                 self.button("tool-summary", "")
                     .w_full()
                     .min_w_0()
                     .justify_start()
-                    .h(px(28.0))
-                    .px(px(4.0))
+                    .h(px((size + 8.0).max(28.0)))
+                    .px_2()
                     .gap(px(7.0))
                     .tab_index(0)
                     .tab_stop(
@@ -3813,20 +4369,43 @@ impl Shell {
                         let hover = palette.hover;
                         move |button| button.bg(hover)
                     })
-                    .child(self.tool_state_icon(status, animate))
+                    .child(icon(tool_glyph(name), 14.0, palette.muted).flex_none())
                     .child(
-                        self.text(name.clone(), 13.0, palette.text)
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(
-                        self.text(target, 12.0, palette.muted)
+                        div()
+                            .flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate(),
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                self.text(name.clone(), 13.0, palette.text)
+                                    .flex_none()
+                                    .max_w(if target.is_empty() {
+                                        relative(1.0)
+                                    } else {
+                                        relative(0.6)
+                                    })
+                                    .line_clamp(1)
+                                    .truncate(),
+                            )
+                            .when(!target.is_empty(), |row| {
+                                row.child(
+                                    self.text(target, 12.0, palette.muted)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(rich_text::CODE_FONT)
+                                        .line_clamp(1)
+                                        .truncate(),
+                                )
+                            }),
                     )
+                    .when_some(
+                        diff.as_ref().filter(|diff| diff.is_observed()),
+                        |row, diff| row.child(self.tool_diff_counts(diff)),
+                    )
+                    .child(self.tool_state_icon(status))
                     .when_some(elapsed, |row, elapsed| {
-                        row.child(self.text(elapsed, 11.0, palette.muted).flex_none())
+                        row.child(self.text(elapsed, size - 2.0, palette.muted).flex_none())
                     })
                     .when(expandable, |row| {
                         row.child(
@@ -3875,21 +4454,34 @@ impl Shell {
             .into_any_element()
     }
 
-    fn composer_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn composer_footer(
+        &self,
+        width: f32,
+        status: Option<(&str, &str)>,
+        draft_save_failed: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let palette = self.palette;
-        let runtime = self
-            .composer_config
-            .observed
-            .as_ref()
-            .map(|state| &state.runtime);
-        let (context, metrics, loaded) = self.composer_usage(runtime);
-        let source = if loaded {
-            self.tr("已加载消息的 Token", "Tokens in loaded messages")
-        } else {
-            self.tr("会话累计 Token", "Total session tokens")
+        let compact = width < 570.0;
+        let (context, metrics, source) = self.composer_usage();
+        let source = match source {
+            session_context::UsageSource::Runtime => {
+                self.tr("会话累计 Token", "Total session tokens")
+            }
+            session_context::UsageSource::SessionMessages => {
+                self.tr("按会话消息统计", "Totals from session messages")
+            }
+            session_context::UsageSource::LoadedMessages => self.tr(
+                "已加载消息的部分统计",
+                "Partial totals from loaded messages",
+            ),
         };
         let usage = [
-            ("arrow-down", self.tr("输入", "Input"), metrics.input),
+            (
+                "arrow-down",
+                self.tr("输入（含缓存）", "Input (including cache)"),
+                metrics.input,
+            ),
             ("arrow-up", self.tr("输出", "Output"), metrics.output),
             (
                 "cache-read",
@@ -3899,33 +4491,82 @@ impl Shell {
             (
                 "cache-write",
                 self.tr("缓存写", "Cache writes"),
-                metrics.writes,
+                metrics.writes.filter(|value| *value > 0.0),
             ),
         ];
+        let elapsed = self.run_timing.elapsed();
+        let session_total = self.session_total_time();
+        let duration_label = self.tr("最近一轮耗时", "Duration of the latest turn");
+        let total_label = self.tr(
+            "会话总时间（创建至今）",
+            "Total session time (since creation)",
+        );
+        let clock_tooltip = elapsed.as_ref().map_or_else(
+            || total_label.to_owned(),
+            |elapsed| format!("{total_label}\n{duration_label} {elapsed}"),
+        );
+        let context_label = self.tr("查看会话上下文", "View Session Context");
+        let measured = self.last_measured_context();
+        let usage_detail = if compact && self.session.is_some() {
+            usage
+                .iter()
+                .filter_map(|(_, label, value)| {
+                    Some(format!("{label} {}", grouped(Some((*value)?))))
+                })
+                .chain(
+                    elapsed
+                        .as_ref()
+                        .map(|value| format!("{duration_label} {value}")),
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+        let save_error = self.tr("无法保存本机草稿。", "Could not save the local draft.");
+        let status = status.or_else(|| draft_save_failed.then_some((save_error, save_error)));
         div()
             .flex()
-            .flex_wrap()
-            .justify_end()
+            .flex_none()
+            .w_full()
+            .h(px(24.0))
             .items_center()
             .gap_2()
             .px(px(4.0))
-            .children(self.plugin_group("plugin-composer-footer", UiSlot::ComposerFooterItems, cx))
-            .when(self.session.is_some(), |row| {
+            .when(self.session.is_some() && !compact, |row| {
                 row.children(usage.into_iter().filter_map(|(shape, label, value)| {
+                    let value = Some(value?);
+                    let exact = grouped(value);
                     Some(self.composer_metric(
                         shape,
-                        tokens(Some(value?)),
-                        format!("{label} · {source}"),
+                        tokens(value),
+                        format!("{label} {exact} · {source}"),
                     ))
                 }))
-                .when_some(self.run_timing.elapsed(), |row, elapsed| {
-                    row.child(self.composer_metric(
-                        "clock",
-                        elapsed,
-                        self.tr("最近一轮耗时", "Duration of the latest turn"),
-                    ))
-                })
-                .when(self.preferences.show_context, |row| {
+            })
+            .when(
+                self.session.is_some() && self.preferences.show_context,
+                |row| {
+                    let current_label = self.current_context_label(&context);
+                    let window_label = self.tr("模型上下文窗口", "Model context window");
+                    let measured_label = self.tr(
+                        "实际用量（最近一次模型请求）",
+                        "Measured usage (latest model request)",
+                    );
+                    let current_percent = context.percent.map_or_else(String::new, |percent| {
+                        format!(" ({percent:.1}%)")
+                    });
+                    let mut tooltip = format!(
+                        "{context_label}\n{current_label} {} Token{current_percent}\n{window_label} {} Token\n{measured_label} {} Token",
+                        grouped(context.tokens),
+                        grouped(context.window),
+                        grouped(measured),
+                    );
+                    let sizes = format!("{}/{}", tokens(measured), tokens(context.window));
+                    let measured_percent = percent(context.percent_for(measured));
+                    if !usage_detail.is_empty() {
+                        tooltip.push_str(&format!("\n{source}\n{usage_detail}"));
+                    }
                     row.child(
                         self.navigation_tooltip(
                             self.button("open-session-context", "")
@@ -3934,21 +4575,70 @@ impl Shell {
                                 .gap_1()
                                 .tab_index(0)
                                 .focus(|button| button.bg(palette.hover))
+                                .child(self.text(sizes, 11.0, palette.muted))
                                 .child(icon("gauge", 14.0, palette.muted))
-                                .when_some(context.percent, |button, used| {
-                                    button.child(self.text(
-                                        percent(Some(used)),
-                                        11.0,
-                                        palette.muted,
-                                    ))
-                                })
+                                .child(self.text(measured_percent, 11.0, palette.muted))
                                 .on_click(cx.listener(|shell, _, window, cx| {
                                     shell.open_session_context(window, cx);
                                 })),
-                            self.tr("查看会话上下文", "View Session Context"),
+                            tooltip,
                         ),
                     )
+                },
+            )
+            .when(
+                !self.preferences.show_context && !usage_detail.is_empty(),
+                |row| {
+                    row.child(self.navigation_tooltip(
+                        div().id("compact-composer-usage").flex_none().child(icon(
+                            "gauge",
+                            14.0,
+                            palette.muted,
+                        )),
+                        format!("{source}\n{usage_detail}"),
+                    ))
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .children(self.plugin_group(
+                        "plugin-composer-footer",
+                        UiSlot::ComposerFooterItems,
+                        cx,
+                    )),
+            )
+            .when_some(status, |row, (label, detail)| {
+                let tooltip = if draft_save_failed && detail != save_error {
+                    format!("{detail}\n{save_error}")
+                } else {
+                    detail.to_owned()
+                };
+                row.child(
+                    self.navigation_tooltip(
+                        div()
+                            .id("composer-operation-status")
+                            .max_w(px((width * 0.50).max(0.0)))
+                            .min_w_0()
+                            .child(
+                                self.text(label.to_owned(), 11.0, palette.muted)
+                                    .line_clamp(1)
+                                    .truncate(),
+                            ),
+                        tooltip,
+                    ),
+                )
+            })
+            .when(!compact, |row| {
+                row.when_some(elapsed, |row, elapsed| {
+                    row.child(self.composer_metric("timer", elapsed, duration_label))
                 })
+            })
+            .when_some(session_total, |row, session_total| {
+                row.child(self.composer_metric("clock", session_total, clock_tooltip))
             })
     }
 
@@ -4051,18 +4741,24 @@ impl Shell {
             .draft_storage
             .as_ref()
             .is_some_and(|storage| storage.save_failed(key));
-        let can_enqueue = self.can_enqueue(&controls);
-        let can_send = self.welcome_can_send()
-            || can_enqueue
-            || controls.send
-                && self
-                    .session
-                    .is_none_or(|index| !self.queue.has_deferred(index))
-                && !loading_attachments
-                && draft.is_some_and(|draft| {
-                    draft.can_send()
-                        && (draft.attachments.is_empty() || self.supports_attachments())
-                });
+        let has_content = draft.is_some_and(Draft::has_content);
+        let btw_draft =
+            draft.is_some_and(|draft| composer_commands::btw_args(&draft.input.text).is_some());
+        let can_send = if btw_draft {
+            !self.btw_command_pending() && draft.is_some_and(|draft| draft.input.is_committed())
+        } else {
+            self.welcome_can_send()
+                || self.can_enqueue(&controls)
+                || controls.send
+                    && self
+                        .session
+                        .is_none_or(|index| !self.queue.has_deferred(index))
+                    && !loading_attachments
+                    && draft.is_some_and(|draft| {
+                        draft.can_send()
+                            && (draft.attachments.is_empty() || self.supports_attachments())
+                    })
+        };
         let checking = self
             .session
             .is_some_and(|index| self.checking_receipts.contains(&index));
@@ -4123,6 +4819,21 @@ impl Shell {
                 }
             })
         };
+        let stopping = action.is_some_and(session_action::Request::stopping)
+            || (status.is_none()
+                && self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.projection.phase == RunPhase::Cancelling));
+        let status = if stopping {
+            let label = self.tr("正在停止…", "Stopping…");
+            Some((label, status.unwrap_or(label)))
+        } else if action.is_none() && !checking && self.session_is_compacting() {
+            Some((self.tr("正在压缩上下文…", "Compacting context…"),
+                self.tr("节点正在压缩会话上下文。压缩结束后会刷新上下文用量。", "The node is compacting the conversation. Context usage updates when compaction finishes.")))
+        } else {
+            status.map(|detail| (detail.lines().next().unwrap_or(detail), detail))
+        };
         div()
             .flex_none()
             .bg(palette.bg)
@@ -4133,14 +4844,16 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
-                    // Give percentage-width children the clamped width during layout.
-                    .w(px(reading_width.clamp(0.0, READING_WIDTH)))
+                    // Give percentage-width children the final width during layout.
+                    .w(px(reading_width))
                     .mx_auto()
                     .children(self.fork_status(cx))
+                    .children(self.btw_panel(cx))
                     .child(self.approvals(&controls, cx))
                     .child(self.queue_panel(&controls, cx))
                     .children(self.file_reference_menu(cx))
                     .children(self.composer_command_menu(cx))
+                    .children(self.composer_error_banner(cx))
                     .child(
                         div()
                             .id("composer")
@@ -4185,27 +4898,6 @@ impl Shell {
                                     || self.startup.is_some(),
                                 |composer| composer.child(div().h(px(47.0))),
                             )
-                            .when_some(status, |composer, status| {
-                                composer.child(
-                                    self.text(status.to_owned(), 12.0, palette.muted)
-                                        .px(px(4.0))
-                                        .py_1(),
-                                )
-                            })
-                            .when(draft_save_failed, |composer| {
-                                composer.child(
-                                    self.text(
-                                        self.tr(
-                                            "无法保存本机草稿。",
-                                            "Could not save the local draft.",
-                                        ),
-                                        12.0,
-                                        palette.muted,
-                                    )
-                                    .px(px(4.0))
-                                    .py_1(),
-                                )
-                            })
                             .when(
                                 draft.is_some_and(|draft| draft.confirm_restored_delivery),
                                 |composer| composer.child(self.restored_draft_notice(cx)),
@@ -4309,36 +5001,12 @@ impl Shell {
                                             )
                                         },
                                     )
-                                    .child(
-                                        div()
-                                            .ml_auto()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .when(can_enqueue && self.can_abort(&controls), |row| {
-                                                row.child(
-                                                    self.navigation_tooltip(
-                                                        self.navigation_control(
-                                                            self.icon_button(
-                                                                "stop-with-draft",
-                                                                "square",
-                                                                28.0,
-                                                            ),
-                                                            true,
-                                                        )
-                                                        .on_click(cx.listener(|shell, _, _, cx| {
-                                                            shell.start_control(
-                                                                shell.session,
-                                                                session_action::Action::Abort,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                        self.tr("停止运行", "Stop run"),
-                                                    ),
-                                                )
-                                            })
-                                            .child(self.run_button(can_send, &controls, cx)),
-                                    ),
+                                    .child(div().ml_auto().child(self.run_button(
+                                        has_content,
+                                        can_send,
+                                        &controls,
+                                        cx,
+                                    ))),
                             )
                             .children(
                                 self.local_node_recovery_status(
@@ -4348,7 +5016,7 @@ impl Shell {
                                 .map(|row| row.px(px(4.0))),
                             ),
                     )
-                    .child(self.composer_footer(cx)),
+                    .child(self.composer_footer(reading_width, status, draft_save_failed, cx)),
             )
     }
 }
@@ -4383,11 +5051,14 @@ impl Render for Shell {
                             Row::Activity { items, .. } =>
                                 format!("activity {} items", items.len()),
                             Row::Failure { .. } => "reply failed".to_owned(),
+                            Row::Stopped { .. } => "run stopped".to_owned(),
                         }
                     );
                 }
             }
         }
+        // Register input-only redraws without invalidating the transcript view.
+        self.composer_repaint.read(cx);
         self.reconcile_plugin_surfaces();
         self.desktop_plugins.begin_frame();
         self.apply_appearance(window.appearance(), false);
@@ -4414,32 +5085,40 @@ impl Render for Shell {
             self.close_session_filter_menu();
         }
         let compact = navigation_layout == NavigationLayout::Drawer;
-        let (rail, navigation) = self.navigation_widths(width);
-        let remaining = width - rail - navigation;
+        let rail = if compact || self.immersive {
+            0.0
+        } else {
+            WORKBENCH_RAIL_WIDTH
+        };
         let drawer = self.inspector_uses_drawer(width);
         self.sync_inspector_layout(drawer);
+        let docked = self.desktop_inspector_open() && !drawer && !self.immersive;
+        let navigation_limit = navigation_width_limit(width, docked);
+        let navigation = if self.docked_navigation_visible(width) {
+            self.navigation_width
+                .unwrap_or(NAVIGATION_WIDTH)
+                .clamp(MIN_NAVIGATION_WIDTH, navigation_limit)
+        } else {
+            0.0
+        };
+        let remaining = width - rail - navigation;
         self.sync_composer_commands(window);
         self.sync_file_references(window, cx);
         let default_inspector_width = (width * 0.38)
             .round()
             .max(project_files::SPLIT_VIEW_WIDTH + 30.0);
+        let inspector_limit = (remaining - MIN_DOCKED_CHAT_WIDTH).max(MIN_INSPECTOR_WIDTH);
         let dock_width = self
             .inspector_width
             .unwrap_or(default_inspector_width)
-            .clamp(
-                MIN_INSPECTOR_WIDTH,
-                (remaining - MIN_DOCKED_CHAT_WIDTH).max(MIN_INSPECTOR_WIDTH),
-            );
-        let docked = self.desktop_inspector_open() && !drawer && !self.immersive;
-        let full = docked && self.inspector_full && !self.plugin_ui.pinned;
-        let transcript_visible = self.transcript_search_visible(full);
+            .clamp(MIN_INSPECTOR_WIDTH, inspector_limit);
+        let transcript_visible = self.transcript_search_visible();
         self.sync_transcript_search(
             transcript_visible && !self.user_history.browsing(),
             window,
             cx,
         );
-        if full
-            || self.changelog.is_some()
+        if self.changelog.is_some()
             || self.search_input_open()
             || self.session_context.open
             || self.comment.is_some()
@@ -4453,7 +5132,21 @@ impl Render for Shell {
         }
         let inspector_drawer = drawer && self.overlay == Some(Overlay::Inspector);
         let inspector_visible = docked || inspector_drawer;
+        let drawer_width = (width - 20.0).min(default_inspector_width);
+        let inspector_width = if docked { dock_width } else { drawer_width };
         self.sync_plugin_inspector(inspector_visible, self.plugin_panel_visible(window), cx);
+        if self.sidebar_resize.is_some_and(|drag| match drag.side {
+            Sidebar::Navigation => navigation == 0.0,
+            Sidebar::Inspector => !docked,
+            Sidebar::FileTree => {
+                !inspector_visible
+                    || inspector_width < project_files::SPLIT_VIEW_WIDTH
+                    || self.files.tab != project_files::Tab::Files
+                    || self.plugin_ui.inspector.is_some()
+            }
+        }) {
+            self.sidebar_resize = None;
+        }
         self.browser.hide_inactive(
             self.files
                 .tab
@@ -4463,17 +5156,19 @@ impl Render for Shell {
             cx,
         );
         let inset = if compact { 14.0 } else { READING_INSET };
-        let reading_width = remaining - if docked { dock_width } else { 0.0 } - inset * 2.0;
+        let available = remaining - if docked { dock_width } else { 0.0 } - inset * 2.0;
+        let composer_width = self.preferences.message_width(available);
         let reading_width = if self.immersive {
-            reading_width
+            available.max(0.0)
         } else {
-            reading_width.min(READING_WIDTH)
+            composer_width
         };
         let palette = self.palette;
+        let welcome = self.conversation_is_empty();
         let workbench = div()
             .id("workbench")
             .when(
-                (full || self.empty_workbench()) && self.navigation_keyboard_enabled(),
+                self.empty_workbench() && self.navigation_keyboard_enabled(),
                 |body| body.track_focus(&self.focus),
             )
             .relative()
@@ -4486,6 +5181,9 @@ impl Render for Shell {
             }))
             .on_key_down(
                 cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
+                    if shell.node_share.is_background() {
+                        return;
+                    }
                     let key = &event.keystroke.key;
                     let modifiers = event.keystroke.modifiers;
                     if shell.handle_workbench_shortcut(event, window, cx) {
@@ -4529,7 +5227,7 @@ impl Render for Shell {
                                 && shell.cancel_git_form(window, cx))
                             || shell.dismiss_project_form()
                             || shell.close_session_management()
-                            || shell.close_question()
+                            || shell.dismiss_question(window, cx)
                             || shell.cancel_comment()
                             || shell.composer_config.close_menu()
                             || shell.dismiss_session_filter_menu(window)
@@ -4539,6 +5237,7 @@ impl Render for Shell {
                             || shell.navigation.clear_project_preview()
                             || std::mem::take(&mut shell.welcome_project_picker)
                             || shell.dismiss_drawer(window)
+                            || (!event.is_held && shell.stop_from_escape(cx))
                             || shell.exit_immersive(window))
                     {
                         cx.stop_propagation();
@@ -4560,51 +5259,93 @@ impl Render for Shell {
                     .min_h(px(0.0))
                     .when(rail > 0.0, |body| body.child(self.rail(cx)))
                     .when(navigation > 0.0, |body| {
-                        body.child(self.sidebar(window, cx))
+                        body.child(self.sidebar(navigation, window, cx))
                     })
-                    .when(!full, |body| {
-                        body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(self.transcript(inset, reading_width, window, cx))
-                                .when(
-                                    navigation == 0.0
-                                        && self.overlay != Some(Overlay::Navigation)
-                                        && self.startup.is_some(),
-                                    |area| {
-                                        area.child(
-                                            div()
-                                                .w_full()
-                                                .max_w(px(READING_WIDTH))
-                                                .mx_auto()
-                                                .px_3()
-                                                .child(self.runtime_card(cx)),
-                                        )
-                                    },
-                                )
-                                .when(!self.empty_workbench(), |area| {
-                                    area.child(self.composer(inset, reading_width, cx))
-                                }),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id("conversation-body")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .when(welcome, |area| {
+                                area.overflow_y_scroll()
+                                    .py_4()
+                                    .child(div().flex_1().min_h_0())
+                                    .child(self.conversation_welcome(cx))
+                                    .when_some(
+                                        self.plugin_group(
+                                            "plugin-home-cards",
+                                            UiSlot::HomeCards,
+                                            cx,
+                                        ),
+                                        |area, cards| {
+                                            area.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_none()
+                                                    .justify_center()
+                                                    .px_4()
+                                                    .child(cards),
+                                            )
+                                        },
+                                    )
+                            })
+                            .when(!welcome, |area| {
+                                area.child(self.transcript_element(
+                                    inset,
+                                    reading_width,
+                                    window,
+                                    cx,
+                                ))
+                            })
+                            .when(
+                                navigation == 0.0
+                                    && self.overlay != Some(Overlay::Navigation)
+                                    && self.startup.is_some(),
+                                |area| {
+                                    area.child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(READING_WIDTH))
+                                            .mx_auto()
+                                            .px_3()
+                                            .child(self.runtime_card(cx)),
+                                    )
+                                },
+                            )
+                            .when(!self.empty_workbench(), |area| {
+                                area.child(self.composer(inset, composer_width, cx))
+                            })
+                            .when(welcome, |area| area.child(div().flex_1().min_h_0())),
+                    )
                     .when(docked, |body| {
                         body.child(
                             div()
                                 .relative()
                                 .flex_none()
                                 .h_full()
-                                .child(self.overview(
-                                    if full { remaining } else { dock_width },
-                                    height,
-                                    false,
-                                    window,
-                                    cx,
-                                ))
-                                .when(!full, |dock| dock.child(self.inspector_divider(cx))),
+                                .child(self.inspector_panel(dock_width, height, false, window, cx)),
                         )
+                    })
+                    .when(navigation > 0.0, |body| {
+                        body.child(self.sidebar_divider(
+                            Sidebar::Navigation,
+                            rail + navigation,
+                            navigation,
+                            MIN_NAVIGATION_WIDTH..=navigation_limit,
+                            cx,
+                        ))
+                    })
+                    .when(docked, |body| {
+                        body.child(self.sidebar_divider(
+                            Sidebar::Inspector,
+                            width - dock_width,
+                            dock_width,
+                            MIN_INSPECTOR_WIDTH..=inspector_limit,
+                            cx,
+                        ))
                     })
                     .when(
                         (compact && self.overlay == Some(Overlay::Navigation)) || inspector_drawer,
@@ -4630,7 +5371,7 @@ impl Render for Shell {
                                         .top_0()
                                         .bottom_0()
                                         .occlude()
-                                        .child(self.sidebar(window, cx)),
+                                        .child(self.sidebar(NAVIGATION_WIDTH, window, cx)),
                                 )
                             })
                             .when(inspector_drawer, |body| {
@@ -4641,8 +5382,8 @@ impl Render for Shell {
                                         .top_0()
                                         .bottom_0()
                                         .occlude()
-                                        .child(self.overview(
-                                            (width - 20.0).min(default_inspector_width),
+                                        .child(self.inspector_panel(
+                                            drawer_width,
                                             height,
                                             true,
                                             window,
@@ -4651,21 +5392,6 @@ impl Render for Shell {
                                 )
                             })
                         },
-                    )
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        if this.resizing_inspector && event.dragging() {
-                            this.inspector_width =
-                                Some((width - f32::from(event.position.x)).round());
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(Self::finish_inspector_resize),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(Self::finish_inspector_resize),
                     ),
             )
             .when(
@@ -4713,12 +5439,11 @@ impl Render for Shell {
             .when_some(self.node_connection_dialog(cx), |body, dialog| {
                 body.child(gpui::deferred(dialog).with_priority(110))
             })
-            .when_some(
-                self.question
-                    .as_ref()
-                    .and_then(|question| self.question_dialog(question, cx)),
-                |body, dialog| body.child(gpui::deferred(dialog).with_priority(100)),
-            )
+            .when_some(self.question.as_ref(), |body, question| {
+                body.child(
+                    gpui::deferred(self.question_dialog(question, height, cx)).with_priority(100),
+                )
+            })
             .when(self.settings.open, |body| {
                 body.child(
                     gpui::deferred(self.settings_dialog(width, height, window, cx))
@@ -4762,6 +5487,10 @@ impl Render for Shell {
                     .with_priority(120),
                 )
             });
+        #[cfg(target_os = "macos")]
+        let workbench = workbench.when(self.node_share.is_background(), |body| {
+            body.child(gpui::deferred(self.node_share_dialog(cx)).with_priority(150))
+        });
         self.desktop_plugins.end_frame();
         workbench
     }
@@ -4799,21 +5528,35 @@ fn present_rows(
     previous: &[Row],
 ) -> Vec<Row> {
     let ordered = order.update(scope, history, blocks);
-    let conversation = transcript_view::present_with_attachments(
+    let conversation = transcript_view::present_with_history_refs(
         &ordered,
         history,
         blocks,
         projection.map(|run| &run.phase),
         projection.map(|run| &run.connection),
         pending,
-        Some(message_attachments::claims),
+        message_attachments::claims,
     );
-    let previous: HashMap<_, _> = previous
+    let streaming_key = projection
+        .filter(|run| run.phase == RunPhase::Text)
+        .and_then(|_| blocks.last())
+        .filter(|block| {
+            matches!(
+                block,
+                MessageBlock::Text { .. } | MessageBlock::PublicSummary { .. }
+            )
+        })
+        .map(|block| format!("text/{}", block.id()));
+    let previous_replies: HashMap<_, _> = previous
         .iter()
         .filter_map(|row| match row {
             Row::Assistant {
-                key, source, view, ..
-            } => Some((key.as_str(), (source, view))),
+                key,
+                source,
+                streaming,
+                view,
+                ..
+            } => Some((key.as_str(), (source, *streaming, view))),
             _ => None,
         })
         .collect();
@@ -4825,12 +5568,14 @@ fn present_rows(
                 role: "user",
                 key,
                 reading_key,
+                fork_entry_id,
                 text,
                 attachments,
                 ..
             } => rows.push(Row::User {
                 durable_key: reading_key.is_some(),
                 key: reading_key.unwrap_or(key),
+                entry_id: fork_entry_id,
                 text,
                 attachments,
             }),
@@ -4845,12 +5590,21 @@ fn present_rows(
             } => {
                 let durable_key = reading_key.is_some();
                 let key = reading_key.unwrap_or(key);
-                let view = previous
+                let streaming = streaming_key.as_deref() == Some(key.as_str());
+                let view = previous_replies
                     .get(key.as_str())
-                    .filter(|(source, _)| *source == &text)
+                    .filter(|(source, was_streaming, _)| {
+                        *source == &text && *was_streaming == streaming
+                    })
                     .map_or_else(
-                        || Rc::new(markdown::present(&text)),
-                        |(_, view)| Rc::clone(view),
+                        || {
+                            Rc::new(if streaming {
+                                markdown::present_streaming(&text)
+                            } else {
+                                markdown::present(&text)
+                            })
+                        },
+                        |(_, _, view)| Rc::clone(view),
                     );
                 let reply = match fork_entry_id {
                     Some(entry) => {
@@ -4872,6 +5626,7 @@ fn present_rows(
                     key,
                     durable_key,
                     source: text,
+                    streaming,
                     view,
                     attachments,
                     reply,
@@ -4896,7 +5651,76 @@ fn present_rows(
             detail: run.settlement_error.clone().unwrap_or_default(),
         });
     }
+    for index in 1..rows.len().saturating_sub(1) {
+        if rows[index].is_short_reply()
+            && rows[index - 1].is_reasoning_for(rows[index].key())
+            && rows[index + 1].has_tools()
+        {
+            rows.swap(index - 1, index);
+        }
+    }
+    let stopped = projection
+        .is_some_and(|run| run.phase == RunPhase::Settled(SettlementOutcome::Interrupted))
+        && !pending.submitting
+        && !pending.awaiting_reply;
+    retain_stop_messages(&mut rows, previous, stopped);
     rows
+}
+
+fn retain_stop_messages(rows: &mut Vec<Row>, previous: &[Row], stopped: bool) {
+    let previous_stops: HashSet<_> = previous
+        .iter()
+        .filter_map(|row| match row {
+            Row::Stopped { key } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !stopped && previous_stops.is_empty() {
+        return;
+    }
+    let mut turn: Option<String> = None;
+    let mut inserts = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Row::User { key, .. } = row {
+            if let Some(key) = turn.take()
+                && previous_stops.contains(key.as_str())
+            {
+                inserts.push((index, key));
+            }
+            turn = Some(format!("stopped/{key}"));
+        }
+    }
+    if let Some(key) = turn {
+        if stopped || previous_stops.contains(key.as_str()) {
+            inserts.push((rows.len(), key));
+        }
+    } else if stopped {
+        inserts.push((rows.len(), "stopped/current".into()));
+    }
+    for (index, key) in inserts.into_iter().rev() {
+        rows.insert(index, Row::Stopped { key });
+    }
+}
+
+fn activity_sections(items: &[ActivityItem]) -> impl Iterator<Item = &[ActivityItem]> {
+    items.chunk_by(|a, b| {
+        matches!(a, ActivityItem::Note { .. }) == matches!(b, ActivityItem::Note { .. })
+    })
+}
+
+fn tool_glyph(name: &str) -> &'static str {
+    match tool_display::icon(name) {
+        "terminal" => "terminal-square",
+        "file" => "file-text",
+        "edit" => "pencil",
+        "search" if tool_display::is_list(name) => "folder",
+        "search" => "search",
+        "globe" => "globe",
+        "ask" => "circle-help",
+        "branch" => "git-branch",
+        "plan" => "list-checks",
+        _ => "settings",
+    }
 }
 
 fn tool_detail_arguments(
@@ -4948,4 +5772,234 @@ fn short(text: &str) -> String {
         value.push('…');
     }
     value
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stop_message_appears_at_settlement_and_stays_with_its_turn() {
+        let mut order = TranscriptOrder::default();
+        let mut run = RunProjection::new("session");
+        let mut history = vec![
+            json!({"entryId":"first","role":"user","content":"First message"}),
+            json!({"entryId":"partial","role":"assistant","content":"Partial reply"}),
+        ];
+        run.phase = RunPhase::Cancelling;
+        let rows = present_rows(
+            &mut order,
+            "session",
+            &history,
+            &[],
+            Some(&run),
+            Default::default(),
+            &[],
+        );
+        assert_eq!(rows.len(), 2);
+        run.phase = RunPhase::Settled(SettlementOutcome::Interrupted);
+        let stopped = present_rows(
+            &mut order,
+            "session",
+            &history,
+            &[],
+            Some(&run),
+            Default::default(),
+            &rows,
+        );
+        assert!(matches!(
+            stopped.as_slice(),
+            [Row::User { .. }, Row::Assistant { .. }, Row::Stopped { .. }]
+        ));
+        let refreshed = present_rows(
+            &mut order,
+            "session",
+            &history,
+            &[],
+            Some(&run),
+            Default::default(),
+            &stopped,
+        );
+        assert_eq!(refreshed.len(), 3);
+        history.push(json!({"entryId":"second","role":"user","content":"Next message"}));
+        run.phase = RunPhase::Text;
+        let next = present_rows(
+            &mut order,
+            "session",
+            &history,
+            &[],
+            Some(&run),
+            Default::default(),
+            &refreshed,
+        );
+        assert!(matches!(
+            next.as_slice(),
+            [
+                Row::User { .. },
+                Row::Assistant { .. },
+                Row::Stopped { .. },
+                Row::User { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn tool_progress_precedes_its_reasoning_in_live_and_saved_transcripts() {
+        let mut order = TranscriptOrder::default();
+        let blocks = [
+            MessageBlock::Thinking {
+                id: "work-thinking-0".into(),
+                text: "plan".into(),
+            },
+            MessageBlock::Text {
+                id: "work-text-1".into(),
+                text: "I'll check the startup path.".into(),
+            },
+            MessageBlock::ToolCall {
+                id: "read".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+                output: String::new(),
+                status: work_core::ToolStatus::Running,
+            },
+        ];
+        let live = present_rows(
+            &mut order,
+            "fixture",
+            &[],
+            &blocks,
+            None,
+            Default::default(),
+            &[],
+        );
+        let history = [
+            json!({"entryId":"work","role":"assistant","content":[
+                {"type":"thinking","thinking":"plan"},
+                {"type":"text","text":"I'll check the startup path."},
+                {"type":"toolCall","id":"read","name":"read","arguments":{}}
+            ]}),
+            json!({"entryId":"final","role":"assistant","content":[
+                {"type":"thinking","thinking":"summarizing"},
+                {"type":"text","text":"The service holds the lock."}
+            ]}),
+        ];
+        let saved = present_rows(
+            &mut order,
+            "fixture",
+            &history,
+            &blocks,
+            None,
+            Default::default(),
+            &live,
+        );
+        assert_eq!(saved.len(), 4);
+        for rows in [&live[..], &saved[..3]] {
+            assert!(
+                matches!(rows, [Row::Assistant { source, .. }, reasoning, tools]
+                if source == "I'll check the startup path." && reasoning.is_reasoning_only() && tools.has_tools())
+            );
+        }
+        let [
+            _,
+            _,
+            Row::Activity { items, .. },
+            Row::Assistant {
+                reply: Some(reply), ..
+            },
+        ] = saved.as_slice()
+        else {
+            panic!("expected tools, then the final answer");
+        };
+        assert!(
+            matches!(items.as_slice(), [ActivityItem::Tool { .. }, ActivityItem::Note { text, .. }] if text == "summarizing")
+        );
+        assert_eq!(reply.entry_id.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn reasoning_splits_tool_groups_in_transcript_order() {
+        let history = [json!({"entryId":"reply","role":"assistant","content":[
+            {"type":"thinking","thinking":"before tools"},
+            {"type":"toolCall","id":"read","name":"read","arguments":{}},
+            {"type":"toolCall","id":"list","name":"ls","arguments":{}},
+            {"type":"thinking","thinking":"between tools"},
+            {"type":"toolCall","id":"search","name":"search","arguments":{}},
+            {"type":"text","text":"final answer"}
+        ]})];
+        let rows = present_rows(
+            &mut TranscriptOrder::default(),
+            "fixture",
+            &history,
+            &[],
+            None,
+            PendingRequests::default(),
+            &[],
+        );
+        let [Row::Activity { items, .. }, Row::Assistant { .. }] = rows.as_slice() else {
+            panic!("expected activity followed by the reply");
+        };
+        let sections: Vec<_> = activity_sections(items).collect();
+        assert!(matches!(sections.as_slice(), [
+            [ActivityItem::Note { text: first, .. }],
+            [ActivityItem::Tool { block: read, .. }, ActivityItem::Tool { block: list, .. }],
+            [ActivityItem::Note { text: second, .. }],
+            [ActivityItem::Tool { block: search, .. }],
+        ] if first == "before tools" && read.id == "read" && list.id == "list" && second == "between tools" && search.id == "search"));
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn sidebars_resize_from_the_pointer_offset_in_opposite_directions() {
+        let left = SidebarResize {
+            side: Sidebar::Navigation,
+            pointer_x: 319.0,
+            width: 275.0,
+        };
+        let right = SidebarResize {
+            side: Sidebar::Inspector,
+            pointer_x: 1082.0,
+            width: 320.0,
+        };
+        assert_eq!(left.width_at(319.0), 275.0);
+        assert_eq!(right.width_at(1082.0), 320.0);
+        let file_tree = SidebarResize {
+            side: Sidebar::FileTree,
+            pointer_x: 960.0,
+            width: 152.0,
+        };
+        assert_eq!(left.width_at(359.0), 315.0);
+        assert_eq!(right.width_at(1042.0), 360.0);
+        assert_eq!(file_tree.width_at(1000.0), 192.0);
+    }
+
+    #[test]
+    fn navigation_width_leaves_room_for_the_conversation_and_docked_inspector() {
+        let width = 1400.0;
+        let limit = navigation_width_limit(width, true);
+        assert_eq!(
+            width - WORKBENCH_RAIL_WIDTH - limit,
+            MIN_DOCKED_CHAT_WIDTH + MIN_INSPECTOR_WIDTH
+        );
+        let dock_threshold = WORKBENCH_RAIL_WIDTH
+            + MIN_NAVIGATION_WIDTH
+            + MIN_DOCKED_CHAT_WIDTH
+            + MIN_INSPECTOR_WIDTH;
+        assert_eq!(
+            navigation_width_limit(dock_threshold, true),
+            MIN_NAVIGATION_WIDTH
+        );
+        assert_eq!(
+            navigation_width_limit(width, false),
+            limit + MIN_INSPECTOR_WIDTH
+        );
+        assert_eq!(
+            navigation_width_limit(COMPACT_NAVIGATION_WIDTH + 1.0, false),
+            NAVIGATION_WIDTH
+        );
+    }
 }

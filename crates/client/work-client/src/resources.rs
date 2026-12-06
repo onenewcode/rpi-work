@@ -77,6 +77,35 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn portal_install_global(
+        &self,
+        request: work_core::api::PortalInstall,
+    ) -> Result<work_core::api::PortalInstallReceipt, ClientError> {
+        match self {
+            Self::Remote(client) => client.post("api/v1/portal/install", json!(request)).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .portal_install_global(request)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_global_catalog(
+        &self,
+    ) -> Result<work_core::api::NativeCatalog, ClientError> {
+        match self {
+            Self::Remote(client) => client.get("api/v1/native-resources").await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_global_catalog()
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     pub async fn native_session_resources(
         &self,
         session: &str,
@@ -301,14 +330,14 @@ impl WorkClient {
         &self,
         id: &str,
     ) -> Result<work_core::api::NativeSessionResources, ClientError> {
-        self.get(&format!("api/v1/sessions/{id}/resources")).await
+        self.get_url(self.session_url(id, &["resources"])?).await
     }
     pub async fn native_apply(
         &self,
         id: &str,
         request: work_core::api::NativeApply,
     ) -> Result<work_core::api::NativeOperation, ClientError> {
-        self.post(&format!("api/v1/sessions/{id}/resources"), json!(request))
+        self.post_url(self.session_url(id, &["resources"])?, json!(request))
             .await
     }
     pub async fn native_create(
@@ -344,8 +373,8 @@ impl WorkClient {
         id: &str,
         cursor: Option<String>,
     ) -> Result<Value, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{id}/saved-resource-history"),
+        self.post_url(
+            self.session_url(id, &["saved-resource-history"])?,
             json!({"cursor":cursor}),
         )
         .await

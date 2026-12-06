@@ -209,6 +209,10 @@ pub(super) struct AvatarPicker {
 }
 
 impl Shell {
+    pub(in crate::shell) fn conversation_avatar_visible(&self, role: AvatarRole) -> bool {
+        self.preferences.avatars.0[role as usize].visible
+    }
+
     pub(in crate::shell) fn conversation_avatar(&self, role: AvatarRole) -> Option<Div> {
         let avatar = &self.preferences.avatars.0[role as usize];
         avatar

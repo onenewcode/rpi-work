@@ -2,12 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Context, Div, FontWeight, ScrollHandle, Task, Window, div, point, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, PathBuilder, ScrollHandle, Task,
+    Window, div, point, prelude::*, px,
+};
 use work_core::api::{NativeCatalog, NativeKind, NativeResource, PortalPackage};
 use work_viewmodel::resources::catalog::{display_name, installation_origin, installed_resources};
 
 use super::{
-    Shell,
+    InstallFeedback, Shell,
     feature_entries::{self, Installation},
 };
 use crate::icons::icon;
@@ -182,7 +185,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.cancel_portal_install(window, cx) || self.cancel_resource_install(window, cx)
+        self.cancel_portal_install(window, cx)
+            || self.cancel_resource_install(window, cx)
+            || self.dismiss_plugin_preview(cx)
     }
 
     pub(super) fn reveal_resource_focus(&self, window: &Window) {
@@ -352,6 +357,246 @@ impl Shell {
             .gap_2()
     }
 
+    fn resource_install_progress(
+        &self,
+        id: &'static str,
+        message: String,
+        feedback: InstallFeedback,
+        checking: bool,
+    ) -> Div {
+        // The node reports operation phases. These percentages count the two steps:
+        // executing the operation and confirming its result.
+        let percent = match feedback {
+            InstallFeedback::Working => Some(if checking { 50 } else { 0 }),
+            InstallFeedback::Success => Some(100),
+            _ => None,
+        };
+        let message = match percent {
+            Some(percent) => format!("{percent}% · {message}"),
+            None => message,
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.install_feedback(id, message, feedback))
+            .when_some(percent, |progress, percent| {
+                progress.child(self.install_progress_bar(percent))
+            })
+    }
+
+    fn catalog_card(
+        &self,
+        name: &str,
+        version: &str,
+        installed_version: Option<&str>,
+        action: Option<AnyElement>,
+    ) -> Div {
+        let palette = self.palette;
+        let installed = installed_version.map(|installed| {
+            let label = self.tr("已安装", "Installed");
+            if installed.is_empty() || installed == version {
+                label.to_owned()
+            } else {
+                format!("{label} v{installed}")
+            }
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                self.text(name.to_owned(), 14.0, palette.text)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x_2()
+                                    .child(self.text(format!("v{version}"), 12.0, palette.muted))
+                                    .when_some(installed, |metadata, label| {
+                                        metadata.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(icon("check", 12.0, palette.success))
+                                                .child(self.text(label, 12.0, palette.success)),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .children(action),
+            )
+    }
+
+    fn catalog_progress_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        feedback: InstallFeedback,
+        checking: bool,
+    ) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        let (label, mark, color) = match feedback {
+            InstallFeedback::Working if checking => (
+                self.tr("查看进度 · 50%", "View progress · 50%"),
+                None,
+                palette.info,
+            ),
+            InstallFeedback::Working => (
+                self.tr("查看进度 · 0%", "View progress · 0%"),
+                None,
+                palette.info,
+            ),
+            InstallFeedback::Success => (
+                self.tr("安装完成 · 100%", "Installed · 100%"),
+                Some("check"),
+                palette.success,
+            ),
+            InstallFeedback::Failed => (
+                self.tr("安装失败 · 查看详情", "Installation failed · View details"),
+                Some("x"),
+                palette.danger,
+            ),
+            _ => (
+                self.tr("结果待确认 · 查看详情", "Result unconfirmed · View details"),
+                Some("info"),
+                palette.warning,
+            ),
+        };
+        let button = self
+            .button_frame(id)
+            .size(px(32.0))
+            .px_0()
+            .rounded_full()
+            .tab_index(0)
+            .hover(move |style| style.bg(palette.hover))
+            .focus(|style| style.bg(palette.hover));
+        let button = if let Some(mark) = mark {
+            button.child(
+                div()
+                    .size(px(19.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(color.opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(mark, 12.0, color)),
+            )
+        } else if checking {
+            button.child(
+                div()
+                    .relative()
+                    .size(px(20.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(palette.line)
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                let center = bounds.center();
+                                let mut arc = PathBuilder::stroke(px(2.0));
+                                arc.move_to(point(center.x, center.y - px(9.0)));
+                                for step in 1..=16 {
+                                    let angle = std::f32::consts::PI * step as f32 / 16.0;
+                                    arc.line_to(point(
+                                        center.x + px(9.0 * angle.sin()),
+                                        center.y - px(9.0 * angle.cos()),
+                                    ));
+                                }
+                                if let Ok(path) = arc.build() {
+                                    window.paint_path(path, color);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+        } else {
+            button.child(icon("spinner", 20.0, color).with_animation(
+                "catalog-progress-spin",
+                Animation::new(std::time::Duration::from_millis(900)).repeat(),
+                |ring, progress| {
+                    ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        progress * std::f32::consts::TAU,
+                    )))
+                },
+            ))
+        };
+        self.navigation_tooltip(button, label)
+    }
+
+    fn catalog_action_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        shape: &'static str,
+        enabled: bool,
+    ) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        let color = if enabled && shape == "plus" {
+            palette.info
+        } else if enabled {
+            palette.text
+        } else {
+            palette.muted
+        };
+        self.button_frame(id)
+            .h(px(32.0))
+            .px(px(9.0))
+            .gap_1()
+            .rounded_full()
+            .border_1()
+            .border_color(if shape == "plus" && enabled {
+                color.opacity(0.35)
+            } else {
+                palette.line
+            })
+            .bg(if shape == "plus" && enabled {
+                color.opacity(0.07)
+            } else {
+                palette.bg
+            })
+            .when(enabled, |button| {
+                button
+                    .tab_index(0)
+                    .focus(|button| button.border_color(palette.info))
+                    .hover(|button| button.bg(palette.hover).border_color(palette.strong_line))
+            })
+            .when(!enabled, |button| button.cursor_default())
+            .child(icon(shape, 13.0, color))
+            .child(
+                self.text(label.to_owned(), 12.0, color)
+                    .font_weight(FontWeight::MEDIUM),
+            )
+    }
+
     fn resource_confirm_button(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -394,7 +639,7 @@ impl Shell {
                     ),
                 )
             })
-            .child(self.resource_toolbar(tab, width < 580.0, window, cx));
+            .child(self.resource_toolbar(tab, width, window, cx));
         let Some(kind) = tab.kind() else {
             return body.child(self.plugin_page(cx));
         };
@@ -491,7 +736,7 @@ impl Shell {
     fn resource_toolbar(
         &self,
         tab: ResourceTab,
-        stacked: bool,
+        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -515,6 +760,7 @@ impl Shell {
             }),
         );
         if tab == ResourceTab::Plugins {
+            let stacked = width < 580.0;
             let page = &self.resource_settings.plugins;
             let sources = self.resource_segments(
                 [
@@ -610,23 +856,24 @@ impl Shell {
                         ),
                     )
                 });
+        let stacked = width < 840.0;
+        let narrow = width < 510.0;
         div()
             .flex()
-            .items_start()
             .gap_2()
-            .mb_2()
-            .when(stacked, |toolbar| toolbar.flex_col())
-            .when(!stacked, |toolbar| toolbar.justify_between())
+            .mb_3()
+            .when(stacked, |toolbar| toolbar.flex_col().items_start())
+            .when(!stacked, |toolbar| toolbar.items_center().justify_between())
             .child(kinds)
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .gap_2()
                     .when(stacked, |controls| controls.w_full())
-                    .when(!stacked, |controls| controls.w(px(216.0)))
-                    .child(search)
-                    .child(filters),
+                    .when(narrow, |controls| controls.flex_col().items_start())
+                    .when(!narrow, |controls| controls.items_center())
+                    .child(filters.flex_none())
+                    .child(search.when(!narrow, |search| search.w(px(216.0)).flex_none())),
             )
     }
 

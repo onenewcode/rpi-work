@@ -88,6 +88,15 @@ impl AssetSource for Icons {
             "image" => {
                 r#"<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4-4L7 21"/>"#
             }
+            "film" => {
+                r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4m10 0h4M3 16h4m10 0h4"/>"#
+            }
+            "braces" => {
+                r#"<path d="M9 3H8a2 2 0 0 0-2 2v4a3 3 0 0 1-3 3 3 3 0 0 1 3 3v4a2 2 0 0 0 2 2h1m6-18h1a2 2 0 0 1 2 2v4a3 3 0 0 0 3 3 3 3 0 0 0-3 3v4a2 2 0 0 1-2 2h-1"/>"#
+            }
+            "database" => {
+                r#"<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>"#
+            }
             "play" => r#"<path d="M8 5v14l11-7Z"/>"#,
             "file-pdf" => {
                 r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6M8 17c2-1 4-4 4-7 0 2 1 5 4 6-3-1-6 0-8 1Z"/>"#
@@ -154,6 +163,7 @@ impl AssetSource for Icons {
                 r#"<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3m8-17v7M4 12c0 1.7 3.6 3 8 3m5 6v-8m-3 3 3-3 3 3"/>"#
             }
             "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
+            "timer" => r#"<circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 5v7l3-2m3-5 2-2"/>"#,
             "gauge" => r#"<path d="M4.9 19a10 10 0 1 1 14.2 0ZM12 14l4-4"/>"#,
             "arrow-up-right" => r#"<path d="M7 17 17 7M7 7h10v10"/>"#,
             "square" => r#"<rect x="5" y="5" width="14" height="14" rx="2"/>"#,

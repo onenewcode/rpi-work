@@ -1,14 +1,19 @@
 //! Review a portable plugin before registering its UI and global resources.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use gpui::{Context, Div, PathPromptOptions, Stateful, Task, div, point, prelude::*, px};
+use gpui::{
+    Context, Div, PathPromptOptions, Pixels, Point, Stateful, Task, div, point, prelude::*, px,
+};
 use work_host::plugins::{ExportError, Preferences, Record, catalog};
 use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, UiSlot, kind_name};
 
 use super::Shell;
 use crate::{
     data::Node,
-    shell::desktop_plugins::{DevicePreferences, HOST_VERSION, Store},
+    shell::{
+        InstallFeedback,
+        desktop_plugins::{DevicePreferences, HOST_VERSION, Store},
+    },
 };
 
 #[derive(Default)]
@@ -18,7 +23,15 @@ pub(super) struct Page {
     development_status: Option<Result<(), String>>,
     pending: Option<Task<()>>,
     preview: Option<Arc<Preview>>,
+    official_list_offset: Point<Pixels>,
+    installation: Option<Installation>,
     notice: Option<Result<Vec<String>, String>>,
+}
+
+struct Installation {
+    preview: Arc<Preview>,
+    registering: bool,
+    result: Option<Result<Vec<String>, String>>,
 }
 
 struct OfficialIndex {
@@ -212,6 +225,9 @@ impl Shell {
                     .on_click(cx.listener(|shell, _, _, cx| shell.pick_plugin(cx)))))
                 .when(busy, |row| row.child(self.text(self.tr("正在处理…", "Working…"), 13.0, palette.muted))))
             .when_some(page.preview.as_deref(), |body, preview| body.child(self.plugin_preview(&preview.archive, cx)))
+            .when(!page.official && page.preview.is_none(), |body| {
+                body.children(self.plugin_install_status(|installation| installation.preview.source.is_none(), false))
+            })
             .when_some(page.notice.as_ref(), |body, notice| match notice {
                 Ok(lines) => body.children(lines.iter().map(|line| self.text(line.clone(), 13.0, palette.muted))),
                 Err(error) => body.child(self.text(error.clone(), 13.0, palette.danger)),
@@ -534,43 +550,45 @@ impl Shell {
                         .iter()
                         .find(|record| record.manifest.id == entry.id);
                     let exact = installed.is_some_and(|record| record.sha256 == entry.sha256);
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(palette.line)
-                        .child(self.text(entry.id.clone(), 15.0, palette.text))
-                        .child(self.text(format!("v{}", entry.version), 13.0, palette.muted))
-                        .when_some(installed, |card, record| {
-                            card.child(self.text(
-                                format!(
-                                    "{} · v{}",
-                                    self.tr("已安装", "Installed"),
-                                    record.manifest.version
-                                ),
-                                13.0,
-                                palette.muted,
-                            ))
+                    let operation = page
+                        .installation
+                        .as_ref()
+                        .filter(|operation| operation.preview.archive.sha256() == entry.sha256);
+                    let progress = operation.map(|operation| {
+                        let feedback = match &operation.result {
+                            None => InstallFeedback::Working,
+                            Some(Ok(_)) => InstallFeedback::Success,
+                            Some(Err(_)) => InstallFeedback::Failed,
+                        };
+                        self.catalog_progress_button(
+                            ("official-plugin-progress", position),
+                            feedback,
+                            operation.registering,
+                        )
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.preview_official_plugin(position, cx)
+                        }))
+                    });
+                    let action = (!exact && operation.is_none()).then(|| {
+                        let can_open = page.pending.is_none();
+                        self.catalog_action_button(
+                            ("preview-official-plugin", position),
+                            self.tr("安装", "Install"),
+                            "plus",
+                            can_open,
+                        )
+                        .when(can_open, |button| {
+                            button.on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.preview_official_plugin(position, cx);
+                            }))
                         })
-                        .when(!exact, |card| {
-                            card.child(
-                                div().flex().child(
-                                    self.resource_confirm_button(
-                                        ("preview-official-plugin", position),
-                                        self.tr("安装", "Install"),
-                                        page.pending.is_none(),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |shell, _, _, cx| {
-                                            shell.preview_official_plugin(position, cx)
-                                        },
-                                    )),
-                                ),
-                            )
-                        })
+                    });
+                    self.catalog_card(
+                        &entry.id,
+                        &entry.version,
+                        installed.map(|record| record.manifest.version.as_str()),
+                        progress.or(action).map(IntoElement::into_any_element),
+                    )
                 }),
         )
     }
@@ -578,10 +596,25 @@ impl Shell {
     fn preview_official_plugin(&mut self, position: usize, cx: &mut Context<Self>) {
         let network = self.download_network().clone();
         let page = &mut self.resource_settings.plugins;
+        let Some(Ok(index)) = &page.index else { return };
+        let Some(entry) = index.catalog.plugins.get(position) else {
+            return;
+        };
+        let offset = self.resource_settings.scroll.offset();
+        if let Some(operation) = &page.installation
+            && operation.preview.archive.sha256() == entry.sha256
+        {
+            page.preview = Some(operation.preview.clone());
+            page.official_list_offset = offset;
+            self.resource_settings
+                .scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+            return;
+        }
         if page.pending.is_some() {
             return;
         }
-        let Some(Ok(index)) = &page.index else { return };
         let index = index.clone();
         page.preview = None;
         page.notice = None;
@@ -623,6 +656,7 @@ impl Shell {
                 match result {
                     Ok(preview) => {
                         page.preview = Some(preview);
+                        page.official_list_offset = offset;
                         shell
                             .resource_settings
                             .scroll
@@ -781,9 +815,87 @@ impl Shell {
             }))
     }
 
+    pub(super) fn plugin_install_pending(&self) -> bool {
+        self.resource_settings
+            .plugins
+            .installation
+            .as_ref()
+            .is_some_and(|operation| operation.result.is_none())
+    }
+
+    pub(super) fn dismiss_plugin_preview(&mut self, cx: &mut Context<Self>) -> bool {
+        let page = &mut self.resource_settings.plugins;
+        if self.resource_tab != Some(super::ResourceTab::Plugins) || page.preview.take().is_none() {
+            return false;
+        }
+        if page.official {
+            self.resource_settings
+                .scroll
+                .set_offset(page.official_list_offset);
+        }
+        cx.notify();
+        true
+    }
+
+    fn plugin_install_status(
+        &self,
+        matches: impl FnOnce(&Installation) -> bool,
+        detail: bool,
+    ) -> Option<Div> {
+        let operation = self.resource_settings.plugins.installation.as_ref()?;
+        if !matches(operation) {
+            return None;
+        }
+        let (message, feedback) = match &operation.result {
+            None if operation.registering => (
+                self.tr("正在保存插件注册", "Registering the plugin")
+                    .to_owned(),
+                InstallFeedback::Working,
+            ),
+            None => (
+                self.tr("正在安装插件资源", "Installing plugin resources")
+                    .to_owned(),
+                InstallFeedback::Working,
+            ),
+            Some(Ok(_)) => (
+                self.tr("插件已安装", "Plugin installed").to_owned(),
+                InstallFeedback::Success,
+            ),
+            Some(Err(error)) => (
+                format!("{} · {error}", self.tr("安装失败", "Installation failed")),
+                InstallFeedback::Failed,
+            ),
+        };
+        Some(
+            self.resource_install_progress(
+                "plugin-install-status",
+                message,
+                feedback,
+                operation.registering,
+            )
+            .when(detail, |body| {
+                body.children(
+                    operation
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .into_iter()
+                        .flatten()
+                        .map(|line| self.text(line.clone(), 13.0, self.palette.muted)),
+                )
+            }),
+        )
+    }
+
     fn plugin_preview(&self, archive: &Archive, cx: &mut Context<Self>) -> Div {
         let manifest = archive.manifest();
-        let busy = self.resource_settings.plugins.pending.is_some();
+        let page = &self.resource_settings.plugins;
+        let installed = page.installation.as_ref().is_some_and(|operation| {
+            operation.preview.archive.sha256() == archive.sha256()
+                && operation.result.as_ref().is_some_and(Result::is_ok)
+        });
+        let can_install =
+            page.pending.is_none() && !installed && !self.resource_install_in_progress();
         let available = !manifest.needs_local_resources() || work_host::client().is_some();
         let native_code = manifest
             .resources
@@ -823,20 +935,16 @@ impl Shell {
             })
             .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
             .when(!available, |card| card.child(self.text(self.tr("需要已启动的本机 rpi 节点才能安装或核验全局资源。", "Start the local rpi node to install or verify global resources."), 13.0, self.palette.danger)))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(self.resource_confirm_button("confirm-plugin-tar", confirm, !busy && available)
-                    .on_click(cx.listener(|shell, _, _, cx| shell.install_plugin(cx))))
-                .child(self.dialog_button("cancel-plugin-preview", back, !busy, false)
+            .children(self.plugin_install_status(|operation| operation.preview.archive.sha256() == archive.sha256(), true))
+            .child(self.resource_form_actions()
+                .child(self.dialog_button("cancel-plugin-preview", back, true, false)
                     .h(px(44.0))
                     .px_4()
                     .text_sm()
-                    .when(!busy, |button| button.tab_index(0))
-                    .on_click(cx.listener(|shell, _, _, cx| {
-                        if shell.resource_settings.plugins.pending.is_none() {
-                            shell.resource_settings.plugins.preview = None;
-                            cx.notify();
-                        }
-                    }))))
+                    .tab_index(0)
+                    .on_click(cx.listener(|shell, _, _, cx| { shell.dismiss_plugin_preview(cx); })))
+                .child(self.resource_confirm_button("confirm-plugin-tar", confirm, can_install && available)
+                    .when(can_install && available, |button| button.on_click(cx.listener(|shell, _, _, cx| shell.install_plugin(cx))))))
     }
 
     fn pick_plugin(&mut self, cx: &mut Context<Self>) {
@@ -953,10 +1061,13 @@ impl Shell {
         } else {
             None
         };
-        let installed = self.tr("插件已安装。", "Plugin installed.");
+        if self.resource_install_in_progress() {
+            return;
+        }
         let installed_resource = self.tr("已安装", "Installed");
         let reused_resource = self.tr("已复用", "Reused");
-        self.run_plugin_write(true, cx, move || {
+        let (registering, phase) = tokio::sync::oneshot::channel();
+        self.run_plugin_write(Some((preview.clone(), phase)), cx, move || {
             let grants = preview.archive.inspector_bundle().into_iter()
                 .flat_map(|bundle| bundle.actions().values())
                 .map(|action| action.capability.clone())
@@ -964,7 +1075,7 @@ impl Shell {
             let pending = work_host::plugins::Store::install_with_inspector_grants(
                 &preview.archive, preview.source.clone(), None, grants,
             )?;
-            let mut notice = vec![installed.to_owned()];
+            let mut notice = Vec::new();
             if let Some(client) = client {
                 notice.extend(Node::install_plugin_resources(client, preview.bytes.clone(), HOST_VERSION)?.into_iter().map(|resource| {
                     let kind = kind_name(resource.kind);
@@ -972,6 +1083,7 @@ impl Shell {
                     format!("{kind} {} · {action} · SHA-256 {}", resource.name, resource.sha256)
                 }));
             }
+            let _ = registering.send(());
             let store = pending.commit_with_archive(&preview.bytes).map_err(|error| format!("Could not save the workbench registration: {error}. Import the same archive to retry."))?;
             Ok((Store(store), notice))
         });
@@ -989,7 +1101,7 @@ impl Shell {
             "已撤销面板授权。重新导入归档可再次授权。",
             "Panel grants revoked. Import the archive to grant access again.",
         );
-        self.run_plugin_write(false, cx, move || {
+        self.run_plugin_write(None, cx, move || {
             work_host::plugins::Store::revoke_inspector_grants(&record)
                 .map(|store| (Store(store), vec![notice.to_owned()]))
         });
@@ -1007,7 +1119,7 @@ impl Shell {
                 "Workbench plugin removed. Global resources remain available.",
             ),
         };
-        self.run_plugin_write(false, cx, move || {
+        self.run_plugin_write(None, cx, move || {
             work_host::plugins::Store::change(&id, enabled, HOST_VERSION)
                 .map(|store| (Store(store), vec![message.to_owned()]))
         });
@@ -1015,23 +1127,51 @@ impl Shell {
 
     fn run_plugin_write(
         &mut self,
-        install: bool,
+        installation: Option<(Arc<Preview>, tokio::sync::oneshot::Receiver<()>)>,
         cx: &mut Context<Self>,
         action: impl FnOnce() -> Result<(Store, Vec<String>), String> + Send + 'static,
     ) {
         let background = cx.background_executor().clone();
-        self.resource_settings.plugins.notice = None;
-        self.resource_settings.plugins.pending = Some(cx.spawn(async move |this, cx| {
-            let result = background.spawn(async move { action() }).await;
+        let page = &mut self.resource_settings.plugins;
+        page.notice = None;
+        let phase = installation.map(|(preview, phase)| {
+            page.installation = Some(Installation {
+                preview,
+                registering: false,
+                result: None,
+            });
+            phase
+        });
+        let install = phase.is_some();
+        page.pending = Some(cx.spawn(async move |this, cx| {
+            let write = background.spawn(async move { action() });
+            if let Some(phase) = phase
+                && phase.await.is_ok()
+            {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(operation) = &mut shell.resource_settings.plugins.installation {
+                        operation.registering = true;
+                        cx.notify();
+                    }
+                });
+            }
+            let result = write.await;
             let _ = this.update(cx, |shell, cx| {
                 let page = &mut shell.resource_settings.plugins;
                 page.pending = None;
+                if install && let Some(operation) = &mut page.installation {
+                    operation.result = Some(
+                        result
+                            .as_ref()
+                            .map(|(_, notice)| notice.clone())
+                            .map_err(Clone::clone),
+                    );
+                }
                 match result {
                     Ok((store, notice)) => {
-                        if install {
-                            page.preview = None;
+                        if !install {
+                            page.notice = Some(Ok(notice));
                         }
-                        page.notice = Some(Ok(notice));
                         if store.revision >= shell.desktop_plugins.archives.revision
                             && cx
                                 .try_global::<Store>()
@@ -1041,7 +1181,8 @@ impl Shell {
                             cx.set_global(store);
                         }
                     }
-                    Err(error) => page.notice = Some(Err(error)),
+                    Err(error) if !install => page.notice = Some(Err(error)),
+                    Err(_) => {}
                 }
                 if install && shell.node.as_ref().is_some_and(Node::is_local) {
                     shell.resource_settings.pending = None;

@@ -8,6 +8,7 @@ use super::Shell;
 pub(super) struct Destination {
     nodes: Vec<NodeChoice>,
     node: usize,
+    scope: NativeScope,
     projects: Option<Result<Vec<Project>, ()>>,
     project: Option<String>,
     catalog: Option<Result<NativeCatalog, ()>>,
@@ -46,7 +47,36 @@ impl Selected<'_> {
     }
 }
 
+pub(super) struct PortalTarget<'a> {
+    pub(super) node: &'a str,
+    pub(super) project: Option<&'a str>,
+    pub(super) client: &'a WorkspaceClient,
+    pub(super) catalog: &'a NativeCatalog,
+    pub(super) label: String,
+}
+
 impl Destination {
+    pub(super) fn portal_target(&self, scope: NativeScope) -> Option<PortalTarget<'_>> {
+        if self.scope != scope {
+            return None;
+        }
+        let node = &self.nodes[self.node];
+        let (project, label) = match scope {
+            NativeScope::Global => (None, "节点全局"),
+            NativeScope::Project => {
+                let project = self.selected_project()?;
+                (Some(project.id.as_str()), project.name.as_str())
+            }
+        };
+        Some(PortalTarget {
+            node: &node.key,
+            project,
+            client: &node.client,
+            catalog: self.catalog.as_ref()?.as_ref().ok()?,
+            label: format!("{} / {label}", node.label),
+        })
+    }
+
     fn selected_project(&self) -> Option<&Project> {
         let id = self.project.as_ref()?;
         self.projects
@@ -58,6 +88,9 @@ impl Destination {
     }
 
     pub(super) fn selected(&self) -> Option<Selected<'_>> {
+        if self.scope != NativeScope::Project {
+            return None;
+        }
         let node = &self.nodes[self.node];
         let project = self.selected_project()?;
         Some(Selected {
@@ -81,6 +114,15 @@ fn node_choice(shell: &Shell) -> Option<NodeChoice> {
 
 impl Shell {
     pub(super) fn begin_resource_destination(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.begin_resource_destination_for(NativeScope::Project, window, cx);
+    }
+
+    pub(super) fn begin_resource_destination_for(
+        &mut self,
+        scope: NativeScope,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(current) = node_choice(self) else {
             return;
         };
@@ -117,13 +159,36 @@ impl Shell {
         self.resource_settings.destination = Some(Destination {
             nodes,
             node: 0,
+            scope,
             projects: None,
             project: preferred,
             catalog: None,
             pending: None,
             choosing: None,
         });
-        self.read_destination_projects(cx);
+        self.read_destination_scope(cx);
+    }
+
+    pub(super) fn set_destination_scope(&mut self, scope: NativeScope, cx: &mut Context<Self>) {
+        if let Some(destination) = &mut self.resource_settings.destination
+            && destination.scope != scope
+        {
+            destination.scope = scope;
+            destination.choosing = None;
+            self.read_destination_scope(cx);
+        }
+    }
+
+    fn read_destination_scope(&mut self, cx: &mut Context<Self>) {
+        if let Some(destination) = &mut self.resource_settings.destination {
+            destination.pending = None;
+            destination.catalog = None;
+            if destination.scope == NativeScope::Project {
+                self.read_destination_projects(cx);
+            } else {
+                self.read_destination_catalog(cx);
+            }
+        }
     }
 
     fn read_destination_projects(&mut self, cx: &mut Context<Self>) {
@@ -161,11 +226,16 @@ impl Shell {
         else {
             return;
         };
-        let Some(project) = destination.selected_project() else {
-            return;
-        };
         let node = &destination.nodes[destination.node];
-        let read = runtime.read_install_catalog(node.client.clone(), project.id.clone());
+        let read = match destination.scope {
+            NativeScope::Project => {
+                let Some(project) = destination.selected_project() else {
+                    return;
+                };
+                runtime.read_install_catalog(node.client.clone(), project.id.clone())
+            }
+            NativeScope::Global => runtime.read_global_install_catalog(node.client.clone()),
+        };
         destination.catalog = None;
         destination.pending = Some(cx.spawn(async move |this, cx| {
             let result = read.await.ok().and_then(Result::ok).ok_or(());
@@ -183,6 +253,14 @@ impl Shell {
     }
 
     pub(super) fn resource_destination(&self, cx: &Context<Self>) -> Option<Div> {
+        self.resource_destination_with_scope(None, cx)
+    }
+
+    pub(super) fn resource_destination_with_scope(
+        &self,
+        scope_control: Option<Div>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let destination = self.resource_settings.destination.as_ref()?;
         let palette = self.palette;
         let node = &destination.nodes[destination.node];
@@ -192,13 +270,24 @@ impl Shell {
             .projects
             .as_ref()
             .and_then(|result| result.as_ref().ok());
-        let status = match (&destination.projects, &destination.catalog) {
-            (None, _) => Some(("正在读取节点项目…", None)),
-            (Some(Err(())), _) => Some(("无法读取节点项目。", Some(Field::Node))),
-            (Some(Ok(projects)), _) if projects.is_empty() => Some(("此节点还没有项目。", None)),
-            (_, Some(Err(()))) => Some(("无法读取所选项目的资源目录。", Some(Field::Project))),
-            (_, None) if project.is_some() => Some(("正在检查目标资源目录…", None)),
-            _ => None,
+        let project_scope = destination.scope == NativeScope::Project;
+        let status = if !project_scope {
+            match &destination.catalog {
+                None => Some(("正在检查节点全局资源目录…", None)),
+                Some(Err(())) => Some(("无法读取节点全局资源目录。", Some(Field::Project))),
+                Some(Ok(_)) => None,
+            }
+        } else {
+            match (&destination.projects, &destination.catalog) {
+                (None, _) => Some(("正在读取节点项目…", None)),
+                (Some(Err(())), _) => Some(("无法读取节点项目。", Some(Field::Node))),
+                (Some(Ok(projects)), _) if projects.is_empty() => {
+                    Some(("此节点还没有项目。", None))
+                }
+                (_, Some(Err(()))) => Some(("无法读取所选项目的资源目录。", Some(Field::Project))),
+                (_, None) if project.is_some() => Some(("正在检查目标资源目录…", None)),
+                _ => None,
+            }
         };
         Some(
             div()
@@ -233,7 +322,7 @@ impl Shell {
                                         destination.node = index;
                                         destination.project = None;
                                         shell.clear_destination_error();
-                                        shell.read_destination_projects(cx);
+                                        shell.read_destination_scope(cx);
                                     }
                                     cx.notify();
                                 },
@@ -241,14 +330,17 @@ impl Shell {
                         }),
                     ))
                 })
-                .child(self.destination_field(
-                    "项目",
-                    "install-target-project",
-                    project.map_or("选择项目", |project| &project.name),
-                    Field::Project,
-                    cx,
-                ))
-                .when(open == Some(Field::Project), |body| {
+                .children(scope_control)
+                .when(project_scope, |body| {
+                    body.child(self.destination_field(
+                        "项目",
+                        "install-target-project",
+                        project.map_or("选择项目", |project| &project.name),
+                        Field::Project,
+                        cx,
+                    ))
+                })
+                .when(project_scope && open == Some(Field::Project), |body| {
                     body.children(projects.map(|projects| {
                         div()
                             .flex()
@@ -355,5 +447,44 @@ impl Shell {
                         }
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_global_target_remains_ready_without_projects() {
+        let destination = Destination {
+            nodes: vec![NodeChoice {
+                key: "node".into(),
+                label: "Node".into(),
+                client: WorkspaceClient::Remote(
+                    work_client::WorkClient::new("http://127.0.0.1:1/").unwrap(),
+                ),
+            }],
+            node: 0,
+            scope: NativeScope::Global,
+            projects: None,
+            project: None,
+            catalog: Some(Ok(NativeCatalog {
+                protects_saved_references: true,
+                profile: serde_json::Value::Null,
+                resources: vec![],
+                diagnostics: vec![],
+            })),
+            pending: None,
+            choosing: None,
+        };
+        assert_eq!(
+            destination
+                .portal_target(NativeScope::Global)
+                .unwrap()
+                .project,
+            None
+        );
+        assert!(destination.portal_target(NativeScope::Project).is_none());
+        assert!(destination.selected().is_none());
     }
 }

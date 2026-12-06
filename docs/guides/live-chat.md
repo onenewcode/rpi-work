@@ -6,11 +6,11 @@
 task desktop -- --connect http://127.0.0.1:13031
 ```
 
-启动参数需要的登录密码通过 `RPI_WORK_PASSWORD` 提供。GPUI 任务会读取仓库根目录的 `.env.local`。设置和连接方式见 [节点连接](node-connection.md)。
+启动参数需要的登录密码通过 `RPI_WORK_PASSWORD` 提供。桌面启动任务会读取仓库根目录的 `.env.local`。设置和连接方式见 [节点连接](node-connection.md)。
 
 ### 选择运行方式
 
-- `task`、`task dev`、`task dev:desktop` 和 `task desktop` 都启动 GPUI。桌面可管理本机工作区，或以客户端访问另一个节点。
+- `task`、`task dev`、`task dev:desktop` 和 `task desktop` 都启动 WorkrPi 桌面端。桌面可管理本机工作区，或以客户端访问另一个节点。
 - `rpi-work serve` 启动独立的前台 Work 节点服务，可供已有客户端访问。启动和关闭步骤见 [无头节点指南](headless-node.md)。
 - `task node` 启动独立的上游 `rpi-http`，默认使用 `13030`。它使用自己的节点和数据边界。
 

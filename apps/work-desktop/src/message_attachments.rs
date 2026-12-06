@@ -1,17 +1,20 @@
 //! Content blocks and explicit attachment links in the native transcript.
 
 use std::{
-    io::{Cursor, Write},
-    path::Path,
+    io::{Cursor, Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::{
-    App, Context, Div, FontWeight, ObjectFit, RenderImage, RenderOnce, Task, Window, div, img,
-    prelude::*, px,
+    App, Bounds, Context, Div, FocusHandle, FontWeight, Global, ObjectFit, Render, RenderImage,
+    RenderOnce, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img,
+    prelude::*, px, size,
 };
 use image::{ImageDecoder, ImageFormat, ImageReader};
+use rpi_extcore::prompt::PromptBlock;
 use serde_json::Value;
 use work_viewmodel::conversation::{
     markdown::{self, Node},
@@ -20,8 +23,8 @@ use work_viewmodel::conversation::{
 
 use super::{
     Shell,
-    attachments::project_attachment,
-    file_format::{FileFormat, has_suffix},
+    attachments::{Attachment, project_attachment},
+    file_format::FileFormat,
 };
 use crate::{icons::icon, theme::Palette};
 
@@ -81,6 +84,7 @@ fn block_kind(value: &Value) -> Option<Kind> {
         "file" | "attachment" => Some(match value["mimeType"].as_str() {
             Some(mime) if mime.starts_with("video/") => Kind::Video,
             Some(mime) if mime.starts_with("audio/") => Kind::Audio,
+            Some(mime) if mime.starts_with("image/") => Kind::Image,
             _ => Kind::File(FileFormat::detect(
                 value["name"]
                     .as_str()
@@ -118,15 +122,52 @@ pub(super) fn claims(value: &Value, role: &str) -> bool {
             && (legacy_text_file(value).is_some() || project_file_block(value).is_some()))
 }
 
+pub(super) fn draft_attachment(value: &Value) -> Option<Attachment> {
+    if let Some((filename, _)) = project_file_block(value).or_else(|| legacy_text_file(value)) {
+        return Some(Attachment::inline(
+            filename.into(),
+            PromptBlock::Text {
+                text: value["text"].as_str()?.into(),
+            },
+        ));
+    }
+    if block_kind(value) != Some(Kind::Image) {
+        return None;
+    }
+    let mime_type = value["mimeType"]
+        .as_str()
+        .or_else(|| value["mediaType"].as_str())?;
+    let data = value["data"].as_str()?;
+    let filename = value["name"]
+        .as_str()
+        .or_else(|| value["filename"].as_str())
+        .map(name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "图片".into());
+    Some(Attachment::inline(
+        filename,
+        PromptBlock::Image {
+            data: data.into(),
+            mime_type: mime_type.into(),
+        },
+    ))
+}
+
 #[derive(Clone)]
-struct Block {
-    history: Arc<Vec<Value>>,
-    reference: ContentRef,
+enum Block {
+    History {
+        history: Arc<Vec<Value>>,
+        reference: ContentRef,
+    },
+    Inline(Arc<Value>),
 }
 
 impl Block {
     fn value(&self) -> Option<&Value> {
-        self.reference.get(&self.history)
+        match self {
+            Self::History { history, reference } => reference.get(history),
+            Self::Inline(value) => Some(value),
+        }
     }
 
     fn encoded(&self) -> Option<&str> {
@@ -159,7 +200,7 @@ fn name(raw: &str) -> String {
         .to_owned()
 }
 
-fn image_format(mime: &str) -> Option<ImageFormat> {
+pub(super) fn image_format(mime: &str) -> Option<ImageFormat> {
     match mime {
         "image/png" => Some(ImageFormat::Png),
         "image/jpeg" => Some(ImageFormat::Jpeg),
@@ -186,6 +227,47 @@ fn playback_extension(kind: Kind, mime: &str) -> Option<&'static str> {
         (Kind::Audio, "audio/webm") => Some("webm"),
         _ => None,
     }
+}
+
+fn system_preview_extension(name: &str, mime: &str, kind: Kind) -> Option<String> {
+    if let Some(extension) = playback_extension(kind, mime) {
+        return Some(extension.into());
+    }
+    if mime == "application/pdf" {
+        return Some("pdf".into());
+    }
+    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "pdf"
+            | "xls"
+            | "xlsx"
+            | "doc"
+            | "docx"
+            | "ppt"
+            | "pptx"
+            | "rtf"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "numbers"
+            | "pages"
+            | "key"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "ogv"
+            | "m4v"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "flac"
+    )
+    .then_some(extension)
 }
 
 fn decode(data: &str, limit: usize) -> Option<Vec<u8>> {
@@ -234,7 +316,6 @@ struct ImageLoad {
     encoded: Arc<str>,
     format: ImageFormat,
     result: Option<Option<Arc<RenderImage>>>,
-    expanded: bool,
     _task: Task<()>,
 }
 
@@ -254,7 +335,6 @@ impl ImageLoad {
             encoded,
             format,
             result: None,
-            expanded: false,
             _task: task,
         }
     }
@@ -262,9 +342,272 @@ impl ImageLoad {
 
 #[derive(Default)]
 struct FileState {
-    expanded: bool,
+    opening: bool,
     saving: bool,
     status: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct PreviewFiles(Vec<tempfile::TempPath>);
+impl Global for PreviewFiles {}
+
+enum PreviewContent {
+    Image(Arc<RenderImage>),
+    Text { body: String, truncated: bool },
+    File(Option<PathBuf>),
+}
+
+impl PreviewContent {
+    fn text(text: &str) -> Self {
+        let end = text.floor_char_boundary(MAX_TEXT_PREVIEW.min(text.len()));
+        Self::Text {
+            body: text[..end].to_owned(),
+            truncated: end < text.len(),
+        }
+    }
+}
+
+struct AttachmentPreview {
+    palette: Palette,
+    content: PreviewContent,
+    focus: FocusHandle,
+}
+
+impl Render for AttachmentPreview {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let viewport = window.viewport_size();
+        div()
+            .id("attachment-preview-window")
+            .track_focus(&self.focus)
+            .tab_group()
+            .size_full()
+            .min_h_0()
+            .bg(palette.bg)
+            .p_4()
+            .text_color(palette.text)
+            .on_key_down(|event, window, _| {
+                if event.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
+            .child(match &self.content {
+                PreviewContent::Image(image) => img(image.clone())
+                    .w((viewport.width - px(32.0)).max(px(0.0)))
+                    .h((viewport.height - px(32.0)).max(px(0.0)))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                PreviewContent::Text { body, truncated } => div()
+                    .id("attachment-preview-text")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .text_size(px(14.0))
+                    .line_height(px(22.0))
+                    .child(super::rich_text::selectable_plain(body, palette))
+                    .when(*truncated, |view| {
+                        view.child(
+                            div()
+                                .mt_3()
+                                .text_color(palette.muted)
+                                .child("仅预览前 32 KiB"),
+                        )
+                    })
+                    .into_any_element(),
+                PreviewContent::File(path) => div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child("此文件格式无可显示的预览。")
+                    .when_some(path.clone(), |view, path| {
+                        view.child(
+                            action("reveal-file", "在文件夹中显示", palette, true)
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    })
+                    .into_any_element(),
+            })
+    }
+}
+
+impl Shell {
+    pub(super) fn preview_encoded_image(
+        label: String,
+        mime: &str,
+        data: String,
+        is_current: impl FnOnce(&Self) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let format = image_format(mime);
+        let decode =
+            cx.background_spawn(async move { format.and_then(|format| raster(&data, format)) });
+        cx.spawn(async move |this, cx| {
+            let image = decode.await;
+            let _ = this.update(cx, |shell, cx| {
+                if !is_current(shell) {
+                    return;
+                }
+                if let Some(image) = image {
+                    let palette = shell.palette;
+                    cx.defer(move |cx| open_image_preview(&label, palette, image, cx));
+                } else {
+                    shell.show_workbench_notice(
+                        shell.tr("无法预览图片", "Could not preview image"),
+                        Duration::from_secs(3),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn open_image_preview(label: &str, palette: Palette, image: Arc<RenderImage>, cx: &mut App) {
+    open_preview(label, palette, PreviewContent::Image(image), cx);
+}
+
+fn open_preview(label: &str, palette: Palette, content: PreviewContent, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(850.0), px(650.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(360.0), px(250.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(label.to_owned().into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if let Err(error) = cx.open_window(options, |window, cx| {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            AttachmentPreview {
+                palette,
+                content,
+                focus,
+            }
+        })
+    }) {
+        eprintln!("Could not open attachment preview: {error}");
+    }
+}
+
+enum OpenAttachment {
+    Preview(PreviewContent),
+    System(PathBuf),
+    Temporary(tempfile::TempPath),
+}
+
+impl OpenAttachment {
+    fn open(self, title: &str, palette: Palette, cx: &mut App) {
+        match self {
+            Self::Preview(content) => open_preview(title, palette, content, cx),
+            Self::System(path) => cx.open_with_system(&path),
+            Self::Temporary(path) => {
+                cx.open_with_system(&path);
+                if !cx.has_global::<PreviewFiles>() {
+                    cx.set_global(PreviewFiles::default());
+                }
+                cx.global_mut::<PreviewFiles>().0.push(path);
+            }
+        }
+    }
+}
+
+fn preview_bytes(bytes: &[u8], path: Option<PathBuf>) -> PreviewContent {
+    if let Some(format) = image::guess_format(bytes).ok().filter(|format| {
+        matches!(
+            format,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+        )
+    }) && let Some(image) = preview_raster(bytes, format)
+    {
+        return PreviewContent::Image(image);
+    }
+    if !bytes.contains(&0)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return PreviewContent::text(text);
+    }
+    PreviewContent::File(path)
+}
+
+fn staged_preview(
+    root: &Path,
+    relative_path: &str,
+    system: bool,
+) -> std::io::Result<OpenAttachment> {
+    let root = root.canonicalize()?;
+    let path = root.join(relative_path);
+    if !path.starts_with(&root) || path.canonicalize()? != path || !path.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    if system {
+        return Ok(OpenAttachment::System(path));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let content = if bytes.len() > MAX_FILE_BYTES {
+        PreviewContent::File(Some(path))
+    } else {
+        preview_bytes(&bytes, Some(path))
+    };
+    Ok(OpenAttachment::Preview(content))
+}
+
+fn encoded_preview(block: &Block, extension: Option<&str>) -> std::io::Result<OpenAttachment> {
+    let bytes = block
+        .encoded()
+        .and_then(|encoded| decode(encoded, MAX_FILE_BYTES))
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    if let Some(extension) = extension {
+        let suffix = format!(".{extension}");
+        let mut file = tempfile::Builder::new()
+            .prefix("workrpi-attachment-")
+            .suffix(&suffix)
+            .tempfile()?;
+        file.write_all(&bytes)?;
+        Ok(OpenAttachment::Temporary(file.into_temp_path()))
+    } else {
+        Ok(OpenAttachment::Preview(preview_bytes(&bytes, None)))
+    }
+}
+
+fn open_attachment(
+    state: &gpui::Entity<FileState>,
+    label: &str,
+    palette: Palette,
+    load: impl FnOnce() -> std::io::Result<OpenAttachment> + Send + 'static,
+    cx: &mut App,
+) {
+    if state.read(cx).opening {
+        return;
+    }
+    state.update(cx, |state, cx| {
+        state.opening = true;
+        state.status = None;
+        cx.notify();
+    });
+    let label = label.to_owned();
+    let task = cx.background_spawn(async move { load() });
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let _ = cx.update(|cx| {
+            let _ = state.update(cx, |state, cx| {
+                state.opening = false;
+                state.status = result.is_err().then_some("无法打开附件");
+                cx.notify();
+            });
+            if let Ok(preview) = result {
+                preview.open(&label, palette, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 fn save_file(path: &Path, block: &Block, text: bool) -> std::io::Result<()> {
@@ -294,6 +637,8 @@ struct BlockCard {
     palette: Palette,
     keyboard: bool,
     project: Option<Arc<Path>>,
+    tool_result: bool,
+    image_name: Option<SharedString>,
 }
 
 impl RenderOnce for BlockCard {
@@ -301,7 +646,10 @@ impl RenderOnce for BlockCard {
         let Some(value) = self.source.value() else {
             return div().into_any_element();
         };
-        let mime = value["mimeType"].as_str().unwrap_or_default();
+        let mime = value["mimeType"]
+            .as_str()
+            .or_else(|| value["mediaType"].as_str())
+            .unwrap_or_default();
         let project_file = project_file_block(value);
         let filename = project_file
             .or_else(|| legacy_text_file(value))
@@ -319,23 +667,28 @@ impl RenderOnce for BlockCard {
                 Kind::File(FileFormat::detect(filename, mime))
             }
         });
-        let label = filename.as_deref().unwrap_or_else(|| kind.label(""));
+        let image_name = self
+            .image_name
+            .as_ref()
+            .filter(|_| kind == Kind::Image)
+            .map(SharedString::as_str);
+        let label = filename
+            .as_deref()
+            .or(image_name)
+            .unwrap_or_else(|| kind.label(""));
         let palette = self.palette;
         if let Some((_, relative_path)) = project_file {
             return self
                 .project_card(kind, label, relative_path, window, cx)
                 .into_any_element();
         }
-        if let Some(encoded) = self.source.encoded().filter(|_| kind == Kind::Image) {
-            let Some(format) = image_format(mime) else {
-                return self
-                    .card(kind, label, "图片格式不受支持")
-                    .into_any_element();
-            };
-            if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
-                return self.card(kind, label, "图片超过 10 MiB").into_any_element();
-            }
-            let state = window.use_state(cx, |_, cx| ImageLoad::new(encoded, format, cx));
+        if let Some(encoded) = self.source.encoded().filter(|_| kind == Kind::Image)
+            && let Some(format) = image_format(mime)
+            && encoded.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4
+        {
+            let state = window.use_keyed_state("image-thumbnail", cx, |_, cx| {
+                ImageLoad::new(encoded, format, cx)
+            });
             // A streaming snapshot may replace a content block at the same position.
             let previous = state.read(cx);
             if previous.format != format || previous.encoded.as_ref() != encoded {
@@ -344,60 +697,54 @@ impl RenderOnce for BlockCard {
             let current = state.read(cx);
             return match &current.result {
                 None => self.card(kind, label, "正在读取图片").into_any_element(),
-                Some(None) => self.card(kind, label, "图片无法预览").into_any_element(),
+                Some(None) => self
+                    .inline_file(kind, label, mime, window, cx)
+                    .into_any_element(),
                 Some(Some(image)) => {
-                    let expanded = current.expanded;
                     let dimensions = image.size(0);
-                    let h = if expanded { 360.0 } else { 180.0 };
+                    let height = if self.tool_result { 240.0 } else { 180.0 };
                     let aspect = dimensions.width.0 as f32 / dimensions.height.0 as f32;
-                    let width = (h * aspect).clamp(100.0, if expanded { 580.0 } else { 360.0 });
+                    let width = (height * aspect)
+                        .clamp(100.0, if self.tool_result { 440.0 } else { 360.0 });
                     let picture = img(image.clone())
                         .w_full()
-                        .h(px(h.min(width / aspect)))
+                        .h(px(height.min(width / aspect)))
                         .object_fit(ObjectFit::Contain);
+                    let open = {
+                        let title = label.to_owned();
+                        let image = image.clone();
+                        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                            open_image_preview(&title, palette, image.clone(), cx);
+                        }
+                    };
                     card_frame(palette)
                         .w(px(width.max(220.0)))
                         .child(
                             card_title(kind, label, None, palette).child(
-                                action(
-                                    "image-preview",
-                                    if expanded {
-                                        "缩小图片"
-                                    } else {
-                                        "放大图片"
-                                    },
-                                    palette,
-                                    self.keyboard,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    state.update(cx, |state, cx| {
-                                        state.expanded = !state.expanded;
-                                        cx.notify();
-                                    })
-                                }),
+                                action("image-preview", "预览", palette, self.keyboard)
+                                    .on_click(open.clone()),
                             ),
                         )
-                        .child(if expanded {
-                            super::rich_text::ReadingScroll {
-                                id: "attachment-image",
-                                viewport: div()
-                                    .min_w_0()
-                                    .border_1()
-                                    .border_color(palette.line)
-                                    .child(div().w(px(width)).child(picture)),
-                                keyboard: self.keyboard,
-                                focus: palette.muted,
-                            }
-                            .into_any_element()
-                        } else {
-                            picture.into_any_element()
-                        })
+                        .child(
+                            div()
+                                .id("attachment-image")
+                                .cursor_pointer()
+                                .when(self.tool_result, |image| {
+                                    image
+                                        .border_t_1()
+                                        .border_color(palette.line)
+                                        .bg(palette.bg)
+                                        .p_2()
+                                })
+                                .on_click(open)
+                                .child(picture),
+                        )
                         .into_any_element()
                 }
             };
         }
         if (matches!(kind, Kind::File(_)) && self.source.text().is_some())
-            || self.source.encoded().is_some() && kind != Kind::Image
+            || self.source.encoded().is_some()
         {
             return self
                 .inline_file(kind, label, mime, window, cx)
@@ -434,54 +781,40 @@ impl BlockCard {
             return self.card(kind, label, "附件保存在原本机项目中");
         };
         let relative_path = relative_path.to_owned();
-        let state = window.use_state(cx, |_, _| false);
-        let missing = *state.read(cx);
-        let open_attachment = matches!(kind, Kind::Audio | Kind::Video)
-            || has_suffix(
-                label,
-                &[
-                    "pdf", "xls", "xlsx", "csv", "doc", "docx", "ppt", "pptx", "odt", "ods", "odp",
-                ],
-            );
+        let state = window.use_state(cx, |_, _| FileState::default());
+        let current = state.read(cx);
+        let system = system_preview_extension(label, "", kind).is_some();
+        let title = label.to_owned();
         card_frame(palette).w(px(400.0)).child(
             card_title(
                 kind,
                 label,
-                Some(if missing {
-                    "项目附件不可用"
-                } else {
-                    kind.label(label)
-                }),
+                current.status.or(Some(kind.label(label))),
                 palette,
             )
             .child(
                 action(
                     "project-attachment",
-                    if open_attachment {
+                    if current.opening {
+                        "正在打开…"
+                    } else if system {
                         kind.open_label()
                     } else {
-                        "在文件夹中显示"
+                        "预览"
                     },
                     palette,
-                    self.keyboard,
+                    self.keyboard && !current.opening,
                 )
                 .on_click(move |_, _, cx| {
-                    let path = root.canonicalize().ok().and_then(|root| {
-                        let path = root.join(&relative_path);
-                        let canonical = path.canonicalize().ok()?;
-                        (canonical == path && path.is_file()).then_some(path)
-                    });
-                    state.update(cx, |missing, cx| {
-                        *missing = path.is_none();
-                        cx.notify();
-                    });
-                    if let Some(path) = path {
-                        if open_attachment {
-                            cx.open_with_system(&path);
-                        } else {
-                            cx.reveal_path(&path);
-                        }
-                    }
+                    let root = root.clone();
+                    let relative_path = relative_path.clone();
+                    open_attachment(
+                        &state,
+                        &title,
+                        palette,
+                        move || staged_preview(&root, &relative_path, system),
+                        cx,
+                    );
                 }),
             ),
         )
@@ -502,25 +835,39 @@ impl BlockCard {
         let extension = playback_extension(kind, mime);
         let state = window.use_state(cx, |_, _| FileState::default());
         let current = state.read(cx);
-        let open = current.expanded;
-        let mut title = card_title(kind, label, Some(kind.label(label)), palette);
-        if text.is_some() {
+        let mut title = card_title(kind, label, Some(kind.label(label)), palette).child({
+            let source = self.source.clone();
+            let filename = label.to_owned();
+            let system = system_preview_extension(label, mime, kind);
+            let is_text = text.is_some();
             let state = state.clone();
-            title = title.child(
-                action(
-                    "file-preview",
-                    if open { "收起" } else { "预览" },
-                    palette,
-                    self.keyboard,
-                )
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |state, cx| {
-                        state.expanded = !state.expanded;
-                        cx.notify();
-                    })
-                }),
-            );
-        }
+            action(
+                "file-preview",
+                if current.opening {
+                    "正在打开…"
+                } else if !is_text && system.is_some() {
+                    kind.open_label()
+                } else {
+                    "预览"
+                },
+                palette,
+                self.keyboard && !current.opening,
+            )
+            .on_click(move |_, _, cx| {
+                if let Some(text) = is_text.then(|| source.text()).flatten() {
+                    open_preview(&filename, palette, PreviewContent::text(text), cx);
+                } else {
+                    let (source, system) = (source.clone(), system.clone());
+                    open_attachment(
+                        &state,
+                        &filename,
+                        palette,
+                        move || encoded_preview(&source, system.as_deref()),
+                        cx,
+                    );
+                }
+            })
+        });
         let mut suggested = if label == kind.label(label) {
             "attachment".to_owned()
         } else {
@@ -610,32 +957,6 @@ impl BlockCard {
                         .text_color(palette.muted)
                         .child(status),
                 )
-            })
-            .when_some(text.filter(|_| open), |card, text| {
-                let mut end = MAX_TEXT_PREVIEW.min(text.len());
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let preview = div()
-                    .border_1()
-                    .border_color(palette.line)
-                    .max_h(px(180.0))
-                    .min_w_0()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .text_color(palette.text)
-                    .child(text[..end].to_owned())
-                    .when(end < text.len(), |view| {
-                        view.child(div().text_color(palette.muted).child("仅预览前 32 KiB"))
-                    });
-                card.child(super::rich_text::ReadingScroll {
-                    id: "attachment-text",
-                    viewport: preview,
-                    keyboard: self.keyboard,
-                    focus: palette.muted,
-                })
             })
     }
 }
@@ -744,6 +1065,22 @@ fn link_card(kind: Kind, label: &str, url: String, palette: Palette, keyboard: b
 
 /// Preserve ordinary links in prose and give standalone download links a card.
 pub(super) fn markdown_link(children: &[Node], palette: Palette, keyboard: bool) -> Option<Div> {
+    if let [
+        Node::Image {
+            alt,
+            href: Some(url),
+        },
+    ] = children
+    {
+        let label = if alt.trim().is_empty() { "图片" } else { alt };
+        return Some(link_card(
+            Kind::Image,
+            label,
+            url.clone(),
+            palette,
+            keyboard,
+        ));
+    }
     let [
         Node::Link {
             href: Some(url),
@@ -772,6 +1109,7 @@ pub(super) fn markdown_link(children: &[Node], palette: Palette, keyboard: bool)
 fn attachment_link_kind(filename: &str) -> Option<Kind> {
     let (_, ext) = filename.rsplit_once('.')?;
     Some(match ext.to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => Kind::Image,
         "mp4" | "webm" | "mov" | "ogv" | "m4v" => Kind::Video,
         "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" => Kind::Audio,
         ext => {
@@ -784,6 +1122,38 @@ fn attachment_link_kind(filename: &str) -> Option<Kind> {
     })
 }
 
+pub(super) struct ToolImages {
+    pub(super) text: String,
+    pub(super) blocks: Vec<Value>,
+}
+
+pub(super) fn live_tool_images(output: &str) -> Option<ToolImages> {
+    if !output.trim_start().starts_with(['{', '[']) || !output.contains("\"image\"") {
+        return None;
+    }
+    let mut result: Value = serde_json::from_str(output).ok()?;
+    if !work_core::api::events::has_image_content(&result) {
+        return None;
+    }
+    let content = if result.is_object() && result.get("type").is_none() {
+        result.get_mut("content")?.take()
+    } else {
+        result
+    };
+    let content = match content {
+        Value::Array(content) => content,
+        image => vec![image],
+    };
+    let (blocks, text): (Vec<_>, Vec<_>) = content
+        .into_iter()
+        .partition(|block| block["type"] == "image");
+    let text = text
+        .iter()
+        .map(work_core::api::events::content_text)
+        .collect();
+    Some(ToolImages { text, blocks })
+}
+
 impl Shell {
     pub(super) fn attachment_cards(
         &self,
@@ -791,7 +1161,39 @@ impl Shell {
         attachments: &[ContentRef],
         max_width: f32,
     ) -> Div {
+        self.attachment_card_list(history, attachments, max_width, None)
+    }
+
+    pub(super) fn tool_attachment_cards(
+        &self,
+        history: &Arc<Vec<Value>>,
+        attachments: &[ContentRef],
+        live_images: Vec<Value>,
+        image_path: Option<&str>,
+        max_width: f32,
+    ) -> Div {
+        let fallback = image_path
+            .map(name)
+            .filter(|name| !name.is_empty())
+            .map(SharedString::from);
+        self.attachment_card_list(
+            history,
+            attachments,
+            max_width,
+            Some((live_images, fallback)),
+        )
+    }
+
+    fn attachment_card_list(
+        &self,
+        history: &Arc<Vec<Value>>,
+        attachments: &[ContentRef],
+        max_width: f32,
+        tool: Option<(Vec<Value>, Option<SharedString>)>,
+    ) -> Div {
         let palette = self.palette;
+        let tool_result = tool.is_some();
+        let (images, image_name) = tool.unwrap_or_default();
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let project = self
             .node
@@ -808,21 +1210,34 @@ impl Shell {
             .gap(px(8.0))
             .min_w_0()
             .max_w(px(max_width))
-            .children(attachments.iter().enumerate().map(|(index, reference)| {
-                div()
-                    .id(("attachment", index))
-                    .max_w_full()
-                    .min_w_0()
-                    .child(BlockCard {
-                        source: Block {
-                            history: Arc::clone(history),
-                            reference: *reference,
-                        },
-                        palette,
-                        keyboard,
-                        project: project.clone(),
+            .children(
+                attachments
+                    .iter()
+                    .map(|reference| Block::History {
+                        history: Arc::clone(history),
+                        reference: *reference,
                     })
-            }))
+                    .chain(
+                        images
+                            .into_iter()
+                            .map(|block| Block::Inline(Arc::new(block))),
+                    )
+                    .enumerate()
+                    .map(|(index, source)| {
+                        div()
+                            .id(("attachment", index))
+                            .max_w_full()
+                            .min_w_0()
+                            .child(BlockCard {
+                                source,
+                                palette,
+                                keyboard,
+                                project: project.clone(),
+                                tool_result,
+                                image_name: image_name.clone(),
+                            })
+                    }),
+            )
     }
 }
 
@@ -834,6 +1249,52 @@ mod tests {
         conversation::transcript_view::{self, Part},
         transcript::TranscriptOrder,
     };
+
+    #[test]
+    fn tool_images_keep_encoded_data_out_of_the_visible_output() {
+        let image = json!({"type":"image","mediaType":"image/png","data":"image-bytes"});
+        for result in [
+            json!({"content":[{"type":"text","text":"Caption"}, image.clone()]}),
+            json!([{"type":"text","text":"Caption"}, image.clone()]),
+            image.clone(),
+        ] {
+            let preview = live_tool_images(&result.to_string()).unwrap();
+            assert_eq!(preview.blocks, [image.clone()]);
+            assert_eq!(preview.text, if result == image { "" } else { "Caption" });
+        }
+        let metadata = json!({"content":"Caption", "details":image});
+        assert!(live_tool_images(&metadata.to_string()).is_none());
+    }
+
+    #[test]
+    fn sent_prompt_attachments_restore_native_blocks_for_editing() {
+        let text = "\n\n附件 · notes.txt\n原始内容";
+        let reference = format!(
+            "\n\n项目附件 · slides.pdf\n路径：rpi-attachments/{}/slides.pdf",
+            "a".repeat(64)
+        );
+        for (filename, text) in [("notes.txt", text), ("slides.pdf", reference.as_str())] {
+            let attachment = draft_attachment(&json!({"type":"text", "text":text})).unwrap();
+            assert_eq!(attachment.name, filename);
+            assert_eq!(attachment.block, PromptBlock::Text { text: text.into() });
+        }
+        let image = draft_attachment(&json!({
+            "type":"image", "mediaType":"image/png", "data":"original-data", "name":"screenshot.png"
+        }))
+        .unwrap();
+        assert_eq!(image.name, "screenshot.png");
+        assert_eq!(
+            image.block,
+            PromptBlock::Image {
+                data: "original-data".into(),
+                mime_type: "image/png".into()
+            }
+        );
+        assert!(
+            draft_attachment(&json!({"type":"image", "url":"https://example.com/image.png"}))
+                .is_none()
+        );
+    }
 
     #[test]
     fn sent_text_attachment_previews_and_saves_its_original_contents() {
@@ -863,7 +1324,7 @@ mod tests {
         let [reference] = attachments.as_slice() else {
             panic!("expected one attachment")
         };
-        let block = Block {
+        let block = Block::History {
             history,
             reference: *reference,
         };
@@ -900,7 +1361,7 @@ mod tests {
         let [reference] = attachments.as_slice() else {
             panic!("expected one audio block")
         };
-        let block = Block {
+        let block = Block::History {
             history,
             reference: *reference,
         };
@@ -917,6 +1378,32 @@ mod tests {
         let output = directory.path().join("clip.wav");
         save_file(&output, &block, false).unwrap();
         assert_eq!(std::fs::read(output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn staged_text_can_be_previewed_and_unknown_files_stay_in_the_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "测试").unwrap();
+        std::fs::write(root.join("unknown.bin"), [0, 1, 2]).unwrap();
+        assert!(matches!(
+            staged_preview(&root, "notes.txt", false).unwrap(),
+            OpenAttachment::Preview(PreviewContent::Text { body, truncated: false }) if body == "测试"
+        ));
+        assert!(matches!(
+            staged_preview(&root, "unknown.bin", false).unwrap(),
+            OpenAttachment::Preview(PreviewContent::File(Some(path))) if path == root.join("unknown.bin")
+        ));
+        assert!(staged_preview(&root, "missing", false).is_err());
+        assert_eq!(
+            system_preview_extension("run.command", "", Kind::File(FileFormat::Generic)),
+            None
+        );
+        assert_eq!(
+            system_preview_extension("slides.pptx", "", Kind::File(FileFormat::Presentation))
+                .as_deref(),
+            Some("pptx")
+        );
     }
 
     #[test]

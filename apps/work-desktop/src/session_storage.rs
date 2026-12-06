@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use gpui::BackgroundExecutor;
@@ -75,6 +76,10 @@ impl<T: Send + 'static> CheckpointWriter<T> {
     }
 
     pub(super) fn enqueue(&self, value: T, executor: &BackgroundExecutor) {
+        self.enqueue_after(value, executor, Duration::ZERO);
+    }
+
+    pub(super) fn enqueue_after(&self, value: T, executor: &BackgroundExecutor, delay: Duration) {
         let mut queue = self.inner.queue.lock().unwrap();
         queue.pending = Some(value);
         if queue.running {
@@ -83,7 +88,15 @@ impl<T: Send + 'static> CheckpointWriter<T> {
         queue.running = true;
         drop(queue);
         let writer = self.clone();
-        executor.spawn(async move { writer.flush() }).detach();
+        let delay = (!delay.is_zero()).then(|| executor.timer(delay));
+        executor
+            .spawn(async move {
+                if let Some(delay) = delay {
+                    delay.await;
+                }
+                writer.flush();
+            })
+            .detach();
     }
 
     pub(super) fn flush(&self) {

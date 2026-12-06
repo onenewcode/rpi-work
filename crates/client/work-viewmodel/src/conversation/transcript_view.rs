@@ -1,4 +1,5 @@
 //! Read-only conversation presentation; execution remains in the SDK projection.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
@@ -63,11 +64,31 @@ pub struct ToolView {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    #[serde(skip)]
+    argument_source: Option<ContentRef>,
     pub output: String,
     pub status: &'static str,
     pub status_label: &'static str,
     #[serde(skip)]
+    pub result_message: Option<usize>,
+    #[serde(skip)]
     pub attachments: Vec<ContentRef>,
+}
+
+impl ToolView {
+    pub fn display_arguments<'a>(&'a self, history: &'a [Value]) -> Cow<'a, str> {
+        self.argument_source
+            .and_then(|source| source.get(history))
+            .map_or(Cow::Borrowed(self.arguments.as_str()), tool_arguments)
+    }
+}
+
+fn tool_arguments(block: &Value) -> Cow<'_, str> {
+    match block.get("arguments").or_else(|| block.get("input")) {
+        Some(Value::String(text)) => Cow::Borrowed(text),
+        Some(value) => Cow::Owned(value.to_string()),
+        None => Cow::Borrowed(""),
+    }
 }
 
 /// A presentation-only reference to a top-level content block in history.
@@ -89,6 +110,12 @@ impl ContentRef {
 }
 
 type AttachmentFilter = fn(&Value, &str) -> bool;
+
+#[derive(Clone, Copy, Default)]
+struct PresentationOptions {
+    attachment: Option<AttachmentFilter>,
+    defer_tool_arguments: bool,
+}
 
 impl ActivityItem {
     fn key(&self) -> &str {
@@ -123,6 +150,55 @@ pub fn present_with_attachments(
     pending: PendingRequests,
     attachment: Option<AttachmentFilter>,
 ) -> ConversationView {
+    present_conversation(
+        rows,
+        history,
+        blocks,
+        phase,
+        connection,
+        pending,
+        PresentationOptions {
+            attachment,
+            ..PresentationOptions::default()
+        },
+    )
+}
+
+/// Keep historical tool arguments in the supplied history until a card displays them.
+/// Consumers must resolve them against the same history used to present the rows.
+#[must_use]
+pub fn present_with_history_refs(
+    rows: &[OrderedRow],
+    history: &[Value],
+    blocks: &[MessageBlock],
+    phase: Option<&RunPhase>,
+    connection: Option<&ConnectionState>,
+    pending: PendingRequests,
+    attachment: AttachmentFilter,
+) -> ConversationView {
+    present_conversation(
+        rows,
+        history,
+        blocks,
+        phase,
+        connection,
+        pending,
+        PresentationOptions {
+            attachment: Some(attachment),
+            defer_tool_arguments: true,
+        },
+    )
+}
+
+fn present_conversation(
+    rows: &[OrderedRow],
+    history: &[Value],
+    blocks: &[MessageBlock],
+    phase: Option<&RunPhase>,
+    connection: Option<&ConnectionState>,
+    pending: PendingRequests,
+    options: PresentationOptions,
+) -> ConversationView {
     let (observation, observation_tone, collapsed) = observation(phase, connection, pending);
     let results: HashMap<_, _> = history
         .iter()
@@ -156,7 +232,8 @@ pub fn present_with_attachments(
         seen_tools: HashSet::new(),
         collapsed,
         streaming_tail: false,
-        attachment,
+        attachment: options.attachment,
+        defer_tool_arguments: options.defer_tool_arguments,
     };
     for (index, row) in rows.iter().enumerate() {
         builder.streaming_tail = index + 1 == rows.len() && phase == Some(&RunPhase::Text);
@@ -262,6 +339,7 @@ struct Builder<'a> {
     collapsed: bool,
     streaming_tail: bool,
     attachment: Option<AttachmentFilter>,
+    defer_tool_arguments: bool,
 }
 impl Builder<'_> {
     fn attachment_refs(&self, content: &Value, message: usize, role: &str) -> Vec<ContentRef> {
@@ -376,9 +454,7 @@ impl Builder<'_> {
         let id = history_id(message, index);
         // Ordered row keys and index-based fallback IDs are local to a view.
         let durable = message_id(message).is_some_and(|id| !id.is_empty());
-        let fork_entry = (role == "assistant")
-            .then(|| work_client::canonical_entry_id(message))
-            .flatten();
+        let fork_entry = work_client::canonical_entry_id(message);
         let first_part = self.parts.len();
         if role == "user" || !content.is_array() {
             let (identity, reading_key) = if role == "user" {
@@ -398,11 +474,11 @@ impl Builder<'_> {
             }
             let attachments = self.attachment_refs(content, index, role);
             self.text(identity, reading_key, fork_entry, role, text, attachments);
-            self.mark_rating(first_part, fork_entry);
-            if role == "assistant"
-                && let Some(detail) = assistant_failure(message)
-            {
-                self.failure(&id, detail);
+            if role == "assistant" {
+                self.mark_rating(first_part, fork_entry);
+                if let Some(detail) = assistant_failure(message) {
+                    self.failure(&id, detail);
+                }
             }
             return;
         }
@@ -436,22 +512,29 @@ impl Builder<'_> {
                             || live.map_or("unknown", |(_, _, status)| tool_status(status)),
                             |is_error| if is_error { "failed" } else { "completed" },
                         );
+                    let (arguments, argument_source) = if self.defer_tool_arguments {
+                        (
+                            String::new(),
+                            Some(ContentRef {
+                                message: index,
+                                block: Some(part),
+                            }),
+                        )
+                    } else {
+                        (tool_arguments(value).into_owned(), None)
+                    };
                     self.tool(ToolView {
                         id: call.into(),
                         name: name.into(),
-                        arguments: value
-                            .get("arguments")
-                            .or_else(|| value.get("input"))
-                            .map_or_else(String::new, |args| {
-                                args.as_str()
-                                    .map_or_else(|| args.to_string(), str::to_owned)
-                            }),
+                        arguments,
+                        argument_source,
                         output: result.map_or_else(
                             || live.map_or(String::new(), |(_, output, _)| output.to_owned()),
                             |(_, result)| self.public_text(&result["content"], "tool"),
                         ),
                         status,
                         status_label: tool_label(status),
+                        result_message: result.map(|(index, _)| index),
                         attachments: result.map_or_else(Vec::new, |(index, result)| {
                             self.attachment_refs(&result["content"], index, "tool")
                         }),
@@ -552,9 +635,11 @@ impl Builder<'_> {
                     id: id.clone(),
                     name: name.clone(),
                     arguments: arguments.clone(),
+                    argument_source: None,
                     output: output.clone(),
                     status,
                     status_label: tool_label(status),
+                    result_message: None,
                     attachments: Vec::new(),
                 });
             }

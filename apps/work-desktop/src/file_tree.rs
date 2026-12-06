@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use gpui::{Context, Div, SharedString, div, prelude::*, px};
+use gpui::{Context, Div, Hsla, SharedString, div, prelude::*, px};
 use work_client::FileListing;
 
 use super::{Contents, Pending, Route, Shell};
-use crate::icons::icon;
+use crate::{icons::icon, shell::file_format::FileFormat, theme::Palette};
 
 #[derive(Default)]
 pub(super) struct Tree {
@@ -18,6 +18,67 @@ struct Directory {
     listing: Option<FileListing>,
     pending: Option<Pending>,
     error: Option<String>,
+}
+
+fn entry_icon(name: &str, folder: bool, open: bool, palette: Palette) -> (&'static str, Hsla) {
+    if folder {
+        let shape = if open {
+            "icons/folder-open.svg"
+        } else {
+            "folder"
+        };
+        return (shape, palette.warning);
+    }
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        ".gitignore" | ".gitattributes" | ".gitmodules" => return ("git-branch", palette.warning),
+        "dockerfile" | "containerfile" | "makefile" | "cmakelists.txt" | ".editorconfig"
+        | ".env" => {
+            return ("settings", palette.info);
+        }
+        "readme" | "license" | "copying" => return ("icons/book-open.svg", palette.muted),
+        _ if name.starts_with(".env.") => return ("settings", palette.info),
+        _ => {}
+    }
+    let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match extension {
+        "md" | "markdown" | "mkd" | "mdown" | "rst" | "adoc" => {
+            ("icons/book-open.svg", palette.info)
+        }
+        "txt" | "log" => ("file-text", palette.muted),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif" | "heic"
+        | "tif" | "tiff" => ("image", palette.success),
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus" | "aiff" => {
+            ("headphones", palette.markdown_keyword)
+        }
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => ("film", palette.markdown_keyword),
+        "json" | "jsonc" | "jsonl" | "ipynb" => ("braces", palette.warning),
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "lock" | "properties" => {
+            ("settings", palette.info)
+        }
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => {
+            ("terminal-square", palette.success)
+        }
+        "html" | "htm" => ("globe", palette.info),
+        "css" | "scss" | "sass" | "less" => ("icons/palette.svg", palette.markdown_keyword),
+        "sql" | "db" | "sqlite" | "sqlite3" => ("database", palette.info),
+        "diff" | "patch" => ("file-diff", palette.success),
+        "rs" => ("file-code", palette.warning),
+        "py" | "pyi" | "go" => ("file-code", palette.info),
+        "js" | "jsx" | "mjs" | "cjs" => ("code-xml", palette.warning),
+        "ts" | "tsx" | "mts" | "cts" => ("code-xml", palette.info),
+        "c" | "h" | "cpp" | "cc" | "hpp" | "cs" | "java" | "kt" | "swift" | "rb" | "php"
+        | "lua" | "vue" | "svelte" | "zig" | "dart" | "xml" => {
+            ("file-code", palette.markdown_keyword)
+        }
+        _ => match FileFormat::detect(&name, "") {
+            FileFormat::Generic => ("icons/file.svg", palette.muted),
+            format => (
+                format.icon(),
+                format.accent(palette).unwrap_or(palette.muted),
+            ),
+        },
+    }
 }
 
 impl Shell {
@@ -121,7 +182,7 @@ impl Shell {
 
     pub(super) fn file_tree(
         &self,
-        wide: bool,
+        width: Option<f32>,
         height: f32,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -141,8 +202,8 @@ impl Shell {
             .flex_none()
             .min_w_0()
             .border_color(palette.line)
-            .when(wide, |tree| tree.w(px(152.0)).h_full().border_r_1())
-            .when(!wide, |tree| {
+            .when_some(width, |tree, width| tree.w(px(width)).h_full().border_r_1())
+            .when(width.is_none(), |tree| {
                 tree.w_full()
                     .max_h(px((height * 0.32).min(215.0)))
                     .border_b_1()
@@ -232,20 +293,17 @@ impl Shell {
                     .map(|entry| {
                         let entry_path = entry.path.clone();
                         let folder = entry.kind == "directory";
-                        let open = folder
-                            && self
-                                .files
-                                .tree
-                                .directories
-                                .get(&entry_path)
-                                .is_some_and(|directory| directory.expanded);
-                        let shape = if open {
-                            "chevron-down"
-                        } else if folder {
-                            "chevron-right"
-                        } else {
-                            "code-xml"
-                        };
+                        let expanded = self
+                            .files
+                            .tree
+                            .directories
+                            .get(&entry_path)
+                            .filter(|directory| folder && directory.expanded);
+                        let open = expanded.is_some();
+                        let loading = expanded.is_some_and(|directory| {
+                            directory.pending.is_some() && directory.listing.is_none()
+                        });
+                        let (shape, color) = entry_icon(&entry.name, folder, open, palette);
                         let id = SharedString::from(format!("tree-entry:{entry_path}"));
                         div()
                             .child(
@@ -262,11 +320,37 @@ impl Shell {
                                         .tab_index(0)
                                         .tab_stop(keyboard)
                                         .focus(|row| row.bg(palette.hover))
-                                        .child(div().flex_none().child(icon(
-                                            shape,
-                                            13.0,
-                                            palette.muted,
-                                        )))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .child(div().size(px(10.0)).when(
+                                                    folder,
+                                                    |marker| {
+                                                        if loading {
+                                                            marker.child(self.file_loading_icon(
+                                                                SharedString::from(format!(
+                                                                    "tree-entry-loading:{entry_path}"
+                                                                )),
+                                                                10.0,
+                                                            ))
+                                                        } else {
+                                                            marker.child(icon(
+                                                                if open {
+                                                                    "chevron-down"
+                                                                } else {
+                                                                    "chevron-right"
+                                                                },
+                                                                10.0,
+                                                                palette.muted,
+                                                            ))
+                                                        }
+                                                    },
+                                                ))
+                                                .child(icon(shape, 14.0, color)),
+                                        )
                                         .child(
                                             self.text(entry.name.clone(), 12.0, palette.text)
                                                 .min_w_0()
@@ -292,9 +376,15 @@ impl Shell {
                             })
                     }),
             )
-            .when(directory.pending.is_some(), |body| {
-                body.child(self.text("正在读取…", 12.0, palette.muted).p_1())
-            })
+            .when(
+                directory.pending.is_some() && (path.is_empty() || listing.is_some()),
+                |body| {
+                    body.child(div().p_1().child(self.file_loading_icon(
+                        SharedString::from(format!("tree-page-loading:{path}")),
+                        14.0,
+                    )))
+                },
+            )
             .when_some(directory.error.as_ref(), |body, error| {
                 body.child(self.project_note(error, true))
             })
@@ -326,5 +416,46 @@ impl Shell {
                     )
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AssetSource;
+
+    #[test]
+    fn tree_icons_use_file_type_and_folder_state() {
+        let cases = [
+            ("reports.pdf", true, false, "folder"),
+            ("reports.pdf", true, true, "icons/folder-open.svg"),
+            ("main.rs", false, false, "file-code"),
+            ("banner.PNG", false, false, "image"),
+            ("README.MD", false, false, "icons/book-open.svg"),
+            (".env.local", false, false, "settings"),
+            ("package.json", false, false, "braces"),
+            (".gitignore", false, false, "git-branch"),
+            ("run.sh", false, false, "terminal-square"),
+            ("catalog.sqlite", false, false, "database"),
+            ("clip.webm", false, false, "film"),
+            ("notes.pdf", false, false, "file-pdf"),
+            ("backup.tar.gz", false, false, "archive-box"),
+            ("data.unrecognized", false, false, "icons/file.svg"),
+        ];
+        for dark in [false, true] {
+            let palette = Palette::from_theme(crate::theme::preset("codex").unwrap(), dark, false);
+            for (name, folder, open, expected) in cases {
+                let (shape, _) = entry_icon(name, folder, open, palette);
+                assert_eq!(shape, expected, "{name}");
+                assert!(
+                    crate::icons::Icons.load(shape).unwrap().is_some(),
+                    "{shape}"
+                );
+            }
+            assert_ne!(
+                entry_icon("file.js", false, false, palette).1,
+                entry_icon("file.ts", false, false, palette).1
+            );
+        }
     }
 }

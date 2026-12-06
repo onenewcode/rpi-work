@@ -24,7 +24,7 @@ pub fn installed() -> bool {
 fn command(mode: &str) -> Result<Command, String> {
     let library = local_node::installed_library().map_err(|_| UPDATE_REQUIRED)?;
     let runtime = setup::runtime_executable()?;
-    let mut process = local_node::extension_command(&runtime, &library);
+    let mut process = local_node::extension_command(&runtime, &library)?;
     process
         .arg(mode)
         .env("RPI_DISABLE_UPDATE_CHECK", "1")

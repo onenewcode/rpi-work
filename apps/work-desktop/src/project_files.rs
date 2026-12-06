@@ -3,10 +3,12 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, FontWeight, HighlightStyle, IntoElement, Pixels,
-    ScrollHandle, SharedString, StyledText, Task, div, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight,
+    HighlightStyle, IntoElement, Pixels, ScrollHandle, SharedString, StyledText, Task, div,
+    prelude::*, px, relative,
 };
 use work_client::{ClientError, Diff, FileContent, FileListing, GitStatus, WorkspaceClient};
 use work_core::api::ChangedFile;
@@ -14,7 +16,7 @@ use work_viewmodel::diff_view::LineCounts;
 use work_viewmodel::{diff_view, file_view};
 
 use super::rich_text::ReadingScroll;
-use super::{Overlay, Shell};
+use super::{Overlay, Shell, Sidebar};
 use crate::icons::icon;
 
 #[path = "file_preview.rs"]
@@ -26,11 +28,13 @@ mod source_editor;
 use source_editor::DocumentId;
 
 pub(super) const SPLIT_VIEW_WIDTH: f32 = 570.0;
+const DEFAULT_FILE_TREE_WIDTH: f32 = 152.0;
+const MIN_FILE_TREE_WIDTH: f32 = 120.0;
+const MIN_SOURCE_PANE_WIDTH: f32 = 240.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
-    Overview,
     Files,
     Changes,
     Git,
@@ -47,9 +51,8 @@ impl Tab {
 
     fn root(self) -> Option<Route> {
         match self {
-            Self::Overview | Self::Files | Self::Git => None,
+            Self::Files | Self::Git | Self::Browser(_) => None,
             Self::Changes => Some(Route::Changes),
-            Self::Browser(_) => None,
         }
     }
 }
@@ -239,10 +242,6 @@ impl Panel {
                 .copied()
                 .fold(LineCounts::default(), |sum, counts| sum + counts),
         )
-    }
-
-    pub(super) fn is_overview(&self) -> bool {
-        self.tab == Tab::Overview
     }
 
     pub(super) fn cancel_review_check(&mut self) {
@@ -469,7 +468,6 @@ impl Shell {
     pub(super) fn project_tabs(&self, cx: &mut Context<Self>) -> Div {
         div().flex().items_center().gap_1().children(
             [
-                (Tab::Overview, "project-overview", "folder", "项目概览"),
                 (Tab::Files, "project-files", "code-xml", "文件"),
                 (Tab::Changes, "project-changes", "file-diff", "变更"),
             ]
@@ -526,7 +524,14 @@ impl Shell {
                 .child(self.review_panel(cx))
                 .into_any_element();
         }
-        let wide = width >= SPLIT_VIEW_WIDTH;
+        let split = (width >= SPLIT_VIEW_WIDTH).then(|| {
+            let limits = MIN_FILE_TREE_WIDTH..=width - MIN_SOURCE_PANE_WIDTH;
+            let tree_width = self
+                .file_tree_width
+                .unwrap_or(DEFAULT_FILE_TREE_WIDTH)
+                .clamp(*limits.start(), *limits.end());
+            (tree_width, limits)
+        });
         let content = match &self.files.route {
             Some(Route::Source(path)) => self.project_file_panel(path, cx),
             _ => self.project_note(
@@ -535,11 +540,12 @@ impl Shell {
             ),
         };
         div()
+            .relative()
             .flex()
-            .when(!wide, |panel| panel.flex_col())
+            .when(split.is_none(), |panel| panel.flex_col())
             .flex_1()
             .min_h_0()
-            .child(self.file_tree(wide, height, cx))
+            .child(self.file_tree(split.as_ref().map(|(width, _)| *width), height, cx))
             .child(
                 div()
                     .flex()
@@ -559,6 +565,9 @@ impl Shell {
                             .child(content),
                     ),
             )
+            .when_some(split, |panel, (width, limits)| {
+                panel.child(self.sidebar_divider(Sidebar::FileTree, width, width, limits, cx))
+            })
             .into_any_element()
     }
 
@@ -713,6 +722,28 @@ impl Shell {
                 ))
                 .into_any_element(),
         )
+    }
+
+    fn file_loading_icon(&self, id: impl Into<ElementId>, size: f32) -> impl IntoElement {
+        icon("spinner", size, self.palette.muted).with_animation(
+            id,
+            Animation::new(Duration::from_millis(900)).repeat(),
+            |ring, progress| {
+                ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                    progress * std::f32::consts::TAU,
+                )))
+            },
+        )
+    }
+
+    fn file_loading_panel(&self) -> AnyElement {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .child(self.file_loading_icon("project-file-loading", 18.0))
+            .into_any_element()
     }
 
     fn project_note(&self, message: &str, error: bool) -> AnyElement {
@@ -1250,7 +1281,7 @@ impl Shell {
             }),
             Some(Ok(Contents::Image(image))) => self.image_preview(image),
             Some(Err(error)) => self.project_note(error, true),
-            _ => self.project_note(self.tr("正在读取…", "Loading…"), false),
+            _ => self.file_loading_panel(),
         };
         div()
             .flex()

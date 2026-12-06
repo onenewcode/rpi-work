@@ -17,6 +17,7 @@ const STRING: &str = "code-token-string";
 const COMMENT: &str = "code-token-comment";
 const NUMBER: &str = "code-token-number";
 const LITERAL: &str = "code-token-literal";
+const FUNCTION: &str = "code-token-function";
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Token<'a> {
@@ -35,6 +36,7 @@ enum Language {
     Css,
     Toml,
     Yaml,
+    Diff,
 }
 
 impl Language {
@@ -49,6 +51,7 @@ impl Language {
             "css" => Self::Css,
             "toml" => Self::Toml,
             "yaml" => Self::Yaml,
+            "diff" => Self::Diff,
             _ => return None,
         })
     }
@@ -61,7 +64,7 @@ impl Language {
             Self::Json => matches!(word, "true" | "false" | "null"),
             Self::Toml => matches!(word, "true" | "false" | "inf" | "nan"),
             Self::Yaml => matches!(word, "true" | "false" | "null" | "yes" | "no"),
-            Self::Html | Self::Css => false,
+            Self::Html | Self::Css | Self::Diff => false,
         };
         if literal {
             return LITERAL;
@@ -222,7 +225,7 @@ impl Language {
                     | "break"
                     | "continue"
             ),
-            Self::Json | Self::Html | Self::Css | Self::Toml | Self::Yaml => false,
+            Self::Json | Self::Html | Self::Css | Self::Toml | Self::Yaml | Self::Diff => false,
         };
         if keyword { KEYWORD } else { "" }
     }
@@ -255,12 +258,24 @@ fn tokenize_bounded<'a>(
     let bytes = source.as_bytes();
     let mut tokens: Vec<Token<'a>> = Vec::new();
     let mut offset = 0;
+    let shell_command_start = if language == Language::Shell {
+        source.len() - source.trim_start().len()
+    } else {
+        source.len()
+    };
     // Delay plain runs rather than allocating a token for every punctuation mark.
     let mut plain_start = 0;
     while offset < bytes.len() {
         let start = offset;
-        let (end, class) = scan(source, start, language);
+        let (end, mut class) = scan(source, start, language);
         offset = end;
+        if start == shell_command_start
+            && class.is_empty()
+            && bytes[start].is_ascii_alphabetic()
+            && bytes.get(end).is_none_or(u8::is_ascii_whitespace)
+        {
+            class = FUNCTION;
+        }
         if class.is_empty() {
             continue;
         }
@@ -348,6 +363,25 @@ fn scan(source: &str, start: usize, language: Language) -> (usize, &'static str)
     let b = source.as_bytes();
     let byte = b[start];
     let tail = &b[start..];
+    if language == Language::Diff {
+        let line = source[start..]
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or_default();
+        let class = if ["diff ", "index ", "+++ ", "--- ", "@@", "*** "]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            "code-token-diff-meta"
+        } else if line.starts_with('+') {
+            "code-token-diff-add"
+        } else if line.starts_with('-') {
+            "code-token-diff-remove"
+        } else {
+            ""
+        };
+        return (start + line.len(), class);
+    }
     let c_family = matches!(language, Language::Rust | Language::JavaScript);
     if language == Language::Html && tail.starts_with(b"<!--") {
         let end = source[start + 4..]
@@ -642,7 +676,15 @@ mod tests {
             assert_eq!(token.text.as_ptr(), source[offset..].as_ptr());
             assert!(matches!(
                 token.class,
-                "" | KEYWORD | STRING | COMMENT | NUMBER | LITERAL
+                "" | KEYWORD
+                    | STRING
+                    | COMMENT
+                    | NUMBER
+                    | LITERAL
+                    | FUNCTION
+                    | "code-token-diff-meta"
+                    | "code-token-diff-add"
+                    | "code-token-diff-remove"
             ));
             offset += token.text.len();
         }

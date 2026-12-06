@@ -73,6 +73,7 @@ mod providers;
 #[cfg(not(target_arch = "wasm32"))]
 mod realtime_client;
 mod resources;
+mod run_timings;
 mod session_access;
 mod session_configuration;
 mod tool_program;
@@ -84,7 +85,8 @@ pub use message_queries::{
 };
 pub use node_probe::NodeProbe;
 pub use work_core::api::{
-    GitCommit, GitCommitDraft, ProjectGit, ProjectGitAction, SessionAccess, SessionConfiguration,
+    GitCommit, GitCommitDraft, ProjectGit, ProjectGitAction, RunTiming, SessionAccess,
+    SessionConfiguration,
 };
 #[cfg(not(target_arch = "wasm32"))]
 mod native_runtime;
@@ -300,6 +302,8 @@ pub struct WorkClient {
     bearer_token: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     control_capability: Option<reqwest::header::HeaderValue>,
+    #[cfg(any(unix, windows))]
+    local_ipc: Option<Arc<std::path::Path>>,
     #[cfg(not(target_arch = "wasm32"))]
     cookie_jar: std::sync::Arc<reqwest::cookie::Jar>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -360,6 +364,8 @@ impl WorkClient {
             bearer_token,
             #[cfg(not(target_arch = "wasm32"))]
             control_capability: None,
+            #[cfg(any(unix, windows))]
+            local_ipc: None,
             #[cfg(not(target_arch = "wasm32"))]
             cookie_jar,
             #[cfg(not(target_arch = "wasm32"))]
@@ -461,7 +467,7 @@ impl WorkClient {
     /// capability is never accepted by public node listeners or sent to proxies.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn local_control(address: &str, capability: &str) -> Result<Self, ClientError> {
-        let mut client = Self::new(address)?;
+        let client = Self::new(address)?;
         let u = &client.base_url;
         if u.scheme() != "http"
             || u.host_str()
@@ -472,10 +478,54 @@ impl WorkClient {
             || u.query().is_some()
             || u.fragment().is_some()
             || u.path() != "/"
-            || capability.len() < 32
         {
             return Err(ClientError::ProtocolMismatch(
                 "Invalid private node entrance".into(),
+            ));
+        }
+        client.with_local_control(reqwest::Client::builder(), capability)
+    }
+
+    /// Connect to the IPC endpoint selected by the desktop supervisor.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid endpoint or control capability.
+    #[cfg(any(unix, windows))]
+    pub fn local_control_ipc(
+        endpoint: &std::path::Path,
+        capability: &str,
+    ) -> Result<Self, ClientError> {
+        #[cfg(unix)]
+        let valid = endpoint.is_absolute();
+        #[cfg(windows)]
+        let valid = endpoint
+            .to_str()
+            .is_some_and(|path| path.starts_with(r"\\.\pipe\workrpi-"));
+        if !valid {
+            return Err(ClientError::ProtocolMismatch(
+                "Invalid local IPC endpoint".into(),
+            ));
+        }
+        let http = reqwest::Client::builder();
+        #[cfg(unix)]
+        let http = http.unix_socket(endpoint);
+        #[cfg(windows)]
+        let http = http.windows_named_pipe(endpoint);
+        let mut client =
+            Self::new(work_core::api::LOCAL_CONTROL_ORIGIN)?.with_local_control(http, capability)?;
+        client.local_ipc = Some(Arc::from(endpoint));
+        Ok(client)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_local_control(
+        mut self,
+        http: reqwest::ClientBuilder,
+        capability: &str,
+    ) -> Result<Self, ClientError> {
+        if capability.len() < 32 {
+            return Err(ClientError::ProtocolMismatch(
+                "Invalid private capability".into(),
             ));
         }
         let mut value = reqwest::header::HeaderValue::from_str(capability)
@@ -483,14 +533,14 @@ impl WorkClient {
         value.set_sensitive(true);
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("x-rpi-node-control", value.clone());
-        client.http = reqwest::Client::builder()
-            .cookie_provider(client.cookie_jar.clone())
+        self.http = http
+            .cookie_provider(self.cookie_jar.clone())
             .default_headers(headers)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        client.control_capability = Some(value);
-        Ok(client)
+        self.control_capability = Some(value);
+        Ok(self)
     }
     pub fn is_local_control(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -836,7 +886,7 @@ impl WorkClient {
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<SessionSummary, ClientError> {
-        self.get(&format!("api/v1/sessions/{session_id}")).await
+        self.get_url(self.session_url(session_id, &[])?).await
     }
 
     pub async fn rename_session(
@@ -844,8 +894,8 @@ impl WorkClient {
         session_id: &str,
         title: &str,
     ) -> Result<SessionMutation, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{session_id}/rename"),
+        self.post_url(
+            self.session_url(session_id, &["rename"])?,
             json!({ "title": title }),
         )
         .await
@@ -857,8 +907,8 @@ impl WorkClient {
         archived: Option<bool>,
         pinned: Option<bool>,
     ) -> Result<SessionPreferences, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{session_id}/metadata"),
+        self.post_url(
+            self.session_url(session_id, &["metadata"])?,
             json!({"archived":archived,"pinned":pinned}),
         )
         .await
@@ -870,8 +920,8 @@ impl WorkClient {
         entry_id: Option<&str>,
         title: Option<&str>,
     ) -> Result<SessionMutation, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{session_id}/fork"),
+        self.post_url(
+            self.session_url(session_id, &["fork"])?,
             json!({ "entryId": entry_id, "title": title }),
         )
         .await
@@ -882,15 +932,15 @@ impl WorkClient {
         session_id: &str,
         title: Option<&str>,
     ) -> Result<SessionMutation, ClientError> {
-        self.post(
-            &format!("api/v1/sessions/{session_id}/clone"),
+        self.post_url(
+            self.session_url(session_id, &["clone"])?,
             json!({ "title": title }),
         )
         .await
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), ClientError> {
-        self.delete(&format!("api/v1/sessions/{session_id}")).await
+        self.delete_url(self.session_url(session_id, &[])?).await
     }
 
     pub async fn session_branch(&self, session_id: &str) -> Result<SessionBranch, ClientError> {
@@ -1061,19 +1111,13 @@ impl WorkClient {
         request_id: &str,
         value: Value,
     ) -> Result<Value, ClientError> {
-        let payload = json!({ "requestId": request_id, "answer": value });
-        if let Some(value) = self
-            .try_realtime_mutation(
-                session_id,
-                work_core::api::realtime::RealtimeOperationKind::DialogResponse,
-                &payload,
-            )
-            .await?
-        {
-            return Ok(value);
-        }
-        self.post(&format!("api/v1/sessions/{session_id}/dialogs"), payload)
-            .await
+        realtime_mutation(
+            self,
+            session_id,
+            work_core::api::realtime::RealtimeOperationKind::DialogResponse,
+            json!({ "requestId": request_id, "answer": value }),
+        )
+        .await
     }
 
     pub async fn cancel_dialog(
@@ -1081,28 +1125,22 @@ impl WorkClient {
         session_id: &str,
         request_id: &str,
     ) -> Result<Value, ClientError> {
-        let payload = json!({ "requestId": request_id, "cancelled": true });
-        if let Some(value) = self
-            .try_realtime_mutation(
-                session_id,
-                work_core::api::realtime::RealtimeOperationKind::CancelDialog,
-                &payload,
-            )
-            .await?
-        {
-            return Ok(value);
-        }
-        self.post(&format!("api/v1/sessions/{session_id}/dialogs"), payload)
-            .await
+        realtime_mutation(
+            self,
+            session_id,
+            work_core::api::realtime::RealtimeOperationKind::CancelDialog,
+            json!({ "requestId": request_id, "cancelled": true }),
+        )
+        .await
     }
 
     pub async fn open_session(&self, session_id: &str) -> Result<SessionSummary, ClientError> {
-        self.post_empty(&format!("api/v1/sessions/{session_id}/open"))
+        self.post_empty_url(self.session_url(session_id, &["open"])?)
             .await
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<Snapshot, ClientError> {
-        self.get(&format!("api/v1/sessions/{session_id}/snapshot"))
+        self.get_url(self.session_url(session_id, &["snapshot"])?)
             .await
     }
 
@@ -1111,7 +1149,7 @@ impl WorkClient {
         session_id: &str,
         limit: u64,
     ) -> Result<Snapshot, ClientError> {
-        let mut url = self.url(&format!("api/v1/sessions/{session_id}/snapshot"))?;
+        let mut url = self.session_url(session_id, &["snapshot"])?;
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string());
         self.get_url(url).await
@@ -1132,17 +1170,6 @@ impl WorkClient {
         payload: Value,
     ) -> Result<HostResponse<T>, ClientError> {
         realtime_command::<T>(self, session_id, payload).await
-    }
-
-    async fn try_realtime_mutation(
-        &self,
-        session_id: &str,
-        kind: work_core::api::realtime::RealtimeOperationKind,
-        payload: &Value,
-    ) -> Result<Option<Value>, ClientError> {
-        Ok(Some(
-            realtime_mutation(self, session_id, kind, payload.clone()).await?,
-        ))
     }
 
     /// Queries a receipt without reserving or executing another operation.
@@ -1239,8 +1266,12 @@ impl WorkClient {
     }
 
     async fn delete(&self, path: &str) -> Result<(), ClientError> {
+        self.delete_url(self.url(path)?).await
+    }
+
+    async fn delete_url(&self, url: Url) -> Result<(), ClientError> {
         let response = authenticated(
-            self.http.delete(self.url(path)?).header("x-rpi-web", "1"),
+            self.http.delete(url).header("x-rpi-web", "1"),
             self.bearer_token.as_deref(),
         )
         .send()
@@ -1269,9 +1300,12 @@ impl WorkClient {
         .await?;
         self.decode(response).await
     }
-    async fn post_empty<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, ClientError> {
+    async fn post_empty_url<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: Url,
+    ) -> Result<T, ClientError> {
         let response = authenticated(
-            self.http.post(self.url(path)?).header("x-rpi-web", "1"),
+            self.http.post(url).header("x-rpi-web", "1"),
             self.bearer_token.as_deref(),
         )
         .send()
@@ -1284,11 +1318,16 @@ impl WorkClient {
         path: &str,
         body: Value,
     ) -> Result<T, ClientError> {
+        self.post_url(self.url(path)?, body).await
+    }
+
+    async fn post_url<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: Url,
+        body: Value,
+    ) -> Result<T, ClientError> {
         let response = authenticated(
-            self.http
-                .post(self.url(path)?)
-                .header("x-rpi-web", "1")
-                .json(&body),
+            self.http.post(url).header("x-rpi-web", "1").json(&body),
             self.bearer_token.as_deref(),
         )
         .send()
@@ -1314,6 +1353,19 @@ impl WorkClient {
 
     fn url(&self, path: &str) -> Result<Url, ClientError> {
         Ok(self.base_url.join(path)?)
+    }
+
+    fn session_url(&self, session_id: &str, suffix: &[&str]) -> Result<Url, ClientError> {
+        // URL segment builders discard dot segments. Reject them as identifiers.
+        if matches!(session_id, "" | "." | "..") {
+            return Err(ClientError::Protocol("invalid session ID".into()));
+        }
+        let mut url = self.url("api/v1/sessions")?;
+        url.path_segments_mut()
+            .map_err(|()| ClientError::Protocol("invalid sessions endpoint".into()))?
+            .push(session_id)
+            .extend(suffix.iter().copied());
+        Ok(url)
     }
 }
 
@@ -1342,15 +1394,23 @@ pub struct SessionEvent {
     pub applied: ApplyResult,
 }
 
+impl SessionEvent {
+    /// Whether this update appends public text or reasoning to an existing run.
+    #[must_use]
+    pub fn is_text_delta(&self) -> bool {
+        is_text_delta(&self.wire)
+    }
+}
+
 pub struct SessionConnection {
     client: WorkspaceClient,
     session_id: String,
     projection: RunProjection,
-    stream: EventStream,
+    stream: futures_util::stream::Peekable<EventStream>,
     access: SessionAccess,
     message_page_info: MessagePageInfo,
     history_len: usize,
-    messages: Vec<Value>,
+    messages: Arc<Vec<Value>>,
     pending_dialogs: Vec<PendingDialog>,
     pending_resume: bool,
     reconnect_attempt: u32,
@@ -1509,6 +1569,14 @@ async fn reconnect_sleep(delay: Duration) {
         .await;
 }
 
+fn is_text_delta(wire: &WireEvent) -> bool {
+    wire.event_type == "message_update"
+        && matches!(
+            work_core::api::events::message_update_kind(&wire.data),
+            Some("text_delta" | "thinking_delta")
+        )
+}
+
 impl SessionConnection {
     #[must_use]
     pub fn session_id(&self) -> &str {
@@ -1535,6 +1603,12 @@ impl SessionConnection {
         &self.messages
     }
 
+    /// Retain the same immutable message window across projection-only updates.
+    #[must_use]
+    pub fn shared_messages(&self) -> Arc<Vec<Value>> {
+        Arc::clone(&self.messages)
+    }
+
     #[must_use]
     pub fn pending_dialogs(&self) -> &[PendingDialog] {
         &self.pending_dialogs
@@ -1550,6 +1624,26 @@ impl SessionConnection {
     #[must_use]
     pub fn subscription_access(&self) -> &SessionAccess {
         &self.access
+    }
+
+    /// Consume the next text or reasoning delta while the current run is streaming.
+    /// Other events, stream errors and EOF stay queued for [`Self::next`].
+    /// A pending read may be cancelled at a display deadline.
+    ///
+    /// # Errors
+    /// Returns an error if applying the selected delta fails.
+    pub async fn next_text_delta(&mut self) -> Result<Option<SessionEvent>, ClientError> {
+        if self.reconnecting || self.projection.phase != work_core::RunPhase::Text {
+            return Ok(None);
+        }
+        if Pin::new(&mut self.stream)
+            .peek()
+            .await
+            .is_some_and(|item| item.as_ref().is_ok_and(is_text_delta))
+        {
+            return self.next().await;
+        }
+        Ok(None)
     }
 
     pub async fn next(&mut self) -> Result<Option<SessionEvent>, ClientError> {
@@ -1599,8 +1693,12 @@ impl SessionConnection {
         if wire.event_type == "host_closed" {
             "connection_offline".clone_into(&mut wire.event_type);
         }
-        let mut normalized = wire.clone();
-        normalized.data = self.identity.annotate(&wire.data, wire.seq);
+        let normalized = WireEvent {
+            id: wire.id.clone(),
+            seq: wire.seq,
+            event_type: wire.event_type.clone(),
+            data: self.identity.annotate(&wire.data, wire.seq),
+        };
         let applied =
             apply_live_message_event(&mut self.messages, &mut self.projection, normalized)?;
         if applied == ApplyResult::RebuiltForResync
@@ -1636,7 +1734,7 @@ impl SessionConnection {
                     }
                 } else {
                     reconcile_messages(
-                        &mut self.messages,
+                        Arc::make_mut(&mut self.messages),
                         &mut self.projection,
                         snapshot.messages,
                         snapshot.has_more || snapshot.truncated,
@@ -1693,10 +1791,10 @@ impl SessionConnection {
         }
         self.history_len = messages.len();
         self.message_page_info = MessagePageInfo::from_snapshot(&snapshot);
-        self.messages = messages;
+        self.messages = Arc::new(messages);
         self.pending_dialogs = pending_dialogs;
         self.pending_resume = snapshot_pending_resume(&snapshot);
-        self.stream = stream;
+        self.stream = stream.peekable();
         self.access = access;
         Ok(())
     }
@@ -1980,12 +2078,40 @@ struct LiveMessageMerge {
     previous_ids: Vec<String>,
 }
 
-fn known_live_owner(messages: &mut Vec<Value>, incoming: &Value) -> LiveMessageMerge {
+// Replay owns a plain vector. A live connection copies its shared window only
+// when an event actually needs to mutate it.
+trait MessageHistory {
+    fn entries(&self) -> &[Value];
+    fn entries_mut(&mut self) -> &mut Vec<Value>;
+}
+
+impl MessageHistory for Vec<Value> {
+    fn entries(&self) -> &[Value] {
+        self
+    }
+
+    fn entries_mut(&mut self) -> &mut Vec<Value> {
+        self
+    }
+}
+
+impl MessageHistory for Arc<Vec<Value>> {
+    fn entries(&self) -> &[Value] {
+        self
+    }
+
+    fn entries_mut(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(self)
+    }
+}
+
+fn known_live_owner(messages: &mut impl MessageHistory, incoming: &Value) -> LiveMessageMerge {
     let Some(canonical) = canonical_entry_id(incoming) else {
         return LiveMessageMerge::default();
     };
     let role = message_role(incoming);
     let Some(owner) = messages
+        .entries()
         .iter()
         .find(|item| message_role(item) == role && entry_id(item) == Some(canonical))
         .and_then(entry_id)
@@ -1999,19 +2125,23 @@ fn known_live_owner(messages: &mut Vec<Value>, incoming: &Value) -> LiveMessageM
     }
     // Even a bodyless event can carry a proven promotion. Retire its old
     // client row, but never replace the retained owner's body with no content.
-    messages.retain(|item| {
-        let duplicate = message_role(item) == role
+    let duplicate = |item: &Value| {
+        message_role(item) == role
             && item[CLIENT_ANONYMOUS_ID] == true
-            && (entry_id(item) == entry_id(incoming)
-                || canonical_entry_id(item) == Some(canonical))
-            && entry_id(item) != Some(owner.as_str());
-        if duplicate {
-            if let Some(id) = entry_id(item) {
-                previous_ids.push(id.to_owned());
+            && (entry_id(item) == entry_id(incoming) || canonical_entry_id(item) == Some(canonical))
+            && entry_id(item) != Some(owner.as_str())
+    };
+    if messages.entries().iter().any(duplicate) {
+        messages.entries_mut().retain(|item| {
+            let duplicate = duplicate(item);
+            if duplicate {
+                if let Some(id) = entry_id(item) {
+                    previous_ids.push(id.to_owned());
+                }
             }
-        }
-        !duplicate
-    });
+            !duplicate
+        });
+    }
     LiveMessageMerge {
         owner: Some(owner),
         previous_ids,
@@ -2019,7 +2149,7 @@ fn known_live_owner(messages: &mut Vec<Value>, incoming: &Value) -> LiveMessageM
 }
 
 fn apply_live_message_event(
-    messages: &mut Vec<Value>,
+    messages: &mut impl MessageHistory,
     projection: &mut RunProjection,
     mut wire: WireEvent,
 ) -> Result<ApplyResult, ClientError> {
@@ -2042,8 +2172,8 @@ fn apply_live_message_event(
                     .is_none_or(|body| body == &json!([]) || body == "" || body.is_null())
         }) {
         let incoming = &wire.data["message"];
-        matching_message_index(messages, incoming, false).and_then(|index| {
-            let existing = &messages[index];
+        matching_message_index(messages.entries(), incoming, false).and_then(|index| {
+            let existing = &messages.entries()[index];
             let owner = entry_id(existing)?;
             let normalized = normalize_event("message_start", &json!({"message":existing})).ok()?;
             let slots = match normalized {
@@ -2061,11 +2191,16 @@ fn apply_live_message_event(
     };
     // A retained row must use this stream's current text, not blindly append
     // replayed deltas to a snapshot body that may already include those deltas.
-    let mut merge_data = wire.data.clone();
-    if let Some(message) = retained_text_delta(messages, &wire.data, Some(projection)) {
-        merge_data["message"] = message;
-    }
-    let merged = merge_live_message(messages, &merge_data, wire.seq);
+    let amended =
+        retained_text_delta(messages.entries(), &wire.data, Some(projection)).map(|message| {
+            let mut data = wire.data.clone();
+            data["message"] = message;
+            data
+        });
+    let merged = match &amended {
+        Some(data) => merge_live_message(messages, data, wire.seq),
+        None => merge_message_data(messages, &wire.data, None, wire.seq),
+    };
     let owner = merged.owner;
     if let Some(owner) = owner.as_ref() {
         // A snapshot may already own the canonical row while the restored
@@ -2102,6 +2237,7 @@ fn apply_live_message_event(
         .unwrap_or(0);
     let retained_text = owner.as_deref().and_then(|owner| {
         let content = messages
+            .entries()
             .iter()
             .find(|item| entry_id(item) == Some(owner))?
             .get("content")?;
@@ -2149,15 +2285,23 @@ fn apply_live_message_event(
     Ok(projection.apply(event))
 }
 
-#[allow(clippy::too_many_lines)] // Keep identity selection and its atomic owner transfer together.
 fn merge_live_message(
-    messages: &mut Vec<Value>,
+    messages: &mut impl MessageHistory,
     data: &Value,
     seq: Option<u64>,
 ) -> LiveMessageMerge {
-    let patched = retained_text_delta(messages, data, None);
+    let patched = retained_text_delta(messages.entries(), data, None);
+    merge_message_data(messages, data, patched.as_ref(), seq)
+}
+
+#[allow(clippy::too_many_lines)] // Keep identity selection and its atomic owner transfer together.
+fn merge_message_data(
+    messages: &mut impl MessageHistory,
+    data: &Value,
+    patched: Option<&Value>,
+    seq: Option<u64>,
+) -> LiveMessageMerge {
     let Some(message) = patched
-        .as_ref()
         .or_else(|| data.get("message"))
         .and_then(Value::as_object)
     else {
@@ -2222,10 +2366,13 @@ fn merge_live_message(
     // canonical row and the live row side by side.
     let canonical_owner = canonical.as_deref().and_then(|canonical| {
         messages
+            .entries()
             .iter()
             .position(|item| message_role(item) == Some(role) && entry_id(item) == Some(canonical))
     });
-    let index = canonical_owner.or_else(|| matching_message_index(messages, &incoming, false));
+    let index =
+        canonical_owner.or_else(|| matching_message_index(messages.entries(), &incoming, false));
+    let messages = messages.entries_mut();
     let owner = if let Some(index) = index {
         // Legacy snapshots can match by metadata without having any host ID.
         // Give that local row the incoming ID rather than assuming one exists.
@@ -2484,12 +2631,148 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn session_offline_event_reconnects_even_when_the_stream_stays_open() {
+    fn fixture_connection(stream: EventStream) -> SessionConnection {
         use work_core::{AgentDescriptor, CapabilitySet, TransportIdentity};
 
+        SessionConnection {
+            client: WorkspaceClient::Remote(WorkClient::new("http://127.0.0.1").unwrap()),
+            session_id: "session".into(),
+            projection: RunProjection::new("session"),
+            stream: stream.peekable(),
+            access: SessionAccess {
+                descriptor: AgentDescriptor {
+                    identity: TransportIdentity::new("fixture", None, "http"),
+                    capabilities: CapabilitySet::default(),
+                },
+                supported_commands: Vec::new(),
+                snapshot_limit: false,
+                dialog_reply: false,
+                prompt_content: None,
+            },
+            message_page_info: MessagePageInfo::default(),
+            history_len: 0,
+            messages: Arc::default(),
+            pending_dialogs: Vec::new(),
+            pending_resume: false,
+            reconnect_attempt: 0,
+            reconnecting: false,
+            connection_epoch: 0,
+            identity: MessageIdentity::default(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn text_delta_reads_keep_control_events_and_stream_end_in_order() {
+        run_native(async {
+            let wire = |seq, kind: &str, data| WireEvent {
+                id: None,
+                seq: Some(seq),
+                event_type: kind.into(),
+                data,
+            };
+            let stream = futures_util::stream::iter([
+                Ok(wire(
+                    1,
+                    "message_update",
+                    json!({"type":"message_update","eventType":"text_delta","messageId":"answer","delta":"first"}),
+                )),
+                Ok(wire(
+                    2,
+                    "message_update",
+                    json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta"},"messageId":"answer","delta":"thinking"}),
+                )),
+                Ok(wire(
+                    2,
+                    "message_update",
+                    json!({"type":"message_update","eventType":"text_delta","messageId":"answer","delta":"duplicate"}),
+                )),
+                Ok(wire(
+                    3,
+                    "tool_execution_start",
+                    json!({"type":"tool_execution_start","toolCallId":"tool","toolName":"read"}),
+                )),
+                Ok(wire(
+                    4,
+                    "message_update",
+                    json!({"type":"message_update","eventType":"text_delta","messageId":"answer","delta":" tail"}),
+                )),
+            ]);
+            let mut connection = fixture_connection(Box::pin(stream));
+
+            assert!(connection.next_text_delta().await.unwrap().is_none());
+            assert_eq!(connection.next().await.unwrap().unwrap().wire.seq, Some(1));
+            assert_eq!(
+                connection
+                    .next_text_delta()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .wire
+                    .seq,
+                Some(2)
+            );
+            assert_eq!(
+                connection.next_text_delta().await.unwrap().unwrap().applied,
+                ApplyResult::IgnoredStale
+            );
+            assert!(connection.next_text_delta().await.unwrap().is_none());
+            assert_eq!(connection.projection().cursor, Some(2));
+            assert_eq!(
+                connection.next().await.unwrap().unwrap().wire.event_type,
+                "tool_execution_start"
+            );
+            assert!(connection.next_text_delta().await.unwrap().is_none());
+            assert_eq!(connection.next().await.unwrap().unwrap().wire.seq, Some(4));
+            assert!(connection.projection().blocks.iter().any(|block| {
+                matches!(block, work_core::MessageBlock::Text { text, .. } if text == "first tail")
+            }));
+            assert!(connection.next_text_delta().await.unwrap().is_none());
+            assert_eq!(
+                connection.next().await.unwrap().unwrap().wire.event_type,
+                "connection_reconnecting"
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_a_pending_text_delta_read_preserves_the_stream() {
+        run_native(async {
+            let (send, recv) = tokio::sync::mpsc::channel(1);
+            let stream = futures_util::stream::unfold(recv, |mut recv| async {
+                recv.recv().await.map(|wire| (Ok(wire), recv))
+            });
+            let mut connection = fixture_connection(Box::pin(stream));
+            connection.projection.phase = work_core::RunPhase::Text;
+            {
+                let pending = connection.next_text_delta();
+                futures_util::pin_mut!(pending);
+                assert!(futures_util::poll!(pending).is_pending());
+            }
+            send.send(WireEvent {
+                id: None,
+                seq: Some(1),
+                event_type: "message_update".into(),
+                data: json!({"type":"message_update","eventType":"text_delta","delta":"still delivered"}),
+            }).await.unwrap();
+            assert_eq!(
+                connection
+                    .next_text_delta()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .wire
+                    .seq,
+                Some(1)
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn session_offline_event_reconnects_even_when_the_stream_stays_open() {
         let check = |event_type: &'static str| async move {
-            let session_id = "session";
             let offline = |seq| WireEvent {
                 id: None,
                 seq: Some(seq),
@@ -2498,33 +2781,8 @@ mod tests {
             };
             let stream = futures_util::stream::iter([Ok(offline(1)), Ok(offline(2))])
                 .chain(futures_util::stream::pending());
-            let mut projection = RunProjection::new(session_id);
-            projection.cursor = Some(1);
-            let mut connection = SessionConnection {
-                client: WorkspaceClient::Remote(WorkClient::new("http://127.0.0.1").unwrap()),
-                session_id: session_id.into(),
-                projection,
-                stream: Box::pin(stream),
-                access: SessionAccess {
-                    descriptor: AgentDescriptor {
-                        identity: TransportIdentity::new("fixture", None, "http"),
-                        capabilities: CapabilitySet::default(),
-                    },
-                    supported_commands: Vec::new(),
-                    snapshot_limit: false,
-                    dialog_reply: false,
-                    prompt_content: None,
-                },
-                message_page_info: MessagePageInfo::default(),
-                history_len: 0,
-                messages: Vec::new(),
-                pending_dialogs: Vec::new(),
-                pending_resume: false,
-                reconnect_attempt: 0,
-                reconnecting: false,
-                connection_epoch: 0,
-                identity: MessageIdentity::default(),
-            };
+            let mut connection = fixture_connection(Box::pin(stream));
+            connection.projection.cursor = Some(1);
             assert_eq!(
                 connection.next().await.unwrap().unwrap().applied,
                 ApplyResult::IgnoredStale

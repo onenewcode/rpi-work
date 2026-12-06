@@ -382,7 +382,11 @@ async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
             .is_err()
     );
 
-    sharing.set_enabled(false);
+    let digest = Sha256::digest(b"replacement-for-tls-test").into();
+    main.password_verifier().unwrap().replace(digest);
+    mobile.password_verifier().unwrap().replace(digest);
+    sharing.revoke_access();
+    assert!(sharing.enabled());
     assert!(desktop.projects().await.is_err());
     timeout(Duration::from_secs(3), async {
         while events.next().await.is_some() {}

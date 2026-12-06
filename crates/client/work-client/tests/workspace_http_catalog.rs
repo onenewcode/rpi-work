@@ -17,6 +17,7 @@ use work_client::{Project, SessionSummary, WorkspaceClient};
 
 const PROJECT_ID: &str = "shared-project";
 const SESSION_ID: &str = "shared-session";
+const OPAQUE_SESSION_ID: &str = "team/会议 #2";
 
 #[derive(Clone)]
 struct Catalog {
@@ -56,11 +57,23 @@ impl Catalog {
                 self.project.name = name.into();
                 json!({"project": self.project})
             }
-            ("POST", "/api/v1/sessions/shared-session/rename") => {
+            (
+                "POST",
+                "/api/v1/sessions/shared-session/rename"
+                | "/api/v1/sessions/team%2F%E4%BC%9A%E8%AE%AE%20%232/rename",
+            ) => {
                 let title = request.body["title"].as_str().expect("rename title");
                 assert_eq!(request.body, json!({"title": title}));
                 self.session.title = Some(title.into());
-                json!({"sessionId": SESSION_ID, "title": title, "status": "idle"})
+                json!({"sessionId": self.session.session_id, "title": title, "status": "idle"})
+            }
+            ("POST", "/api/v1/sessions/team%2F%E4%BC%9A%E8%AE%AE%20%232/open") => {
+                assert!(request.body.is_null());
+                json!(self.session)
+            }
+            ("DELETE", "/api/v1/sessions/team%2F%E4%BC%9A%E8%AE%AE%20%232") => {
+                assert!(request.body.is_null());
+                Value::Null
             }
             ("POST", "/api/v1/sessions/shared-session/metadata") => {
                 assert_eq!(request.body.as_object().unwrap().len(), 2);
@@ -212,6 +225,26 @@ async fn assert_catalog(client: &WorkspaceClient, expected: &Catalog) {
         client.sessions().await.unwrap(),
         vec![expected.session.clone()]
     );
+}
+
+#[tokio::test]
+async fn http_session_writes_keep_the_session_id_in_one_path_segment() {
+    let mut catalog = Catalog::seed("owner");
+    catalog.session.session_id = OPAQUE_SESSION_ID.into();
+    let owner = HttpOwner::start(catalog);
+    let client = owner.client();
+
+    let renamed = client
+        .rename_session(OPAQUE_SESSION_ID, "会议记录")
+        .await
+        .unwrap();
+    assert_eq!(renamed.session_id, OPAQUE_SESSION_ID);
+    assert_eq!(renamed.title.as_deref(), Some("会议记录"));
+    let opened = client.open_session(OPAQUE_SESSION_ID).await.unwrap();
+    assert_eq!(opened.session_id, OPAQUE_SESSION_ID);
+    client.delete_session(OPAQUE_SESSION_ID).await.unwrap();
+
+    assert_eq!(owner.finish().len(), 3);
 }
 
 #[tokio::test]

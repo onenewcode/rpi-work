@@ -5,7 +5,7 @@ use work_core::api::SessionSlashCommands;
 
 impl WorkClient {
     pub async fn session_access(&self, id: &str) -> Result<SessionAccess, ClientError> {
-        self.get(&format!("api/v1/sessions/{id}/access")).await
+        self.get_url(self.session_url(id, &["access"])?).await
     }
 }
 
@@ -27,7 +27,7 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => {
                 client
-                    .get(&format!("api/v1/sessions/{id}/slash-commands"))
+                    .get_url(client.session_url(id, &["slash-commands"])?)
                     .await
             }
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]

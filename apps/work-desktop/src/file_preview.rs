@@ -172,7 +172,7 @@ impl Shell {
             .as_ref()
             .and_then(|preview| preview.view.as_ref())
         else {
-            return self.project_note(self.tr("正在生成预览…", "Preparing preview…"), false);
+            return self.file_loading_panel();
         };
         if view.nodes.is_empty() {
             return self.project_note(self.tr("没有可预览的内容。", "Nothing to preview."), false);

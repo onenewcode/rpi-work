@@ -9,7 +9,9 @@ use work_node_runtime::workspace::LocalWorkspace;
 type NodeConnection = Arc<LocalWorkspace>;
 use rpi_node::{MdnsAdvertisement, MdnsDiscoveryProvider};
 use rpi_node_core::NodeIdentity;
-use work_node_service::{HttpServer, MobileTlsIdentity, ServerConfig, SharingControl};
+use work_node_service::{
+    HttpServer, MobileTlsIdentity, PasswordVerifier, ServerConfig, SharingControl,
+};
 #[path = "local_http_address.rs"]
 mod address;
 #[path = "http_configuration.rs"]
@@ -17,7 +19,7 @@ mod configuration;
 #[path = "sharing_preference.rs"]
 mod preference;
 use work_http_component::{Configuration, Configure};
-pub use work_http_component::{WebAccess, WebPort};
+pub use work_http_component::{WebAccess, WebPort, WebPublicUrl};
 
 /// Extension startup overrides; never serialize or log the password.
 #[derive(Default)]
@@ -48,6 +50,7 @@ pub struct Sharing {
     pub web: WebAccess,
     pub discovery_enabled: Option<bool>,
     pub web_port: Option<WebPort>,
+    pub web_public_url: Option<WebPublicUrl>,
 }
 type QrIssuer = Arc<dyn Fn() -> Result<work_node_service::QrAuthorization, String> + Send + Sync>;
 pub use work_http_component::MobileAuthorization;
@@ -71,11 +74,13 @@ struct OwnedSharing {
     mobile_issuer: Result<MobileIssuer, String>,
     control: Option<SharingControl>,
     web_control: Option<SharingControl>,
+    password_verifiers: Vec<PasswordVerifier>,
     discovery: Option<MdnsState>,
     web_preference: PathBuf,
     web_port_file: PathBuf,
     discovery_preference: PathBuf,
     startup_web_port: Result<Option<u16>, String>,
+    startup_web_public_url: String,
     preference: Option<PathBuf>,
     configuration_file: PathBuf,
     configuration: Configuration,
@@ -149,9 +154,38 @@ pub fn configure(request: Configure) -> Result<(), String> {
         .lock()
         .map_err(|_| "共享状态不可用")?;
     let password_changed = request.new_password.is_some();
+    let configuration_changed = request.configuration.is_some();
+    let web_public_url_changed = request.web_public_url.is_some();
+    if web_public_url_changed
+        && state
+            .info
+            .web_public_url
+            .as_ref()
+            .is_none_or(|status| status.overridden)
+    {
+        return Err("Web 公网地址由 RPI_WORK_WEB_PUBLIC_URL 指定或当前不可配置。".into());
+    }
     let saved = configuration::save(&state.configuration_file, request)?;
-    state.restart_required |= password_changed;
-    if let Some(saved) = saved {
+    if web_public_url_changed {
+        let configured = saved.web_public_url.unwrap_or_default();
+        let restart_required = configured != state.startup_web_public_url;
+        if let Some(status) = state.info.web_public_url.as_mut() {
+            status.configured = configured;
+            status.restart_required = restart_required;
+        }
+    }
+    if let Some(digest) = saved.password_digest.filter(|_| password_changed) {
+        for verifier in &state.password_verifiers {
+            verifier.replace(digest);
+        }
+        // The regular and App TLS listeners share one access epoch. The Web
+        // listener owns a separate epoch. Both also fence prior QR tickets.
+        for control in state.control.iter().chain(&state.web_control) {
+            control.revoke_access();
+        }
+        state.info.password.clear();
+    }
+    if let Some(saved) = saved.configuration.filter(|_| configuration_changed) {
         state.restart_required |= saved != state.configuration;
         state.configuration = saved;
     }
@@ -347,9 +381,18 @@ pub(crate) fn start(
                     .filter(|_| info.listening)
                     .map(HttpServer::qr_authorization_issuer),
                 mobile_issuer,
+                startup_web_public_url: info
+                    .web_public_url
+                    .as_ref()
+                    .map(|status| status.configured.clone())
+                    .unwrap_or_default(),
                 info,
                 control,
                 web_control,
+                password_verifiers: servers
+                    .iter()
+                    .filter_map(HttpServer::password_verifier)
+                    .collect(),
                 discovery,
                 web_preference: data.join("web-sharing.json"),
                 web_port_file,
@@ -376,11 +419,13 @@ pub(crate) fn start(
                 },
                 control: None,
                 web_control: None,
+                password_verifiers: Vec::new(),
                 discovery: None,
                 web_preference: data.join("web-sharing.json"),
                 web_port_file,
                 discovery_preference,
                 startup_web_port,
+                startup_web_public_url: String::new(),
                 issuer: None,
                 mobile_issuer: Err(mobile_error),
                 preference: None,
@@ -581,6 +626,12 @@ fn prepare(
         Some(Err(error)) => (error.clone(), String::new()),
         None => (String::new(), String::new()),
     };
+    let web_override = std::env::var("RPI_WORK_WEB_PUBLIC_URL").ok();
+    let configured_web_url = web_override.as_deref().or_else(|| {
+        saved
+            .as_ref()
+            .and_then(|saved| saved.web_public_url.as_deref())
+    });
     // Bind Web first so the new default App port cannot displace an existing Web entrance.
     let web_result = match asset_error {
         Some(error) => Err(error),
@@ -591,6 +642,7 @@ fn prepare(
             password_digest,
             web_port,
             saved_web_port,
+            configured_web_url,
         ),
     };
     let mobile_result = remote.as_ref().map(|remote| {
@@ -645,6 +697,11 @@ fn prepare(
             node_id,
             web_hosted,
             web,
+            web_public_url: Some(WebPublicUrl {
+                configured: configured_web_url.unwrap_or_default().to_owned(),
+                overridden: web_override.is_some(),
+                restart_required: false,
+            }),
             ..Sharing::default()
         },
         mobile_issuer,
@@ -748,6 +805,7 @@ fn prepare_web(
     digest: Option<[u8; 32]>,
     proxy_port: Option<u16>,
     saved_port: Result<Option<u16>, String>,
+    public_url: Option<&str>,
 ) -> Result<(HttpServer, work_http_component::WebAccess), String> {
     let port = match std::env::var("RPI_WORK_WEB_LISTEN_PORT") {
         Ok(port) => port
@@ -769,9 +827,8 @@ fn prepare_web(
     config.bind.set_port(port);
     // Each entrance has its own origin allowlist and authentication epoch.
     config.allowed_hosts = vec![format!("localhost:{port}"), format!("127.0.0.1:{port}")];
-    let public_url = std::env::var("RPI_WORK_WEB_PUBLIC_URL").ok();
     let suggestion = address::suggest(
-        public_url.as_deref(),
+        public_url,
         config.bind,
         config.assets.is_some(),
         proxy_port,
@@ -780,7 +837,7 @@ fn prepare_web(
     if let Some(host) = &suggestion.direct_host {
         config.allowed_hosts.push(host.clone());
     }
-    if let Some(url) = &public_url {
+    if let Some(url) = public_url {
         config
             .allowed_hosts
             .push(work_node_service::public_address(url)?.1);

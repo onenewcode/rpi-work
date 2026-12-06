@@ -72,7 +72,7 @@ impl Find {
                     Row::User { text, .. } => text,
                     Row::Assistant { view, .. } => &view.copy_text,
                     Row::Failure { detail, .. } => detail,
-                    Row::Activity { .. } => return false,
+                    Row::Activity { .. } | Row::Stopped { .. } => return false,
                 };
                 text.to_lowercase().contains(&self.query)
             })
@@ -92,11 +92,8 @@ impl Find {
 }
 
 impl Shell {
-    pub(super) fn transcript_search_visible(&self, full_inspector: bool) -> bool {
-        self.session.is_some()
-            && !full_inspector
-            && self.overlay.is_none()
-            && self.navigation_keyboard_enabled()
+    pub(super) fn transcript_search_visible(&self) -> bool {
+        self.session.is_some() && self.overlay.is_none() && self.navigation_keyboard_enabled()
     }
 
     pub(super) fn open_transcript_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

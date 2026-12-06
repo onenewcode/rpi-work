@@ -97,15 +97,14 @@ impl Shell {
                                     let (_, surface) = shell.browser.items.remove(index);
                                     window.defer(cx, move |_, _| drop(surface));
                                     if shell.files.tab == tab {
-                                        let next = shell
-                                            .browser
-                                            .items
-                                            .get(
-                                                index.min(
+                                        let next =
+                                            shell
+                                                .browser
+                                                .items
+                                                .get(index.min(
                                                     shell.browser.items.len().saturating_sub(1),
-                                                ),
-                                            )
-                                            .map_or(Tab::Overview, |(key, _)| Tab::Browser(*key));
+                                                ))
+                                                .map_or(Tab::Files, |(key, _)| Tab::Browser(*key));
                                         shell.show_project_tab(next, cx);
                                     }
                                     shell.inspector_focus.focus(window);

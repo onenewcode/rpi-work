@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use gpui::{Context, Task};
 use work_core::{ConnectionState, MessageBlock, RunPhase, ToolStatus};
 
+use super::Shell;
 use crate::data::SessionFrame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub(super) fn format_elapsed(elapsed: Duration) -> String {
 pub(super) struct ToolTimings {
     running: HashMap<String, Option<Instant>>,
     finished: HashMap<String, Duration>,
+    clock: Option<Task<()>>,
 }
 
 impl ToolTimings {
@@ -84,6 +87,22 @@ impl ToolTimings {
     pub(super) fn any_running(&self) -> bool {
         !self.running.is_empty()
     }
+
+    pub(super) fn refresh_elapsed(&mut self, cx: &Context<Shell>) {
+        if !self.running.values().any(Option::is_some) {
+            self.clock = None;
+        } else if self.clock.is_none() {
+            let executor = cx.background_executor().clone();
+            self.clock = Some(cx.spawn(async move |shell, cx| {
+                loop {
+                    executor.timer(Duration::from_millis(250)).await;
+                    if shell.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +123,7 @@ mod tests {
             pending_resume: false,
             event: String::new(),
             tool_call_id: None,
+            compaction_active: None,
             observed_at: now,
         }
     }

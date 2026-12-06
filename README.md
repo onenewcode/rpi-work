@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-> WorkrPi 是基于 Rust/GPUI 的桌面工作台，配有 Flutter 移动端。
+> WorkrPi 提供桌面工作台和移动客户端。
 
 [下载最新版](https://github.com/pi-rust/rpi-work/releases/latest) · [全部版本](https://github.com/pi-rust/rpi-work/releases) · [构建状态](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [文档](#文档)
 
@@ -36,7 +36,7 @@ cargo run --locked --manifest-path apps/work-desktop/Cargo.toml
 task desktop -- --connect http://127.0.0.1:13031
 ```
 
-需要认证时，在环境或 `.env.local` 中设置 `RPI_WORK_PASSWORD`。当前 GPUI 支持纯文本发送、实时回复与断线恢复。参见 [GPUI 构建说明](apps/work-desktop/README.md)。
+需要认证时，在环境或 `.env.local` 中设置 `RPI_WORK_PASSWORD`。桌面端支持纯文本发送、实时回复与断线恢复。参见 [桌面端构建说明](apps/work-desktop/README.md)。
 
 ## 架构
 

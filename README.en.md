@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-> WorkrPi is a Rust/GPUI desktop workbench with a Flutter mobile client.
+> WorkrPi provides a desktop workbench and a mobile client.
 
 [Latest release](https://github.com/pi-rust/rpi-work/releases/latest) · [All releases](https://github.com/pi-rust/rpi-work/releases) · [CI](https://github.com/pi-rust/rpi-work/actions/workflows/build.yml) · [Documentation](#documentation)
 
@@ -34,7 +34,7 @@ The desktop app checks for `rpi` and opens the local workspace by default. Run `
 task desktop -- --connect http://127.0.0.1:13031
 ```
 
-Set `RPI_WORK_PASSWORD` in the environment or `.env.local` when the node requires authentication. GPUI supports plain-text prompts, streamed replies, and session recovery. See the [GPUI build notes](apps/work-desktop/README.md).
+Set `RPI_WORK_PASSWORD` in the environment or `.env.local` when the node requires authentication. The desktop app supports plain-text prompts, streamed replies, and session recovery. See the [desktop build notes](apps/work-desktop/README.md).
 
 ## Architecture
 

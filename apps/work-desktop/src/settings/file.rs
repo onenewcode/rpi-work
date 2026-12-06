@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use work_update::native::gpui::NetworkSettings;
 
 use super::super::navigation::{Layout, SessionOrder};
-use super::{Locale, Preferences, avatars::Avatars};
+use super::{Locale, MessageWidth, Preferences, avatars::Avatars};
 use crate::theme::{self, CustomThemes};
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -199,6 +199,11 @@ fn validate(value: &Value) -> io::Result<()> {
     }
     one_of(value, "color", &["system", "light", "dark"])?;
     one_of(value, "locale", &Locale::OPTIONS.map(Locale::id))?;
+    one_of(
+        value,
+        "messageWidth",
+        &MessageWidth::OPTIONS.map(MessageWidth::id),
+    )?;
     Avatars::parse(value.get("avatars")).map_err(invalid)?;
     read_update_network(value.get("updateNetwork"))?;
     let themes = CustomThemes::parse(value.get("customThemes")).map_err(invalid)?;
@@ -342,6 +347,35 @@ fn merge_changes(document: &mut Value, baseline: &Value, edited: &Value) {
 mod tests {
     use super::*;
     use work_viewmodel::theme::theme_contract;
+
+    #[test]
+    fn message_width_persists_and_fits_the_available_space() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gpui-settings.json");
+        fs::write(&path, b"{}").unwrap();
+        let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
+        assert_eq!(preferences.message_width(1400.0), 720.0);
+
+        for (width, expected) in MessageWidth::OPTIONS
+            .into_iter()
+            .zip([560.0, 720.0, 960.0, 1400.0])
+        {
+            preferences.message_width = width;
+            file.save(&mut preferences).unwrap();
+            let (_, reloaded) = SettingsFile::load(Some(path.clone()));
+            assert_eq!(reloaded.message_width, width);
+            assert_eq!(reloaded.message_width(1400.0), expected);
+            assert_eq!(reloaded.message_width(420.0), 420.0);
+            assert_eq!(reloaded.message_width(-1.0), 0.0);
+        }
+
+        let original = fs::read(&path).unwrap();
+        assert!(
+            file.save_text(&original, br#"{"messageWidth":"unknown"}"#)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn update_network_persists_and_can_be_cleared() {

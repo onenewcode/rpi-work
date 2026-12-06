@@ -4,6 +4,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::compression::CompressionLayer;
 use work_node_runtime::workspace::LocalWorkspace;
 mod executor;
+mod local_ipc;
 mod mobile_tls;
 mod node_discovery;
 mod realtime;
@@ -11,6 +12,7 @@ mod routes;
 pub use mobile_tls::MobileTlsIdentity;
 pub(crate) use work_http_runtime::access;
 pub(crate) use work_http_runtime::security;
+pub use work_http_runtime::security::PasswordVerifier;
 pub use work_http_runtime::{QrAuthorization, SharingControl, public_address, random_secret};
 
 #[derive(Clone)]
@@ -47,8 +49,9 @@ pub struct HttpServer {
     drained: watch::Receiver<bool>,
     finish: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     sharing: SharingControl,
+    password_verifier: Option<PasswordVerifier>,
     pairing: Arc<access::Pairing>,
     realtime: Arc<realtime::RealtimeState>,
     admission: access::Admission,
@@ -105,7 +108,36 @@ impl HttpServer {
         if !config.bind.ip().is_loopback() || config.assets.is_some() || config.web_proxy {
             return Err("Local control must bind loopback without Web assets".into());
         }
-        Self::start_inner(workspace, config, Some(capability), None, false, None)
+        Self::start_inner(
+            workspace,
+            config,
+            Some((capability, None)),
+            None,
+            false,
+            None,
+        )
+    }
+    /// Start the desktop's private control listener on a supervisor-owned IPC endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if Web assets are configured or the IPC endpoint cannot bind.
+    pub fn start_control_ipc(
+        workspace: Arc<LocalWorkspace>,
+        config: ServerConfig,
+        capability: String,
+        endpoint: PathBuf,
+    ) -> Result<Self, String> {
+        if config.assets.is_some() || config.web_proxy {
+            return Err("Local control cannot serve Web assets".into());
+        }
+        Self::start_inner(
+            workspace,
+            config,
+            Some((capability, Some(endpoint))),
+            None,
+            false,
+            None,
+        )
     }
     /// Start the App HTTPS entrance with its own credentials and pairing tickets.
     /// Pass the main HTTP server's sharing control to share enable and revoke decisions.
@@ -132,7 +164,7 @@ impl HttpServer {
     fn start_inner(
         workspace: Arc<LocalWorkspace>,
         mut config: ServerConfig,
-        control: Option<String>,
+        control: Option<(String, Option<PathBuf>)>,
         password_digest: Option<[u8; 32]>,
         web_entrance: bool,
         mobile_tls: Option<(SharingControl, MobileTlsIdentity)>,
@@ -174,22 +206,21 @@ impl HttpServer {
                 Ok(rt)=>rt,Err(e)=>{let _=ready.send(Err(e.to_string()));return;}
             };
             runtime.block_on(tokio::task::LocalSet::new().run_until(async move {
-                let listener=match tokio::net::TcpListener::bind(config.bind).await {
-                    Ok(l)=>l,Err(e)=>{let _=ready.send(Err(format!("桌面 HTTP 绑定失败（不会连接占用端口的其他节点）：{e}")));return;}
+                let endpoint = control.as_ref().and_then(|(_, endpoint)| endpoint.as_deref());
+                let (listener, address) = match bind_listener(endpoint, &mut config).await {
+                    Ok(bound) => bound,
+                    Err(error) => { let _ = ready.send(Err(error)); return; }
                 };
-                let address=match listener.local_addr(){Ok(a)=>a,Err(e)=>{let _=ready.send(Err(e.to_string()));return;}};
-                config.allowed_hosts.push(address.to_string());
-                if config.bind.port()==0 {for host in &mut config.allowed_hosts {if let Some(name)=host.strip_suffix(":0"){*host=format!("{name}:{}",address.port());}}}
-                if address.ip().is_loopback(){config.allowed_hosts.push(format!("localhost:{}",address.port()));}
                 // Cookies scope to the host instead of the port. Use a distinct name
                 // on mobile TLS, while pairing and discovery retain the owner node ID.
                 let mobile_cookie_scope = mobile_identity.as_ref().map(|_| format!("mobile-tls:{}", config.node_id));
                 let cookie_scope = mobile_cookie_scope.as_deref().unwrap_or(&config.node_id);
                 let security=match control {
-                    Some(capability)=>security::Security::new_control(&capability,config.allowed_hosts,&config.node_id,access.snapshot()),
+                    Some((capability, _))=>security::Security::new_control(&capability,config.allowed_hosts,&config.node_id,access.snapshot()),
                     None=>match password_digest {Some(digest)=>security::Security::from_password_digest(digest,config.allowed_hosts,cookie_scope),None=>security::Security::new(&config.password,config.allowed_hosts,cookie_scope)},
                 };
                 let security=match security{Ok(s)=>s,Err(e)=>{let _=ready.send(Err(e));return;}};
+                let password_verifier = security.password_verifier();
                 let (requests,mut pending)=mpsc::channel::<executor::ExecutorRequest>(128);
                 let state=Arc::new(ServerState{workspace,access:Arc::new(access::AccessState{security,shutdown:stopped.clone(),node_id:config.node_id,sharing:access,pairing:pairing_state}),assets:config.assets,web_proxy:config.web_proxy,requests,admission:admission_state,realtime:realtime_state});
                 let worker_state=state.clone();
@@ -227,17 +258,22 @@ impl HttpServer {
                             let _ = stopped.changed().await;
                         }
                     };
-                    let _ = match mobile_identity {
-                        Some(identity) => {
+                    let _ = match (listener, mobile_identity) {
+                        (BoundListener::Tcp(listener), Some(identity)) => {
                             let listener = mobile_tls::MobileTlsListener::new(listener, identity);
                             let app = app.layer(axum::middleware::from_fn(mobile_tls::secure_cookies));
                             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal).await
                         }
-                        None => axum::serve(listener, app).with_graceful_shutdown(shutdown_signal).await,
+                        (BoundListener::Tcp(listener), None) => {
+                            axum::serve(listener, app).with_graceful_shutdown(shutdown_signal).await
+                        }
+                        (BoundListener::Ipc(listener), _) => {
+                            axum::serve(listener, app).with_graceful_shutdown(shutdown_signal).await
+                        }
                     };
                     let _ = listener_done.send(true);
                 });
-                let _=ready.send(Ok(address));
+                let _=ready.send(Ok((address, password_verifier)));
                 let _=finished.await;
                 serving.abort();
             }));
@@ -246,13 +282,14 @@ impl HttpServer {
             .recv()
             .map_err(|_| "HTTP startup thread exited".to_string())?
         {
-            Ok(address) => Ok(Self {
+            Ok((address, password_verifier)) => Ok(Self {
                 shutdown,
                 drained,
                 finish: Some(finish),
                 thread: Some(thread),
                 address,
                 sharing,
+                password_verifier,
                 pairing,
                 realtime,
                 admission,
@@ -263,10 +300,23 @@ impl HttpServer {
             }
         }
     }
+    /// Network address when the server was started with a TCP listener.
     #[must_use]
-    pub fn address(&self) -> SocketAddr {
+    pub fn tcp_address(&self) -> Option<SocketAddr> {
         self.address
     }
+
+    /// # Panics
+    /// Panics for a local IPC listener, which has no network address.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.tcp_address().expect("TCP listener address")
+    }
+    #[must_use]
+    pub fn password_verifier(&self) -> Option<PasswordVerifier> {
+        self.password_verifier.clone()
+    }
+
     #[must_use]
     pub fn sharing_control(&self) -> SharingControl {
         self.sharing.clone()
@@ -320,6 +370,42 @@ impl HttpServer {
         .map_err(|_| "HTTP drain timeout".to_string())?
     }
 }
+enum BoundListener {
+    Tcp(tokio::net::TcpListener),
+    Ipc(local_ipc::Listener),
+}
+
+async fn bind_listener(
+    endpoint: Option<&std::path::Path>,
+    config: &mut ServerConfig,
+) -> Result<(BoundListener, Option<SocketAddr>), String> {
+    if let Some(endpoint) = endpoint {
+        let listener = local_ipc::Listener::bind(endpoint)
+            .map_err(|error| format!("本机 IPC 监听启动失败：{error}"))?;
+        let authority = work_node_api::api::LOCAL_CONTROL_ORIGIN
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        config.allowed_hosts.push(authority.into());
+        return Ok((BoundListener::Ipc(listener), None));
+    }
+    let listener = tokio::net::TcpListener::bind(config.bind)
+        .await
+        .map_err(|error| format!("桌面 HTTP 绑定失败（不会连接占用端口的其他节点）：{error}"))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    config.allowed_hosts.push(address.to_string());
+    if config.bind.port() == 0 {
+        for host in &mut config.allowed_hosts {
+            if let Some(name) = host.strip_suffix(":0") {
+                *host = format!("{name}:{}", address.port());
+            }
+        }
+    }
+    if address.ip().is_loopback() {
+        config.allowed_hosts.push(format!("localhost:{}", address.port()));
+    }
+    Ok((BoundListener::Tcp(listener), Some(address)))
+}
+
 async fn web_access(
     axum::extract::State((web, state)): axum::extract::State<(bool, Arc<access::AccessState>)>,
     request: axum::extract::Request,

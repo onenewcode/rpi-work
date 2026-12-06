@@ -217,6 +217,23 @@ impl RunProjection {
         }
     }
 
+    /// Copy the observed run state for display without duplicating its replay index.
+    /// Continue applying events to the original projection.
+    #[must_use]
+    pub fn display_snapshot(&self) -> Self {
+        Self {
+            run_id: self.run_id.clone(),
+            generation: self.generation,
+            phase: self.phase.clone(),
+            connection: self.connection.clone(),
+            cursor: self.cursor,
+            blocks: self.blocks.clone(),
+            usage: self.usage.clone(),
+            settlement_error: self.settlement_error.clone(),
+            seen_event_ids: HashSet::new(),
+        }
+    }
+
     /// Apply one normalized event.
     ///
     /// A duplicate event is ignored before touching the projection. A lower or
@@ -530,6 +547,26 @@ mod tests {
             seq: Some(seq),
             kind,
         }
+    }
+
+    #[test]
+    fn display_snapshot_keeps_observation_without_copying_replay_ids() {
+        let mut run = RunProjection::new("run");
+        let delta = event(
+            1,
+            "first",
+            EventKind::TextDelta {
+                block_id: "answer".into(),
+                delta: "text".into(),
+            },
+        );
+        assert_eq!(run.apply(delta.clone()), ApplyResult::Applied);
+        let snapshot = run.display_snapshot();
+        assert_eq!(snapshot.cursor, run.cursor);
+        assert_eq!(snapshot.phase, run.phase);
+        assert_eq!(snapshot.blocks, run.blocks);
+        assert!(snapshot.seen_event_ids.is_empty());
+        assert_eq!(run.apply(delta), ApplyResult::IgnoredDuplicate);
     }
 
     #[test]

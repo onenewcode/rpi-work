@@ -42,6 +42,12 @@ fn child(mode: &str) {
             "RPI_SETUP_FIXTURE_MARKER",
             directory.path().join("probe-location"),
         );
+    if mode == "web-domain" {
+        command
+            .env("RPI_WORK_HTTP_WEB_PORT", "1")
+            .env("RPI_WORK_WEB_LISTEN_PORT", "0")
+            .env_remove("RPI_WORK_WEB_PUBLIC_URL");
+    }
     if matches!(mode, "app-tls" | "app-tls-conflict") {
         // Keep all reservations live while selecting addresses. Otherwise an
         // auto-bound HTTP or Web listener can take the App port first.
@@ -142,6 +148,11 @@ fn app_tls_uses_its_own_origin_and_issuer_and_preserves_the_web_port() {
 }
 
 #[test]
+fn saved_web_domain_is_advertised_after_node_restart() {
+    child("web-domain");
+}
+
+#[test]
 #[ignore = "downloads the official release into an isolated user directory"]
 fn official_release_download_bootstraps_without_restart() {
     child("download");
@@ -183,6 +194,10 @@ fn setup_worker() {
         .unwrap();
     if matches!(mode.as_str(), "app-tls" | "app-tls-conflict") {
         runtime.block_on(check_app_tls(executable, mode == "app-tls-conflict"));
+        return;
+    }
+    if matches!(mode.as_str(), "web-domain" | "reopen-web-domain") {
+        runtime.block_on(check_web_domain(executable, mode == "reopen-web-domain"));
         return;
     }
     if mode == "stage-path" {
@@ -318,6 +333,50 @@ fn setup_worker() {
     });
 }
 
+async fn check_web_domain(executable: std::path::PathBuf, reopened: bool) {
+    const ORIGIN: &str = "https://work.example.com/";
+    let guard = work_host::try_start_with(work_host::LaunchOverrides {
+        rpi_bin: Some(executable),
+        ..Default::default()
+    })
+    .unwrap();
+    let info = work_host::http::sharing().await;
+    assert!(info.web.listening, "{}", info.web.status);
+    let status = info.web_public_url.unwrap();
+    assert!(!status.overridden && !status.restart_required);
+    if reopened {
+        assert_eq!(status.configured, ORIGIN);
+        assert_eq!(info.web.url, ORIGIN);
+    } else {
+        assert!(status.configured.is_empty());
+        let value = work_host::client()
+            .unwrap()
+            .component_capability(
+                "node.sharing.configure",
+                serde_json::json!({"webPublicUrl": ORIGIN}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(value["webPublicUrl"]["configured"], ORIGIN);
+        assert_eq!(value["webPublicUrl"]["restartRequired"], true);
+        assert_eq!(value["web"]["url"], info.web.url);
+    }
+    guard.checked_shutdown().unwrap();
+    if !reopened {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "setup_worker", "--nocapture"])
+            .env("RPI_SETUP_TEST_MODE", "reopen-web-domain")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 async fn check_staged_path(root: &Path, executable: std::path::PathBuf) {
     use work_host::setup::{configured_runtime_path, runtime_executable, stage_runtime_path};
 
@@ -359,8 +418,13 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
     use work_host::http::{issue_mobile_authorization, issue_qr_authorization, sharing};
 
     const APP_URL: &str = "https://app.example/";
+    const INITIAL_PASSWORD: &str = "setup-initial-passphrase";
     let guard = work_host::try_start_with(work_host::LaunchOverrides {
         rpi_bin: Some(executable),
+        http: work_node_host::http::LaunchOverrides {
+            password: Some(INITIAL_PASSWORD.into()),
+            ..Default::default()
+        },
         ..Default::default()
     })
     .unwrap();
@@ -372,6 +436,7 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
     work_node_host::http::set_shared(true).unwrap();
     let legacy = issue_qr_authorization().await.unwrap();
     let remote = work_client::WorkClient::new(&info.address).unwrap();
+    let mut entrances = vec![remote.clone()];
     if port_conflict {
         assert_eq!(info.app_url, "");
         let error = issue_mobile_authorization(APP_URL).err().unwrap();
@@ -384,16 +449,65 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
         assert_eq!(grant.node_id, info.node_id);
         assert_eq!(grant.cert_sha256.len(), 64);
         assert!(remote.redeem_qr_authorization(&grant.ticket).await.is_err());
+        let port = std::env::var("RPI_WORK_APP_TLS_PORT").unwrap();
+        entrances.push(
+            work_client::WorkClient::new_with_certificate_pin(
+                &format!("https://127.0.0.1:{port}"),
+                &grant.cert_sha256,
+            )
+            .unwrap(),
+        );
     }
     remote
         .redeem_qr_authorization(&legacy.ticket)
         .await
         .unwrap();
+    work_node_host::http::set_web_enabled(true).unwrap();
+    let port = std::env::var("RPI_WORK_WEB_LISTEN_PORT").unwrap();
+    entrances.push(work_client::WorkClient::new(&format!("http://127.0.0.1:{port}")).unwrap());
+    verify_live_password_change(&entrances, INITIAL_PASSWORD).await;
     work_node_host::http::set_shared(false).unwrap();
     assert!(issue_mobile_authorization(APP_URL).is_err());
     guard.checked_shutdown().unwrap();
     assert_eq!(sharing().await.app_url, "");
     assert!(issue_mobile_authorization(APP_URL).is_err());
+}
+
+async fn verify_live_password_change(entrances: &[work_client::WorkClient], old: &str) {
+    use work_node_host::http::{configuration, configure};
+
+    let save_password = |password: &str| {
+        configure(
+            serde_json::from_value(serde_json::json!({
+                "newPassword": password,
+            }))
+            .unwrap(),
+        )
+    };
+    for client in entrances {
+        assert!(client.login(old).await.unwrap().authenticated);
+        assert!(client.projects().await.is_ok());
+    }
+    let ticket = work_node_host::http::issue_qr_authorization().unwrap();
+    assert!(save_password("").is_err());
+    assert!(entrances[0].projects().await.is_ok());
+
+    let new = "setup-updated-passphrase";
+    save_password(new).unwrap();
+    assert!(!configuration().1);
+    for client in entrances {
+        assert!(!client.auth().await.unwrap().authenticated);
+        assert!(client.projects().await.is_err());
+        assert!(client.login(old).await.is_err());
+        assert!(client.login(new).await.unwrap().authenticated);
+        assert!(client.projects().await.is_ok());
+    }
+    assert!(
+        entrances[0]
+            .redeem_qr_authorization(&ticket.ticket)
+            .await
+            .is_err()
+    );
 }
 
 async fn wait(setup: &DesktopSetup, phase: Phase) {

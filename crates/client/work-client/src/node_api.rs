@@ -6,9 +6,9 @@ use work_core::api::{
     AgentBackendOption, AuthState, AuthStatus, Capabilities, Diff, FileContent, FileListing,
     GitStatus, Health, History, HostResponse, ModelDescriptor, NodeApi, NodeError, NodeErrorKind,
     NodeEventStream, NodeFuture, Project, ProjectFolders, QueueCancellation, QueueMutation,
-    QueueSnapshot, RuntimeState, SessionAccess, SessionAgentBinding, SessionBranch,
-    SessionConfiguration, SessionMutation, SessionPreferences, SessionSummary, Snapshot,
-    ToolCatalog,
+    QueueSnapshot, RunTimingsPage, RunTimingsQuery, RuntimeState, SessionAccess,
+    SessionAgentBinding, SessionBranch, SessionConfiguration, SessionMutation, SessionPreferences,
+    SessionSummary, Snapshot, ToolCatalog,
 };
 
 impl NodeApi for WorkspaceClient {
@@ -565,6 +565,18 @@ impl NodeApi for WorkspaceClient {
                 .await
                 .map_err(node_error)
         })
+    }
+
+    fn run_timings_page<'a>(
+        &'a self,
+        session: &'a str,
+        query: RunTimingsQuery,
+    ) -> NodeFuture<'a, RunTimingsPage> {
+        match self {
+            Self::Remote(client) => NodeApi::run_timings_page(client, session, query),
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => NodeApi::run_timings_page(client.as_ref(), session, query),
+        }
     }
 
     fn session_access<'a>(&'a self, id: &'a str) -> NodeFuture<'a, SessionAccess> {
@@ -1381,6 +1393,18 @@ impl NodeApi for WorkClient {
     ) -> NodeFuture<'a, Snapshot> {
         Box::pin(async move {
             WorkClient::snapshot_with_limit(self, session_id, limit)
+                .await
+                .map_err(node_error)
+        })
+    }
+
+    fn run_timings_page<'a>(
+        &'a self,
+        session: &'a str,
+        query: RunTimingsQuery,
+    ) -> NodeFuture<'a, RunTimingsPage> {
+        Box::pin(async move {
+            WorkClient::run_timings_page(self, session, query)
                 .await
                 .map_err(node_error)
         })

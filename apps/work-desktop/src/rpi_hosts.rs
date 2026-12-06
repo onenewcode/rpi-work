@@ -333,7 +333,11 @@ impl Shell {
         }
     }
 
-    pub(super) fn rpi_host_modal(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn rpi_host_modal(
+        &self,
+        viewport: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let scope = self.rpi_hosts.modal.as_ref()?;
         let palette = self.palette;
         let ready = !self.rpi_hosts.preference_busy;
@@ -418,7 +422,7 @@ impl Shell {
                 self.tr("Host 高级配置", "Advanced Host Configuration"),
             ),
             scope,
-            height,
+            viewport,
             body,
             Self::close_rpi_host_modal,
             cx,

@@ -3,9 +3,10 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
+    Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle,
     FontWeight, SharedString, Stateful, Task, Window, WindowHandle, div, prelude::*, px,
 };
+use gpui_component::input::{Input, InputState};
 use work_host::node_client::{self, DiscoveredNode};
 use work_viewmodel::connection::normalize_address;
 
@@ -36,7 +37,8 @@ pub(super) struct Panel {
     local_error: Option<String>,
     modal: Option<(Modal, FocusHandle)>,
     port_notice: Option<String>,
-    password_result: Option<Result<(), String>>,
+    sharing_settings_result: Option<Result<&'static str, String>>,
+    web_domain_input: Option<Entity<InputState>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +70,30 @@ fn matches_node(
         (Some(identity), Some(other)) => identity == other,
         _ => other_address == Some(address),
     }
+}
+
+fn web_domain_origin(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let origin = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("https://{value}")
+    };
+    if origin.len() > 2048
+        || origin
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Web 公网地址过长或包含无效字符。".into());
+    }
+    let (url, authority) = work_host::http::public_address(&origin)?;
+    if !url.starts_with("https://") || authority.ends_with(":0") {
+        return Err("Web 公网地址必须使用 HTTPS 和有效端口。".into());
+    }
+    Ok(url)
 }
 
 fn app_authorization_target(sharing: &work_host::http::Sharing) -> Option<(String, &str)> {
@@ -242,6 +268,8 @@ impl Shell {
                     }
                     Err(error) => panel.local_error = Some(error.to_string()),
                 }
+                #[cfg(target_os = "macos")]
+                shell.background_sharing_loaded(cx);
                 cx.notify();
             });
         }));
@@ -511,8 +539,10 @@ impl Shell {
         } else {
             refresh.on_click(cx.listener(|shell, _, _, cx| shell.refresh_local_sharing(None, cx)))
         };
-        let password =
-            self.collaboration_button("set-sharing-password", self.tr("设置密码", "Set Password"));
+        let password = self.collaboration_button(
+            "set-sharing-password",
+            self.tr("共享密码与域名", "Shared Password and Domain"),
+        );
         let password = match access {
             Ok(_) if panel.local_pending.is_none() => {
                 password.on_click(cx.listener(|shell, _, window, cx| {
@@ -563,16 +593,21 @@ impl Shell {
             .pb_1()
     }
 
-    fn web_entry(&self, access: Result<bool, &str>, cx: &Context<Self>) -> Div {
-        let address = match access {
-            Ok(true) => self
-                .local_access()
-                .ok()
-                .and_then(|sharing| normalize_address(&sharing.web.url, false).ok())
-                .ok_or_else(|| self.tr("尚无可用的网页地址。", "No web address is available yet.")),
-            Ok(false) => Err(self.tr("请先开启 Web 访问。", "Turn on Web Access first.")),
-            Err(reason) => Err(reason),
-        };
+    pub(super) fn local_web_address(&self) -> Result<String, &str> {
+        if !self.web_access()? {
+            return Err(self.tr("请先开启 Web 访问。", "Turn on Web Access first."));
+        }
+        normalize_address(&self.local_access()?.web.url, false)
+            .map_err(|_| self.tr("尚无可用的网页地址。", "No web address is available yet."))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn sharing_status_pending(&self) -> bool {
+        self.collaboration.local_pending.is_some()
+    }
+
+    fn web_entry(&self, cx: &Context<Self>) -> Div {
+        let address = self.local_web_address();
         let open = self.collaboration_button("open-web", self.tr("打开网页", "Open Web Page"));
         let (copy, open) = match address.as_deref() {
             Ok(url) => {
@@ -664,7 +699,20 @@ impl Shell {
         self.collaboration.modal = Some((modal, scope));
         match modal {
             Modal::SharingPassword => {
-                self.collaboration.password_result = None;
+                self.collaboration.sharing_settings_result = None;
+                self.collaboration.web_domain_input = self
+                    .collaboration
+                    .local
+                    .as_ref()
+                    .and_then(|sharing| sharing.web_public_url.as_ref())
+                    .map(|status| {
+                        let current = status.configured.clone();
+                        cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .default_value(current)
+                                .placeholder("https://work.example.com")
+                        })
+                    });
                 self.search.focus.focus(window);
             }
             Modal::Web => {
@@ -688,6 +736,7 @@ impl Shell {
             self.search.clear();
         }
         self.collaboration.modal = None;
+        self.collaboration.web_domain_input = None;
     }
 
     pub(super) fn close_collaboration_modal(
@@ -803,7 +852,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn save_sharing_password(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_sharing_settings(&mut self, cx: &mut Context<Self>) {
         let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
             return;
         };
@@ -814,11 +863,12 @@ impl Shell {
             return;
         }
         let password = &self.search.buffer.text;
-        if password.trim().is_empty()
-            || password.len() > 512
-            || password.chars().any(char::is_control)
+        if !password.is_empty()
+            && (password.trim().is_empty()
+                || password.len() > 512
+                || password.chars().any(char::is_control))
         {
-            self.collaboration.password_result = Some(Err(self
+            self.collaboration.sharing_settings_result = Some(Err(self
                 .tr(
                     "请输入不含控制字符的密码，最多 512 字节。",
                     "Enter a password of up to 512 bytes without control characters.",
@@ -827,14 +877,53 @@ impl Shell {
             cx.notify();
             return;
         }
-        let read = node.save_sharing_password(std::mem::take(&mut self.search.buffer.text));
+        let domain = self.collaboration.web_domain_input.as_ref().zip(
+            self.collaboration
+                .local
+                .as_ref()
+                .and_then(|sharing| sharing.web_public_url.as_ref())
+                .filter(|status| !status.overridden),
+        );
+        let web_public_url = if let Some((input, status)) = domain {
+            match web_domain_origin(input.read(cx).value().as_ref()) {
+                Ok(origin) => (origin != status.configured).then_some(origin),
+                Err(error) => {
+                    self.collaboration.sharing_settings_result = Some(Err(error));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if password.is_empty() && web_public_url.is_none() {
+            return;
+        }
+        let password_changed = !password.is_empty();
+        let password = password_changed.then(|| std::mem::take(&mut self.search.buffer.text));
+        let read = node.save_sharing_settings(password, web_public_url.clone());
         self.search.clear();
-        self.collaboration.password_result = None;
+        self.collaboration.sharing_settings_result = None;
         self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
             let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update(cx, |shell, cx| {
                 shell.collaboration.local_pending = None;
-                shell.collaboration.password_result = Some(result);
+                shell.collaboration.sharing_settings_result = Some(result.and_then(|sharing| {
+                    let status = sharing.web_public_url.as_ref();
+                    if let Some(expected) = web_public_url.as_deref()
+                        && status.is_none_or(|status| status.configured != expected)
+                    {
+                        return Err(shell.tr("节点未能确认公网域名，请刷新后核对。", "The node could not confirm the public domain. Refresh to check it.").into());
+                    }
+                    let restart = web_public_url.is_some() && status.is_some_and(|status| status.restart_required);
+                    shell.collaboration.local = Some(sharing);
+                    Ok(match (password_changed, restart) {
+                        (true, true) => shell.tr("新密码已生效。域名将在本机节点重启后生效。", "The new password is active. The domain takes effect after the local node restarts."),
+                        (true, false) => shell.tr("新密码已生效。", "The new password is active."),
+                        (false, true) => shell.tr("域名已保存，将在本机节点重启后生效。", "The domain was saved and takes effect after the local node restarts."),
+                        (false, false) => shell.tr("域名已保存。", "The domain was saved."),
+                    })
+                }));
                 cx.notify();
             });
         }));
@@ -845,61 +934,73 @@ impl Shell {
         let palette = self.palette;
         let panel = &self.collaboration;
         let busy = panel.local_pending.is_some();
+        let status = panel
+            .local
+            .as_ref()
+            .and_then(|sharing| sharing.web_public_url.as_ref());
+        let changed = panel
+            .web_domain_input
+            .as_ref()
+            .zip(status)
+            .is_some_and(|(input, status)| {
+                !status.overridden
+                    && web_domain_origin(input.read(cx).value().as_ref())
+                        .map_or(true, |origin| origin != status.configured)
+            });
+        let can_save = !busy && (!self.search.buffer.text.is_empty() || changed);
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(self.text(
                 self.tr(
-                    "共享密码用于 WorkrPi、手机 App 和浏览器登录。新密码在下次启动 WorkrPi 时生效。",
-                    "WorkrPi, the mobile app, and browsers use this shared password. The new password takes effect the next time WorkrPi starts.",
+                    "共享密码用于 WorkrPi、手机 App 和浏览器登录。留空保留原密码。更改立即生效，已连接的客户端需要重新认证。",
+                    "The shared password is used by WorkrPi, mobile apps and browsers. Leave it blank to keep the current password. Changes apply immediately and connected clients must sign in again.",
                 ),
                 13.0,
                 palette.muted,
             ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(34.0))
-                            .px_2()
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(palette.line)
-                            .child(self.search_input_element(cx)),
-                    )
-                    .child(
-                        self.dialog_button(
-                            "save-sharing-password",
-                            if busy { self.tr("正在保存…", "Saving…") } else { self.tr("保存密码", "Save Password") },
-                            !busy,
-                            true,
-                        )
-                        .tab_index(0)
-                        .on_click(cx.listener(|shell, _, _, cx| shell.save_sharing_password(cx))),
-                    ),
-            )
-            .when_some(panel.password_result.as_ref(), |body, result| {
+            .child(div().flex().items_center().w_full().min_w_0().h(px(34.0)).px_2()
+                .rounded(px(7.0)).border_1().border_color(palette.line)
+                .child(self.search_input_element(cx)))
+            .when_some(panel.web_domain_input.as_ref().zip(status), |body, (input, status)| {
+                let guidance = if status.overridden {
+                    self.tr("公网地址由环境变量 RPI_WORK_WEB_PUBLIC_URL 指定。", "The public address is set by RPI_WORK_WEB_PUBLIC_URL.")
+                } else {
+                    self.tr("已配置 HTTPS 反向代理时填写域名。留空恢复默认地址，重启本机节点后生效。", "Enter a domain if you already have an HTTPS reverse proxy. Leave it blank to use the default address. Changes take effect after the local node restarts.")
+                };
+                body.child(div().flex().flex_col().gap_1().min_w_0()
+                    .child(self.text(self.tr("Web 公网域名（可选）", "Public Web domain (optional)"), 13.0, palette.text))
+                    .child(Input::new(input).disabled(status.overridden || busy))
+                    .child(self.text(guidance, 12.0, palette.muted)))
+            })
+            .when_some(panel.sharing_settings_result.as_ref(), |body, result| {
                 let (text, color) = match result {
-                    Ok(()) => (self.tr("密码已保存，重启 WorkrPi 后生效。", "Password saved. Restart WorkrPi to apply it."), palette.text),
+                    Ok(text) => (*text, palette.text),
                     Err(error) => (error.as_str(), palette.danger),
                 };
                 body.child(self.text(text.to_owned(), 13.0, color))
             })
+            .child(div().flex().justify_end().child(
+                self.dialog_button(
+                    "save-sharing-settings",
+                    if busy { self.tr("正在保存…", "Saving…") } else { self.tr("保存", "Save") },
+                    can_save,
+                    true,
+                )
+                .when(can_save, |button| button.tab_index(0).on_click(cx.listener(|shell, _, _, cx| shell.save_sharing_settings(cx))))
+            ))
     }
 
-    pub(super) fn collaboration_modal(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn collaboration_modal(
+        &self,
+        viewport: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let (modal, scope) = self.collaboration.modal.as_ref()?;
         let (title, body) = match modal {
             Modal::SharingPassword => (
-                self.tr("设置共享密码", "Set Shared Password"),
+                self.tr("共享密码与域名", "Shared Password and Domain"),
                 self.sharing_password_body(cx),
             ),
             Modal::Web => (
@@ -910,7 +1011,7 @@ impl Shell {
         Some(self.settings_modal(
             ("collaboration-modal", title),
             scope,
-            height,
+            viewport,
             body,
             Self::close_collaboration_modal,
             cx,
@@ -931,10 +1032,10 @@ impl Shell {
                 Ok(false) => self.tr("本机 Web 入口已就绪，开启后可从浏览器访问。", "The local web endpoint is ready. Turn on access to connect in a browser."),
                 Err(reason) => reason,
             }.to_owned(), 13.0, palette.muted))
-            .child(self.web_entry(access, cx))
+            .child(self.web_entry(cx))
             .when(access.is_ok(), |body| {
                 body.child(div().flex().child(
-                    self.collaboration_button("set-web-password", self.tr("设置密码", "Set Password"))
+                    self.collaboration_button("set-web-password", self.tr("共享密码与域名", "Shared Password and Domain"))
                         .on_click(cx.listener(|shell, _, window, cx| {
                             shell.open_collaboration_modal(Modal::SharingPassword, window, cx);
                         })),
@@ -1948,7 +2049,22 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_authorization_target, matches_node};
+    use super::{app_authorization_target, matches_node, web_domain_origin};
+
+    #[test]
+    fn web_domain_field_accepts_a_bare_host_and_a_blank_reset() {
+        assert_eq!(
+            web_domain_origin("  work.example.com  ").unwrap(),
+            "https://work.example.com/"
+        );
+        assert_eq!(
+            web_domain_origin("work.example.com:8443").unwrap(),
+            "https://work.example.com:8443/"
+        );
+        assert_eq!(web_domain_origin(" ").unwrap(), "");
+        assert!(web_domain_origin("https://work.example.com/?query=1").is_err());
+        assert!(web_domain_origin("http://work.example.com").is_err());
+    }
 
     #[test]
     fn app_authorization_requires_enabled_sharing_and_its_own_https_origin() {

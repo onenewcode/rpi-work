@@ -21,7 +21,7 @@ use work_viewmodel::{
     observability::metrics::{Context as Usage, Metrics},
 };
 
-use super::super::{Overlay, Shell, project_files::Tab, static_html};
+use super::super::{Overlay, Shell, static_html};
 
 pub(super) const HOST_OUTLETS: &[(UiSlot, &str)] = &[
     (UiSlot::HomeCards, "home-cards"),
@@ -348,12 +348,7 @@ impl Shell {
 
     fn plugin_metric(&self, metric: UiMetric) -> Option<String> {
         let (context, metrics) = self.plugin_ui.usage.get_or_init(|| {
-            let runtime = self
-                .composer_config
-                .observed
-                .as_ref()
-                .map(|state| &state.runtime);
-            let (context, metrics, _) = self.composer_usage(runtime);
+            let (context, metrics, _) = self.composer_usage();
             (context, metrics)
         });
         match metric {
@@ -941,9 +936,6 @@ impl Shell {
                                     .on_click(cx.listener(
                                         move |shell, _, _, cx| {
                                             shell.plugin_ui.pinned = !pinned;
-                                            if !pinned {
-                                                shell.inspector_full = false;
-                                            }
                                             shell.plugin_ui.inspector_menu = false;
                                             cx.notify();
                                         },
@@ -1193,7 +1185,7 @@ impl Shell {
 
     fn show_plugin_panel(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
         let pinned = self.plugin_ui.pinned && self.plugin_ui.inspector.as_ref() == Some(&surface);
-        self.show_project_tab(Tab::Overview, cx);
+        self.plugin_ui.close_inspector();
         self.plugin_ui.inspector = Some(surface);
         self.plugin_ui.pinned = pinned;
         self.reveal_inspector(window);

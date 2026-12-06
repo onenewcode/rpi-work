@@ -14,8 +14,14 @@ mod version_controls;
 use std::{io, path::PathBuf, time::Duration};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, ElementId, FocusHandle, FontWeight, ScrollHandle,
-    Task, Window, WindowAppearance, WindowControlArea, div, img, point, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Corner, Div, ElementId, FocusHandle, FontWeight,
+    ScrollHandle, Task, Window, WindowAppearance, WindowControlArea, div, img, point, prelude::*,
+    px,
+};
+use gpui_component::{
+    IconName, Sizable,
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
 };
 use serde_json::{Value, json};
 use work_core::api::NativeKind;
@@ -119,6 +125,47 @@ impl Locale {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MessageWidth {
+    Narrow,
+    #[default]
+    Standard,
+    Wide,
+    Full,
+}
+
+impl MessageWidth {
+    const OPTIONS: [Self; 4] = [Self::Narrow, Self::Standard, Self::Wide, Self::Full];
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Standard => "standard",
+            Self::Wide => "wide",
+            Self::Full => "full",
+        }
+    }
+
+    fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Narrow => locale.text("窄", "Narrow"),
+            Self::Standard => locale.text("标准", "Standard"),
+            Self::Wide => locale.text("宽", "Wide"),
+            Self::Full => locale.text("铺满", "Full Width"),
+        }
+    }
+
+    fn fit(self, available: f32) -> f32 {
+        let available = available.max(0.0);
+        match self {
+            Self::Narrow => available.min(560.0),
+            Self::Standard => available.min(super::READING_WIDTH),
+            Self::Wide => available.min(960.0),
+            Self::Full => available,
+        }
+    }
+}
+
 pub(super) struct Preferences {
     pub(super) locale: Locale,
     color: ColorMode,
@@ -126,6 +173,7 @@ pub(super) struct Preferences {
     custom_themes: CustomThemes,
     avatars: Avatars,
     pub(super) classic: bool,
+    message_width: MessageWidth,
     large_text: bool,
     pub(super) compact: bool,
     pub(super) expand_tool_activity: bool,
@@ -149,6 +197,7 @@ impl Default for Preferences {
             custom_themes: CustomThemes::default(),
             avatars: Avatars::default(),
             classic: false,
+            message_width: MessageWidth::default(),
             large_text: false,
             compact: false,
             expand_tool_activity: false,
@@ -188,6 +237,10 @@ impl Preferences {
             custom_themes: CustomThemes::parse(value.get("customThemes")).unwrap_or_default(),
             avatars: Avatars::parse(value.get("avatars")).unwrap_or_default(),
             classic: value["classic"].as_bool().unwrap_or(default.classic),
+            message_width: MessageWidth::OPTIONS
+                .into_iter()
+                .find(|width| value["messageWidth"].as_str() == Some(width.id()))
+                .unwrap_or_default(),
             large_text: value["largeText"].as_bool().unwrap_or(default.large_text),
             compact: value["compact"].as_bool().unwrap_or(default.compact),
             expand_tool_activity: value["expandToolActivity"].as_bool().unwrap_or_default(),
@@ -222,6 +275,7 @@ impl Preferences {
             "customThemes": self.custom_themes.value(),
             "avatars": self.avatars.value(),
             "classic": self.classic,
+            "messageWidth": self.message_width.id(),
             "largeText": self.large_text,
             "compact": self.compact,
             "expandToolActivity": self.expand_tool_activity,
@@ -247,6 +301,10 @@ impl Preferences {
             .unwrap_or_else(|| theme::preset("codex").expect("default theme"))
     }
 
+    pub(super) fn message_width(&self, available: f32) -> f32 {
+        self.message_width.fit(available)
+    }
+
     pub(super) fn font_size(&self) -> f32 {
         let base = self
             .theme_definition()
@@ -257,6 +315,10 @@ impl Preferences {
                 f32::from(size) * design.typography.scale as f32
             });
         base + if self.large_text { 2.0 } else { 0.0 }
+    }
+
+    pub(super) fn activity_size(&self) -> f32 {
+        self.font_size() - 1.0
     }
 
     pub(super) fn line_height(&self) -> f32 {
@@ -293,7 +355,6 @@ enum Section {
     ChatIntegrations,
     Collaboration,
     DownloadNetwork,
-    Advanced,
     About,
 }
 
@@ -421,25 +482,12 @@ impl Section {
         ),
     ];
 
-    const ADVANCED_LINK: SectionLink = SectionLink {
-        section: Self::Advanced,
-        id: "settings-advanced",
-        glyph: "file-text",
-        labels: ("高级", "Advanced"),
-        terms: "高级设置 advanced",
-    };
-
-    fn searchable_links() -> impl Iterator<Item = &'static SectionLink> {
-        Self::NAVIGATION
+    fn label(self, locale: Locale) -> &'static str {
+        let entry = Self::NAVIGATION
             .iter()
             .flat_map(|(_, links)| *links)
-            .chain(std::iter::once(&Self::ADVANCED_LINK))
-    }
-
-    fn label(self, locale: Locale) -> &'static str {
-        let entry = Self::searchable_links()
             .find(|entry| entry.section == self)
-            .expect("every settings section has a link");
+            .expect("every settings section has a navigation entry");
         locale.text(entry.labels.0, entry.labels.1)
     }
 
@@ -459,231 +507,290 @@ impl Section {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
-    Language,
-    Context,
-    ProjectGrouping,
-    Color,
-    Theme,
-    UserAvatar,
-    AssistantAvatar,
-    CollaborationShortcut,
-    NearbyDiscovery,
-    WebEntry,
-    Layout,
-    FontSize,
-    Density,
-    ToolActivity,
-    CodeNumbers,
-    NotifyFinish,
-    UpdateNotices,
-    SettingsFile,
-    AppUpdate,
-    HostUpdate,
+struct FieldDetails {
+    section: Section,
+    labels: (&'static str, &'static str),
+    description: (&'static str, &'static str),
+    terms: &'static str,
+}
+
+macro_rules! settings_fields {
+    ($(
+        $(#[$attr:meta])*
+        $field:ident {
+            section: $section:ident,
+            labels: $labels:expr,
+            description: $description:expr,
+            terms: $terms:expr,
+            control: $control:expr $(,)?
+        }
+    ),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Field {
+            $($(#[$attr])* $field),+
+        }
+
+        impl Field {
+            const ALL: &'static [Self] = &[$($(#[$attr])* Self::$field),+];
+
+            fn details(self) -> &'static FieldDetails {
+                match self {
+                    $(
+                        $(#[$attr])*
+                        Self::$field => const {
+                            &FieldDetails {
+                                section: Section::$section,
+                                labels: $labels,
+                                description: $description,
+                                terms: $terms,
+                            }
+                        },
+                    )+
+                }
+            }
+
+            fn first_control(self) -> ElementId {
+                match self {
+                    $($(#[$attr])* Self::$field => ($control).into()),+
+                }
+            }
+        }
+    };
+}
+
+settings_fields! {
+    Language {
+        section: General,
+        labels: ("界面语言", "Display language"),
+        description: (
+            "选择桌面工作台的显示语言。",
+            "Choose the display language for the desktop workbench.",
+        ),
+        terms: "语言 多语言 language locale 简体中文 English zh-CN en-US",
+        control: ("settings-locale", 0usize),
+    },
+    Context {
+        section: General,
+        labels: ("显示上下文窗口使用情况", "Show context window usage"),
+        description: (
+            "在输入框下方显示当前会话的上下文用量。",
+            "Show context usage for the current session below the message composer.",
+        ),
+        terms: "上下文 context",
+        control: "settings-context",
+    },
+    ProjectGrouping {
+        section: General,
+        labels: ("项目列表显示", "Project list layout"),
+        description: (
+            "调整侧栏项目列表的排列方式。",
+            "Choose how projects are arranged in the sidebar.",
+        ),
+        terms: "项目 分组 平铺 project",
+        control: "settings-projects-grouped",
+    },
+    #[cfg(target_os = "macos")]
+    BackgroundMode {
+        section: General,
+        labels: ("后台模式", "Background Mode"),
+        description: (
+            "用手机或浏览器连接本机。隐藏桌面窗口后，当前任务继续运行。",
+            "Connect from your phone or browser. Current tasks continue after the desktop is hidden.",
+        ),
+        terms: "后台模式 无头 菜单栏 扫码 background headless menu bar",
+        control: "settings-background-mode",
+    },
+    Color {
+        section: Appearance,
+        labels: ("颜色模式", "Color mode"),
+        description: (
+            "跟随系统时，工作台会随系统外观自动切换。",
+            "Follow the system appearance or select a fixed color mode.",
+        ),
+        terms: "跟随系统 浅色 深色 暗色 黑暗 夜间 dark light system",
+        control: "settings-system",
+    },
+    Theme {
+        section: Appearance,
+        labels: ("主题方案", "Theme"),
+        description: (
+            "主题会立即应用。可将当前主题导出为 JSON，也可导入自己的主题。",
+            "Themes apply immediately. Import a theme or export the current one as JSON.",
+        ),
+        terms: "配色 色板 导入主题 导出主题 theme color import export",
+        control: ("settings-preset", 0usize),
+    },
+    UserAvatar {
+        section: Appearance,
+        labels: ("用户头像", "User avatar"),
+        description: (
+            "在你发送的消息旁显示。",
+            "Show next to messages you send.",
+        ),
+        terms: "头像 我的 自定义 avatar user profile picture",
+        control: AvatarRole::User.switch_id(),
+    },
+    AssistantAvatar {
+        section: Appearance,
+        labels: ("RPI 回复头像", "RPI reply avatar"),
+        description: (
+            "在 RPI 的回复旁显示。",
+            "Show next to replies from RPI.",
+        ),
+        terms: "头像 助手 回复 AI 自定义 avatar assistant profile picture",
+        control: AvatarRole::Assistant.switch_id(),
+    },
+    CollaborationShortcut {
+        section: Appearance,
+        labels: (Entry::Collaboration.label(Locale::ZhCn), Entry::Collaboration.label(Locale::EnUs)),
+        description: (
+            "在桌面侧栏和窄窗导航中显示工作协同快捷入口。",
+            "Show the Collaboration shortcut in the sidebar and compact navigation.",
+        ),
+        terms: "侧栏 工作协作 shortcut sidebar",
+        control: Entry::Collaboration.key(),
+    },
+    NearbyDiscovery {
+        section: Collaboration,
+        labels: ("允许在局域网被发现", "Allow Discovery on Local Network"),
+        description: (
+            "开启「允许 WorkrPi 连接」后，同一局域网中的设备才能发现本机。",
+            "Devices on the local network can discover this computer when WorkrPi connections are allowed.",
+        ),
+        terms: "发现附近节点 附近节点 局域网发现 nearby discovery",
+        control: "node.discovery.write",
+    },
+    WebEntry {
+        section: Collaboration,
+        labels: ("Web 访问", "Web Access"),
+        description: (
+            "通过浏览器访问工作台。",
+            "Access the workbench from a browser.",
+        ),
+        terms: "外部访问入口 浏览器访问 external access browser",
+        control: "web-access-settings",
+    },
+    Layout {
+        section: Appearance,
+        labels: ("消息布局", "Message layout"),
+        description: (
+            "在适合长文阅读的布局与经典聊天布局间切换。",
+            "Switch between a reading layout and a classic chat layout.",
+        ),
+        terms: "经典 阅读 layout",
+        control: ("settings-layout", 0usize),
+    },
+    MessageWidth {
+        section: Appearance,
+        labels: ("消息区域宽度", "Message width"),
+        description: (
+            "调整对话中消息和输入框的宽度。",
+            "Adjust the width of messages and the composer.",
+        ),
+        terms: "消息宽度 聊天宽度 对话宽度 chat conversation width",
+        control: ("settings-message-width", 0usize),
+    },
+    FontSize {
+        section: Appearance,
+        labels: ("消息字号", "Message font size"),
+        description: (
+            "调整聊天正文、思考过程和工具输出的字号。",
+            "Adjust the font size of messages, reasoning, and tool output.",
+        ),
+        terms: "字体 文字 大小 font size",
+        control: ("settings-font-size", 0usize),
+    },
+    Density {
+        section: Appearance,
+        labels: ("阅读密度", "Reading density"),
+        description: (
+            "调整消息的行距。",
+            "Adjust the line spacing of messages.",
+        ),
+        terms: "行距 舒适 紧凑 density",
+        control: ("settings-density", 0usize),
+    },
+    ToolActivity {
+        section: Appearance,
+        labels: ("工具活动展示", "Tool activity"),
+        description: (
+            "「分组摘要」默认收起思考过程和工具活动。点击各自的标题可单独展开或收起。",
+            "Grouped mode collapses reasoning and tool activity by default. Click either heading to expand or collapse it independently.",
+        ),
+        terms: "思考 工具调用 分组摘要 全部展开 tool activity",
+        control: ("settings-tool-activity", 0usize),
+    },
+    CodeNumbers {
+        section: Appearance,
+        labels: ("代码行号", "Code line numbers"),
+        description: (
+            "在聊天的代码块中显示行号。",
+            "Show line numbers in chat code blocks.",
+        ),
+        terms: "代码块 line numbers",
+        control: "settings-code-numbers",
+    },
+    NotifyFinish {
+        section: Notifications,
+        labels: ("任务结果与审批提醒", "Task and approval alerts"),
+        description: (
+            "在工作台内显示任务完成、失败或停止的提示。",
+            "Show workbench alerts when a task completes, fails, or stops.",
+        ),
+        terms: "通知 提醒 完成 失败 停止 notification",
+        control: "settings-notify-finish",
+    },
+    UpdateNotices {
+        section: Notifications,
+        labels: ("显示更新提示", "Show update notices"),
+        description: (
+            "有应用或 rpi 宿主更新时，在侧栏的 WorkrPi 名称旁显示提示。",
+            "Show an arrow beside WorkrPi in the sidebar when the app or rpi host has an update.",
+        ),
+        terms: "更新提醒 桌面更新通知 update alert notification",
+        control: "settings-show-update-notices",
+    },
+    SettingsFile {
+        section: General,
+        labels: ("高级编辑", "Advanced Edit"),
+        description: (
+            "在工作台内编辑本机设置，保存后立即生效。",
+            "Edit local settings in the workbench. Changes apply when saved.",
+        ),
+        terms: "高级设置 设置文件 自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json",
+        control: "settings-advanced-edit",
+    },
+    AppUpdate {
+        section: About,
+        labels: ("应用更新", "App updates"),
+        description: (
+            "后台检查并下载稳定版更新，重启前由你确认。",
+            "Check for and download stable updates. Confirm before restarting.",
+        ),
+        terms: "自动更新 更新日志 检查 下载 安装 重启 版本 update version changelog",
+        control: "settings-changelog",
+    },
+    HostUpdate {
+        section: About,
+        labels: ("宿主更新", "Host updates"),
+        description: (
+            "检查本机 rpi 宿主的更新。安装的版本在下次启动时启用。",
+            "Check for local rpi host updates. The installed version takes effect on the next launch.",
+        ),
+        terms: "rpi 宿主 路径 rpi host runtime path",
+        control: "settings-install-host-update",
+    },
 }
 
 impl Field {
-    const ALL: [Self; 20] = [
-        Self::Language,
-        Self::Context,
-        Self::ProjectGrouping,
-        Self::Color,
-        Self::Theme,
-        Self::UserAvatar,
-        Self::AssistantAvatar,
-        Self::CollaborationShortcut,
-        Self::NearbyDiscovery,
-        Self::WebEntry,
-        Self::Layout,
-        Self::FontSize,
-        Self::Density,
-        Self::ToolActivity,
-        Self::CodeNumbers,
-        Self::NotifyFinish,
-        Self::UpdateNotices,
-        Self::SettingsFile,
-        Self::AppUpdate,
-        Self::HostUpdate,
-    ];
-
     fn label(self, locale: Locale) -> &'static str {
-        match self {
-            Self::Language => locale.text("界面语言", "Display language"),
-            Self::Context => locale.text("显示上下文窗口使用情况", "Show context window usage"),
-            Self::ProjectGrouping => locale.text("项目列表显示", "Project list layout"),
-            Self::Color => locale.text("颜色模式", "Color mode"),
-            Self::Theme => locale.text("主题方案", "Theme"),
-            Self::UserAvatar => locale.text("用户头像", "User avatar"),
-            Self::AssistantAvatar => locale.text("RPI 回复头像", "RPI reply avatar"),
-            Self::CollaborationShortcut => Entry::Collaboration.label(locale),
-            Self::NearbyDiscovery => {
-                locale.text("允许在局域网被发现", "Allow Discovery on Local Network")
-            }
-            Self::WebEntry => locale.text("Web 访问", "Web Access"),
-            Self::Layout => locale.text("消息布局", "Message layout"),
-            Self::FontSize => locale.text("消息字号", "Message font size"),
-            Self::Density => locale.text("阅读密度", "Reading density"),
-            Self::ToolActivity => locale.text("工具活动展示", "Tool activity"),
-            Self::CodeNumbers => locale.text("代码行号", "Code line numbers"),
-            Self::NotifyFinish => locale.text("任务结果与审批提醒", "Task and approval alerts"),
-            Self::UpdateNotices => locale.text("显示更新提示", "Show update notices"),
-            Self::SettingsFile => locale.text("设置文件", "Settings file"),
-            Self::AppUpdate => locale.text("应用更新", "App updates"),
-            Self::HostUpdate => locale.text("宿主更新", "Host updates"),
-        }
-    }
-
-    fn section(self) -> Section {
-        match self {
-            Self::Language | Self::Context | Self::ProjectGrouping => Section::General,
-            Self::AppUpdate | Self::HostUpdate => Section::About,
-            Self::SettingsFile => Section::Advanced,
-            Self::NotifyFinish | Self::UpdateNotices => Section::Notifications,
-            Self::NearbyDiscovery | Self::WebEntry => Section::Collaboration,
-            Self::Color
-            | Self::Theme
-            | Self::UserAvatar
-            | Self::AssistantAvatar
-            | Self::CollaborationShortcut
-            | Self::Layout
-            | Self::FontSize
-            | Self::Density
-            | Self::ToolActivity
-            | Self::CodeNumbers => Section::Appearance,
-        }
+        let (chinese, english) = self.details().labels;
+        locale.text(chinese, english)
     }
 
     fn description(self, locale: Locale) -> &'static str {
-        match self {
-            Self::Language => locale.text(
-                "选择桌面工作台的显示语言。",
-                "Choose the display language for the desktop workbench.",
-            ),
-            Self::Context => locale.text(
-                "在输入框下方显示当前会话的上下文用量。",
-                "Show context usage for the current session below the message composer.",
-            ),
-            Self::ProjectGrouping => locale.text(
-                "调整侧栏项目列表的排列方式。",
-                "Choose how projects are arranged in the sidebar.",
-            ),
-            Self::Color => locale.text(
-                "跟随系统时，工作台会随系统外观自动切换。",
-                "Follow the system appearance or select a fixed color mode.",
-            ),
-            Self::Theme => locale.text(
-                "主题会立即应用。可将当前主题导出为 JSON，也可导入自己的主题。",
-                "Themes apply immediately. Import a theme or export the current one as JSON.",
-            ),
-            Self::UserAvatar => locale.text("在你发送的消息旁显示。", "Show next to messages you send."),
-            Self::AssistantAvatar => locale.text("在 RPI 的回复旁显示。", "Show next to replies from RPI."),
-            Self::CollaborationShortcut => locale.text(
-                "在桌面侧栏和窄窗导航中显示工作协同快捷入口。",
-                "Show the Collaboration shortcut in the sidebar and compact navigation.",
-            ),
-            Self::NearbyDiscovery => locale.text(
-                "开启「允许 WorkrPi 连接」后，同一局域网中的设备才能发现本机。",
-                "Devices on the local network can discover this computer when WorkrPi connections are allowed.",
-            ),
-            Self::WebEntry => locale.text(
-                "通过浏览器访问工作台。",
-                "Access the workbench from a browser.",
-            ),
-            Self::Layout => locale.text(
-                "在适合长文阅读的布局与经典聊天布局间切换。",
-                "Switch between a reading layout and a classic chat layout.",
-            ),
-            Self::FontSize => locale.text(
-                "调整聊天正文的字号。",
-                "Adjust the font size of chat messages.",
-            ),
-            Self::Density => {
-                locale.text("调整消息的行距。", "Adjust the line spacing of messages.")
-            }
-            Self::ToolActivity => locale.text(
-                "「分组摘要」默认收起思考过程。可以点击聊天中的标题展开或收起。",
-                "Grouped mode collapses reasoning by default. Click its heading in the conversation to expand or collapse it.",
-            ),
-            Self::CodeNumbers => locale.text(
-                "在聊天的代码块中显示行号。",
-                "Show line numbers in chat code blocks.",
-            ),
-            Self::NotifyFinish => locale.text(
-                "在工作台内显示任务完成、失败或停止的提示。",
-                "Show workbench alerts when a task completes, fails, or stops.",
-            ),
-            Self::UpdateNotices => locale.text(
-                "有应用或 rpi 宿主更新时，在侧栏的 WorkrPi 名称旁显示提示。",
-                "Show an arrow beside WorkrPi in the sidebar when the app or rpi host has an update.",
-            ),
-            Self::SettingsFile => locale.text(
-                "在工作台内编辑本机设置，保存后立即生效。",
-                "Edit local settings in the workbench. Changes apply when saved.",
-            ),
-            Self::AppUpdate => locale.text(
-                "后台检查并下载稳定版更新，重启前由你确认。",
-                "Check for and download stable updates. Confirm before restarting.",
-            ),
-            Self::HostUpdate => locale.text(
-                "检查本机 rpi 宿主的更新。安装的版本在下次启动时启用。",
-                "Check for local rpi host updates. The installed version takes effect on the next launch.",
-            ),
-        }
-    }
-
-    fn search_terms(self) -> &'static str {
-        match self {
-            Self::Language => "语言 多语言 language locale 简体中文 English zh-CN en-US",
-            Self::Context => "上下文 context",
-            Self::ProjectGrouping => "项目 分组 平铺 project",
-            Self::Color => "跟随系统 浅色 深色 暗色 黑暗 夜间 dark light system",
-            Self::Theme => "配色 色板 导入主题 导出主题 theme color import export",
-            Self::UserAvatar => "头像 我的 自定义 avatar user profile picture",
-            Self::AssistantAvatar => "头像 助手 回复 AI 自定义 avatar assistant profile picture",
-            Self::CollaborationShortcut => "侧栏 工作协作 shortcut sidebar",
-            Self::NearbyDiscovery => "发现附近节点 附近节点 局域网发现 nearby discovery",
-            Self::WebEntry => "外部访问入口 浏览器访问 external access browser",
-            Self::Layout => "经典 阅读 layout",
-            Self::FontSize => "字体 文字 大小 font size",
-            Self::Density => "行距 舒适 紧凑 density",
-            Self::ToolActivity => "思考 工具调用 分组摘要 全部展开 tool activity",
-            Self::CodeNumbers => "代码块 line numbers",
-            Self::NotifyFinish => "通知 提醒 完成 失败 停止 notification",
-            Self::UpdateNotices => "更新提醒 桌面更新通知 update alert notification",
-            Self::SettingsFile => {
-                "自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json"
-            }
-            Self::AppUpdate => {
-                "自动更新 更新日志 检查 下载 安装 重启 版本 update version changelog"
-            }
-            Self::HostUpdate => "rpi 宿主 路径 rpi host runtime path",
-        }
-    }
-
-    fn first_control(self) -> ElementId {
-        match self {
-            Self::Language => ("settings-locale", 0usize).into(),
-            Self::Context => "settings-context".into(),
-            Self::ProjectGrouping => "settings-projects-grouped".into(),
-            Self::Color => "settings-system".into(),
-            Self::Theme => ("settings-preset", 0usize).into(),
-            Self::UserAvatar => AvatarRole::User.switch_id().into(),
-            Self::AssistantAvatar => AvatarRole::Assistant.switch_id().into(),
-            Self::CollaborationShortcut => Entry::Collaboration.key().into(),
-            Self::NearbyDiscovery => "node.discovery.write".into(),
-            Self::WebEntry => "web-access-settings".into(),
-            Self::Layout => ("settings-layout", 0usize).into(),
-            Self::FontSize => ("settings-font-size", 0usize).into(),
-            Self::Density => ("settings-density", 0usize).into(),
-            Self::ToolActivity => ("settings-tool-activity", 0usize).into(),
-            Self::CodeNumbers => "settings-code-numbers".into(),
-            Self::NotifyFinish => "settings-notify-finish".into(),
-            Self::UpdateNotices => "settings-show-update-notices".into(),
-            Self::SettingsFile => "settings-edit-json".into(),
-            Self::AppUpdate => "settings-changelog".into(),
-            Self::HostUpdate => "settings-install-host-update".into(),
-        }
+        let (chinese, english) = self.details().description;
+        locale.text(chinese, english)
     }
 }
 
@@ -703,7 +810,7 @@ fn search_destinations(query: &str) -> Vec<Destination> {
             .all(|word| chinese.contains(word) || english.contains(word) || terms.contains(word))
     };
     let mut results = Vec::new();
-    for entry in Section::searchable_links() {
+    for entry in Section::NAVIGATION.iter().flat_map(|(_, links)| *links) {
         let section = entry.section;
         if matches([entry.labels.0, entry.labels.1], entry.terms) {
             results.push(Destination {
@@ -711,15 +818,14 @@ fn search_destinations(query: &str) -> Vec<Destination> {
                 field: None,
             });
         }
-        results.extend(Field::ALL.into_iter().filter_map(|field| {
-            (field.section() == section
-                && (matches(
-                    Locale::OPTIONS.map(|locale| field.label(locale)),
-                    field.search_terms(),
-                ) || (field == Field::Theme
-                    && theme::presets()
-                        .iter()
-                        .any(|theme| matches([&theme.name, ""], &theme.id)))))
+        results.extend(Field::ALL.iter().copied().filter_map(|field| {
+            let details = field.details();
+            (details.section == section
+                && (matches([details.labels.0, details.labels.1], details.terms)
+                    || (field == Field::Theme
+                        && theme::presets()
+                            .iter()
+                            .any(|theme| matches([&theme.name, ""], &theme.id)))))
             .then_some(Destination {
                 section,
                 field: Some(field),
@@ -857,7 +963,10 @@ impl Panel {
             ),
             title_focus: cx.focus_handle(),
             content_focus: cx.focus_handle(),
-            row_focus: Field::ALL.map(|field| (field, cx.focus_handle())).into(),
+            row_focus: Field::ALL
+                .iter()
+                .map(|&field| (field, cx.focus_handle()))
+                .collect(),
             focus_rows: Vec::new(),
             target: None,
             target_focus: cx.focus_handle().tab_stop(true),
@@ -1049,13 +1158,23 @@ impl Shell {
     }
 
     pub(super) fn edit_settings_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.section = Section::Advanced;
         if !self.settings.open {
+            self.settings.section = Section::General;
             self.open_settings(window, cx);
         }
-        if !self.settings.open {
-            return;
+        if self.settings.open {
+            self.select_settings_destination(
+                Destination {
+                    section: Section::General,
+                    field: Some(Field::SettingsFile),
+                },
+                window,
+                cx,
+            );
         }
+    }
+
+    fn open_settings_json_editor(&mut self) {
         let has_draft = self
             .settings
             .json_draft
@@ -1063,14 +1182,11 @@ impl Shell {
             .is_some_and(|draft| draft.original != self.settings.json_input.text);
         if !has_draft && let Err(error) = self.load_json_draft() {
             self.settings.file_open_error = Some(error.to_string());
-            cx.notify();
             return;
         }
         self.settings.file_open_error = None;
         self.settings.json_open = true;
         self.show_settings_form();
-        self.settings.json_focus.focus(window);
-        cx.notify();
     }
 
     fn load_json_draft(&mut self) -> io::Result<()> {
@@ -1362,14 +1478,20 @@ impl Shell {
         } else {
             self.provider_settings.leave();
         }
+        let edit_json = destination.field == Some(Field::SettingsFile);
+        if edit_json {
+            self.open_settings_json_editor();
+        }
         // Finish dispatching the result's key release before focusing a writable control.
         window.prevent_default();
         cx.on_next_frame(window, move |shell, window, _| {
             let panel = &shell.settings;
-            if panel.open
-                && panel.section == destination.section
-                && panel.target == destination.field
-            {
+            if !panel.open || panel.section != destination.section {
+                return;
+            }
+            if edit_json && panel.json_open {
+                panel.json_focus.focus(window);
+            } else if panel.target == destination.field {
                 if destination.field.is_some() {
                     panel.target_focus.focus(window);
                 } else {
@@ -1580,23 +1702,16 @@ impl Shell {
                             .map_or(destination.section.label(locale), |field| {
                                 field.label(locale)
                             });
+                        let path = destination.field.map(|_| destination.section.label(locale));
                         self.setting_navigation_button(("settings-match", index))
-                            .min_h(px(if destination.field.is_some() {
-                                48.0
-                            } else {
-                                36.0
-                            }))
+                            .min_h(px(if path.is_some() { 48.0 } else { 36.0 }))
                             .track_focus(focus)
                             .child(
                                 div()
                                     .min_w_0()
                                     .child(self.text(title, 13.0, palette.text))
-                                    .when(destination.field.is_some(), |label| {
-                                        label.child(self.text(
-                                            destination.section.label(locale),
-                                            11.0,
-                                            palette.muted,
-                                        ))
+                                    .when_some(path, |label, path| {
+                                        label.child(self.text(path, 11.0, palette.muted))
                                     }),
                             )
                             .on_click(cx.listener(move |shell, _, window, cx| {
@@ -1963,7 +2078,6 @@ impl Shell {
                     None,
                     self.provider_settings(catalog_width, cx).into_any_element(),
                 )],
-                Section::Advanced => vec![self.settings_file_row(cx)],
                 Section::DownloadNetwork => {
                     self.ensure_download_network_form(cx);
                     vec![SettingsRow(
@@ -2153,6 +2267,22 @@ impl Shell {
                         .font_weight(FontWeight::SEMIBOLD),
                 )
             })
+            .when(section == Section::General && !form_open && self.plugin_ui.settings.is_none(), |heading| {
+                heading.flex().items_center().gap_2()
+                    .when(title_in_header, |heading| heading.mb_3())
+                    .child(
+                        self.setting_choice(
+                            "settings-advanced-edit",
+                            Field::SettingsFile.label(self.preferences.locale),
+                            false,
+                        )
+                        .ml_auto()
+                        .flex_none()
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.edit_settings_file(window, cx);
+                        })),
+                    )
+            })
             .when(section == Section::Collaboration && !form_open && self.node.as_ref().is_some_and(crate::data::Node::is_local), |heading| {
                 heading.flex().items_center().justify_between().flex_wrap().gap_2()
                     .when(title_in_header, |heading| heading.justify_end().mb_3())
@@ -2331,24 +2461,26 @@ impl Shell {
                             .size(px(0.0)),
                     ),
             )
-            .when(self.node_share.open, |scrim| {
-                scrim.child(self.node_share_dialog(cx))
-            })
+            .when(
+                self.node_share.open && !self.node_share.is_background(),
+                |scrim| scrim.child(self.node_share_dialog(cx)),
+            )
             .children(self.provider_modal(height, cx))
-            .children(self.collaboration_modal(height, cx))
-            .children(self.rpi_host_modal(height, cx))
+            .children(self.collaboration_modal((width, height), cx))
+            .children(self.rpi_host_modal((width, height), cx))
     }
 
     pub(super) fn settings_modal(
         &self,
         heading: (&'static str, &str),
         scope: &FocusHandle,
-        height: f32,
+        viewport: (f32, f32),
         content: Div,
         close: fn(&mut Self, &mut Window, &mut Context<Self>) -> bool,
         cx: &Context<Self>,
     ) -> Div {
         let (id, title) = heading;
+        let (width, height) = viewport;
         let palette = self.palette;
         div()
             .absolute()
@@ -2364,8 +2496,8 @@ impl Shell {
                     .id(id)
                     .track_focus(scope)
                     .tab_group()
-                    .w_full()
-                    .max_w(px(560.0))
+                    // Measure wrapping at the final width before sizing the modal.
+                    .w(px((width - 32.0).clamp(0.0, 560.0)))
                     .max_h(px((height - 32.0).max(0.0)))
                     .flex()
                     .flex_col()
@@ -2406,7 +2538,9 @@ impl Shell {
                     .child(
                         div()
                             .id("settings-modal-content")
+                            .flex_auto()
                             .min_h_0()
+                            .min_w_0()
                             .overflow_y_scroll()
                             .px_4()
                             .pb_4()
@@ -2551,30 +2685,17 @@ impl Shell {
                         }))
                     })),
             ),
-            SettingsRow(
-                None,
-                div()
-                    .flex()
-                    .justify_end()
-                    .pt_3()
-                    .child(
-                        self.setting_choice(
-                            "settings-open-advanced",
-                            self.tr("高级设置", "Advanced Settings"),
-                            false,
-                        )
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.select_settings_destination(
-                                Destination {
-                                    section: Section::Advanced,
-                                    field: None,
-                                },
-                                window,
-                                cx,
-                            );
-                        })),
-                    )
-                    .into_any_element(),
+            #[cfg(target_os = "macos")]
+            self.settings_row(
+                Field::BackgroundMode,
+                self.setting_choice(
+                    "settings-background-mode",
+                    self.tr("进入后台模式…", "Enter Background Mode…"),
+                    false,
+                )
+                .on_click(
+                    cx.listener(|shell, _, window, cx| shell.show_background_mode(window, cx)),
+                ),
             ),
         ]
     }
@@ -3049,6 +3170,12 @@ impl Shell {
         let error = status.and_then(|status| status.as_ref().err());
         let conflict = error.is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists);
         let saved = !dirty && status.is_some_and(Result::is_ok);
+        let settings_path = self
+            .settings
+            .file
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string());
         let shortcut = if cfg!(target_os = "macos") {
             "⌘S"
         } else {
@@ -3061,7 +3188,11 @@ impl Shell {
             .tab_index(0)
             .focus(|button| button.bg(palette.hover))
             .child(icon("chevron-left", 14.0, palette.muted))
-            .child(self.text(self.tr("高级", "Advanced"), 12.0, palette.muted))
+            .child(self.text(
+                Section::General.label(self.preferences.locale),
+                12.0,
+                palette.muted,
+            ))
             .on_click(cx.listener(|shell, _, window, cx| shell.dismiss_settings_form(window, cx)));
         let close = self.navigation_tooltip(
             self.icon_button("settings-json-close", "x", 32.0)
@@ -3119,7 +3250,7 @@ impl Shell {
                             .child(icon("chevron-right", 12.0, palette.muted))
                             .child(
                                 self.text(
-                                    self.tr("编辑配置", "Edit Configuration"),
+                                    Field::SettingsFile.label(self.preferences.locale),
                                     15.0,
                                     palette.text,
                                 )
@@ -3146,25 +3277,39 @@ impl Shell {
                                     .items_center()
                                     .flex_none()
                                     .gap_2()
-                                    .h(px(40.0))
+                                    .min_h(px(if compact { 50.0 } else { 40.0 }))
                                     .px_3()
                                     .bg(palette.side)
                                     .border_b_1()
                                     .border_color(palette.line)
                                     .child(icon("file-text", 15.0, palette.muted))
                                     .child(
-                                        self.navigation_tooltip(
-                                            div().id("settings-json-path").min_w_0().child(
-                                                self.text("gpui-settings.json", 12.0, palette.text)
-                                                    .font_family(super::rich_text::CODE_FONT)
-                                                    .truncate(),
+                                        self.text(
+                                            self.tr("设置文件", "Settings File"),
+                                            12.0,
+                                            palette.text,
+                                        )
+                                        .min_w_0()
+                                        .truncate(),
+                                    )
+                                    .when_some(settings_path, |bar, path| {
+                                        bar.child(
+                                            self.setting_choice(
+                                                "settings-copy-json-path",
+                                                self.tr("复制路径", "Copy Path"),
+                                                false,
+                                            )
+                                            .ml_auto()
+                                            .flex_none()
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(path.clone()),
+                                                    );
+                                                },
                                             ),
-                                            self.settings.file.path.as_ref().map_or_else(
-                                                || "gpui-settings.json".to_owned(),
-                                                |path| path.display().to_string(),
-                                            ),
-                                        ),
-                                    ),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -3269,53 +3414,40 @@ impl Shell {
             )
     }
 
-    fn settings_file_row(&self, cx: &mut Context<Self>) -> SettingsRow {
-        let control = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .when_some(self.settings.file.path.clone(), |control, path| {
-                control
-                    .child(
-                        self.setting_choice(
-                            "settings-edit-json",
-                            self.tr("编辑设置 JSON", "Edit Settings JSON"),
-                            false,
-                        )
-                        .on_click(
-                            cx.listener(|shell, _, window, cx| {
-                                shell.edit_settings_file(window, cx)
+    fn set_message_width(&mut self, width: MessageWidth, cx: &mut Context<Self>) {
+        if self.preferences.message_width != width {
+            self.preferences.message_width = width;
+            self.save_device_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn message_width_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let locale = self.preferences.locale;
+        let shell = cx.weak_entity();
+        let label = Field::MessageWidth.label(locale);
+        Button::new("header-message-width")
+            .icon(IconName::Frame)
+            .tooltip(label)
+            .tab_stop(self.navigation_keyboard_enabled() && self.overlay.is_none())
+            .ghost()
+            .small()
+            .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, cx| {
+                let selected = shell
+                    .upgrade()
+                    .map(|shell| shell.read(cx).preferences.message_width);
+                MessageWidth::OPTIONS.into_iter().fold(menu, |menu, width| {
+                    let shell = shell.clone();
+                    menu.item(
+                        PopupMenuItem::new(width.label(locale))
+                            .checked(selected == Some(width))
+                            .on_click(move |_, _, cx| {
+                                let _ = shell
+                                    .update(cx, |shell, cx| shell.set_message_width(width, cx));
                             }),
-                        ),
                     )
-                    .child(
-                        self.navigation_tooltip(
-                            self.setting_choice(
-                                "settings-copy-json-path",
-                                self.tr("复制路径", "Copy Path"),
-                                false,
-                            )
-                            .on_click(cx.listener({
-                                let path = path.to_string_lossy().into_owned();
-                                move |_, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-                                }
-                            })),
-                            path.to_string_lossy().into_owned(),
-                        ),
-                    )
+                })
             })
-            .when(self.settings.file.path.is_none(), |control| {
-                control.child(self.text(
-                    self.tr(
-                        "本机设置目录不可用。",
-                        "The local settings directory is unavailable.",
-                    ),
-                    12.0,
-                    self.palette.muted,
-                ))
-            });
-        self.settings_row(Field::SettingsFile, control)
     }
 
     fn appearance_settings(&self, cx: &mut Context<Self>) -> Vec<SettingsRow> {
@@ -3454,6 +3586,28 @@ impl Shell {
                     ),
                 )
             }),
+        );
+        rows.push(
+            self.settings_row(
+                Field::MessageWidth,
+                div().flex().flex_wrap().gap_1().children(
+                    MessageWidth::OPTIONS
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, width)| {
+                            self.setting_choice(
+                                ("settings-message-width", index),
+                                width.label(self.preferences.locale),
+                                self.preferences.message_width == width,
+                            )
+                            .on_click(cx.listener(
+                                move |shell, _, _, cx| {
+                                    shell.set_message_width(width, cx);
+                                },
+                            ))
+                        }),
+                ),
+            ),
         );
         rows.push(
             self.settings_row(
@@ -3786,15 +3940,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_settings_field_is_searchable_by_both_localized_labels() {
+        for &field in Field::ALL {
+            for locale in Locale::OPTIONS {
+                let label = field.label(locale);
+                let results = search_destinations(label);
+                assert!(
+                    results.first().is_some_and(|result| {
+                        result.field == Some(field) && result.section == field.details().section
+                    }),
+                    "expected the field for {label:?} first"
+                );
+                assert_eq!(
+                    results
+                        .iter()
+                        .filter(|result| result.field == Some(field))
+                        .count(),
+                    1,
+                    "expected one search result for {label:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn settings_search_matches_aliases_and_prioritizes_exact_names() {
         let cases = [
             ("语言", Section::General, Some(Field::Language)),
             ("LANGUAGE", Section::General, Some(Field::Language)),
             ("locale", Section::General, Some(Field::Language)),
+            #[cfg(target_os = "macos")]
+            ("后台模式", Section::General, Some(Field::BackgroundMode)),
+            #[cfg(target_os = "macos")]
+            ("headless", Section::General, Some(Field::BackgroundMode)),
             ("简体中文", Section::General, Some(Field::Language)),
             ("English", Section::General, Some(Field::Language)),
             ("通知", Section::Notifications, None),
             ("FONT SIZE", Section::Appearance, Some(Field::FontSize)),
+            (
+                "消息区域宽度",
+                Section::Appearance,
+                Some(Field::MessageWidth),
+            ),
+            ("chat width", Section::Appearance, Some(Field::MessageWidth)),
             ("海湾蓝", Section::Appearance, Some(Field::Theme)),
             ("REDDIT", Section::Appearance, Some(Field::Theme)),
             ("API KEY", Section::Configuration, None),
@@ -3852,15 +4040,12 @@ mod tests {
             ),
             ("代码行号", Section::Appearance, Some(Field::CodeNumbers)),
             ("全部展开", Section::Appearance, Some(Field::ToolActivity)),
-            ("高级设置", Section::Advanced, None),
-            (
-                "SETTINGS JSON",
-                Section::Advanced,
-                Some(Field::SettingsFile),
-            ),
+            ("高级编辑", Section::General, Some(Field::SettingsFile)),
+            ("高级设置", Section::General, Some(Field::SettingsFile)),
+            ("SETTINGS JSON", Section::General, Some(Field::SettingsFile)),
             (
                 "gpui-settings.json",
-                Section::Advanced,
+                Section::General,
                 Some(Field::SettingsFile),
             ),
             ("自动更新", Section::About, Some(Field::AppUpdate)),

@@ -64,11 +64,6 @@ fn validate_request(request: &PortalInstall) -> Result<(), WorkspaceError> {
             "expected exact package name, semantic version and HTTPS GitHub owner/repository",
         ));
     }
-    if request.kind == Some(NativeKind::Skill) {
-        return Err(invalid(
-            "the portal installer supports Package and native extensions",
-        ));
-    }
     Ok(())
 }
 fn catalog_query(query: &PortalQuery) -> Result<Vec<(&'static str, String)>, WorkspaceError> {
@@ -249,16 +244,20 @@ fn installer(
 fn package_manifest_url(base: Url, request: &PortalInstall) -> Url {
     let repo = repository(&request.repository).expect("validated portal repository");
     let (owner, repo) = repo.split_once('/').expect("validated repository slug");
+    let (tag, filename) = if request.kind == Some(NativeKind::Skill) {
+        (
+            format!("v{}", request.version),
+            format!("{}.json", request.name),
+        )
+    } else {
+        (
+            format!("{}-v{}", request.name, request.version),
+            "release.json".into(),
+        )
+    };
     append_path(
         base,
-        &[
-            owner,
-            repo,
-            "releases",
-            "download",
-            &format!("{}-v{}", request.name, request.version),
-            "release.json",
-        ],
+        &[owner, repo, "releases", "download", &tag, &filename],
     )
 }
 
@@ -477,15 +476,38 @@ impl LocalWorkspace {
         project: &str,
         request: PortalInstall,
     ) -> Result<PortalInstallReceipt, WorkspaceError> {
+        self.portal_install_at(Some(project), request).await
+    }
+
+    pub async fn portal_install_global(
+        &self,
+        request: PortalInstall,
+    ) -> Result<PortalInstallReceipt, WorkspaceError> {
+        self.portal_install_at(None, request).await
+    }
+
+    async fn portal_install_at(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+    ) -> Result<PortalInstallReceipt, WorkspaceError> {
         validate_request(&request)?;
-        // Authorize the project before network, staging or process side effects.
-        self.project_service(project)?;
+        // Authorize the target before network, staging or process side effects.
+        match project {
+            Some(project) => {
+                self.project_service(project)?;
+            }
+            None if request.scope == NativeScope::Global => {
+                self.service_for_root(&self.inner.control_root)?;
+            }
+            None => return Err(invalid("node-only installation requires global scope")),
+        }
         let _serial = self.inner.portal_install.lock().await;
         let kind = request.kind.unwrap_or(NativeKind::Extension);
-        let catalog = if kind == NativeKind::Package {
-            "package"
-        } else {
-            "extension"
+        let catalog = match kind {
+            NativeKind::Package => "package",
+            NativeKind::Skill => "skill",
+            NativeKind::Extension => "extension",
         };
         let network = NetworkSettings::for_node();
         let package: PortalPackage =
@@ -498,12 +520,7 @@ impl LocalWorkspace {
                 "portal identity/version changed; refresh and explicitly review again",
             ));
         }
-        if package.build_mode != "prebuilt"
-            || !matches!(
-                (kind, package.kind.as_str()),
-                (NativeKind::Extension, "extension") | (NativeKind::Package, "package")
-            )
-        {
+        if package.build_mode != "prebuilt" || package.kind != catalog {
             return Err(invalid(
                 "portal resource type changed or no prebuilt release is available",
             ));
@@ -511,18 +528,23 @@ impl LocalWorkspace {
         let (stage, source, provenance) = self
             .acquire_portal_release(&request, network.as_ref())
             .await?;
+        // Each skill catalog entry is a versioned Package containing a set of skills.
+        let installed_kind = match kind {
+            NativeKind::Skill | NativeKind::Package => NativeKind::Package,
+            NativeKind::Extension => NativeKind::Extension,
+        };
         let native = self
-            .manage_resource_request(
+            .manage_resource_at(
                 project,
                 NativeManagement::Install {
                     scope: request.scope,
-                    kind,
+                    kind: installed_kind,
                     name: request.name,
                     source: source.to_string_lossy().into_owned(),
                     version: Some(request.version),
                     trusted: true,
                 },
-                kind == NativeKind::Extension,
+                installed_kind == NativeKind::Extension,
             )
             .await?;
         let receipt = PortalInstallReceipt { native, provenance };
@@ -614,12 +636,13 @@ impl LocalWorkspace {
         request: &PortalInstall,
         network: Option<&NetworkSettings>,
     ) -> Result<(PathBuf, PathBuf, Value), WorkspaceError> {
-        let (manifest, cdn) = if request.kind == Some(NativeKind::Package) {
-            let base =
-                required_url("RPI_WORK_PACKAGE_RELEASES_URL").map_err(|error| invalid(&error))?;
-            (Some(package_manifest_url(base, request)), None)
-        } else {
-            (None, extension_cdn(request)?)
+        let (manifest, cdn) = match request.kind {
+            Some(NativeKind::Package | NativeKind::Skill) => {
+                let base = required_url("RPI_WORK_PACKAGE_RELEASES_URL")
+                    .map_err(|error| invalid(&error))?;
+                (Some(package_manifest_url(base, request)), None)
+            }
+            _ => (None, extension_cdn(request)?),
         };
         let root = std::fs::canonicalize(&self.inner.data)
             .map_err(LocalError::from)?
@@ -812,6 +835,41 @@ mod tests {
         receipt["data"]["resource"]["path"] = json!(stage);
         save(&receipt);
         assert!(verified_package(&stage, &req, &manifest).is_err());
+    }
+
+    #[test]
+    fn skill_bundle_uses_its_versioned_release_manifest() {
+        let req = PortalInstall {
+            name: "rpi-skills-rust".into(),
+            repository: "https://github.com/pi-rust/rpi-skills".into(),
+            kind: Some(NativeKind::Skill),
+            ..request()
+        };
+        let manifest = package_manifest_url(Url::parse("https://github.com/").unwrap(), &req);
+        let expected =
+            "https://github.com/pi-rust/rpi-skills/releases/download/v0.3.4/rpi-skills-rust.json";
+        assert_eq!(manifest.as_str(), expected);
+        let command = installer(
+            Path::new("/native/rpi"),
+            Path::new("/owned/stage"),
+            &req,
+            Some(&manifest),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "package",
+                "install",
+                "rpi-skills-rust",
+                "--manifest",
+                expected,
+                "--scope",
+                "global"
+            ]
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ fn fixture(messages: Vec<Value>, events: Vec<Value>) -> Snapshot {
 #[allow(clippy::needless_pass_by_value)] // Fixture frames are built and consumed at each call site.
 fn live(
     identity: &mut MessageIdentity,
-    messages: &mut Vec<Value>,
+    messages: &mut impl MessageHistory,
     projection: &mut RunProjection,
     data: Value,
     seq: u64,
@@ -31,6 +31,36 @@ fn live(
         },
     )
     .unwrap();
+}
+
+#[test]
+fn projection_only_stream_frames_share_history_until_a_message_changes() {
+    let mut messages = Arc::new(vec![
+        json!({"entryId":"prior","role":"user","content":"prior prompt"}),
+    ]);
+    let prior = Arc::clone(&messages);
+    let mut projection = RunProjection::new("fixture");
+    let mut identity = MessageIdentity::default();
+    live(
+        &mut identity,
+        &mut messages,
+        &mut projection,
+        json!({"type":"message_update","eventType":"text_delta","delta":"a","message":{"entryId":"answer","role":"assistant"}}),
+        1,
+    );
+    assert!(Arc::ptr_eq(&messages, &prior));
+    assert_eq!(projection.blocks[0].id(), "answer-text-0");
+
+    live(
+        &mut identity,
+        &mut messages,
+        &mut projection,
+        json!({"type":"message_end","message":{"entryId":"answer","role":"assistant","content":"answer"}}),
+        2,
+    );
+    assert!(!Arc::ptr_eq(&messages, &prior));
+    assert_eq!(prior.len(), 1);
+    assert_eq!(messages[1]["content"], "answer");
 }
 
 #[test]
