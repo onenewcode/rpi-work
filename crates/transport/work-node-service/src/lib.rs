@@ -401,7 +401,9 @@ async fn bind_listener(
         }
     }
     if address.ip().is_loopback() {
-        config.allowed_hosts.push(format!("localhost:{}", address.port()));
+        config
+            .allowed_hosts
+            .push(format!("localhost:{}", address.port()));
     }
     Ok((BoundListener::Tcp(listener), Some(address)))
 }

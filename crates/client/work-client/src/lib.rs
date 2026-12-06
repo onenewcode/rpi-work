@@ -511,8 +511,8 @@ impl WorkClient {
         let http = http.unix_socket(endpoint);
         #[cfg(windows)]
         let http = http.windows_named_pipe(endpoint);
-        let mut client =
-            Self::new(work_core::api::LOCAL_CONTROL_ORIGIN)?.with_local_control(http, capability)?;
+        let mut client = Self::new(work_core::api::LOCAL_CONTROL_ORIGIN)?
+            .with_local_control(http, capability)?;
         client.local_ipc = Some(Arc::from(endpoint));
         Ok(client)
     }
