@@ -93,7 +93,7 @@ pub fn normalize_event(event_type: &str, data: &Value) -> Result<EventKind, Even
         "ui_dialog_request" => Ok(EventKind::AwaitingInput),
         "tool_execution_start" => Ok(EventKind::ToolStarted {
             tool_id: required_string(object, "toolCallId")?,
-            name: string("toolName").unwrap_or("tool").into(),
+            name: string("toolName").unwrap_or_default().into(),
             arguments: value_text(
                 object.and_then(|map| map.get("args").or_else(|| map.get("arguments"))),
             )?,

@@ -363,7 +363,9 @@ impl RunProjection {
                     ..
                 }) = self.find_block_mut(&tool_id)
                 {
-                    *old_name = name;
+                    if !name.trim().is_empty() {
+                        *old_name = name;
+                    }
                     *old_arguments = arguments;
                     *status = ToolStatus::Running;
                 } else {

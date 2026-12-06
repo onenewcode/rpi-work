@@ -763,7 +763,7 @@ fn translate_update(value: &Value, event_id: String) -> Option<WireEvent> {
         "tool_call" => json!({
             "type": "tool_execution_start",
             "toolCallId": update.get("toolCallId").and_then(Value::as_str).unwrap_or(&event_id),
-            "toolName": update.get("title").and_then(Value::as_str).unwrap_or("tool"),
+            "toolName": update.get("title").and_then(Value::as_str),
             "arguments": update.get("rawInput").cloned().unwrap_or(Value::Null),
             "sessionId": session_id
         }),
@@ -950,6 +950,16 @@ mod tests {
         assert_eq!(event.event_type, "message_update");
         assert_eq!(event.data["eventType"], "text_delta");
         assert_eq!(event.data["delta"], "hello");
+    }
+
+    #[test]
+    fn acp_tool_start_uses_the_supplied_title() {
+        let mut value = json!({"params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"tool-1"}}});
+        let unnamed = translate_update(&value, "event-1".into()).expect("event");
+        assert!(unnamed.data["toolName"].is_null());
+        value["params"]["update"]["title"] = json!("Inspect project files");
+        let named = translate_update(&value, "event-2".into()).expect("event");
+        assert_eq!(named.data["toolName"], "Inspect project files");
     }
 
     #[test]

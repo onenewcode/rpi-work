@@ -2775,24 +2775,26 @@ impl Shell {
         })
     }
 
-    fn reply_wait_indicator(&self) -> Div {
+    fn reply_wait_indicator(&self) -> gpui::Stateful<Div> {
         let color = self.palette.muted;
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .mt_3()
-            .child(self.text(self.tr("等待回复", "Waiting for reply"), 13.0, color))
-            .child(div().flex().gap_1().children((0..3_u32).map(|index| {
-                div().size(px(4.0)).rounded_full().bg(color).with_animation(
-                    ("reply-wait-dot", index),
-                    Animation::new(Duration::from_millis(1150)).repeat(),
-                    move |dot, progress| {
-                        let angle = (progress - index as f32 / 3.0) * std::f32::consts::TAU;
-                        dot.opacity(0.55 + 0.45 * angle.cos())
-                    },
-                )
-            })))
+        self.navigation_tooltip(
+            div()
+                .id("reply-wait")
+                .flex()
+                .items_center()
+                .gap_1()
+                .children((0..3_u32).map(|index| {
+                    div().size(px(4.0)).rounded_full().bg(color).with_animation(
+                        ("reply-wait-dot", index),
+                        Animation::new(Duration::from_millis(1150)).repeat(),
+                        move |dot, progress| {
+                            let angle = (progress - index as f32 / 3.0) * std::f32::consts::TAU;
+                            dot.opacity(0.55 + 0.45 * angle.cos())
+                        },
+                    )
+                })),
+            self.tr("等待回复", "Waiting for reply"),
+        )
     }
 
     fn empty_workbench(&self) -> bool {
@@ -2931,13 +2933,21 @@ impl Shell {
         let reading_layout = self.transcript_search_layout(reading_layout, cx);
         let active_find_row = self.transcript_search.active_row();
         let has_messages = !rows.is_empty();
-        let waiting = !browsing && self.waiting_for_reply();
-        // While tools are grouped, keep the progress in the same summary across
-        // tool completion and the next model step, without shifting the transcript.
-        let waiting_in_group = waiting
-            && !self.preferences.expand_tool_activity
-            && matches!(rows.last(), Some(Row::Activity { .. }));
-        let waiting = waiting && !waiting_in_group && !self.tool_timings.any_running();
+        let streaming_reply = self.frame.as_ref().is_some_and(|frame| {
+            frame.projection.phase == RunPhase::Text
+                && matches!(rows.last(), Some(Row::Assistant { source, .. }) if !source.trim().is_empty())
+        });
+        let waiting = !browsing && self.waiting_for_reply() && !streaming_reply;
+        let tail_activity = match rows.last() {
+            Some(Row::Activity { items, .. }) => items.as_slice(),
+            _ => &[],
+        };
+        let waiting_in_group =
+            waiting && !self.preferences.expand_tool_activity && !tail_activity.is_empty();
+        let visible_tool_running = tail_activity.iter().any(
+            |item| matches!(item, ActivityItem::Tool { block, .. } if block.status == "running"),
+        );
+        let waiting = waiting && !waiting_in_group && !visible_tool_running;
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let tail_finished = context.map_or_else(
             || {
@@ -3220,7 +3230,16 @@ impl Shell {
                                     )
                             },
                         )
-                        .when(waiting, |column| column.child(self.reply_wait_indicator()))
+                        .when(waiting, |column| {
+                            column.child(
+                                div()
+                                    .h(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .px(px(4.0))
+                                    .child(self.reply_wait_indicator()),
+                            )
+                        })
                         .when(
                             (context.is_some() || !browsing && self.load_error.is_none())
                                 && !has_messages
@@ -3344,17 +3363,35 @@ impl Shell {
         )
     }
 
-    fn tool_activity_marker(&self) -> impl IntoElement {
-        div()
-            .size(px(6.0))
-            .rounded_full()
-            .bg(self.palette.info)
-            .flex_none()
-            .with_animation(
-                "tool-activity-marker",
-                Animation::new(Duration::from_millis(1200)).repeat(),
-                |dot, progress| dot.opacity(0.6 + 0.4 * (progress * std::f32::consts::TAU).cos()),
-            )
+    fn tool_state_icon(&self, status: &str, animate: bool) -> gpui::Stateful<Div> {
+        let palette = self.palette;
+        let (shape, color, label) = match status {
+            "running" => ("spinner", palette.muted, self.tr("运行中", "Running")),
+            "completed" => ("check", palette.success, self.tr("已完成", "Completed")),
+            "failed" => ("circle-alert", palette.danger, self.tr("失败", "Failed")),
+            "cancelled" => ("x", palette.warning, self.tr("已取消", "Cancelled")),
+            _ => (
+                "info",
+                palette.muted,
+                self.tr("结果未观察", "Result unavailable"),
+            ),
+        };
+        let mark = icon(shape, 14.0, color);
+        let slot = div().id("tool-status").size(px(14.0)).flex_none();
+        let slot = if status == "running" && animate {
+            slot.child(mark.with_animation(
+                "tool-running-spinner",
+                Animation::new(Duration::from_millis(800)).repeat(),
+                |ring, progress| {
+                    ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        progress * std::f32::consts::TAU,
+                    )))
+                },
+            ))
+        } else {
+            slot.child(mark)
+        };
+        self.navigation_tooltip(slot, label)
     }
 
     fn activity_disclosure(
@@ -3477,58 +3514,41 @@ impl Shell {
         let palette = self.palette;
         let open = self.reading.is_open(self.session, key, false);
         let thinking_key = format!("{key}/thinking");
-        let mut tools = 0;
-        let mut failed = 0;
-        let mut running = 0;
-        let mut running_timing = None;
-        let mut reads = false;
-        let mut lists = false;
-        let mut searches = false;
-        let mut commands = false;
-        for item in items {
-            if let ActivityItem::Tool { block, .. } = item {
-                tools += 1;
-                reads |= tool_display::is_read(&block.name);
-                lists |= tool_display::is_list(&block.name);
-                searches |= tool_display::is_search(&block.name);
-                commands |= tool_display::is_shell(&block.name);
-                failed += usize::from(block.status == "failed");
-                if let Some(timing @ tool_timing::ToolTiming::Running(_)) =
-                    timing.and_then(|timing| timing.get(&block.id))
-                {
-                    running += 1;
-                    running_timing = Some(timing);
-                }
-            }
-        }
-        let notes = items.len() - tools;
-        let show_notes = tools == 0 || self.reading.is_open(self.session, &thinking_key, false);
-        let actions: Vec<_> = [
-            (reads, self.tr("读取文件", "Read files")),
-            (lists, self.tr("列出文件", "List files")),
-            (searches, self.tr("搜索", "Search")),
-            (commands, self.tr("运行命令", "Run command")),
-        ]
-        .into_iter()
-        .filter_map(|(present, action)| present.then_some(action))
-        .collect();
-        let label = match (tools, actions.is_empty()) {
-            (0, _) => self.tr("思考过程", "Reasoning").to_owned(),
-            (_, true) => format!("{tools} 次工具调用"),
-            _ => actions.join(" · "),
-        };
-        let summary_icon = if reads || lists {
-            "folder"
-        } else if searches {
-            "search"
-        } else if commands {
-            "terminal-square"
+        let tools: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ActivityItem::Tool { block, .. } => Some(block),
+                ActivityItem::Note { .. } => None,
+            })
+            .collect();
+        let has_notes = tools.len() < items.len();
+        let show_notes =
+            tools.is_empty() || self.reading.is_open(self.session, &thinking_key, false);
+        let status = ["running", "failed", "cancelled", "unknown", "completed"]
+            .into_iter()
+            .find(|status| tools.iter().any(|tool| tool.status == *status));
+        let running = status == Some("running");
+        let label = if tools.is_empty() {
+            self.tr("思考过程", "Reasoning").to_owned()
         } else {
-            "list-checks"
+            let mut seen = HashSet::new();
+            tools
+                .iter()
+                .filter(|tool| !running || tool.status == "running")
+                .map(|tool| tool.name.as_str())
+                .filter(|name| seen.insert(*name))
+                .collect::<Vec<_>>()
+                .join(" · ")
         };
-        let elapsed = running_timing
-            .filter(|_| running == 1)
-            .and_then(|timing| timing.elapsed(Instant::now()));
+        let now = Instant::now();
+        let elapsed = timing.filter(|_| !tools.is_empty()).and_then(|timing| {
+            tools
+                .iter()
+                .try_fold(Duration::ZERO, |total, tool| {
+                    Some(total + timing.get(&tool.id)?.duration(now)?)
+                })
+                .map(tool_timing::format_elapsed)
+        });
         div()
             .id(SharedString::from(key.to_owned()))
             .w_full()
@@ -3537,8 +3557,20 @@ impl Shell {
             .gap_1()
             .child(
                 self.activity_disclosure("activity-summary", key, open, cx)
-                    .child(icon(summary_icon, 14.0, palette.muted).flex_none())
-                    .child(self.text(label, 13.0, palette.muted).min_w_0().truncate())
+                    .child(icon("list-checks", 14.0, palette.muted).flex_none())
+                    .child(self.text(label, 13.0, palette.text).min_w_0().truncate())
+                    .when_some(status, |button, status| {
+                        button.child(self.tool_state_icon(
+                            status,
+                            timing.is_some_and(|timing| timing.any_running()),
+                        ))
+                    })
+                    .when_some(elapsed, |button, elapsed| {
+                        button.child(self.text(elapsed, 11.0, palette.muted).flex_none())
+                    })
+                    .when(waiting && !running, |button| {
+                        button.child(self.reply_wait_indicator())
+                    })
                     .child(
                         icon(
                             if open {
@@ -3550,26 +3582,7 @@ impl Shell {
                             palette.muted,
                         )
                         .flex_none(),
-                    )
-                    .when(waiting || running > 0, |button| {
-                        button
-                            .child(self.tool_activity_marker())
-                            .child(self.text(
-                                if running > 0 {
-                                    format!("{running} {}", self.tr("项运行中", "running"))
-                                } else {
-                                    self.tr("等待回复", "Waiting for reply").to_owned()
-                                },
-                                11.0,
-                                palette.muted,
-                            ))
-                            .when_some(elapsed, |button, elapsed| {
-                                button.child(self.text(elapsed, 11.0, palette.muted))
-                            })
-                    })
-                    .when(failed > 0 && !open, |button| {
-                        button.child(self.text(format!("{failed} 项失败"), 11.0, palette.danger))
-                    }),
+                    ),
             )
             .when(open, |group| {
                 group.child(
@@ -3583,7 +3596,7 @@ impl Shell {
                         .pl(px(12.0))
                         .border_l_1()
                         .border_color(palette.line)
-                        .when(tools > 0 && notes > 0, |details| {
+                        .when(!tools.is_empty() && has_notes, |details| {
                             details.child(
                                 self.activity_disclosure(
                                     "thinking-summary",
@@ -3655,93 +3668,18 @@ impl Shell {
         let shell_tool = tool_display::is_shell(name);
         let read_tool = tool_display::is_read(name);
         let completed = *status == "completed";
-        let (row_icon, preview) = if shell_tool {
-            (
-                "terminal-square",
-                if target.is_empty() {
-                    self.tr("运行命令", "Run command")
-                } else {
-                    &target
-                }
-                .to_owned(),
-            )
-        } else if read_tool {
-            let action = if completed {
-                self.tr("已读取", "Read")
-            } else {
-                self.tr("读取", "Read")
-            };
-            let file = target.rsplit(['/', '\\']).next().unwrap_or(&target);
-            ("file-text", format!("{action} {file}"))
-        } else if tool_display::is_list(name) {
-            let action = if completed {
-                self.tr("已列出文件", "Listed files")
-            } else {
-                self.tr("列出文件", "List files")
-            };
-            ("folder", format!("{action} {target}"))
-        } else if tool_display::is_search(name) {
-            let action = if completed {
-                self.tr("已搜索", "Searched")
-            } else {
-                self.tr("搜索", "Search")
-            };
-            ("search", format!("{action} {target}"))
-        } else {
-            ("settings", format!("{name} {target}"))
-        };
         let context = self.user_history.context.as_deref();
         let history = context.map_or(&self.transcript_history, |page| &page.messages);
         let timing = context
             .is_none()
             .then(|| self.tool_timings.get(&block.id))
             .flatten();
-        let running = matches!(timing, Some(tool_timing::ToolTiming::Running(_)));
+        let running = *status == "running";
+        let animate = matches!(timing, Some(tool_timing::ToolTiming::Running(_)));
         let has_output = !output.trim().is_empty() || !attachments.is_empty();
-        let leading = div().id("tool-leading-icon").size(px(14.0)).flex_none();
-        let leading = match (running, *status) {
-            (true, _) => self.navigation_tooltip(
-                leading.child(icon("spinner", 14.0, palette.muted).with_animation(
-                    "tool-running-spinner",
-                    Animation::new(Duration::from_millis(800)).repeat(),
-                    |ring, progress| {
-                        ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
-                            progress * std::f32::consts::TAU,
-                        )))
-                    },
-                )),
-                self.tr("运行中", "Running"),
-            ),
-            (false, "failed") => self.navigation_tooltip(
-                leading.child(icon("circle-alert", 14.0, palette.danger)),
-                if shell_tool {
-                    self.tr("命令执行失败", "Command failed")
-                } else {
-                    self.tr("失败", "Failed")
-                },
-            ),
-            (false, "cancelled") => self.navigation_tooltip(
-                leading.child(icon("x", 14.0, palette.warning)),
-                self.tr("已取消", "Cancelled"),
-            ),
-            _ => leading.child(icon(row_icon, 14.0, palette.muted)),
-        };
-        let result_mark = match (running, *status) {
-            (true, _) | (false, "failed" | "cancelled") => None,
-            (false, "completed") => {
-                Some(("check", palette.success, self.tr("已完成", "Completed")))
-            }
-            (false, _) => Some((
-                "info",
-                palette.muted,
-                if has_output {
-                    self.tr("状态未确认", "Status unconfirmed")
-                } else {
-                    self.tr("结果未观察", "Result unavailable")
-                },
-            )),
-        };
-        let elapsed = timing.and_then(|timing| timing.elapsed(Instant::now()));
+        let elapsed = timing
+            .and_then(|timing| timing.duration(Instant::now()))
+            .map(tool_timing::format_elapsed);
         let empty_result = !running && matches!(*status, "completed" | "failed") && !has_output;
         let expandable = has_output || empty_result || !matches!(arguments.trim(), "" | "{}");
         let detail = (open && expandable).then(|| {
@@ -3875,28 +3813,20 @@ impl Shell {
                         let hover = palette.hover;
                         move |button| button.bg(hover)
                     })
-                    .child(leading)
+                    .child(self.tool_state_icon(status, animate))
                     .child(
-                        self.text(preview, 13.0, palette.muted)
+                        self.text(name.clone(), 13.0, palette.text)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        self.text(target, 12.0, palette.muted)
                             .flex_1()
                             .min_w_0()
-                            .line_clamp(1)
                             .truncate(),
                     )
                     .when_some(elapsed, |row, elapsed| {
                         row.child(self.text(elapsed, 11.0, palette.muted).flex_none())
-                    })
-                    .when_some(result_mark, |row, (shape, color, label)| {
-                        row.child(
-                            self.navigation_tooltip(
-                                div()
-                                    .id("tool-result-icon")
-                                    .size(px(12.0))
-                                    .flex_none()
-                                    .child(icon(shape, 12.0, color)),
-                                label,
-                            ),
-                        )
                     })
                     .when(expandable, |row| {
                         row.child(

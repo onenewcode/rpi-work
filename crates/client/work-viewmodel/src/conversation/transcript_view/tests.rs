@@ -543,6 +543,43 @@ fn failed_model_reply_keeps_partial_text_and_reports_the_error_once() {
 }
 
 #[test]
+fn unnamed_calls_are_hidden_and_observed_names_survive_history_merge() {
+    let history = [
+        json!({"role":"assistant","entryId":"a","content":[
+            {"type":"toolCall","id":"call"},
+            {"type":"toolCall","id":"unnamed","name":"  "},
+            {"type":"toolCall","id":"named-by-result"},
+            {"type":"text","text":"reply"}
+        ]}),
+        json!({"role":"toolResult","toolCallId":"named-by-result","toolName":"vendor.inspect","isError":false,"content":"result"}),
+    ];
+    let mut block = tool(ToolStatus::Running);
+    let MessageBlock::ToolCall { name, .. } = &mut block else {
+        unreachable!()
+    };
+    name.clear();
+    let unnamed = view(
+        &[],
+        std::slice::from_ref(&block),
+        RunPhase::Tool,
+        PendingRequests::default(),
+    );
+    assert_eq!(unnamed["parts"], json!([]));
+
+    let named = view(
+        &history,
+        &[tool(ToolStatus::Running)],
+        RunPhase::Tool,
+        PendingRequests::default(),
+    );
+    let items = named["parts"][0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["block"]["name"], "bash");
+    assert_eq!(items[1]["block"]["name"], "vendor.inspect");
+    assert_eq!(named["parts"][1]["text"], "reply");
+}
+
+#[test]
 fn tool_summary_keeps_its_identity_and_progress_when_history_takes_ownership() {
     let mut blocks = vec![
         MessageBlock::Thinking {

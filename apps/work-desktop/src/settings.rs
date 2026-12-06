@@ -360,13 +360,6 @@ impl Section {
                     labels: ("下载网络", "Download Network"),
                     terms: "代理 CDN 加速源 镜像 下载网络 gh-proxy GitHub proxy CDN mirror accelerator",
                 },
-                SectionLink {
-                    section: Self::Advanced,
-                    id: "settings-advanced",
-                    glyph: "file-text",
-                    labels: ("高级", "Advanced"),
-                    terms: "高级设置 advanced",
-                },
             ],
         ),
         (
@@ -428,12 +421,25 @@ impl Section {
         ),
     ];
 
-    fn label(self, locale: Locale) -> &'static str {
-        let entry = Self::NAVIGATION
+    const ADVANCED_LINK: SectionLink = SectionLink {
+        section: Self::Advanced,
+        id: "settings-advanced",
+        glyph: "file-text",
+        labels: ("高级", "Advanced"),
+        terms: "高级设置 advanced",
+    };
+
+    fn searchable_links() -> impl Iterator<Item = &'static SectionLink> {
+        Self::NAVIGATION
             .iter()
             .flat_map(|(_, links)| *links)
+            .chain(std::iter::once(&Self::ADVANCED_LINK))
+    }
+
+    fn label(self, locale: Locale) -> &'static str {
+        let entry = Self::searchable_links()
             .find(|entry| entry.section == self)
-            .expect("every settings section has a navigation entry");
+            .expect("every settings section has a link");
         locale.text(entry.labels.0, entry.labels.1)
     }
 
@@ -697,7 +703,7 @@ fn search_destinations(query: &str) -> Vec<Destination> {
             .all(|word| chinese.contains(word) || english.contains(word) || terms.contains(word))
     };
     let mut results = Vec::new();
-    for entry in Section::NAVIGATION.iter().flat_map(|(_, links)| *links) {
+    for entry in Section::searchable_links() {
         let section = entry.section;
         if matches([entry.labels.0, entry.labels.1], entry.terms) {
             results.push(Destination {
@@ -2544,6 +2550,31 @@ impl Shell {
                             shell.set_sidebar_layout(layout, cx);
                         }))
                     })),
+            ),
+            SettingsRow(
+                None,
+                div()
+                    .flex()
+                    .justify_end()
+                    .pt_3()
+                    .child(
+                        self.setting_choice(
+                            "settings-open-advanced",
+                            self.tr("高级设置", "Advanced Settings"),
+                            false,
+                        )
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.select_settings_destination(
+                                Destination {
+                                    section: Section::Advanced,
+                                    field: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
             ),
         ]
     }

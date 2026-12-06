@@ -12,25 +12,20 @@ pub(super) enum ToolTiming {
 }
 
 impl ToolTiming {
-    pub(super) fn elapsed(self, now: Instant) -> Option<String> {
-        let elapsed = match self {
-            Self::Running(start) => now.saturating_duration_since(start?),
-            Self::Finished(elapsed) if elapsed < Duration::from_secs(1) => {
-                return Some(format!("{} ms", elapsed.as_millis().max(1)));
-            }
-            Self::Finished(elapsed) => elapsed,
-        };
-        let seconds = elapsed.as_secs();
-        Some(match seconds {
-            0..60 => format!("{seconds} 秒"),
-            60..3600 => format!("{} 分 {:02} 秒", seconds / 60, seconds % 60),
-            _ => format!(
-                "{} 小时 {:02} 分 {:02} 秒",
-                seconds / 3600,
-                seconds / 60 % 60,
-                seconds % 60
-            ),
-        })
+    pub(super) fn duration(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Running(start) => Some(now.saturating_duration_since(start?)),
+            Self::Finished(elapsed) => Some(elapsed),
+        }
+    }
+}
+
+pub(super) fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
     }
 }
 

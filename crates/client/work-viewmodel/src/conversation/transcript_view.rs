@@ -142,8 +142,12 @@ pub fn present_with_attachments(
             .iter()
             .filter_map(|block| match block {
                 MessageBlock::ToolCall {
-                    id, output, status, ..
-                } => Some((id.as_str(), (output.as_str(), status))),
+                    id,
+                    name,
+                    output,
+                    status,
+                    ..
+                } => Some((id.as_str(), (name.as_str(), output.as_str(), status))),
                 _ => None,
             })
             .collect(),
@@ -251,7 +255,7 @@ fn tagged_reasoning(text: &str, streaming: bool) -> Option<(&str, &str)> {
 }
 
 struct Builder<'a> {
-    live_tools: HashMap<&'a str, (&'a str, &'a ToolStatus)>,
+    live_tools: HashMap<&'a str, (&'a str, &'a str, &'a ToolStatus)>,
     parts: Vec<Part>,
     activity: Vec<ActivityItem>,
     seen_tools: HashSet<String>,
@@ -349,7 +353,7 @@ impl Builder<'_> {
         }
     }
     fn tool(&mut self, block: ToolView) {
-        if self.seen_tools.insert(block.id.clone()) {
+        if !block.name.trim().is_empty() && self.seen_tools.insert(block.id.clone()) {
             self.activity.push(ActivityItem::Tool {
                 key: format!("tool/{}", block.id),
                 block,
@@ -414,20 +418,27 @@ impl Builder<'_> {
                     };
                     let result = results.get(call).copied();
                     let live = self.live_tools.get(call).copied();
+                    let Some(name) = [
+                        value.get("name").and_then(Value::as_str),
+                        live.map(|(name, _, _)| name),
+                        result
+                            .and_then(|(_, result)| result.get("toolName").and_then(Value::as_str)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|name| !name.trim().is_empty()) else {
+                        continue;
+                    };
                     let status = result
                         .and_then(|(_, result)| result.get("isError"))
                         .and_then(Value::as_bool)
                         .map_or_else(
-                            || live.map_or("unknown", |(_, status)| tool_status(status)),
+                            || live.map_or("unknown", |(_, _, status)| tool_status(status)),
                             |is_error| if is_error { "failed" } else { "completed" },
                         );
                     self.tool(ToolView {
                         id: call.into(),
-                        name: value
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("未提供工具名称")
-                            .into(),
+                        name: name.into(),
                         arguments: value
                             .get("arguments")
                             .or_else(|| value.get("input"))
@@ -436,7 +447,7 @@ impl Builder<'_> {
                                     .map_or_else(|| args.to_string(), str::to_owned)
                             }),
                         output: result.map_or_else(
-                            || live.map_or(String::new(), |(output, _)| output.to_owned()),
+                            || live.map_or(String::new(), |(_, output, _)| output.to_owned()),
                             |(_, result)| self.public_text(&result["content"], "tool"),
                         ),
                         status,

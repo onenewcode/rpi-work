@@ -140,6 +140,32 @@ fn required_tool_fields_fail_without_echoing_the_event_payload() {
 }
 
 #[test]
+fn missing_tool_name_does_not_replace_an_observed_name() {
+    let mut run = work_core::RunProjection::new("run");
+    for (index, payload) in [
+        json!({"toolCallId":"call"}),
+        json!({"toolCallId":"call","toolName":"vendor.inspect"}),
+        json!({"toolCallId":"call","toolName":null}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = normalize_event("tool_execution_start", &payload).unwrap();
+        if payload["toolName"].is_null() {
+            assert!(matches!(&kind, EventKind::ToolStarted { name, .. } if name.is_empty()));
+        }
+        run.apply(work_core::Event {
+            id: index.to_string(),
+            seq: None,
+            kind,
+        });
+    }
+    assert!(
+        matches!(&run.blocks[..], [work_core::MessageBlock::ToolCall { name, .. }] if name == "vendor.inspect")
+    );
+}
+
+#[test]
 fn connection_end_and_settlement_remain_distinct() {
     assert_eq!(
         normalize_event("ready", &json!({})).unwrap(),
