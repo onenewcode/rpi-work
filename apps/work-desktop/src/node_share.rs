@@ -238,7 +238,7 @@ fn authorization_payload(
     {
         return Err("授权已过期或有效期无效。".into());
     }
-    Ok(serde_json::json!({
+    let authorization = serde_json::json!({
         "v": 2,
         "type": "rpi-work-node-auth",
         "address": address,
@@ -246,8 +246,8 @@ fn authorization_payload(
         "expiresAt": grant.expires_at,
         "nodeId": grant.node_id,
         "certSha256": grant.cert_sha256,
-    })
-    .to_string())
+    });
+    Ok(work_viewmodel::qr::seal(&authorization.to_string()))
 }
 
 impl Shell {
@@ -471,7 +471,13 @@ mod tests {
         let code = Qr::encode(&payload).unwrap();
         assert!(code.0.get_module(0, 0));
         assert!(!code.0.get_module(1, 1));
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let envelope: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(envelope["type"], "rpi-work-qr");
+        assert!(!payload.contains(address));
+        assert!(!payload.contains(&"a".repeat(64)));
+        assert!(!payload.contains("certSha256"));
+        let plaintext = work_viewmodel::qr::open(&payload).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&plaintext).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -484,8 +490,7 @@ mod tests {
                 "certSha256": "b".repeat(64),
             })
         );
-        let encoded = work_viewmodel::qr::seal(&payload);
-        for raw in [&payload, &encoded] {
+        for raw in [&payload, &plaintext] {
             let Ok(NodeCode::Authorization(scanned, code)) = parse_node_code(raw, 60) else {
                 panic!("expected a v2 authorization QR");
             };
