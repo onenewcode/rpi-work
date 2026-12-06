@@ -983,7 +983,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                         CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        project?.name ?? 'RpiWork',
+                                        project?.name ?? 'WorkrPi',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: theme.textTheme.labelMedium

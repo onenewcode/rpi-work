@@ -170,7 +170,7 @@ internal class AndroidUpdates(private val activity: MainActivity) {
 
     private fun openInstaller(file: File): String {
         if (activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus()) {
-            throw UpdateError("请返回 RpiWork 后重试安装。")
+            throw UpdateError("请返回 WorkrPi 后重试安装。")
         }
         if (Build.VERSION.SDK_INT >= 26 && !manager.canRequestPackageInstalls()) {
             activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
