@@ -462,7 +462,7 @@ impl Section {
                     id: "settings-feature-entries",
                     glyph: "settings",
                     labels: ("扩展功能入口", "Extension Feature Visibility"),
-                    terms: "目标模式 goal 功能开关 菜单 Host 模式 域名称 最大会话数 闲置超时 area",
+                    terms: "目标模式 goal 功能开关 菜单 Host 模式 域名称 最大会话数 闲置超时 area native-host",
                 },
                 SectionLink {
                     section: Self::ChatIntegrations,
