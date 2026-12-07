@@ -398,12 +398,21 @@ pub struct Workspace {
 
 pub enum ConnectionOutcome {
     PasswordRequired(AuthState),
+    VerificationCodeRequired,
     Ready(Box<Workspace>),
 }
 
 pub async fn open(
     client: WorkspaceClient,
     password: Option<String>,
+) -> Result<ConnectionOutcome, String> {
+    open_with_code(client, password, None).await
+}
+
+pub async fn open_with_code(
+    client: WorkspaceClient,
+    password: Option<String>,
+    verification_code: Option<String>,
 ) -> Result<ConnectionOutcome, String> {
     with_timeout(async move {
         let descriptor = client.descriptor();
@@ -419,10 +428,16 @@ pub async fn open(
                 authenticated: true,
             }
         } else if let Some(password) = password {
-            client
-                .login(&password)
+            match client
+                .login_with_code(&password, verification_code.as_deref())
                 .await
-                .map_err(|error| format!("登录失败：{error}"))?
+            {
+                Ok(auth) => auth,
+                Err(work_client::ClientError::Api { status, .. }) if status.as_u16() == 428 => {
+                    return Ok(ConnectionOutcome::VerificationCodeRequired);
+                }
+                Err(error) => return Err(format!("登录失败：{error}")),
+            }
         } else {
             let health = client.health().await.map_err(|_| {
                 "连接失败：请检查电脑节点是否启动、节点地址、网络与允许来源。".to_owned()

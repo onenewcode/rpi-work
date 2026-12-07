@@ -105,7 +105,12 @@ async fn authenticate(
     // login itself performs a confirming auth read; one deadline covers both.
     let result = tokio::time::timeout(DEADLINE, async {
         if let Some(password) = password {
-            client.login(password.as_str()).await
+            client
+                .login_with_code(
+                    password.as_str(),
+                    env::var("RPI_WORK_VERIFICATION_CODE").ok().as_deref(),
+                )
+                .await
         } else {
             client.auth().await
         }
@@ -113,6 +118,9 @@ async fn authenticate(
     .await;
     match result {
         Ok(Ok(state)) => Ok(state),
+        Ok(Err(ClientError::Api { status, .. })) if status.as_u16() == 428 => {
+            Err("Set RPI_WORK_VERIFICATION_CODE to a fresh code from your authenticator.".into())
+        }
         Ok(Err(_)) => {
             Err("authentication failed; verify node and password (details omitted)".into())
         }

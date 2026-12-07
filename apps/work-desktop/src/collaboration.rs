@@ -39,6 +39,11 @@ pub(super) struct Panel {
     port_notice: Option<String>,
     sharing_settings_result: Option<Result<&'static str, String>>,
     web_domain_input: Option<Entity<InputState>>,
+    login_code_required: Option<bool>,
+    authenticator_qr: Option<Qr>,
+    enrollment_code: Option<Entity<InputState>>,
+    login_code_task: Option<Task<()>>,
+    enrollment_expiry: Option<Task<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -700,6 +705,11 @@ impl Shell {
         match modal {
             Modal::SharingPassword => {
                 self.collaboration.sharing_settings_result = None;
+                self.collaboration.login_code_required = self
+                    .collaboration
+                    .local
+                    .as_ref()
+                    .and_then(|sharing| sharing.login_code_required);
                 self.collaboration.web_domain_input = self
                     .collaboration
                     .local
@@ -737,6 +747,11 @@ impl Shell {
         }
         self.collaboration.modal = None;
         self.collaboration.web_domain_input = None;
+        self.collaboration.login_code_required = None;
+        self.collaboration.authenticator_qr = None;
+        self.collaboration.enrollment_code = None;
+        self.collaboration.login_code_task = None;
+        self.collaboration.enrollment_expiry = None;
     }
 
     pub(super) fn close_collaboration_modal(
@@ -896,12 +911,38 @@ impl Shell {
         } else {
             None
         };
-        if password.is_empty() && web_public_url.is_none() {
+        let login_code_required = self.login_code_change();
+        if password.is_empty() && web_public_url.is_none() && login_code_required.is_none() {
+            return;
+        }
+        let enrollment_code = self
+            .collaboration
+            .enrollment_code
+            .as_ref()
+            .filter(|_| login_code_required == Some(true))
+            .map(|input| input.read(cx).value().trim().to_owned());
+        if login_code_required == Some(true)
+            && !enrollment_code.as_ref().is_some_and(|code| {
+                code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            self.collaboration.sharing_settings_result = Some(Err(self
+                .tr(
+                    "请输入验证器上的 6 位验证码。",
+                    "Enter the six-digit code from your authenticator.",
+                )
+                .into()));
+            cx.notify();
             return;
         }
         let password_changed = !password.is_empty();
         let password = password_changed.then(|| std::mem::take(&mut self.search.buffer.text));
-        let read = node.save_sharing_settings(password, web_public_url.clone());
+        let read = node.save_sharing_settings(
+            password,
+            web_public_url.clone(),
+            login_code_required,
+            enrollment_code,
+        );
         self.search.clear();
         self.collaboration.sharing_settings_result = None;
         self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
@@ -916,7 +957,18 @@ impl Shell {
                         return Err(shell.tr("节点未能确认公网域名，请刷新后核对。", "The node could not confirm the public domain. Refresh to check it.").into());
                     }
                     let restart = web_public_url.is_some() && status.is_some_and(|status| status.restart_required);
+                    if login_code_required.is_some() && sharing.login_code_required != login_code_required {
+                        return Err(shell.tr("节点未能确认验证码设置。", "The node could not confirm the verification setting.").into());
+                    }
                     shell.collaboration.local = Some(sharing);
+                    if login_code_required.is_some() {
+                        shell.collaboration.authenticator_qr = None;
+                        shell.collaboration.enrollment_code = None;
+                        shell.collaboration.enrollment_expiry = None;
+                    }
+                    if login_code_required.is_some() && web_public_url.is_none() && !password_changed {
+                        return Ok(shell.tr("验证码设置已保存。", "Verification setting saved."));
+                    }
                     Ok(match (password_changed, restart) {
                         (true, true) => shell.tr("新密码已生效。域名将在本机节点重启后生效。", "The new password is active. The domain takes effect after the local node restarts."),
                         (true, false) => shell.tr("新密码已生效。", "The new password is active."),
@@ -924,6 +976,55 @@ impl Shell {
                         (false, false) => shell.tr("域名已保存。", "The domain was saved."),
                     })
                 }));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn login_code_change(&self) -> Option<bool> {
+        let saved = self
+            .collaboration
+            .local
+            .as_ref()
+            .and_then(|sharing| sharing.login_code_required);
+        self.collaboration
+            .login_code_required
+            .filter(|required| Some(*required) != saved)
+    }
+
+    fn begin_two_factor_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self.node.as_ref() else {
+            return;
+        };
+        let issue = node.begin_two_factor_setup();
+        self.collaboration.authenticator_qr = None;
+        self.collaboration.enrollment_expiry = None;
+        self.collaboration.enrollment_code = Some(cx.new(|cx| InputState::new(window, cx)));
+        self.collaboration.sharing_settings_result = None;
+        self.collaboration.login_code_task = Some(cx.spawn(async move |this, cx| {
+            let result = issue
+                .await
+                .unwrap_or_else(|_| Err("无法绑定验证器".into()))
+                .and_then(|uri| Qr::encode(&uri).map_err(|_| "无法生成验证器二维码".into()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.login_code_task = None;
+                match result {
+                    Ok(qr) => {
+                        shell.collaboration.authenticator_qr = Some(qr);
+                        let timer = cx.background_executor().timer(Duration::from_secs(300));
+                        shell.collaboration.enrollment_expiry =
+                            Some(cx.spawn(async move |this, cx| {
+                                timer.await;
+                                let _ = this.update(cx, |shell, cx| {
+                                    shell.collaboration.authenticator_qr = None;
+                                    shell.collaboration.enrollment_code = None;
+                                    cx.notify();
+                                });
+                            }));
+                    }
+                    Err(error) => shell.collaboration.sharing_settings_result = Some(Err(error)),
+                }
                 cx.notify();
             });
         }));
@@ -947,7 +1048,13 @@ impl Shell {
                     && web_domain_origin(input.read(cx).value().as_ref())
                         .map_or(true, |origin| origin != status.configured)
             });
-        let can_save = !busy && (!self.search.buffer.text.is_empty() || changed);
+        let requires_enrollment = self.login_code_change() == Some(true);
+        let can_save = !busy
+            && (!requires_enrollment || panel.authenticator_qr.is_some())
+            && (!self.search.buffer.text.is_empty()
+                || changed
+                || self.login_code_change().is_some());
+        let can_issue = !busy && panel.login_code_task.is_none();
         div()
             .flex()
             .flex_col()
@@ -960,9 +1067,42 @@ impl Shell {
                 13.0,
                 palette.muted,
             ))
-            .child(div().flex().items_center().w_full().min_w_0().h(px(34.0)).px_2()
-                .rounded(px(7.0)).border_1().border_color(palette.line)
-                .child(self.search_input_element(cx)))
+            .child(
+                div().flex().flex_col().gap_1().min_w_0()
+                    .child(self.text(self.tr("新共享密码", "New shared password"), 13.0, palette.text))
+                    .child(
+                        div().flex().items_center().min_w_0().h(px(34.0)).px_2()
+                            .rounded(px(7.0)).border_1().border_color(palette.line)
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|shell, _, window, _| {
+                                shell.search.focus.focus(window);
+                            }))
+                            .child(self.search_input_element(cx)),
+                    ),
+            )
+            .when_some(panel.login_code_required, |body, required| {
+                body.child(div().flex().flex_col().gap_2()
+                    .child(self.setting_choice("require-login-code", self.tr("启用两步验证（2FA）", "Enable Two-Factor Authentication"), required)
+                        .when(can_issue, |choice| choice.on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.collaboration.login_code_required = Some(!required);
+                            if shell.login_code_change() == Some(true) && shell.collaboration.authenticator_qr.is_none() {
+                                shell.begin_two_factor_setup(window, cx);
+                            }
+                            cx.notify();
+                        }))))
+                    .when(required, |group| group.child(self.text(self.tr(
+                        "设备密码登录需输入验证器的动态验证码。WorkrPi 扫码授权照常使用。",
+                        "Device password sign-in requires an authenticator code. WorkrPi QR authorization works as usual.",
+                    ), 12.0, palette.muted)))
+                    .when(requires_enrollment, |group| group
+                        .when_some(panel.authenticator_qr.as_ref().zip(panel.enrollment_code.as_ref()), |group, (qr, input)| group
+                            .child(qr.element(px(176.0)))
+                            .child(self.text(self.tr("用验证器扫描此码，输入当前 6 位验证码后保存。", "Scan this QR code in your authenticator, then enter its six-digit code and save."), 12.0, palette.muted))
+                            .child(Input::new(input).disabled(busy)))
+                        .when(panel.authenticator_qr.is_none(), |group| group.child(
+                            self.dialog_button("issue-login-code", self.tr("生成绑定二维码", "Generate Setup QR Code"), can_issue, false)
+                                .when(can_issue, |button| button.on_click(cx.listener(|shell, _, window, cx| shell.begin_two_factor_setup(window, cx)))))))
+                )
+            })
             .when_some(panel.web_domain_input.as_ref().zip(status), |body, (input, status)| {
                 let guidance = if status.overridden {
                     self.tr("公网地址由环境变量 RPI_WORK_WEB_PUBLIC_URL 指定。", "The public address is set by RPI_WORK_WEB_PUBLIC_URL.")

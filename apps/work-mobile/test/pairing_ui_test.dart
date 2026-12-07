@@ -141,16 +141,26 @@ void main() {
         WorkMobileApp(
           home: ConnectScreen(
             connect: (_, _) async => fail('Unexpected QR login.'),
-            login: (address, username, secret, isCurrent) async {
-              expect(
-                (address, username, secret),
-                (_origin, 'work', ' example '),
-              );
-              expect(isCurrent(), isTrue);
-              if (++logins == 1) {
-                throw const NodeException('请检查共享密码。', status: 401);
-              }
-            },
+            login:
+                (address, username, secret, verificationCode, isCurrent) async {
+                  expect(
+                    (address, username, secret),
+                    (_origin, 'work', ' example '),
+                  );
+                  expect(isCurrent(), isTrue);
+                  if (++logins == 1) {
+                    expect(verificationCode, isNull);
+                    throw const NodeException('请检查共享密码。', status: 401);
+                  }
+                  if (logins == 2) {
+                    expect(verificationCode, isNull);
+                    throw const NodeException(
+                      'Enter a fresh code from your authenticator.',
+                      status: 428,
+                    );
+                  }
+                  expect(verificationCode, '043218');
+                },
           ),
         ),
       );
@@ -192,6 +202,13 @@ void main() {
       await tester.tap(submit);
       await tester.pumpAndSettle();
       expect(logins, 2);
+      final code = find.widgetWithText(TextFormField, '动态验证码');
+      await tester.ensureVisible(code);
+      await tester.enterText(code, '043218');
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(logins, 3);
       expect(address, findsNothing);
     },
   );
@@ -205,7 +222,7 @@ void main() {
       WorkMobileApp(
         home: ConnectScreen(
           connect: (_, _) async => fail('Unexpected QR login.'),
-          login: (_, _, _, isCurrent) async {
+          login: (_, _, _, _, isCurrent) async {
             current = isCurrent;
             await request.future;
           },

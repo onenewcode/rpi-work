@@ -13,6 +13,7 @@ pub use mobile_tls::MobileTlsIdentity;
 pub(crate) use work_http_runtime::access;
 pub(crate) use work_http_runtime::security;
 pub use work_http_runtime::security::PasswordVerifier;
+pub use work_http_runtime::totp::Totp;
 pub use work_http_runtime::{QrAuthorization, SharingControl, public_address, random_secret};
 
 #[derive(Clone)]
@@ -60,7 +61,7 @@ impl HttpServer {
     /// # Errors
     /// Returns an error for invalid configuration, unavailable assets or bind failure.
     pub fn start(workspace: Arc<LocalWorkspace>, config: ServerConfig) -> Result<Self, String> {
-        Self::start_inner(workspace, config, None, None, false, None)
+        Self::start_inner(workspace, config, None, None, false, None, None)
     }
     /// A separately controlled browser entrance over the same workspace owner.
     /// Disabled Web access also blocks static assets and hosted-entry discovery.
@@ -81,7 +82,7 @@ impl HttpServer {
         {
             return Err("Work Web 资源不完整，缺少 index.html".into());
         }
-        Self::start_inner(workspace, config, None, digest, true, None)
+        Self::start_inner(workspace, config, None, digest, true, None, None)
     }
     /// Start public transport using a saved password verifier.
     ///
@@ -92,7 +93,19 @@ impl HttpServer {
         config: ServerConfig,
         digest: [u8; 32],
     ) -> Result<Self, String> {
-        Self::start_inner(workspace, config, None, Some(digest), false, None)
+        Self::start_inner(workspace, config, None, Some(digest), false, None, None)
+    }
+    /// Start public collaboration with the owner's policy already installed.
+    ///
+    /// # Errors
+    /// Returns an error if the listener cannot bind or initialize.
+    pub fn start_collaboration(
+        workspace: Arc<LocalWorkspace>,
+        config: ServerConfig,
+        digest: Option<[u8; 32]>,
+        sharing: SharingControl,
+    ) -> Result<Self, String> {
+        Self::start_inner(workspace, config, None, digest, false, None, Some(sharing))
     }
     /// Private parent/client entrance to the SAME owner. Public sharing policy
     /// cannot disable this listener or grant its component privileges.
@@ -114,6 +127,7 @@ impl HttpServer {
             Some((capability, None)),
             None,
             false,
+            None,
             None,
         )
     }
@@ -137,6 +151,7 @@ impl HttpServer {
             None,
             false,
             None,
+            None,
         )
     }
     /// Start the App HTTPS entrance with its own credentials and pairing tickets.
@@ -157,7 +172,8 @@ impl HttpServer {
             None,
             digest,
             false,
-            Some((sharing, identity)),
+            Some(identity),
+            Some(sharing),
         )
     }
     #[allow(clippy::too_many_lines)] // Listener setup retains one cleanup owner.
@@ -167,7 +183,8 @@ impl HttpServer {
         control: Option<(String, Option<PathBuf>)>,
         password_digest: Option<[u8; 32]>,
         web_entrance: bool,
-        mobile_tls: Option<(SharingControl, MobileTlsIdentity)>,
+        mobile_identity: Option<MobileTlsIdentity>,
+        sharing: Option<SharingControl>,
     ) -> Result<Self, String> {
         if config.password.is_empty() && password_digest.is_none() {
             return Err("HTTP password must not be empty".into());
@@ -184,11 +201,8 @@ impl HttpServer {
             }
             config.assets = Some(root);
         }
-        let sharing = mobile_tls.as_ref().map_or_else(
-            || SharingControl::new(control.is_some() || config.allow_sharing),
-            |(sharing, _)| sharing.clone(),
-        );
-        let mobile_identity = mobile_tls.map(|(_, identity)| identity);
+        let sharing = sharing
+            .unwrap_or_else(|| SharingControl::new(control.is_some() || config.allow_sharing));
         let access = sharing.clone();
         let pairing = Arc::new(access::Pairing::new(config.node_id.clone()));
         let pairing_state = pairing.clone();

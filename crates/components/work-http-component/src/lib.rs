@@ -41,6 +41,13 @@ pub fn bundle() -> Result<Bundle, String> {
                     },
                 ),
                 (
+                    "begin-two-factor-setup".into(),
+                    Action {
+                        capability: "node.sharing.two-factor-setup".into(),
+                        local_only: true,
+                    },
+                ),
+                (
                     "configure".into(),
                     Action {
                         capability: "node.sharing.configure".into(),
@@ -105,6 +112,8 @@ pub struct Snapshot {
     pub restart_required: bool,
     #[serde(default)]
     pub discovery_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_code_required: Option<bool>,
     #[serde(default)]
     pub web_port: Option<WebPort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +164,8 @@ impl Default for Configuration {
 pub struct Configure {
     pub configuration: Option<Configuration>,
     pub new_password: Option<String>,
+    pub login_code_required: Option<bool>,
+    pub enrollment_code: Option<String>,
     /// Omitted preserves the setting. An empty string clears the saved domain.
     pub web_public_url: Option<String>,
 }
@@ -203,6 +214,9 @@ pub trait RemoteAccessOwner: Send + Sync {
     fn configure(&self, _request: Configure) -> Result<(), String> {
         Err("Configuration is unavailable".into())
     }
+    fn begin_two_factor_setup(&self) -> Result<String, String> {
+        Err("节点不支持连接验证码".into())
+    }
     fn issue_authorization(&self) -> Result<Authorization, String> {
         Err("Authorization is unavailable".into())
     }
@@ -218,6 +232,19 @@ pub fn register(
     let read = owner.clone();
     let authorize = owner.clone();
     let authorize_app = owner.clone();
+    let login_code = owner.clone();
+    host.register_capability(
+        "node.sharing.two-factor-setup",
+        true,
+        std::sync::Arc::new(move |args, _| {
+            if !args.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err("验证码请求参数无效".into());
+            }
+            Ok(serde_json::Value::String(
+                login_code.begin_two_factor_setup()?,
+            ))
+        }),
+    )?;
     let configure = owner.clone();
     let web = owner.clone();
     let discovery = owner.clone();

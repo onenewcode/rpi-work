@@ -184,12 +184,14 @@ class _WorkHomeState extends State<WorkHome> {
     String address,
     String username,
     String password,
+    String? verificationCode,
     bool Function() isCurrent,
   ) async {
     final node = await WorkNode.login(
       address,
       username,
       password,
+      verificationCode: verificationCode,
       isCurrent: isCurrent,
     );
     _acceptNode(node, isCurrent);
@@ -295,12 +297,13 @@ class _WorkHomeState extends State<WorkHome> {
       avoidKeyboard: true,
       builder: (_) => NodeLoginForm(
         address: node.origin,
-        login: (address, username, secret, isCurrent) async {
+        login: (address, username, secret, verificationCode, isCurrent) async {
           bool current() => mounted && identical(_node, node) && isCurrent();
           final authorized = await WorkNode.login(
             address,
             username,
             secret,
+            verificationCode: verificationCode,
             isCurrent: current,
             expectedNodeId: node.nodeId,
           );

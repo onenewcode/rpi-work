@@ -195,8 +195,21 @@ async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
     let stalled = TcpStream::connect(mobile.address()).await.unwrap();
     let main_login = post(&plaintext, &main_origin, AUTH, login.clone()).await;
     let main_cookie = auth_cookie(&main_login, false);
-    let mobile_login = post(&client, &mobile_origin, AUTH, login).await;
+    let mobile_login = post(&client, &mobile_origin, AUTH, login.clone()).await;
     auth_cookie(&mobile_login, true);
+    sharing.set_totp(Some(work_node_service::Totp::new([11; 20])));
+    for (http, origin) in [(&plaintext, &main_origin), (&client, &mobile_origin)] {
+        assert_eq!(
+            post(http, origin, AUTH, login.clone()).await.status(),
+            StatusCode::PRECONDITION_REQUIRED
+        );
+        let mut malformed = login.clone();
+        malformed["verificationCode"] = json!("not-a-code");
+        assert_eq!(
+            post(http, origin, AUTH, malformed).await.status(),
+            StatusCode::PRECONDITION_REQUIRED
+        );
+    }
     let ticket = mobile.issue_qr_authorization().unwrap();
     let redeem = json!({"ticket": ticket.ticket});
     assert_eq!(

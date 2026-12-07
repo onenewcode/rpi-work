@@ -257,9 +257,9 @@ class _ConnectScreenState extends State<ConnectScreen>
       englishTitle: 'Sign in with username and password',
       avoidKeyboard: true,
       builder: (_) => NodeLoginForm(
-        login: (address, username, secret, isCurrent) async {
+        login: (address, username, secret, verificationCode, isCurrent) async {
           bool current() => mounted && attempt == _attempt && isCurrent();
-          await login(address, username, secret, current);
+          await login(address, username, secret, verificationCode, current);
           connected = current();
         },
       ),
