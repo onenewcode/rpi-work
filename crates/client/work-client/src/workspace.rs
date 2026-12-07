@@ -228,8 +228,16 @@ impl WorkspaceClient {
     }
 
     pub async fn login(&self, password: &str) -> Result<AuthState, ClientError> {
+        self.login_with_code(password, None).await
+    }
+
+    pub async fn login_with_code(
+        &self,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<AuthState, ClientError> {
         match self {
-            Self::Remote(client) => client.login(password).await,
+            Self::Remote(client) => client.login_with_code(password, code).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
             Self::Local(client) => client.login(password).await,
         }

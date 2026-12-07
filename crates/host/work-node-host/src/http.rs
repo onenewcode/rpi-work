@@ -4,13 +4,14 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use work_node_runtime::workspace::LocalWorkspace;
 type NodeConnection = Arc<LocalWorkspace>;
 use rpi_node::{MdnsAdvertisement, MdnsDiscoveryProvider};
 use rpi_node_core::NodeIdentity;
 use work_node_service::{
-    HttpServer, MobileTlsIdentity, PasswordVerifier, ServerConfig, SharingControl,
+    HttpServer, MobileTlsIdentity, PasswordVerifier, ServerConfig, SharingControl, Totp,
 };
 #[path = "local_http_address.rs"]
 mod address;
@@ -49,6 +50,7 @@ pub struct Sharing {
     pub web_hosted: bool,
     pub web: WebAccess,
     pub discovery_enabled: Option<bool>,
+    pub login_code_required: Option<bool>,
     pub web_port: Option<WebPort>,
     pub web_public_url: Option<WebPublicUrl>,
 }
@@ -86,6 +88,7 @@ struct OwnedSharing {
     configuration_file: PathBuf,
     configuration: Configuration,
     restart_required: bool,
+    pending_totp: Option<(Totp, Instant)>,
 }
 struct MdnsState {
     provider: Option<MdnsDiscoveryProvider>,
@@ -157,6 +160,10 @@ pub fn configure(request: Configure) -> Result<(), String> {
     let password_changed = request.new_password.is_some();
     let configuration_changed = request.configuration.is_some();
     let web_public_url_changed = request.web_public_url.is_some();
+    let login_code_changed = request.login_code_required.is_some();
+    if login_code_changed && state.control.is_none() {
+        return Err("请先启动本机协同节点".into());
+    }
     if web_public_url_changed
         && state
             .info
@@ -166,7 +173,27 @@ pub fn configure(request: Configure) -> Result<(), String> {
     {
         return Err("Web 公网地址由 RPI_WORK_WEB_PUBLIC_URL 指定或当前不可配置。".into());
     }
-    let saved = configuration::save(&state.configuration_file, request)?;
+    let enrollment = if request.login_code_required == Some(true) {
+        let totp = state
+            .pending_totp
+            .as_ref()
+            .filter(|(_, expires)| Instant::now() < *expires)
+            .map(|(totp, _)| totp)
+            .ok_or("请重新生成验证器绑定二维码")?;
+        let code = request
+            .enrollment_code
+            .as_deref()
+            .ok_or("请输入验证器上的 6 位验证码")?;
+        let step = totp.verify(code).ok_or("验证码无效或已过期，请重试")?;
+        Some((totp.secret(), step))
+    } else {
+        None
+    };
+    let saved = configuration::save_with_totp(
+        &state.configuration_file,
+        request,
+        enrollment.map(|pair| pair.0),
+    )?;
     if web_public_url_changed {
         let configured = saved.web_public_url.unwrap_or_default();
         let restart_required = configured != state.startup_web_public_url;
@@ -186,12 +213,37 @@ pub fn configure(request: Configure) -> Result<(), String> {
         }
         state.info.password.clear();
     }
+    if login_code_changed && let Some(control) = &state.control {
+        let totp = enrollment.map(|(secret, step)| {
+            let mut totp = Totp::new(secret);
+            totp.consume(step);
+            totp
+        });
+        control.set_totp(totp);
+        state.pending_totp = None;
+        state.info.login_code_required = Some(saved.totp_secret.is_some());
+    }
     if let Some(saved) = saved.configuration.filter(|_| configuration_changed) {
         state.restart_required |= saved != state.configuration;
         state.configuration = saved;
     }
     Ok(())
 }
+pub(crate) fn begin_two_factor_setup() -> Result<String, String> {
+    let mut state = SHARING
+        .get()
+        .ok_or("节点尚未准备好")?
+        .lock()
+        .map_err(|_| "共享状态不可用")?;
+    if state.control.is_none() || state.info.login_code_required != Some(false) {
+        return Err("请先关闭现有两步验证，再绑定验证器".into());
+    }
+    let totp = Totp::generate()?;
+    let uri = totp.provisioning_uri();
+    state.pending_totp = Some((totp, Instant::now() + Duration::from_secs(300)));
+    Ok(uri)
+}
+
 /// The owner-only action. Remote/Web clients cannot change this policy.
 pub fn set_shared(enabled: bool) -> Result<Sharing, String> {
     let mut state = SHARING
@@ -425,6 +477,7 @@ pub(crate) fn start(
                 configuration_file: data.join("http-component.json"),
                 configuration,
                 restart_required: false,
+                pending_totp: None,
             }));
             servers
         }
@@ -455,6 +508,7 @@ pub(crate) fn start(
                 configuration_file: data.join("http-component.json"),
                 configuration: load_sharing_configuration(data),
                 restart_required: false,
+                pending_totp: None,
             }));
             Vec::new()
         }
@@ -642,12 +696,12 @@ fn prepare(
         .as_ref()
         .and_then(|s| s.password_digest)
         .filter(|_| options.password.is_none());
+    let totp_secret = saved.as_ref().and_then(|saved| saved.totp_secret);
+    let login_code_required = totp_secret.is_some();
     let remote = collaboration.then(|| {
-        if let Some(digest) = password_digest {
-            HttpServer::start_with_password_digest(workspace.clone(), config.clone(), digest)
-        } else {
-            HttpServer::start(workspace.clone(), config.clone())
-        }
+        let sharing = SharingControl::new(enabled);
+        sharing.set_totp(totp_secret.map(Totp::new));
+        HttpServer::start_collaboration(workspace.clone(), config.clone(), password_digest, sharing)
     });
     let legacy_address = if let Some(Ok(server)) = &remote
         && port == 0
@@ -730,6 +784,7 @@ fn prepare(
         info: Sharing {
             listening,
             enabled: listening && enabled,
+            login_code_required: listening.then_some(login_code_required),
             status,
             warning: preference_warning,
             public_url: if collaboration {

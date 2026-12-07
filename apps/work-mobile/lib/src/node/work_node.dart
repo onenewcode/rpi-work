@@ -205,6 +205,7 @@ class WorkNode {
     String password, {
     bool Function()? isCurrent,
     String? expectedNodeId,
+    String? verificationCode,
   }) async {
     if (username.trim() != sharedUsername) {
       throw const NodeException('共享登录的用户名为 work。');
@@ -227,12 +228,22 @@ class WorkNode {
     try {
       await node._authorize(
         ['auth'],
-        {'username': sharedUsername, 'password': password},
+        {
+          'username': sharedUsername,
+          'password': password,
+          'verificationCode': ?verificationCode,
+        },
       );
       return node;
     } on NodeException catch (error) {
       if (error.status == 401) {
         throw const NodeException('登录未获授权，请检查电脑上的共享密码。', status: 401);
+      }
+      if (error.status == 428) {
+        throw const NodeException(
+          'Enter a fresh code from your authenticator.',
+          status: 428,
+        );
       }
       if (error.status == 429) {
         throw const NodeException('登录尝试过多，请稍后重试。', status: 429);

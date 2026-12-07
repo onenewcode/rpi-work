@@ -408,6 +408,8 @@ pub async fn auth(
 #[derive(Deserialize)]
 pub struct Login {
     username: Option<String>,
+    #[serde(rename = "verificationCode")]
+    verification_code: Option<String>,
     password: String,
 }
 pub async fn login(
@@ -435,7 +437,11 @@ pub async fn login(
         if !state.security.password.matches(&digest) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        issue_session(&mut sessions, &token, access, now)
+        state
+            .sharing
+            .commit_password_login(body.verification_code.as_deref(), || {
+                issue_session(&mut sessions, &token, access, now)
+            })
     });
     match inserted {
         Some(Ok(())) => {}

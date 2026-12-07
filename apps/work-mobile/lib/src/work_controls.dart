@@ -514,6 +514,10 @@ String workNodeErrorLabel(BuildContext context, NodeException error) {
     'The node returned an invalid response.' => ('节点返回了无效的响应。', message),
     'The node did not respond in time.' => ('节点响应超时。', message),
     'The connection to the node failed.' => ('无法连接到节点。', message),
+    'Enter a fresh code from your authenticator.' => (
+      '请输入验证器上的有效验证码。',
+      message,
+    ),
     'Pairing code has expired. Scan a new code.' => ('授权码已过期，请重新扫码。', message),
     'The pairing code does not match a node with sharing enabled.' => (
       '授权码与已开启「工作协同」的节点不匹配。',

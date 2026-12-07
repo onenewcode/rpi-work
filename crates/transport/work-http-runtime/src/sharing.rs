@@ -1,4 +1,6 @@
 //! Desktop-owned access policy, independent from listener and agent lifetimes.
+use crate::totp::Totp;
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7,9 +9,8 @@ pub struct Access {
     pub generation: u64,
 }
 
-/// Only the host receives this handle; no HTTP policy mutation endpoint exists.
 #[derive(Clone)]
-pub struct SharingControl(watch::Sender<Access>);
+pub struct SharingControl(watch::Sender<Access>, Arc<Mutex<Option<Totp>>>);
 impl SharingControl {
     pub fn new(enabled: bool) -> Self {
         Self(
@@ -18,8 +19,39 @@ impl SharingControl {
                 generation: 0,
             })
             .0,
+            Arc::default(),
         )
     }
+
+    pub fn set_totp(&self, totp: Option<Totp>) {
+        *self
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = totp;
+    }
+
+    // Called inside while_current. A failed session commit leaves the code usable.
+    pub(crate) fn commit_password_login<T>(
+        &self,
+        provided: Option<&str>,
+        commit: impl FnOnce() -> Result<T, axum::http::StatusCode>,
+    ) -> Result<T, axum::http::StatusCode> {
+        use axum::http::StatusCode;
+        let mut policy = self
+            .1
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let Some(totp) = policy.as_mut() else {
+            return commit();
+        };
+        let step = provided
+            .and_then(|code| totp.verify(code))
+            .ok_or(StatusCode::PRECONDITION_REQUIRED)?;
+        let result = commit()?;
+        totp.consume(step);
+        Ok(result)
+    }
+
     #[must_use]
     pub fn enabled(&self) -> bool {
         self.snapshot().enabled

@@ -558,10 +558,20 @@ impl WorkClient {
     }
 
     pub async fn login(&self, password: &str) -> Result<AuthState, ClientError> {
+        self.login_with_code(password, None).await
+    }
+
+    pub async fn login_with_code(
+        &self,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<AuthState, ClientError> {
         let _auth_change = self.realtime_auth_change();
-        let ack: AuthAck = self
-            .post("api/v1/auth", json!({ "password": password }))
-            .await?;
+        let mut body = json!({ "password": password });
+        if let Some(code) = code {
+            body["verificationCode"] = code.into();
+        }
+        let ack: AuthAck = self.post("api/v1/auth", body).await?;
         let _ = ack.authenticated;
         let state = self.auth().await?;
         if !state.authenticated {

@@ -11,6 +11,8 @@ pub(super) struct Saved {
     pub password_digest: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<[u8; 20]>,
 }
 pub(super) fn normalize(mut configuration: Configuration) -> Result<Configuration, String> {
     let bind = configuration
@@ -63,10 +65,20 @@ pub(super) fn load(path: &Path) -> Result<Option<Saved>, String> {
         .transpose()?;
     Ok(Some(saved))
 }
-pub(super) fn save(path: &Path, request: Configure) -> Result<Saved, String> {
+#[cfg(test)]
+fn save(path: &Path, request: Configure) -> Result<Saved, String> {
+    save_with_totp(path, request, None)
+}
+
+pub(super) fn save_with_totp(
+    path: &Path,
+    request: Configure,
+    enrolled_secret: Option<[u8; 20]>,
+) -> Result<Saved, String> {
     if request.configuration.is_none()
         && request.new_password.is_none()
         && request.web_public_url.is_none()
+        && request.login_code_required.is_none()
     {
         return Err("请填写要保存的节点设置".into());
     }
@@ -87,6 +99,11 @@ pub(super) fn save(path: &Path, request: Configure) -> Result<Saved, String> {
             .as_ref()
             .and_then(|saved| saved.web_public_url.clone()),
     };
+    let totp_secret = match request.login_code_required {
+        Some(true) => Some(enrolled_secret.ok_or("请先绑定验证器")?),
+        Some(false) => None,
+        None => previous.as_ref().and_then(|saved| saved.totp_secret),
+    };
     let password_digest = if let Some(password) = request.new_password {
         if password.is_empty() || password.len() > 512 {
             return Err("节点密码须为 1 到 512 字节".into());
@@ -99,6 +116,7 @@ pub(super) fn save(path: &Path, request: Configure) -> Result<Saved, String> {
         configuration,
         password_digest,
         web_public_url,
+        totp_secret,
     };
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法定位 HTTP 设置目录")?)
         .map_err(|_| "无法保存 HTTP 设置")?;
@@ -119,6 +137,31 @@ pub(super) fn save(path: &Path, request: Configure) -> Result<Saved, String> {
 mod tests {
     use super::*;
     #[test]
+    fn two_factor_requires_enrollment_and_survives_other_settings_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("http.json");
+        let enable =
+            || serde_json::from_value(serde_json::json!({"loginCodeRequired": true})).unwrap();
+        assert!(save(&path, enable()).is_err());
+        assert!(!path.exists());
+        let secret = [21; 20];
+        save_with_totp(&path, enable(), Some(secret)).unwrap();
+        let request = |value| serde_json::from_value(value).unwrap();
+        save(
+            &path,
+            request(serde_json::json!({"newPassword":"fixture-only"})),
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().totp_secret, Some(secret));
+        save(
+            &path,
+            request(serde_json::json!({"loginCodeRequired":false})),
+        )
+        .unwrap();
+        assert!(load(&path).unwrap().unwrap().totp_secret.is_none());
+    }
+
+    #[test]
     fn invalid_requests_preserve_settings_and_credentials_never_appear_in_form_data() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("http.json");
@@ -133,6 +176,8 @@ mod tests {
                 configuration: Some(config.clone()),
                 new_password: Some("fixture-private-only".into()),
                 web_public_url: None,
+                login_code_required: None,
+                enrollment_code: None,
             },
         )
         .unwrap();
@@ -148,6 +193,8 @@ mod tests {
                     configuration: Some(invalid),
                     new_password: None,
                     web_public_url: None,
+                    login_code_required: None,
+                    enrollment_code: None,
                 }
             )
             .is_err()
@@ -159,6 +206,8 @@ mod tests {
                 configuration: Some(config),
                 new_password: None,
                 web_public_url: None,
+                login_code_required: None,
+                enrollment_code: None,
             },
         )
         .unwrap();
@@ -223,6 +272,8 @@ mod tests {
                         configuration: Some(config.clone()),
                         new_password: None,
                         web_public_url: None,
+                        login_code_required: None,
+                        enrollment_code: None,
                     },
                 )
                 .unwrap();

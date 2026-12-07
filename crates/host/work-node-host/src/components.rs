@@ -22,6 +22,7 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             configuration,
             restart_required,
             discovery_enabled: s.discovery_enabled,
+            login_code_required: s.login_code_required,
             web_port: s.web_port,
             web_public_url: s.web_public_url,
         }
@@ -40,6 +41,9 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
     }
     fn configure(&self, request: work_http_component::Configure) -> Result<(), String> {
         crate::http::configure(request)
+    }
+    fn begin_two_factor_setup(&self) -> Result<String, String> {
+        crate::http::begin_two_factor_setup()
     }
     fn issue_authorization(&self) -> Result<work_http_component::Authorization, String> {
         let grant = crate::http::issue_qr_authorization()?;

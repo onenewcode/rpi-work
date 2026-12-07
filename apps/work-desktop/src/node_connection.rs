@@ -5,12 +5,13 @@ mod credentials;
 
 use std::time::Duration;
 
-use gpui::{Context, Div, FocusHandle, Task, Window, div, prelude::*, px};
+use gpui::{Context, Div, Entity, FocusHandle, Task, Window, div, prelude::*, px};
+use gpui_component::input::{Input, InputState};
 use work_viewmodel::connection::{NodeHistory, native_path, normalize_address, persist_native};
 
 use super::{Shell, collaboration::find_open_node, editor::SearchInput};
 use crate::{
-    data::{Node, NodeAuthorization},
+    data::{Node, NodeAuthorization, NodeOpenError},
     icons::icon,
 };
 
@@ -34,6 +35,7 @@ pub(super) struct Form {
     credential_lookup: Option<Task<()>>,
     forgetting_credential: bool,
     credential_required: bool,
+    verification_code: Option<Entity<InputState>>,
     target: Option<(String, Option<String>)>,
     authorization: Option<NodeAuthorization>,
     pending: Option<Task<()>>,
@@ -54,6 +56,7 @@ impl Form {
             credential_lookup: None,
             forgetting_credential: false,
             credential_required: false,
+            verification_code: None,
             target: None,
             authorization: None,
             pending: None,
@@ -70,6 +73,7 @@ impl Form {
         self.remember_credential = false;
         self.filled_credential = None;
         self.credential_required = false;
+        self.verification_code = None;
     }
 }
 
@@ -383,6 +387,18 @@ impl Shell {
             return;
         }
         let form = &mut self.node_connection;
+        let verification_code = form
+            .verification_code
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_owned());
+        if form.authorization.is_none()
+            && let Some(code) = &verification_code
+            && (code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            form.notice = Some("请输入验证器上的 6 位验证码。".into());
+            cx.notify();
+            return;
+        }
         let authorization = form.authorization.take();
         let saved_pin = form
             .filled_credential
@@ -428,10 +444,18 @@ impl Shell {
         } else {
             None
         };
+        let retry_credential = credential.clone();
         let endpoint = address.clone();
         let executor = cx.background_executor().clone();
-        let connect = executor
-            .spawn(async move { Node::open(endpoint, expected, credential, authorization) });
+        let connect = executor.spawn(async move {
+            Node::open(
+                endpoint,
+                expected,
+                credential,
+                verification_code,
+                authorization,
+            )
+        });
         self.node_connection.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = connect.await;
             let mut storage_notice = None;
@@ -520,7 +544,21 @@ impl Shell {
                             shell.node_connection.credential.focus.focus(window);
                             shell.prefill_node_credential(cx);
                         }
-                        Err(error) => {
+                        Err(NodeOpenError::VerificationCodeRequired) => {
+                            let form = &mut shell.node_connection;
+                            form.credential_required = true;
+                            if let Some(credential) = retry_credential {
+                                form.credential.buffer.replace(None, &credential);
+                                if from_saved && let Some(saved) = &mut form.filled_credential {
+                                    saved.revision = form.credential.buffer.revision;
+                                }
+                            }
+                            let input = cx.new(|cx| InputState::new(window, cx));
+                            input.update(cx, |input, cx| input.focus(window, cx));
+                            form.verification_code = Some(input);
+                            form.notice = Some("请输入验证器上的有效验证码。".into());
+                        }
+                        Err(NodeOpenError::Other(error)) => {
                             if using_authorization {
                                 shell.node_connection.target = None;
                                 shell.search.clear();
@@ -624,6 +662,20 @@ impl Shell {
                             ),
                     ),
                 )
+                .when_some(form.verification_code.as_ref(), |body, input| {
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.text(
+                                self.tr("动态验证码", "Verification code"),
+                                14.0,
+                                palette.text,
+                            ))
+                            .child(Input::new(input)),
+                    )
+                })
                 .when(credentials::SUPPORTED, |body| {
                     body.child(
                         div().flex().child(

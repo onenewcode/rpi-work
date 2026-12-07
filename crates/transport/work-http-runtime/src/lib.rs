@@ -10,6 +10,7 @@ pub mod access;
 pub mod pairing;
 pub mod security;
 pub mod sharing;
+pub mod totp;
 
 /// Generic connection lifecycle primitives used by the Work protocol adapter.
 /// Work authentication and protocol frames remain outside this module.

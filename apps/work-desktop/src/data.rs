@@ -346,6 +346,17 @@ impl Prompt {
     }
 }
 
+pub(super) enum NodeOpenError {
+    VerificationCodeRequired,
+    Other(String),
+}
+
+impl From<String> for NodeOpenError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
 pub struct Node {
     client: WorkspaceClient,
     _connection: Option<work_host::node_client::Connection>,
@@ -366,7 +377,10 @@ impl Node {
             if auth.required && !auth.authenticated {
                 let password = password.ok_or("节点需要密码：设置 RPI_WORK_PASSWORD 后重试")?;
                 client
-                    .login(password)
+                    .login_with_code(
+                        password,
+                        std::env::var("RPI_WORK_VERIFICATION_CODE").ok().as_deref(),
+                    )
                     .await
                     .map_err(|error| format!("登录失败：{error}"))?;
             }
@@ -441,9 +455,10 @@ impl Node {
         origin: String,
         expected: Option<String>,
         credential: Option<String>,
+        verification_code: Option<String>,
         authorization: Option<NodeAuthorization>,
-    ) -> Result<Option<(Snapshot, Self)>, String> {
-        use work_viewmodel::connection::{ConnectionOutcome, open, with_timeout};
+    ) -> Result<Option<(Snapshot, Self)>, NodeOpenError> {
+        use work_viewmodel::connection::{ConnectionOutcome, open_with_code, with_timeout};
 
         let runtime = Self::runtime()?;
         let pin = authorization
@@ -488,16 +503,21 @@ impl Node {
                     return Err("发现的节点身份已变化，请刷新附近节点。".into());
                 }
             }
-            open(client.clone(), credential).await
+            open_with_code(client.clone(), credential, verification_code).await
         })?;
         match opened {
-            ConnectionOutcome::PasswordRequired(_) if using_authorization => {
-                Err("节点未确认授权，请生成新的二维码后重试。".into())
-            }
+            ConnectionOutcome::PasswordRequired(_) if using_authorization => Err(
+                NodeOpenError::Other("节点未确认授权，请生成新的二维码后重试。".into()),
+            ),
             ConnectionOutcome::PasswordRequired(_) => Ok(None),
+            ConnectionOutcome::VerificationCodeRequired => {
+                Err(NodeOpenError::VerificationCodeRequired)
+            }
             ConnectionOutcome::Ready(workspace) => {
                 if expected.is_some() && expected != workspace.node_id {
-                    return Err("发现的节点身份已变化，请刷新附近节点。".into());
+                    return Err(NodeOpenError::Other(
+                        "发现的节点身份已变化，请刷新附近节点。".into(),
+                    ));
                 }
                 let snapshot = Snapshot::connected(
                     origin,
@@ -597,6 +617,8 @@ impl Node {
         &self,
         password: Option<String>,
         web_public_url: Option<String>,
+        login_code_required: Option<bool>,
+        enrollment_code: Option<String>,
     ) -> JoinHandle<Result<work_host::http::Sharing, String>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
@@ -607,6 +629,12 @@ impl Node {
             if let Some(url) = web_public_url {
                 args["webPublicUrl"] = url.into();
             }
+            if let Some(required) = login_code_required {
+                args["loginCodeRequired"] = required.into();
+            }
+            if let Some(code) = enrollment_code {
+                args["enrollmentCode"] = code.into();
+            }
             work_viewmodel::config_requests::bounded(
                 "保存共享设置",
                 client.component_capability("node.sharing.configure", args),
@@ -614,6 +642,23 @@ impl Node {
             .await
             .map_err(|error| error.to_string())?;
             Ok(work_host::http::sharing().await)
+        })
+    }
+
+    pub(super) fn begin_two_factor_setup(&self) -> JoinHandle<Result<String, String>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            let response = work_viewmodel::config_requests::bounded(
+                "绑定验证器",
+                client.component_capability("node.sharing.two-factor-setup", serde_json::json!({})),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            response
+                .as_str()
+                .filter(|uri| uri.starts_with("otpauth://totp/") && uri.len() <= 512)
+                .map(str::to_owned)
+                .ok_or_else(|| "本机节点返回了无效的验证器配置".into())
         })
     }
 

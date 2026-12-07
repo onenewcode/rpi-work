@@ -1,6 +1,7 @@
 // Keep the framework Material theme shared with the workspace.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 import 'node/work_node.dart';
@@ -11,6 +12,7 @@ typedef NodeLogin = Future<void> Function(
   String address,
   String username,
   String secret,
+  String? verificationCode,
   bool Function() isCurrent,
 );
 
@@ -29,6 +31,8 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
   late final _address = TextEditingController(text: widget.address?.toString());
   final _username = TextEditingController(text: WorkNode.sharedUsername);
   final _secret = TextEditingController();
+  final _verificationCode = TextEditingController();
+  bool _codeRequired = false;
   bool _busy = false;
   bool _visible = false;
   NodeException? _error;
@@ -38,6 +42,7 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
     _address.dispose();
     _username.dispose();
     _secret.dispose();
+    _verificationCode.dispose();
     super.dispose();
   }
 
@@ -57,12 +62,19 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
         _address.text,
         _username.text,
         _secret.text,
+        _codeRequired ? _verificationCode.text : null,
         isCurrent,
       );
       if (isCurrent()) navigator.pop();
     } on NodeException catch (error) {
       if (isCurrent()) {
-        setState(() => _error = error);
+        setState(() {
+          _error = error;
+          if (error.status == 428) {
+            _codeRequired = true;
+            _verificationCode.clear();
+          }
+        });
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -84,6 +96,15 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
         TextFormField(
           controller: _address,
           readOnly: widget.address != null,
+          onChanged: (_) {
+            if (_codeRequired) {
+              setState(() {
+                _codeRequired = false;
+                _verificationCode.clear();
+                _error = null;
+              });
+            }
+          },
           enabled: !_busy,
           keyboardType: TextInputType.url,
           textInputAction: TextInputAction.next,
@@ -138,6 +159,25 @@ class _NodeLoginFormState extends State<NodeLoginForm> {
               ? null
               : context.tr('请输入共享密码。', 'Enter the shared password.'),
         ),
+        if (_codeRequired) ...[
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _verificationCode,
+            enabled: !_busy,
+            keyboardType: TextInputType.number,
+            textInputAction: TextInputAction.done,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            maxLength: 6,
+            decoration: InputDecoration(
+              labelText: context.tr('动态验证码', 'Verification code'),
+              counterText: '',
+            ),
+            onFieldSubmitted: (_) => _submit(),
+            validator: (value) => value?.length == 6
+                ? null
+                : context.tr('请输入 6 位验证码。', 'Enter the six-digit code.'),
+          ),
+        ],
         if (_error case final error?) ...[
           const SizedBox(height: 10),
           Semantics(
