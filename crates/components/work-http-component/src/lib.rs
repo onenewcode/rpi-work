@@ -174,6 +174,17 @@ pub struct MobileAuthorization {
     pub expires_at: u64,
     pub node_id: String,
     pub cert_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "easyTier")]
+    pub easytier: Option<EasyTierProfile>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EasyTierProfile {
+    pub relay: String,
+    pub network: String,
+    pub secret: String,
+    pub port: u16,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

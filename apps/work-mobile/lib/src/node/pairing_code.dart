@@ -7,6 +7,7 @@ final class PairingCode {
     this.expiresAt,
     this._ticket,
     this._certSha256,
+    this._easyTier,
   );
 
   final Uri origin;
@@ -14,6 +15,7 @@ final class PairingCode {
   final DateTime expiresAt;
   final String _ticket;
   final String _certSha256;
+  final EasyTierProfile? _easyTier;
 
   static PairingCode parse(String raw, {DateTime? now}) {
     final text = raw.trim();
@@ -25,9 +27,10 @@ final class PairingCode {
       if (payload['type'] == 'rpi-work-qr') {
         payload = _object(jsonDecode(_openPairingEnvelope(payload)));
       }
-      if (payload.length != 7 ||
-          payload['v'] is! int ||
-          payload['v'] != 2 ||
+      final version = payload['v'];
+      if (version is! int ||
+          !((version == 2 && payload.length == 7) ||
+              (version == 3 && payload.length == 8)) ||
           payload['type'] != 'rpi-work-node-auth') {
         throw const FormatException();
       }
@@ -50,6 +53,7 @@ final class PairingCode {
         DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true),
         ticket,
         certSha256,
+        version == 3 ? EasyTierProfile.parse(payload['easyTier']) : null,
       );
     } on ExpiredPairingCode {
       rethrow;

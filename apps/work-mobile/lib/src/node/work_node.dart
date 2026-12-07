@@ -8,6 +8,9 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'easytier_link.dart';
+import 'pinned_transport.dart';
+
 part 'history_reads.dart';
 part 'node_models.dart';
 part 'pairing_code.dart';
@@ -24,14 +27,21 @@ const _invalidResponse = 'The node returned an invalid response.';
 class WorkNode {
   static const sharedUsername = 'work';
 
-  WorkNode._(this.origin, this.nodeId, {String? certificatePin})
-    : _certificatePin = certificatePin,
-      _cookieName = _nodeCookieName(nodeId, paired: certificatePin != null),
-      _http = _nodeHttpClient(origin, certificatePin);
+  WorkNode._(
+    this.origin,
+    this.nodeId, {
+    String? certificatePin,
+    EasyTierProfile? easyTier,
+  }) : _certificatePin = certificatePin,
+       _cookieName = _nodeCookieName(nodeId, paired: certificatePin != null) {
+    _relay = easyTier == null ? null : EasyTierLink(easyTier);
+    _http = _nodeHttpClient(origin, certificatePin, _relay);
+  }
 
   final Uri origin;
   final String nodeId;
-  HttpClient _http;
+  late HttpClient _http;
+  EasyTierLink? _relay;
   String? _certificatePin;
   final String _cookieName;
   bool get _requiresSecureCookie => _certificatePin != null;
@@ -64,19 +74,27 @@ class WorkNode {
         _requiresSecureCookie != authorized._requiresSecureCookie) {
       throw const NodeException('The address belongs to a different node.');
     }
-    if (_certificatePin != authorized._certificatePin) {
-      _http.close(force: true);
+    final easyTier = authorized._relay?.profile;
+    if (_certificatePin != authorized._certificatePin ||
+        !_sameRelay(_relay?.profile, easyTier)) {
       for (final socket in _sockets) {
         unawaited(_closeSocket(socket));
       }
       _sockets.clear();
       _certificatePin = authorized._certificatePin;
-      _http = _nodeHttpClient(origin, _certificatePin);
+      _setRelay(easyTier);
     }
     _cookie = authorized._cookie;
     _cookieExpiresAt = authorized._cookieExpiresAt;
     _confirmed = true;
     needsAuthorization = false;
+  }
+
+  void _setRelay(EasyTierProfile? profile) {
+    _http.close(force: true);
+    _relay?.close();
+    _relay = profile == null ? null : EasyTierLink(profile);
+    _http = _nodeHttpClient(origin, _certificatePin, _relay);
   }
 
   Future<void> _ensureConnection() async {
@@ -147,6 +165,7 @@ class WorkNode {
       code.origin,
       code.nodeId,
       certificatePin: code._certSha256,
+      easyTier: code._easyTier,
     );
     try {
       void checkCode() {
@@ -594,6 +613,7 @@ class WorkNode {
     }
     _sockets.clear();
     _http.close(force: true);
+    _relay?.close();
   }
 
   String _sessionCookie() {
@@ -767,45 +787,22 @@ String _nodeCookieName(String nodeId, {required bool paired}) {
   return 'rpi_work_desktop_$hash';
 }
 
-HttpClient _nodeHttpClient(Uri origin, String? pin) =>
-    (pin == null ? HttpClient() : _pinnedHttpClient(origin, pin))
+bool _sameRelay(EasyTierProfile? left, EasyTierProfile? right) =>
+    left?.relay == right?.relay &&
+    left?.network == right?.network &&
+    left?.secret == right?.secret &&
+    left?.port == right?.port;
+
+HttpClient _nodeHttpClient(Uri origin, String? pin, EasyTierLink? relay) =>
+    (pin == null
+          ? HttpClient()
+          : pinnedNodeClient(
+              origin,
+              pin,
+              relayPort: Platform.isAndroid ? relay?.localPort : null,
+            ))
       ..connectionTimeout = _timeout
       ..findProxy = ((_) => 'DIRECT');
-
-HttpClient _pinnedHttpClient(Uri origin, String pin) {
-  final context = SecurityContext(withTrustedRoots: false);
-  return HttpClient(context: context)
-    ..connectionFactory = (uri, proxyHost, proxyPort) async {
-      if (uri.origin != origin.origin ||
-          proxyHost != null ||
-          proxyPort != null) {
-        throw const HandshakeException('Unexpected pairing endpoint.');
-      }
-
-      bool badCertificateCallback(X509Certificate certificate) =>
-          sha256.convert(certificate.der).toString() == pin;
-
-      final task = await SecureSocket.startConnect(
-        uri.host,
-        uri.port,
-        context: context,
-        onBadCertificate: badCertificateCallback,
-      );
-      return ConnectionTask.fromSocket(
-        task.socket.then((socket) {
-          // The callback only runs on trust failure. Check the leaf even if the
-          // platform accepted it, before handing the socket to HTTP.
-          final leaf = socket.peerCertificate;
-          if (leaf == null || !badCertificateCallback(leaf)) {
-            socket.destroy();
-            throw const HandshakeException('Unexpected pairing certificate.');
-          }
-          return socket;
-        }),
-        task.cancel,
-      );
-    };
-}
 
 List<String> _session(String id, [String? action]) {
   if (!_validRealtimeId(id) || id == '.' || id == '..') {
