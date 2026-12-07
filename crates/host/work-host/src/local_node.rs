@@ -263,7 +263,11 @@ impl Process {
             let mut command = extension_command(runtime, library)?;
             command
                 .arg("--node=service")
-                .env("RPI_NODE_SERVICE_EXECUTABLE", desktop);
+                .env("RPI_NODE_SERVICE_EXECUTABLE", desktop)
+                .env(
+                    "RPI_NODE_EASYTIER",
+                    std::env::var_os("RPI_NODE_EASYTIER").unwrap_or_else(|| "1".into()),
+                );
             command
         } else {
             let mut command = Command::new(desktop);

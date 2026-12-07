@@ -247,7 +247,7 @@ jobs:
     name: Flutter Android / arm64
     if: ${{ !inputs.cdn_release_tag }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
         with:
@@ -271,6 +271,14 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter analyze --no-pub
           flutter test --no-pub
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build the Android EasyTier runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y protobuf-compiler libclang-dev
+          bash ./scripts/ci/build-easytier-android.sh
       - name: Build the ARM64 APK
         working-directory: apps/work-mobile
         shell: bash

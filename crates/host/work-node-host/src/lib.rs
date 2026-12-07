@@ -14,6 +14,7 @@ type NodeConnection = Arc<LocalWorkspace>;
 use work_node_runtime::local::LocalRuntime;
 
 mod components;
+mod easytier;
 mod headless;
 pub mod http;
 mod ready_output;

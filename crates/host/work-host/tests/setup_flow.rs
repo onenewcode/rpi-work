@@ -30,6 +30,7 @@ fn child(mode: &str) {
         .env_remove("RPI_WORK_HTTP_PUBLIC_URL")
         .env_remove("RPI_WORK_HTTP_ASSETS")
         .env_remove("RPI_WORK_HTTP_ALLOWED_HOSTS")
+        .env_remove("RPI_NODE_EASYTIER_CONTROL_DIR")
         .env(
             "RPI_SETUP_FIXTURE_MODE",
             match mode {
@@ -69,6 +70,12 @@ fn child(mode: &str) {
             .env("RPI_WORK_APP_TLS_PUBLIC_URL", "https://app.example")
             .env("RPI_WORK_APP_TLS_PORT", app_port.to_string())
             .env("RPI_WORK_WEB_LISTEN_PORT", web_port.to_string());
+        if mode == "app-tls" {
+            let control = directory.path().join("easytier-control");
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("relay"), "tcp://127.0.0.1:9").unwrap();
+            command.env("RPI_NODE_EASYTIER_CONTROL_DIR", control);
+        }
     }
     if matches!(mode, "missing" | "cancel-download") {
         command
@@ -448,6 +455,21 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
         let grant = issue_mobile_authorization("HTTPS://App.Example:443").unwrap();
         assert_eq!(grant.node_id, info.node_id);
         assert_eq!(grant.cert_sha256.len(), 64);
+        if let Some(control) = std::env::var_os("RPI_NODE_EASYTIER_CONTROL_DIR") {
+            assert!(
+                std::path::PathBuf::from(control)
+                    .join("workrpi.json")
+                    .is_file()
+            );
+            let profile = grant.easytier.as_ref().unwrap();
+            assert_eq!(profile.relay, "tcp://127.0.0.1:9");
+            assert_eq!(
+                profile.port.to_string(),
+                std::env::var("RPI_WORK_APP_TLS_PORT").unwrap()
+            );
+            assert!(profile.network.starts_with("work-"));
+            assert_eq!(profile.secret.len(), 64);
+        }
         assert!(remote.redeem_qr_authorization(&grant.ticket).await.is_err());
         let port = std::env::var("RPI_WORK_APP_TLS_PORT").unwrap();
         entrances.push(

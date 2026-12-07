@@ -49,6 +49,33 @@ void main() {
     }
   });
 
+  test('v3 preserves node identity and validates the EasyTier profile', () {
+    final direct = jsonDecode(_plaintext()) as Map<String, dynamic>;
+    final profile = {
+      'relay': 'tcp://relay.example:11010',
+      'network': 'work-${'a' * 32}',
+      'secret': 'b' * 64,
+      'port': 13033,
+    };
+    String qr(Object? value) =>
+        jsonEncode({...direct, 'v': 3, 'easyTier': value});
+    final code = PairingCode.parse(qr(profile), now: _now);
+    expect(code.origin, Uri.parse('https://10.1.2.3:13031'));
+    expect(code.nodeId, 'node-a');
+    for (final invalid in [
+      null,
+      {...profile, 'relay': 'https://relay.example:11010'},
+      {...profile, 'relay': 'tcp://user:password@relay.example:11010'},
+      {...profile, 'port': 0},
+      {...profile, 'secret': 'invalid'},
+    ]) {
+      expect(
+        () => PairingCode.parse(qr(invalid), now: _now),
+        throwsFormatException,
+      );
+    }
+  });
+
   test('rejects tampered envelope and redacts malformed credential input', () {
     for (final text in [
       jsonEncode({

@@ -2794,6 +2794,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "url",
  "windows-sys 0.61.2",
  "work-http-component",
  "work-node-api",

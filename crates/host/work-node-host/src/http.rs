@@ -58,6 +58,7 @@ pub use work_http_component::MobileAuthorization;
 struct MobileIssuer {
     issue: QrIssuer,
     cert_sha256: String,
+    tunnel: Option<crate::easytier::Tunnel>,
 }
 
 struct PreparedSharing {
@@ -207,6 +208,7 @@ pub fn set_shared(enabled: bool) -> Result<Sharing, String> {
     control.set_enabled(enabled);
     state.info.enabled = control.enabled();
     update_discovery(&mut state);
+    update_mobile_tunnel(&mut state.mobile_issuer, enabled);
     Ok(state.info.clone())
 }
 fn update_discovery(state: &mut OwnedSharing) {
@@ -282,12 +284,12 @@ pub fn issue_qr_authorization() -> Result<work_node_service::QrAuthorization, St
 
 /// Issue a ticket for the configured App HTTPS origin from the in-process owner.
 pub fn issue_mobile_authorization(address: &str) -> Result<MobileAuthorization, String> {
-    let state = SHARING
+    let mut state = SHARING
         .get()
         .ok_or("App TLS 入口不可用：本机节点尚未准备好")?
         .lock()
         .map_err(|_| "共享状态不可用")?;
-    let issuer = state.mobile_issuer.as_ref().map_err(Clone::clone)?;
+    state.mobile_issuer.as_ref().map_err(Clone::clone)?;
     if state.info.app_url.is_empty() {
         return Err(state.info.address_hint.clone());
     }
@@ -297,13 +299,36 @@ pub fn issue_mobile_authorization(address: &str) -> Result<MobileAuthorization, 
     if !state.info.enabled {
         return Err("请先开启这台电脑的共享".into());
     }
+    let issuer = state
+        .mobile_issuer
+        .as_mut()
+        .map_err(|error| error.clone())?;
+    let easytier = issuer
+        .tunnel
+        .as_mut()
+        .and_then(|tunnel| tunnel.start().ok().map(|()| tunnel.profile()));
     let grant = (issuer.issue)()?;
     Ok(MobileAuthorization {
         ticket: grant.ticket,
         expires_at: grant.expires_at,
         node_id: grant.node_id,
         cert_sha256: issuer.cert_sha256.clone(),
+        easytier,
     })
+}
+
+fn update_mobile_tunnel(issuer: &mut Result<MobileIssuer, String>, enabled: bool) {
+    if let Ok(issuer) = issuer
+        && let Some(tunnel) = issuer.tunnel.as_mut()
+    {
+        if enabled {
+            if let Err(error) = tunnel.start() {
+                eprintln!("{error}");
+            }
+        } else {
+            tunnel.stop();
+        }
+    }
 }
 
 fn start_discovery(
@@ -356,10 +381,11 @@ pub(crate) fn start(
         Ok(PreparedSharing {
             servers,
             mut info,
-            mobile_issuer,
+            mut mobile_issuer,
             preference,
             configuration,
         }) => {
+            update_mobile_tunnel(&mut mobile_issuer, info.enabled);
             let control = sharing_control(servers.first(), info.listening);
             let web_control = sharing_control(servers.last(), info.web.listening);
             let discovery = if collaboration {
@@ -759,7 +785,26 @@ fn prepare_mobile(
             return Err("RPI_WORK_APP_TLS_PUBLIC_URL must be an HTTPS origin".into());
         }
     };
-    let origin = address::suggest_mobile_tls(public_url.as_deref(), config.bind, routed_ip)?;
+    let tunnel = if config.bind.ip().is_unspecified() || config.bind.ip().is_loopback() {
+        match crate::easytier::Tunnel::configured(data, port) {
+            Ok(tunnel) => tunnel,
+            Err(error) => {
+                eprintln!("{error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut origin = address::suggest_mobile_tls(public_url.as_deref(), config.bind, routed_ip)?;
+    if origin.is_none()
+        && let Some(tunnel) = tunnel.as_ref()
+    {
+        let network = tunnel.profile().network;
+        origin = Some(address::mobile_https_origin(&format!(
+            "https://{network}.invalid:{port}"
+        ))?);
+    }
     let (url, allowed_hosts) = origin.map_or_else(
         || (String::new(), Vec::new()),
         |(url, authority)| (url, vec![authority]),
@@ -777,6 +822,7 @@ fn prepare_mobile(
     let issuer = MobileIssuer {
         issue: server.qr_authorization_issuer(),
         cert_sha256,
+        tunnel,
     };
     Ok((server, url, issuer))
 }

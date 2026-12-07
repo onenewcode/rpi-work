@@ -153,8 +153,9 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
     match (version, kind, fields) {
         (Some(1), Some("rpi-work-node-address"), Some(3)) => Ok(NodeCode::Address(address)),
         (Some(1), Some("rpi-work-node-auth"), Some(6))
-        | (Some(2), Some("rpi-work-node-auth"), Some(7)) => {
-            let certificate_pin = if version == Some(2) {
+        | (Some(2), Some("rpi-work-node-auth"), Some(7))
+        | (Some(3), Some("rpi-work-node-auth"), Some(8)) => {
+            let certificate_pin = if version != Some(1) {
                 if !address.starts_with("https://") {
                     return Err("授权二维码需要 HTTPS 节点地址。".into());
                 }
@@ -259,7 +260,7 @@ fn authorization_payload(
     {
         return Err("授权已过期或有效期无效。".into());
     }
-    let authorization = serde_json::json!({
+    let mut authorization = serde_json::json!({
         "v": 2,
         "type": "rpi-work-node-auth",
         "address": address,
@@ -268,6 +269,11 @@ fn authorization_payload(
         "nodeId": grant.node_id,
         "certSha256": grant.cert_sha256,
     });
+    if let Some(easytier) = grant.easytier {
+        authorization["v"] = serde_json::json!(3);
+        authorization["easyTier"] =
+            serde_json::to_value(easytier).map_err(|error| error.to_string())?;
+    }
     Ok(work_viewmodel::qr::seal(&authorization.to_string()))
 }
 
@@ -776,6 +782,7 @@ mod tests {
             expires_at,
             node_id: node.into(),
             cert_sha256: "b".repeat(64),
+            easytier: None,
         };
         let address = "https://work.example.invalid:13032";
         let payload = authorization_payload(address, "node-a", grant("node-a", 120), 60).unwrap();

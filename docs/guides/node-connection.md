@@ -19,6 +19,12 @@ Work 节点保存项目、会话和历史。桌面端可以打开本机工作区
 
 授权 HTTPS 入口默认使用 `13033`。多网卡或转发环境可使用 `RPI_WORK_APP_TLS_PUBLIC_URL` 指定连接方可访问的 HTTPS 地址。普通地址二维码可以在桌面上快速填入连接地址。
 
+## 跨网连接
+
+如果部署版已配置 EasyTier 中继，Android App 使用同一个扫码授权在局域网和异地连接节点。新连接优先尝试节点的局域网地址。直连不可达时，App 启动内置 EasyTier 转发，仍校验原节点的 TLS 证书指纹，并沿用同一个登录和最近连接记录。
+
+中继由部署方配置。WorkrPi 桌面启动本机协同节点时默认启用 EasyTier 增强，可设置 `RPI_NODE_EASYTIER=0` 关闭。独立 `rpi-node` 默认关闭该增强，可用 `--node=service --node-easytier` 显式开启。启用 EasyTier SDK 的 `rpi-node` 原生扩展可设置 `RPI_NODE_EASYTIER_RELAY` 指向部署的 `tcp://主机:端口` 或 `udp://主机:端口`。Work 节点在允许 WorkrPi 连接时把 App TLS 转发配置交给扩展，由扩展通过 EasyTier 官方 FFI 动态库在进程内管理实例。Android 使用 App 内的用户态转发。
+
 ## 复验
 
 - 使用 [Rust 工作区测试](../../tests/README.md) 验证 HTTP 共享、认证和实时协议。

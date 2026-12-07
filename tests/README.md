@@ -24,6 +24,13 @@ Flutter 测试在 `apps/work-mobile` 下运行 `flutter analyze` 和 `flutter te
 
 运行指定用例时给测试二进制传 `--ignored --exact`。部分 rpi 版本在初始化 RPC 时需要可解析的 provider 配置，即使测试没有发送模型提示。
 
+EasyTier 用户态中继可用真实 WorkrPi 节点 fixture 验证。先准备 EasyTier 2.6.4 的 `easytier-core`，再运行以下命令。测试使用本机回环上的三个独立 EasyTier 实例，验证从直连切换至中继、再切回直连时可沿用同一份授权和证书指纹，也会验证节点的其他回环端口没有通过中继开放。
+
+```sh
+cargo build --locked -p work-node-service --example desktop_fixture -p work-client --bin rpc-fixture
+python3 tools/review/smoke-easytier.py /path/to/easytier-core target/debug/examples/desktop_fixture target/debug/rpc-fixture
+```
+
 HTML 设计原型与浏览器验证使用 `npm ci --prefix tools` 和 `npm run install-browser --prefix tools`。已有 Chrome 时可设置 `CHROME_PATH`。节点与资源的独立集成回归仍位于 `tests/e2e/`。
 
 Dioxus 和 React 的历史验证流程保留在 [v0.1.27 的测试说明](https://github.com/pi-rust/rpi-work/tree/8c57933a73c5313ddca618ff1a93eec6fc34d695/tests/README.md)。

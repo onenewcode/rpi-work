@@ -59,6 +59,7 @@ class RecentNodes {
     final selected = node.recentNode;
     final token = node._cookie?.value;
     final expiry = node._cookieExpiresAt?.millisecondsSinceEpoch;
+    final easyTier = node._relay?.profile.toJson();
     final pending = _updates.then((_) async {
       final previous = await _load();
       final entries = [
@@ -69,7 +70,11 @@ class RecentNodes {
         await _credentials
             .write(
               key: 'work-node-${selected.key}',
-              value: jsonEncode({'token': token, 'expiresAt': expiry}),
+              value: jsonEncode({
+                'token': token,
+                'expiresAt': expiry,
+                'easyTier': ?easyTier,
+              }),
             )
             .catchError((Object _) {});
       }
@@ -110,6 +115,13 @@ class RecentNodes {
       final token = _string(data['token']);
       if (!_secretPattern.hasMatch(token)) return;
       final expiresAt = data['expiresAt'];
+      if (node.usesPairing && data['easyTier'] != null) {
+        try {
+          node._setRelay(EasyTierProfile.parse(data['easyTier']));
+        } on FormatException {
+          // Invalid tunnel metadata does not invalidate the node login.
+        }
+      }
       node._cookie = Cookie(node._cookieName, token);
       node._cookieExpiresAt = expiresAt is int
           ? DateTime.fromMillisecondsSinceEpoch(expiresAt)
