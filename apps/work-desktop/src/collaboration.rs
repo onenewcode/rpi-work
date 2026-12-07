@@ -608,7 +608,6 @@ impl Shell {
             .map_err(|_| self.tr("尚无可用的网页地址。", "No web address is available yet."))
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn sharing_status_pending(&self) -> bool {
         self.collaboration.local_pending.is_some()
     }
