@@ -41,10 +41,9 @@ impl Shell {
             let prefs = host_mode::read_preferences()?;
             let runtime = selected.or_else(|| work_host::setup::runtime_executable().ok());
             let supported = runtime.as_deref().is_some_and(host_mode::supported);
-            let current = runtime
-                .as_deref()
-                .filter(|_| supported)
-                .and_then(|runtime| host_mode::current_sessions(runtime, &prefs));
+            let current = supported
+                .then(|| host_mode::current_sessions(&prefs))
+                .flatten();
             Ok::<_, String>((prefs, supported, current))
         });
         cx.spawn(async move |this, cx| {

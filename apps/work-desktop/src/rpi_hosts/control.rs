@@ -2,7 +2,7 @@
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
     time::Duration,
 };
@@ -10,7 +10,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
-const POLICY_ENV: &str = "RPI_LOCAL_HOST_POLICY";
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +43,7 @@ impl Preferences {
             && (1..=256).contains(&self.max_agents)
     }
 
+    #[cfg(any(unix, test))]
     fn native_area(&self) -> String {
         self.area.to_ascii_lowercase()
     }
@@ -105,7 +105,7 @@ pub(super) fn save_preferences(expected: &Preferences, prefs: &Preferences) -> R
     Ok(())
 }
 
-fn query(runtime: &Path, args: &[&str], policy: Option<&Path>) -> Option<Vec<u8>> {
+fn query(runtime: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -118,9 +118,6 @@ fn query(runtime: &Path, args: &[&str], policy: Option<&Path>) -> Option<Vec<u8>
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(policy) = policy {
-            command.env(POLICY_ENV, policy);
-        }
         let mut child = command.spawn().ok()?;
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut bytes = Vec::new();
@@ -140,36 +137,71 @@ fn query(runtime: &Path, args: &[&str], policy: Option<&Path>) -> Option<Vec<u8>
 
 pub(super) fn supported(runtime: &Path) -> bool {
     cfg!(unix)
-        && query(runtime, &["--help"], None).is_some_and(|bytes| {
+        && query(runtime, &["--help"]).is_some_and(|bytes| {
             String::from_utf8_lossy(&bytes)
                 .lines()
-                .any(|line| line.trim_start().starts_with(POLICY_ENV))
+                .any(|line| line.trim_start().starts_with("--host [") && line.contains("RPC"))
         })
 }
 
-pub(super) fn current_sessions(runtime: &Path, prefs: &Preferences) -> Option<u16> {
-    let bytes = query(
-        runtime,
-        &["__rpi_local_host_status", &prefs.native_area()],
-        Some(&path().ok()?),
-    )?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    u16::try_from(value["current"].as_u64()?).ok()
+#[cfg(unix)]
+pub(crate) const SUPERVISOR: &str = "--rpi-work-host-supervisor";
+
+#[cfg(unix)]
+#[path = "local.rs"]
+mod local;
+
+pub(super) fn current_sessions(prefs: &Preferences) -> Option<u16> {
+    #[cfg(unix)]
+    {
+        local::current(prefs).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = prefs;
+        None
+    }
 }
 
-pub(crate) fn configure_launch(command: &mut Command, runtime: &Path) -> Result<(), String> {
-    command.env_remove(POLICY_ENV);
-    if !supported(runtime) {
-        return Ok(());
+pub(crate) fn launch(
+    runtime: &Path,
+    args: &[std::ffi::OsString],
+    extension: &Path,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let prefs = read_preferences()?;
+        if prefs.enabled && supported(runtime) {
+            return local::launch(&prefs, runtime, args, extension);
+        }
     }
-    let policy = path()?;
-    let prefs = read(&policy)?;
-    if prefs.enabled {
-        command
-            .arg(format!("--host={}", prefs.native_area()))
-            .env(POLICY_ENV, policy);
-    }
+    #[cfg(not(unix))]
+    let _ = (runtime, args, extension);
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn supervise(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WorkrPi Host supervisor arguments",
+        )
+    };
+    let runtime = args
+        .next()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(invalid)?;
+    let generation = args
+        .next()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(invalid)?;
+    if args.next().is_some() {
+        return Err(invalid());
+    }
+    local::supervise(&runtime, &generation)
 }
 
 #[cfg(test)]

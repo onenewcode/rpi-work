@@ -34,6 +34,14 @@ fn main() {
         unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
     }
     let first = std::env::args_os().nth(1);
+    #[cfg(unix)]
+    if first.as_deref() == Some(std::ffi::OsStr::new(host_mode::SUPERVISOR)) {
+        if let Err(error) = host_mode::supervise(std::env::args_os().skip(2)) {
+            work_host::report_error(&format!("[rpi-work-host] {error}"));
+            std::process::exit(1);
+        }
+        return;
+    }
     let service = first.as_deref() == Some(std::ffi::OsStr::new(work_host::SERVICE_FLAG));
     if service || first.as_deref() == Some(std::ffi::OsStr::new(work_host::LOCAL_SERVICE_FLAG)) {
         let result = agent::node_options()
