@@ -2955,7 +2955,7 @@ impl Shell {
         Some(self.tr(chinese, english))
     }
 
-    fn reply_wait_indicator(&self, label: &'static str) -> gpui::Stateful<Div> {
+    fn reply_wait_indicator(&self, label: &'static str, animate: bool) -> gpui::Stateful<Div> {
         let color = self.palette.muted;
         self.navigation_tooltip(
             div()
@@ -2963,8 +2963,22 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_1()
-                // The live transcript already redraws as output arrives.
-                .children((0..3).map(|_| div().size(px(4.0)).rounded_full().bg(color))),
+                .children((0..3_u32).map(|index| {
+                    let dot = div().size(px(4.0)).rounded_full().bg(color);
+                    if animate {
+                        dot.with_animation(
+                            ("reply-wait-dot", index),
+                            Animation::new(Duration::from_millis(1150)).repeat(),
+                            move |dot, progress| {
+                                let angle = (progress - index as f32 / 3.0) * std::f32::consts::TAU;
+                                dot.opacity(0.55 + 0.45 * angle.cos())
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        dot.into_any_element()
+                    }
+                })),
             label,
         )
     }
@@ -3228,7 +3242,7 @@ impl Shell {
         let progress_label = (!browsing).then(|| self.reply_progress()).flatten();
         let grouped_activity = !self.preferences.expand_tool_activity
             && matches!(rows.last(), Some(Row::Activity { .. }));
-        let inline_progress = progress_label.filter(|_| grouped_activity);
+        let inline_progress = progress_label.filter(|_| !self.preferences.expand_tool_activity);
         let running_tool_visible = self.tool_timings.any_running()
             && rows.iter().rev().take_while(|row| !matches!(row, Row::User { .. })).any(|row| {
                 matches!(row, Row::Activity { items, .. } if items.iter().any(|item| {
@@ -3238,6 +3252,10 @@ impl Shell {
                 }))
             });
         let footer_progress = progress_label.filter(|_| !grouped_activity && !running_tool_visible);
+        let streaming_reply = self.frame.as_ref().is_some_and(|frame| {
+            frame.projection.phase == RunPhase::Text
+                && matches!(rows.last(), Some(Row::Assistant { source, .. }) if !source.trim().is_empty())
+        });
         let tail_finished = context.map_or_else(
             || {
                 self.frame.as_ref().is_none_or(|frame| {
@@ -3385,7 +3403,8 @@ impl Shell {
                 Row::Activity { key, items } => self.activity_group(
                     key,
                     items,
-                    inline_progress.filter(|_| index + 1 == rows.len()),
+                    inline_progress,
+                    index + 1 == rows.len(),
                     turn_durations.get(key.as_str()).copied(),
                     cx,
                 ),
@@ -3574,7 +3593,7 @@ impl Shell {
                                     .flex()
                                     .items_center()
                                     .px(px(4.0))
-                                    .child(self.reply_wait_indicator(label)),
+                                    .child(self.reply_wait_indicator(label, !streaming_reply)),
                             )
                         })
                         .when(
@@ -3735,7 +3754,7 @@ impl Shell {
         )
     }
 
-    fn tool_state_icon(&self, status: &str) -> gpui::Stateful<Div> {
+    fn tool_state_icon(&self, status: &str, animate: bool) -> gpui::Stateful<Div> {
         let palette = self.palette;
         let (shape, color, label) = match status {
             "running" => ("spinner", palette.info, self.tr("运行中", "Running")),
@@ -3748,17 +3767,26 @@ impl Shell {
                 self.tr("结果未观察", "Result unavailable"),
             ),
         };
-        self.navigation_tooltip(
-            div()
-                .id("tool-status")
-                .size(px(14.0))
-                .flex_none()
-                .child(icon(shape, 14.0, color)),
-            label,
-        )
+        let mark = icon(shape, 14.0, color);
+        let slot = div().id("tool-status").size(px(14.0)).flex_none();
+        let slot = if status == "running" && animate {
+            slot.child(mark.with_animation(
+                "tool-running-spinner",
+                Animation::new(Duration::from_millis(800)).repeat(),
+                |ring, progress| {
+                    ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        progress * std::f32::consts::TAU,
+                    )))
+                },
+            ))
+        } else {
+            slot.child(mark)
+        };
+        self.navigation_tooltip(slot, label)
     }
 
     fn activity_progress_dot(&self, label: &'static str) -> gpui::Stateful<Div> {
+        let color = self.palette.success;
         self.navigation_tooltip(
             div()
                 .id("activity-progress")
@@ -3767,9 +3795,32 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(6.0)).rounded_full().bg(self.palette.success)),
+                .child(div().rounded_full().bg(color).with_animation(
+                    "activity-breathing",
+                    Animation::new(Duration::from_millis(1500)).repeat(),
+                    |dot, phase| {
+                        let pulse = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
+                        dot.size(px(5.0 + 3.0 * pulse)).opacity(0.35 + 0.65 * pulse)
+                    },
+                )),
             label,
         )
+    }
+
+    fn run_progress_text(&self) -> String {
+        self.run_timing
+            .running_duration()
+            .map_or_else(|| "—".into(), tool_timing::format_elapsed)
+    }
+
+    fn live_activity_detail(&self, detail: String) -> Div {
+        self.text(
+            detail,
+            self.preferences.activity_size() - 2.0,
+            self.palette.muted,
+        )
+        .min_w_0()
+        .truncate()
     }
 
     fn activity_disclosure(
@@ -3844,6 +3895,7 @@ impl Shell {
         key: &str,
         items: &[ActivityItem],
         progress: Option<&'static str>,
+        tail: bool,
         duration: Option<Duration>,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -3857,8 +3909,11 @@ impl Shell {
         let mut sections = activity_sections(items).peekable();
         while let Some(section) = sections.next() {
             let last = sections.peek().is_none() && !expanded;
-            let progress = progress.filter(|_| last);
-            let elapsed = duration.filter(|_| last);
+            let running = section.iter().any(|item| {
+                matches!(item, ActivityItem::Tool { block, .. } if block.status == "running")
+            });
+            let progress = progress.filter(|_| running || (tail && last));
+            let elapsed = duration.filter(|_| last && progress.is_none());
             group = match &section[0] {
                 ActivityItem::Note { key, .. } => {
                     let key = if expanded {
@@ -3928,7 +3983,9 @@ impl Shell {
                         .flex_none(),
                     )
                     .when_some(progress, |button, label| {
-                        button.child(self.activity_progress_dot(label))
+                        button
+                            .child(self.activity_progress_dot(label))
+                            .child(self.live_activity_detail(self.run_progress_text()))
                     })
                     .children(self.activity_duration(duration.filter(|_| !open))),
             )
@@ -4061,15 +4118,36 @@ impl Shell {
                         .flex_none(),
                     )
                     .when_some(progress, |button, label| {
-                        let label = if tools.iter().any(|tool| tool.status == "running") {
-                            self.tr("工具运行中", "Tool running")
+                        let running = tools
+                            .iter()
+                            .filter(|tool| tool.status == "running")
+                            .map(|tool| (tool.id.as_str(), tool.name.as_str()));
+                        let (indicator, detail) = if running.clone().next().is_some() {
+                            let animate = !open
+                                && running.clone().any(|(id, _)| {
+                                    matches!(
+                                        self.tool_timings.get(id),
+                                        Some(tool_timing::ToolTiming::Running(_))
+                                    )
+                                });
+                            let indicator = if animate {
+                                self.tool_state_icon("running", true)
+                            } else {
+                                self.activity_progress_dot(self.tr("工具运行中", "Tool running"))
+                            };
+                            (
+                                indicator,
+                                self.tool_timings.running_detail(running, Instant::now()),
+                            )
                         } else {
-                            label
+                            (self.activity_progress_dot(label), self.run_progress_text())
                         };
-                        button.child(self.activity_progress_dot(label))
+                        button
+                            .child(indicator)
+                            .child(self.live_activity_detail(detail))
                     })
                     .when_some(status, |button, status| {
-                        button.child(self.tool_state_icon(status))
+                        button.child(self.tool_state_icon(status, false))
                     })
                     .children(self.activity_duration(duration.filter(|_| !open))),
             )
@@ -4164,6 +4242,7 @@ impl Shell {
             .then(|| self.tool_timings.get(&block.id))
             .flatten();
         let running = *status == "running";
+        let animate = matches!(timing, Some(tool_timing::ToolTiming::Running(_)));
         let has_attachments = image_result || !attachments.is_empty();
         let has_output = !result_text.trim().is_empty() || has_attachments;
         let elapsed = timing
@@ -4404,7 +4483,7 @@ impl Shell {
                         diff.as_ref().filter(|diff| diff.is_observed()),
                         |row, diff| row.child(self.tool_diff_counts(diff)),
                     )
-                    .child(self.tool_state_icon(status))
+                    .child(self.tool_state_icon(status, animate))
                     .when_some(elapsed, |row, elapsed| {
                         row.child(self.text(elapsed, size - 2.0, palette.muted).flex_none())
                     })
@@ -4944,6 +5023,7 @@ impl Shell {
                                             .gap(px(2.0))
                                             .child(self.composer_add_button(cx))
                                             .child(self.config_toolbar(&controls, cx))
+                                            .children(self.resume_run_button(&controls, cx))
                                             .children(self.plugin_group(
                                                 "plugin-composer-controls",
                                                 UiSlot::ComposerControls,

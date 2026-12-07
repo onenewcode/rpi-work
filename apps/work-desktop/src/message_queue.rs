@@ -443,6 +443,18 @@ impl Panel {
         (!self.read_failed).then_some(self.snapshot.as_ref()?.count)
     }
 
+    fn has_messages(&self, index: usize) -> bool {
+        self.has_deferred(index)
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.count > 0 || !snapshot.items.is_empty())
+    }
+
+    fn shows_panel(&self, index: usize) -> bool {
+        self.has_messages(index) || self.read_failed || self.notice(index).is_some()
+    }
+
     pub(super) fn select(&mut self) {
         self.collapsed = false;
         self.snapshot = None;
@@ -1196,14 +1208,33 @@ impl Shell {
             })
     }
 
+    pub(super) fn resume_run_button(
+        &self,
+        controls: &SessionControls,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let index = self.session?;
+        let enabled = controls.resume_pending?;
+        if self.queue.skipped_resume.contains(&index) {
+            return None;
+        }
+        let hover = self.palette.hover;
+        Some(
+            self.button("resume-run", self.tr("继续运行", "Resume Run"))
+                .when(enabled, |button| {
+                    button
+                        .tab_index(0)
+                        .focus(move |button| button.bg(hover))
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.resume_queue(index, cx)))
+                }),
+        )
+    }
+
     pub(super) fn queue_panel(&self, controls: &SessionControls, cx: &mut Context<Self>) -> Div {
         let panel = div().flex().flex_col();
-        let Some(index) = self.session else {
+        let Some(index) = self.session.filter(|index| self.queue.shows_panel(*index)) else {
             return panel;
         };
-        let resume = controls
-            .resume_pending
-            .filter(|_| !self.queue.skipped_resume.contains(&index));
         let snapshot = self.queue.snapshot.as_ref();
         let deferred = self.queue.deferred.get(&index);
         let count = snapshot
@@ -1225,14 +1256,6 @@ impl Shell {
                     .map(|entry| entry.label.as_str())
             });
         let notice = self.queue.notice(index);
-        if count == 0
-            && first.is_none()
-            && resume.is_none()
-            && !self.queue.read_failed
-            && notice.is_none()
-        {
-            return panel;
-        }
         let palette = self.palette;
         let can_check = controls.online
             && self.queue.requests.get(&index).is_some_and(|request| {
@@ -1295,19 +1318,10 @@ impl Shell {
                     })),
             )
         } else {
-            header.child(heading.min_h(px(28.0)).px_2())
+            header.when(count > 0, |header| {
+                header.child(heading.min_h(px(28.0)).px_2())
+            })
         };
-        if let Some(enabled) = resume {
-            header = header.child(self.button("queue-resume", "继续队列").when(
-                enabled,
-                |button| {
-                    button
-                        .tab_index(0)
-                        .focus(|button| button.bg(palette.hover))
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.resume_queue(index, cx)))
-                },
-            ));
-        }
         if self.queue.read_failed {
             header = header
                 .child(self.text("队列读取失败", 11.0, palette.muted))
@@ -1463,6 +1477,40 @@ mod tests {
             "data": data,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_empty_queue_hides_the_panel_and_reappears_for_messages_or_read_errors() {
+        let mut panel = Panel {
+            snapshot: Some(QueueSnapshot {
+                count: 0,
+                items: vec![],
+            }),
+            ..Panel::default()
+        };
+        assert!(!panel.shows_panel(0));
+
+        panel.snapshot.as_mut().unwrap().count = 1;
+        assert!(panel.shows_panel(0));
+        panel.snapshot.as_mut().unwrap().count = 0;
+        assert!(!panel.shows_panel(0));
+
+        panel.read_failed = true;
+        assert!(panel.shows_panel(0));
+        panel.read_failed = false;
+        panel.push_deferred(
+            0,
+            QueuedMessage {
+                text: "later".into(),
+                attachments: vec![],
+            },
+            "later".into(),
+            false,
+            DeferredStage::Waiting,
+        );
+        assert!(panel.shows_panel(0));
+        panel.take_deferred(0, 0);
+        assert!(!panel.shows_panel(0));
     }
 
     #[test]

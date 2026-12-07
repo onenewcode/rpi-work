@@ -88,6 +88,23 @@ impl ToolTimings {
         !self.running.is_empty()
     }
 
+    pub(super) fn running_detail<'a>(
+        &self,
+        tools: impl Iterator<Item = (&'a str, &'a str)>,
+        now: Instant,
+    ) -> String {
+        tools
+            .map(|(id, name)| {
+                let elapsed = self.running.get(id).copied().flatten().map_or_else(
+                    || "—".into(),
+                    |start| format_elapsed(now.saturating_duration_since(start)),
+                );
+                format!("{elapsed} {name}")
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
     pub(super) fn refresh_elapsed(&mut self, cx: &Context<Shell>) {
         if !self.running.values().any(Option::is_some) {
             self.clock = None;
@@ -172,6 +189,10 @@ mod tests {
         );
         observe(&mut timings, &mut frame, "tool_execution_end", "b", end);
         assert_eq!(timings.get("a"), Some(ToolTiming::Running(Some(start))));
+        assert_eq!(
+            timings.running_detail([("a", "bash"), ("b", "read")].into_iter(), before),
+            "1.0s bash · — read"
+        );
         assert_eq!(timings.get("orphan"), None);
         assert_eq!(
             timings.get("b"),
