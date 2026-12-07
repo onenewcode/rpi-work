@@ -277,7 +277,9 @@ jobs:
       - name: Build the Android EasyTier runtime
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y protobuf-compiler libclang-dev
+          sudo apt-get install --no-install-recommends -y protobuf-compiler libprotobuf-dev libclang-dev
+          test -f /usr/include/google/protobuf/duration.proto
+          test -f /usr/include/google/protobuf/timestamp.proto
           bash ./scripts/ci/build-easytier-android.sh
       - name: Build the ARM64 APK
         working-directory: apps/work-mobile
