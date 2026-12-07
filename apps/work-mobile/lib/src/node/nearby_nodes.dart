@@ -5,10 +5,11 @@ import 'package:nsd/nsd.dart' as nsd;
 import 'work_node.dart';
 
 class NearbyNode {
-  const NearbyNode(this.origin, this.nodeId);
+  const NearbyNode(this.origin, this.nodeId, {this.deviceName});
 
   final Uri origin;
   final String nodeId;
+  final String? deviceName;
 }
 
 Future<List<NearbyNode>> discoverNearbyNodes() async {
@@ -42,8 +43,10 @@ Future<NearbyNode?> _probeService(nsd.Service service) async {
   for (final host in hosts) {
     try {
       final origin = Uri(scheme: 'http', host: host, port: port);
-      final id = await WorkNode.probeNearby(origin);
-      if (id == expected) return NearbyNode(origin, id);
+      final probe = await WorkNode.probeNearby(origin);
+      if (probe.nodeId == expected) {
+        return NearbyNode(origin, probe.nodeId, deviceName: probe.deviceName);
+      }
     } on FormatException {
       // Another advertised address may still be reachable.
     } on NodeException {

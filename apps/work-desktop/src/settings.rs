@@ -650,6 +650,16 @@ settings_fields! {
         terms: "侧栏 工作协作 shortcut sidebar",
         control: Entry::Collaboration.key(),
     },
+    DeviceName {
+        section: Collaboration,
+        labels: ("设备名称", "Device Name"),
+        description: (
+            "附近设备查找本机时显示的名称。留空时显示节点地址。",
+            "The name shown when nearby devices find this computer. Leave it blank to show the node address.",
+        ),
+        terms: "设备别名 节点名称 附近节点 device alias hostname nearby",
+        control: "edit-device-name",
+    },
     NearbyDiscovery {
         section: Collaboration,
         labels: ("允许在局域网被发现", "Allow Discovery on Local Network"),
@@ -774,8 +784,8 @@ settings_fields! {
         section: About,
         labels: ("宿主更新", "Host updates"),
         description: (
-            "检查本机 rpi 宿主的更新。安装的版本在下次启动时启用。",
-            "Check for local rpi host updates. The installed version takes effect on the next launch.",
+            "检查本机 rpi 宿主更新。新会话自动使用已安装的版本。",
+            "Check for local rpi host updates. New conversations use the installed version.",
         ),
         terms: "rpi 宿主 路径 rpi host runtime path",
         control: "settings-install-host-update",
@@ -2028,11 +2038,6 @@ impl Shell {
         };
         self.settings
             .update_search(query, &self.preferences.entries, plugin_matches, cx);
-        let dialog_width = if connection_form {
-            (width - 32.0).clamp(0.0, 500.0)
-        } else {
-            width
-        };
         let titlebar_height = if cfg!(target_os = "macos") { 38.0 } else { 0.0 };
         let content_width = if connection_form {
             500.0
@@ -2049,8 +2054,7 @@ impl Shell {
         } else {
             28.0
         };
-        let available_content =
-            dialog_width - if stacked { 0.0 } else { nav_width } - content_inset * 2.0;
+        let available_content = width - if stacked { 0.0 } else { nav_width } - content_inset * 2.0;
         let catalog_browse =
             section == Section::ResourceCatalog && !form_open && !self.resource_catalog_form_open();
         let catalog_width = if catalog_browse {
@@ -2058,7 +2062,7 @@ impl Shell {
         } else {
             available_content.clamp(0.0, content_width)
         };
-        let surface = if !connection_form && self.dark && self.preferences.theme == "codex" {
+        let surface = if self.dark && self.preferences.theme == "codex" {
             palette.titlebar
         } else {
             palette.bg
@@ -2173,8 +2177,8 @@ impl Shell {
             .min_h_0()
             .gap_2()
             .p_3()
+            .pt(px(titlebar_height + 12.0))
             .bg(palette.side)
-            .when(!connection_form, |nav| nav.pt(px(titlebar_height + 12.0)))
             .when(browse, |nav| nav.flex_1())
             .when(!stacked, |nav| {
                 nav.w(px(nav_width)).border_r_1().border_color(palette.line)
@@ -2339,9 +2343,6 @@ impl Shell {
             .absolute()
             .inset_0()
             .occlude()
-            .when(connection_form, |scrim| {
-                scrim.bg(gpui::rgba(if self.dark { 0x00000070 } else { 0x00000030 }))
-            })
             .flex()
             .items_center()
             .justify_center()
@@ -2354,20 +2355,10 @@ impl Shell {
                     .tab_group()
                     .flex()
                     .when(stacked, |dialog| dialog.flex_col())
-                    .w(px(dialog_width))
-                    .when(connection_form, |dialog| {
-                        dialog.max_h(px((height - 32.0).max(0.0)))
-                    })
-                    .when(!connection_form, |dialog| dialog.h(px(height)))
+                    .w(px(width))
+                    .h(px(height))
                     .overflow_hidden()
                     .bg(surface)
-                    .when(connection_form, |dialog| {
-                        dialog
-                            .rounded(px(20.0))
-                            .border_1()
-                            .border_color(palette.line)
-                            .shadow_lg()
-                    })
                     .when(json_open, |dialog| {
                         dialog.child(self.settings_json_editor(titlebar_height, compact, cx))
                     })
@@ -2377,14 +2368,14 @@ impl Shell {
                             div()
                                 .flex()
                                 .flex_col()
-                                .when(!connection_form, |body| body.flex_1())
+                                .flex_1()
                                 .min_h_0()
                                 .min_w_0()
                                 .child(
                                     div()
                                         .id(("settings-content", section as usize))
                                         .track_focus(&self.settings.content_focus)
-                                        .when(!connection_form, |content| content.flex_1())
+                                        .flex_1()
                                         .min_h_0()
                                         .overflow_y_scroll()
                                         .track_scroll(&self.settings.content_scroll)
@@ -2414,7 +2405,7 @@ impl Shell {
                                 }),
                         )
                     })
-                    .when(!connection_form && titlebar_height > 0.0, |dialog| {
+                    .when(titlebar_height > 0.0, |dialog| {
                         dialog.child(
                             div()
                                 .absolute()
@@ -2430,7 +2421,7 @@ impl Shell {
                             self.navigation_tooltip(
                                 self.icon_button("settings-close", "x", close_size)
                                     .absolute()
-                                    .top(px(if stacked && !connection_form {
+                                    .top(px(if stacked {
                                         titlebar_height + 12.0
                                     } else {
                                         12.0
@@ -2438,7 +2429,7 @@ impl Shell {
                                     .right(px(if stacked {
                                         12.0
                                     } else {
-                                        dialog_width - nav_width + 12.0
+                                        width - nav_width + 12.0
                                     }))
                                     .h(px(close_size))
                                     .occlude()
@@ -2463,7 +2454,7 @@ impl Shell {
             )
             .when(
                 self.node_share.open && !self.node_share.is_background(),
-                |scrim| scrim.child(self.node_share_dialog(cx)),
+                |scrim| scrim.child(self.node_share_dialog(width, height, cx)),
             )
             .children(self.provider_modal(height, cx))
             .children(self.collaboration_modal((width, height), cx))
@@ -2931,7 +2922,8 @@ impl Shell {
         let host = matches!(
             update.host_status,
             HostStatus::Available(_)
-                | HostStatus::Installing(_)
+                | HostStatus::Installing { .. }
+                | HostStatus::Installed(_)
                 | HostStatus::Staged(_)
                 | HostStatus::Failed { retry: Some(_), .. }
         );
@@ -3088,6 +3080,7 @@ impl Shell {
                 None,
                 self.local_sharing_settings(cx).into_any_element(),
             ));
+            rows.push(self.settings_row(Field::DeviceName, self.device_name_settings_control(cx)));
             rows.push(
                 self.settings_row(Field::NearbyDiscovery, self.discovery_settings_control(cx)),
             );

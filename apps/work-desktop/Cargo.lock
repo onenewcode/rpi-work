@@ -9908,6 +9908,7 @@ name = "work-node-api"
 version = "0.1.0"
 dependencies = [
  "futures-core",
+ "semver",
  "serde",
  "serde_json",
 ]

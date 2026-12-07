@@ -552,7 +552,7 @@ impl Shell {
             return;
         }
         let Some(node) = &self.node else { return };
-        let work = node.reload_providers();
+        let work = node.release_idle_session_hosts();
         let panel = &mut self.provider_settings;
         panel.switching.menu = None;
         panel.reload_status = Some(ReloadStatus::Pending);

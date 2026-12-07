@@ -13,6 +13,8 @@ pub(super) struct Saved {
     pub web_public_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_secret: Option<[u8; 20]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
 }
 pub(super) fn normalize(mut configuration: Configuration) -> Result<Configuration, String> {
     let bind = configuration
@@ -24,6 +26,13 @@ pub(super) fn normalize(mut configuration: Configuration) -> Result<Configuratio
         configuration.public_url = work_node_service::public_address(&configuration.public_url)?.0;
     }
     Ok(configuration)
+}
+fn normalize_device_name(value: &str) -> Result<Option<String>, String> {
+    let name = value.trim();
+    if value.chars().any(char::is_control) || name.chars().count() > 64 {
+        return Err("设备名称最多 64 个字符，且不能包含控制字符。".into());
+    }
+    Ok((!name.is_empty()).then(|| name.to_owned()))
 }
 fn normalize_web_public_url(value: &str) -> Result<String, String> {
     if value.len() > 2048
@@ -63,6 +72,10 @@ pub(super) fn load(path: &Path) -> Result<Option<Saved>, String> {
         .as_deref()
         .map(normalize_web_public_url)
         .transpose()?;
+    saved.device_name = saved
+        .device_name
+        .as_deref()
+        .and_then(|name| normalize_device_name(name).ok().flatten());
     Ok(Some(saved))
 }
 #[cfg(test)]
@@ -79,6 +92,7 @@ pub(super) fn save_with_totp(
         && request.new_password.is_none()
         && request.web_public_url.is_none()
         && request.login_code_required.is_none()
+        && request.device_name.is_none()
     {
         return Err("请填写要保存的节点设置".into());
     }
@@ -99,6 +113,12 @@ pub(super) fn save_with_totp(
             .as_ref()
             .and_then(|saved| saved.web_public_url.clone()),
     };
+    let device_name = match request.device_name {
+        Some(name) => normalize_device_name(&name)?,
+        None => previous
+            .as_ref()
+            .and_then(|saved| saved.device_name.clone()),
+    };
     let totp_secret = match request.login_code_required {
         Some(true) => Some(enrolled_secret.ok_or("请先绑定验证器")?),
         Some(false) => None,
@@ -117,6 +137,7 @@ pub(super) fn save_with_totp(
         password_digest,
         web_public_url,
         totp_secret,
+        device_name,
     };
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无法定位 HTTP 设置目录")?)
         .map_err(|_| "无法保存 HTTP 设置")?;
@@ -178,6 +199,7 @@ mod tests {
                 web_public_url: None,
                 login_code_required: None,
                 enrollment_code: None,
+                device_name: None,
             },
         )
         .unwrap();
@@ -195,6 +217,7 @@ mod tests {
                     web_public_url: None,
                     login_code_required: None,
                     enrollment_code: None,
+                    device_name: None,
                 }
             )
             .is_err()
@@ -208,10 +231,37 @@ mod tests {
                 web_public_url: None,
                 login_code_required: None,
                 enrollment_code: None,
+                device_name: None,
             },
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn device_name_survives_other_changes_and_can_be_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("http.json");
+        let configure = |value| save(&path, serde_json::from_value(value).unwrap());
+        assert!(load(&path).unwrap().is_none());
+        configure(serde_json::json!({"deviceName": "  工作室 Mac  "})).unwrap();
+        configure(serde_json::json!({"webPublicUrl": "https://work.example.com"})).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for invalid in ["name\nwith controls".to_owned(), "长".repeat(65)] {
+            assert!(configure(serde_json::json!({"deviceName": invalid})).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(
+            load(&path).unwrap().unwrap().device_name.as_deref(),
+            Some("工作室 Mac")
+        );
+        configure(serde_json::json!({"deviceName": ""})).unwrap();
+        let saved = load(&path).unwrap().unwrap();
+        assert!(saved.device_name.is_none());
+        assert_eq!(
+            saved.web_public_url.as_deref(),
+            Some("https://work.example.com/")
+        );
     }
 
     #[test]
@@ -274,6 +324,7 @@ mod tests {
                         web_public_url: None,
                         login_code_required: None,
                         enrollment_code: None,
+                        device_name: None,
                     },
                 )
                 .unwrap();

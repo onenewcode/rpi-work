@@ -1805,6 +1805,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       removePriority: submission._removePriority,
       keepCopy: submission._keepQueueCopy,
       priority: submission._priorityQueue,
+      prioritySending: submission.sending,
       restoreDraft: submission._restoreQueuedDraft,
       authorizationLost: widget.authorizationLost,
       updates: _queueUpdates,

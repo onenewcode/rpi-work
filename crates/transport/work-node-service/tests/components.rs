@@ -35,6 +35,7 @@ impl work_http_component::RemoteAccessOwner for SharingOwner {
             web_public_url: None,
             restart_required: false,
             discovery_enabled: Some(self.discovery.load(Ordering::Relaxed)),
+            device_name: None,
             login_code_required: None,
             web_port: Some(work_http_component::WebPort {
                 configured: *self.port.lock().unwrap(),

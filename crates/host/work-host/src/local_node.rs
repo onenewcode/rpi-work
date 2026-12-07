@@ -79,6 +79,10 @@ impl LocalNode {
         Ok(Self { process })
     }
 
+    pub(crate) fn session_launcher_dir(&self) -> &Path {
+        self.process.desktop_agent.path()
+    }
+
     pub fn has_exited(&mut self) -> bool {
         self.process
             .child
@@ -243,7 +247,7 @@ struct Process {
     child: Option<Child>,
     tree: Option<process_tree::Tree>,
     endpoint: PathBuf,
-    _desktop_agent: tempfile::TempDir,
+    desktop_agent: tempfile::TempDir,
 }
 
 impl Process {
@@ -302,7 +306,7 @@ impl Process {
             child: Some(child),
             tree: Some(tree),
             endpoint,
-            _desktop_agent: desktop_agent,
+            desktop_agent,
         };
         let mut stdout = BufReader::new(stdout.ok_or("本机节点缺少就绪管道")?);
         let mut stderr = BufReader::new(stderr.ok_or("本机节点缺少诊断管道")?);

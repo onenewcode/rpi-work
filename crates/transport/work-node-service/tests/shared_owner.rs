@@ -144,6 +144,34 @@ async fn rpc_and_http_share_owner_and_event_replay() {
 }
 
 #[tokio::test]
+async fn public_probe_reads_the_discovery_name_without_changing_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let local = owner(&root);
+    let mut server = HttpServer::start(local.node_owner(), config()).unwrap();
+    let url = format!("http://{}/", server.address());
+    let name = server.discovery_name();
+    let initial = WorkClient::probe_node(&url).await.unwrap();
+    assert!(initial.device_name.is_none());
+
+    name.set(Some("工作室 Mac"));
+    let named = WorkClient::probe_node(&url).await.unwrap();
+    assert_eq!(named.device_name.as_deref(), Some("工作室 Mac"));
+    assert_eq!(named.endpoint, initial.endpoint);
+    assert_eq!(named.node_id(), initial.node_id());
+
+    name.set(None);
+    assert!(
+        WorkClient::probe_node(&url)
+            .await
+            .unwrap()
+            .device_name
+            .is_none()
+    );
+    server.drain().await.unwrap();
+    local.shutdown().await;
+}
+
+#[tokio::test]
 async fn removing_a_project_preserves_its_files_and_sessions_across_restart() {
     let root = tempfile::tempdir().unwrap();
     let local = owner(&root);

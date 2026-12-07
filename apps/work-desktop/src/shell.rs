@@ -5570,7 +5570,7 @@ impl Render for Shell {
             });
         #[cfg(target_os = "macos")]
         let workbench = workbench.when(self.node_share.is_background(), |body| {
-            body.child(gpui::deferred(self.node_share_dialog(cx)).with_priority(150))
+            body.child(gpui::deferred(self.node_share_dialog(width, height, cx)).with_priority(150))
         });
         self.desktop_plugins.end_frame();
         workbench

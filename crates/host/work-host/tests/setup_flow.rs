@@ -385,7 +385,9 @@ async fn check_web_domain(executable: std::path::PathBuf, reopened: bool) {
 }
 
 async fn check_staged_path(root: &Path, executable: std::path::PathBuf) {
-    use work_host::setup::{configured_runtime_path, runtime_executable, stage_runtime_path};
+    use work_host::setup::{
+        configured_runtime_path, runtime_executable, session_runtime_path, stage_runtime_path,
+    };
 
     let setup = DesktopSetup::new();
     setup.begin(Selection::File(executable.clone()));
@@ -393,13 +395,49 @@ async fn check_staged_path(root: &Path, executable: std::path::PathBuf) {
     let active = setup.snapshot();
 
     let selected = root.join(executable.file_name().unwrap());
-    std::fs::copy(executable, &selected).unwrap();
+    std::fs::copy(&executable, &selected).unwrap();
     let staged = stage_runtime_path(selected.clone()).await.unwrap();
     assert_eq!(staged.path, selected.canonicalize().unwrap());
     assert_eq!(staged.version, "0.24.0");
     assert_eq!(configured_runtime_path().as_ref(), Some(&staged.path));
     assert_eq!(Some(runtime_executable().unwrap()), active.path);
     assert_eq!(setup.snapshot().phase, Phase::Ready);
+
+    let launcher_dir = root.join("current-launcher");
+    let extension = launcher_dir.join("agent-library");
+    assert_eq!(
+        session_runtime_path(executable.clone(), &extension),
+        executable
+    );
+    let selection = work_update::native::rpi_runtime::install_dir()
+        .unwrap()
+        .join("selection.json");
+    let mut preference: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&selection).unwrap()).unwrap();
+    let installed = root
+        .join("installed-update")
+        .join(executable.file_name().unwrap());
+    std::fs::create_dir(installed.parent().unwrap()).unwrap();
+    std::fs::copy(&executable, &installed).unwrap();
+    preference["session_update"] =
+        serde_json::json!({"launcher_dir":launcher_dir,"path":installed});
+    std::fs::write(&selection, serde_json::to_vec(&preference).unwrap()).unwrap();
+    assert_eq!(
+        session_runtime_path(executable.clone(), &extension),
+        installed
+    );
+    assert_eq!(
+        session_runtime_path(
+            executable.clone(),
+            &root.join("other-launcher/agent-library")
+        ),
+        executable
+    );
+    stage_runtime_path(selected).await.unwrap();
+    assert_eq!(
+        session_runtime_path(executable.clone(), &extension),
+        installed
+    );
 
     let invalid = root.join("not-rpi.txt");
     std::fs::write(&invalid, "not an executable").unwrap();

@@ -36,6 +36,7 @@ pub(crate) struct ServerState {
     pub requests: mpsc::Sender<executor::ExecutorRequest>,
     pub admission: access::Admission,
     pub realtime: Arc<realtime::RealtimeState>,
+    discovery_name: DiscoveryName,
 }
 impl std::ops::Deref for ServerState {
     type Target = access::AccessState;
@@ -43,6 +44,23 @@ impl std::ops::Deref for ServerState {
         &self.access
     }
 }
+/// The display name exposed by a listener while the owner enables LAN discovery.
+#[derive(Clone, Default)]
+pub struct DiscoveryName(Arc<std::sync::RwLock<Option<String>>>);
+
+impl DiscoveryName {
+    pub fn set(&self, name: Option<&str>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name.map(str::to_owned);
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0.read().ok()?.clone()
+    }
+}
+
 /// A desktop-lifetime executor. Listener shutdown leaves the executor alive;
 /// only drop this guard AFTER workspace.shutdown().await has stopped children.
 pub struct HttpServer {
@@ -52,6 +70,7 @@ pub struct HttpServer {
     thread: Option<std::thread::JoinHandle<()>>,
     address: Option<SocketAddr>,
     sharing: SharingControl,
+    discovery_name: DiscoveryName,
     password_verifier: Option<PasswordVerifier>,
     pairing: Arc<access::Pairing>,
     realtime: Arc<realtime::RealtimeState>,
@@ -204,6 +223,8 @@ impl HttpServer {
         let sharing = sharing
             .unwrap_or_else(|| SharingControl::new(control.is_some() || config.allow_sharing));
         let access = sharing.clone();
+        let discovery_name = DiscoveryName::default();
+        let listener_discovery_name = discovery_name.clone();
         let pairing = Arc::new(access::Pairing::new(config.node_id.clone()));
         let pairing_state = pairing.clone();
         let realtime = Arc::new(realtime::RealtimeState::new());
@@ -236,7 +257,7 @@ impl HttpServer {
                 let security=match security{Ok(s)=>s,Err(e)=>{let _=ready.send(Err(e));return;}};
                 let password_verifier = security.password_verifier();
                 let (requests,mut pending)=mpsc::channel::<executor::ExecutorRequest>(128);
-                let state=Arc::new(ServerState{workspace,access:Arc::new(access::AccessState{security,shutdown:stopped.clone(),node_id:config.node_id,sharing:access,pairing:pairing_state}),assets:config.assets,web_proxy:config.web_proxy,requests,admission:admission_state,realtime:realtime_state});
+                let state=Arc::new(ServerState{workspace,access:Arc::new(access::AccessState{security,shutdown:stopped.clone(),node_id:config.node_id,sharing:access,pairing:pairing_state}),assets:config.assets,web_proxy:config.web_proxy,requests,admission:admission_state,realtime:realtime_state,discovery_name:listener_discovery_name});
                 let worker_state=state.clone();
                 let (listener_done,mut listener_closed)=watch::channel(false);
                 tokio::task::spawn_local(async move {
@@ -303,6 +324,7 @@ impl HttpServer {
                 thread: Some(thread),
                 address,
                 sharing,
+                discovery_name,
                 password_verifier,
                 pairing,
                 realtime,
@@ -334,6 +356,11 @@ impl HttpServer {
     #[must_use]
     pub fn sharing_control(&self) -> SharingControl {
         self.sharing.clone()
+    }
+
+    #[must_use]
+    pub fn discovery_name(&self) -> DiscoveryName {
+        self.discovery_name.clone()
     }
     /// Explicit owner-requested delegation. No HTTP sharing control is exposed.
     /// # Errors

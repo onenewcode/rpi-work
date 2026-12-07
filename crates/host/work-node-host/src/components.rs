@@ -22,6 +22,7 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             configuration,
             restart_required,
             discovery_enabled: s.discovery_enabled,
+            device_name: s.device_name,
             login_code_required: s.login_code_required,
             web_port: s.web_port,
             web_public_url: s.web_public_url,

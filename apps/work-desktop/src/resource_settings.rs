@@ -63,8 +63,8 @@ pub(super) struct Panel {
     project_default_writes: HashMap<ProjectTarget, Task<()>>,
     portal: portal::Panel,
     portal_install: portal::Install,
-    extension_descriptions: Option<Vec<PortalPackage>>,
-    description_read: Option<Task<()>>,
+    resource_offers: Option<Vec<PortalPackage>>,
+    offer_read: Option<Task<()>>,
     plugins: plugins::Page,
 }
 
@@ -222,6 +222,7 @@ impl Shell {
                 shell.resource_settings.pending = None;
                 if shell.resource_project_target().as_ref() == Some(&target) {
                     shell.accept_resource_catalog(result);
+                    shell.read_resource_offers(cx);
                 }
                 cx.notify();
             });
@@ -755,6 +756,9 @@ impl Shell {
                         if shell.resource_tab != Some(entry) {
                             shell.resource_tab = Some(entry);
                             shell.switch_portal_tab(shell.portal_open(), window, cx);
+                            if entry == ResourceTab::Plugins {
+                                shell.read_plugin_updates(cx);
+                            }
                         }
                     }))
             }),
@@ -1092,6 +1096,17 @@ impl Shell {
                                     .truncate(),
                             ),
                     )
+                    .when_some(self.resource_update_offer(resource), |row, offer| {
+                        row.child(self.text(
+                            format!(
+                                "{} v{}",
+                                self.tr("可更新至", "Update available"),
+                                offer.version
+                            ),
+                            12.0,
+                            palette.info,
+                        ))
+                    })
                     .when_some(self.resource_description(resource), |row, description| {
                         row.child(
                             self.text(description.to_owned(), 13.0, palette.muted)
@@ -1136,7 +1151,9 @@ impl Shell {
                 if shell.portal_open() {
                     shell.refresh_portal_catalog(cx);
                 } else {
-                    shell.read_extension_descriptions(cx);
+                    shell.resource_settings.resource_offers = None;
+                    shell.resource_settings.offer_read = None;
+                    shell.read_resource_offers(cx);
                 }
             }))
     }
@@ -1308,6 +1325,7 @@ impl Shell {
                         shell.inspect_resource(reference.clone(), cx);
                     })),
             )
+            .children(self.resource_update_button(resource, cx))
             .children(self.resource_change_buttons(resource, cx))
             .children(match inspection {
                 Inspection::Ready => None,

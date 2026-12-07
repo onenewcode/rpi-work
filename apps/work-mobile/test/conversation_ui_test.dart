@@ -1538,6 +1538,53 @@ void main() {
     expect(find.text('后续消息'), findsNothing);
   });
 
+  testWidgets('Send now spins on the selected row during dispatch', (t) async {
+    const text = '优先这一条';
+    final node = _Node()
+      ..commands = {'prompt', 'get_queue', 'cancel_queued'}
+      ..frame = _snapshot(status: 'running')
+      ..queueItems = [_QueueItem('q1', text), _QueueItem('q2', '稍后发送')]
+      ..cancelRequest = Completer<void>()
+      ..promptRequest = Completer<void>();
+    await _open(t, node);
+    await t.pumpAndSettle();
+
+    final sendNow = _icon('立即发送');
+    final sending = _icon('正在发送');
+    final spinner = find.descendant(
+      of: sending,
+      matching: find.byType(CircularProgressIndicator),
+    );
+    final buttonSize = t.getSize(sendNow.first);
+    await t.tap(sendNow.first);
+    await t.pump();
+    expect(node.cancelledEntries, ['q1']);
+    expect(spinner, findsOneWidget);
+    expect(t.getSize(sending), buttonSize);
+    expect(sendNow, findsOneWidget);
+    expect(_enabled(t, sending), isFalse);
+
+    node.cancelRequest!.complete();
+    await t.pumpAndSettle();
+    expect(sending, findsNothing);
+    expect(find.text('$text · 下一轮优先'), findsOneWidget);
+    expect(node.prompts, isEmpty);
+
+    node.emit('agent_settled', 8);
+    await t.pump();
+    expect(node.prompts, [text]);
+    await t.pump();
+    expect(spinner, findsOneWidget);
+    expect(t.getSize(sending), buttonSize);
+    expect(sendNow, findsOneWidget);
+
+    node.promptRequest!.completeError(_unknown);
+    await t.pumpAndSettle();
+    expect(sending, findsNothing);
+    expect(find.text('$text · 等待节点确认'), findsOneWidget);
+    expect(_enabled(t, sendNow.first), isFalse);
+  });
+
   testWidgets('a rejected priority follow-up remains available for retry', (
     t,
   ) async {
@@ -1949,6 +1996,7 @@ class _Node extends Fake implements WorkNode {
   SessionSnapshot frame = _snapshot();
   Completer<SessionSnapshot>? snapshotRequest;
   Completer<void>? promptRequest;
+  Completer<void>? cancelRequest;
   Completer<void>? abortRequest;
   Completer<void>? replyRequest;
   NodeException? promptFailure;
@@ -2003,6 +2051,7 @@ class _Node extends Fake implements WorkNode {
   @override
   Future<QueueCancellation> cancelQueued(String id, String entryId) async {
     cancelledEntries.add(entryId);
+    if (cancelRequest case final request?) await request.future;
     queueItems.removeWhere((item) => item.entryId == entryId);
     return QueueCancellation.cancelled;
   }

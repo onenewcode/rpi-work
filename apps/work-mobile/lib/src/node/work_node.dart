@@ -110,8 +110,8 @@ class WorkNode {
   }
 
   Future<void> _verifyConnection() async {
-    final actual = await _readPublicNodeId();
-    if (actual != nodeId) {
+    final actual = await _readPublicIdentity();
+    if (actual.nodeId != nodeId) {
       throw const NodeException(
         'The address belongs to a different node.',
         status: 401,
@@ -125,22 +125,26 @@ class WorkNode {
     );
   }
 
-  static Future<String> probeNearby(Uri locator) async {
+  static Future<({String nodeId, String? deviceName})> probeNearby(
+    Uri locator,
+  ) async {
     final origin = _normalizeNodeOrigin('${locator.replace(scheme: 'https')}')
         .replace(scheme: 'http', port: locator.port);
     return _probe(origin);
   }
 
-  static Future<String> _probe(Uri origin) async {
+  static Future<({String nodeId, String? deviceName})> _probe(
+    Uri origin,
+  ) async {
     final node = WorkNode._(origin, '');
     try {
-      return await node._readPublicNodeId();
+      return await node._readPublicIdentity();
     } finally {
       node.close();
     }
   }
 
-  Future<String> _readPublicNodeId() async {
+  Future<({String nodeId, String? deviceName})> _readPublicIdentity() async {
     final health = await _request(
       'GET',
       ['health'],
@@ -154,7 +158,16 @@ class WorkNode {
         !_validRealtimeId(id)) {
       throw const NodeException('请使用已开启「工作协同」的 RPI Work 节点地址。');
     }
-    return id;
+    final label = health['deviceName'];
+    String? deviceName;
+    if (label is String &&
+        !label.runes.any(
+          (rune) => rune < 0x20 || (rune >= 0x7f && rune <= 0x9f),
+        )) {
+      final name = label.trim();
+      if (name.isNotEmpty && name.runes.length <= 64) deviceName = name;
+    }
+    return (nodeId: id, deviceName: deviceName);
   }
 
   static Future<WorkNode> connect(
@@ -217,7 +230,7 @@ class WorkNode {
     } on FormatException {
       throw const NodeException('请输入完整的 HTTPS 节点地址。');
     }
-    final nodeId = await _probe(origin);
+    final nodeId = (await _probe(origin)).nodeId;
     if (expectedNodeId != null && nodeId != expectedNodeId) {
       throw const NodeException('The address belongs to a different node.');
     }

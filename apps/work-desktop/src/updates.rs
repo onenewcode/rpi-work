@@ -7,7 +7,7 @@ use work_update::{
     Release,
     native::{
         gpui::{self as installer, NetworkSettings},
-        rpi_runtime::{self, RuntimeRelease},
+        rpi_runtime::{self, RuntimeInstallProgress, RuntimeRelease},
     },
 };
 
@@ -47,7 +47,11 @@ pub(crate) enum HostStatus {
     Checking,
     Current,
     Available(RuntimeRelease),
-    Installing(String),
+    Installing {
+        version: String,
+        progress: HostInstallProgress,
+    },
+    Installed(RuntimeExecutable),
     Staged(RuntimeExecutable),
     Failed {
         error: String,
@@ -59,7 +63,11 @@ impl HostStatus {
     pub fn can_check(&self) -> bool {
         matches!(
             self,
-            Self::Idle | Self::Current | Self::Available(_) | Self::Failed { .. }
+            Self::Idle
+                | Self::Current
+                | Self::Available(_)
+                | Self::Installed(_)
+                | Self::Failed { .. }
         )
     }
 
@@ -70,6 +78,36 @@ impl HostStatus {
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostInstallProgress {
+    Preparing,
+    Downloading(u64),
+    Verifying,
+    Extracting,
+}
+
+impl From<RuntimeInstallProgress> for HostInstallProgress {
+    fn from(event: RuntimeInstallProgress) -> Self {
+        match event {
+            RuntimeInstallProgress::Resolving => Self::Preparing,
+            RuntimeInstallProgress::Downloading { received, total } => {
+                Self::Downloading((received.saturating_mul(100) / total.max(1)).min(100))
+            }
+            RuntimeInstallProgress::Verifying => Self::Verifying,
+            RuntimeInstallProgress::Extracting => Self::Extracting,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostReload {
+    Ready,
+    Restarting,
+    Done,
+    Blocked,
+    Failed,
 }
 
 pub(crate) enum HostPathStatus {
@@ -87,6 +125,7 @@ pub(crate) struct Updates {
     pub configured_host_path: Option<PathBuf>,
     pub host_status: HostStatus,
     pub host_path_status: HostPathStatus,
+    pub host_reload: Option<HostReload>,
     host_job: u64,
     runtime: Option<Runtime>,
     automatic: bool,
@@ -140,6 +179,7 @@ impl Updates {
             configured_host_path: setup::configured_runtime_path(),
             host_status: HostStatus::Idle,
             host_path_status: HostPathStatus::Idle,
+            host_reload: None,
             host_job: 0,
             runtime,
             automatic: true,
@@ -202,7 +242,7 @@ impl Updates {
 
     pub fn can_choose_host_path(&self) -> bool {
         !self.choosing_host_path()
-            && !matches!(self.host_status, HostStatus::Installing(_))
+            && !matches!(self.host_status, HostStatus::Installing { .. })
             && self
                 .local_owner
                 .as_ref()
@@ -285,7 +325,7 @@ impl Updates {
     }
 
     pub fn host_update_candidate(&self) -> Option<&RuntimeRelease> {
-        if self.choosing_host_path() {
+        if self.choosing_host_path() || self.host_reload == Some(HostReload::Restarting) {
             return None;
         }
         self.host_status.candidate()
@@ -310,12 +350,16 @@ impl Updates {
                 HostStatus::Current
             })
         });
-        Self::finish_host_job(check, None, cx);
+        Self::finish_host_job(check, None, None, cx);
     }
 
     pub fn install_host(expected: &str, cx: &mut App) {
         let state = cx.global_mut::<Self>();
-        let (Some(runtime), Some(release)) = (&state.runtime, state.host_update_candidate()) else {
+        let (Some(runtime), Some(release), Some(owner)) = (
+            &state.runtime,
+            state.host_update_candidate(),
+            state.local_owner.clone(),
+        ) else {
             return;
         };
         if release.version != expected {
@@ -324,24 +368,58 @@ impl Updates {
         let release = release.clone();
         let retry = release.clone();
         let network = state.network.clone();
-        state.host_status = HostStatus::Installing(release.version.clone());
+        state.host_status = HostStatus::Installing {
+            version: release.version.clone(),
+            progress: HostInstallProgress::Preparing,
+        };
+        let (send, progress) = tokio::sync::watch::channel(HostInstallProgress::Preparing);
         let install = runtime.spawn(async move {
-            setup::stage_runtime_update(release, &network)
+            owner
+                .install_runtime_update(release, &network, |event| {
+                    send.send_if_modified(|current| {
+                        let next = event.into();
+                        if *current == next {
+                            return false;
+                        }
+                        *current = next;
+                        true
+                    });
+                })
                 .await
-                .map(HostStatus::Staged)
+                .map(HostStatus::Installed)
         });
-        Self::finish_host_job(install, Some(retry), cx);
+        Self::finish_host_job(install, Some(retry), Some(progress), cx);
     }
 
     fn finish_host_job(
         job: tokio::task::JoinHandle<Result<HostStatus, String>>,
         retry: Option<RuntimeRelease>,
+        progress: Option<tokio::sync::watch::Receiver<HostInstallProgress>>,
         cx: &mut App,
     ) {
         let state = cx.global_mut::<Self>();
         state.host_job += 1;
         let host_job = state.host_job;
         cx.spawn(async move |cx| {
+            if let Some(mut progress) = progress {
+                while progress.changed().await.is_ok() {
+                    let next = *progress.borrow_and_update();
+                    if cx
+                        .update(|cx| {
+                            let state = cx.global_mut::<Self>();
+                            if state.host_job == host_job
+                                && let HostStatus::Installing { progress, .. } =
+                                    &mut state.host_status
+                            {
+                                *progress = next;
+                            }
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
             let status = job
                 .await
                 .map_err(|error| error.to_string())
@@ -352,8 +430,10 @@ impl Updates {
                 if state.host_job != host_job {
                     return;
                 }
-                if let HostStatus::Staged(host) = &status {
+                if let HostStatus::Installed(host) = &status {
                     state.configured_host_path = Some(host.path.clone());
+                    state.host_runtime = Some(host.clone());
+                    state.host_reload = Some(HostReload::Ready);
                 }
                 state.host_status = status;
             });

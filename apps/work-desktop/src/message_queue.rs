@@ -1,8 +1,12 @@
 //! Follow-up delivery and queue controls for the bound session.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
-use gpui::{AnyElement, Context, Corner, Div, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Corner, Div, SharedString, Stateful, Window, div,
+    prelude::*, px,
+};
 use gpui_component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -437,6 +441,19 @@ impl Panel {
 
     pub(super) fn operation_pending(&self, index: usize) -> bool {
         self.requests.contains_key(&index)
+    }
+
+    fn recalling_to_send(&self, index: usize, id: &str) -> bool {
+        self.requests.get(&index).is_some_and(|request| {
+            matches!(request.stage, Stage::Sending)
+                && matches!(
+                    &request.action,
+                    Action::Cancel {
+                        entry,
+                        purpose: Cancellation::SendNext(_),
+                    } if entry == id
+                )
+        })
     }
 
     pub(super) fn pending_count(&self) -> Option<u64> {
@@ -1020,10 +1037,16 @@ impl Shell {
         entry: QueueEntry,
         action: RowAction,
         enabled: bool,
+        sending: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette;
         let (shape, label) = action.appearance();
+        let label = if sending {
+            self.tr("正在发送", "Sending")
+        } else {
+            label
+        };
         let button = div()
             .id(shape)
             .flex()
@@ -1032,11 +1055,24 @@ impl Shell {
             .justify_center()
             .size(px(28.0))
             .rounded(px(6.0))
-            .child(icon(
-                shape,
-                15.0,
-                if enabled { palette.muted } else { palette.line },
-            ))
+            .when(sending, |button| {
+                button.child(icon("spinner", 15.0, palette.muted).with_animation(
+                    "queue-send-spinner",
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |ring, progress| {
+                        ring.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                            progress * std::f32::consts::TAU,
+                        )))
+                    },
+                ))
+            })
+            .when(!sending, |button| {
+                button.child(icon(
+                    shape,
+                    15.0,
+                    if enabled { palette.muted } else { palette.line },
+                ))
+            })
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
@@ -1149,6 +1185,13 @@ impl Shell {
         let preview =
             self.queue_image_button(index, target.clone(), entry.message.images().count(), cx);
         let show_attachment_icon = preview.is_none() && !entry.message.attachments.is_empty();
+        let available = entry.stage != DeferredStage::Sending;
+        let sending = !available
+            && entry.priority
+            && self
+                .drafts
+                .get(&DraftKey::Session(index))
+                .is_some_and(|draft| draft.pending().submitting);
         div()
             .id(("deferred-prompt", id))
             .flex()
@@ -1170,42 +1213,46 @@ impl Shell {
                     .line_clamp(1)
                     .truncate(),
             )
-            .when(entry.stage == DeferredStage::Sending, |row| {
-                row.child(icon("clock", 14.0, palette.muted))
-            })
-            .when(entry.stage != DeferredStage::Sending, |row| {
-                row.when(
-                    entry.priority && entry.stage == DeferredStage::Waiting,
-                    |row| {
-                        row.child(
-                            self.text(self.tr("下一轮", "Next turn"), 11.0, palette.muted)
-                                .flex_none(),
-                        )
-                    },
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(self.queue_row_button(
-                            index,
-                            target.clone(),
-                            RowAction::Send,
-                            true,
-                            cx,
-                        ))
-                        .child(self.queue_row_button(
-                            index,
-                            target.clone(),
-                            RowAction::Edit,
-                            true,
-                            cx,
-                        ))
-                        .child(self.queue_row_button(index, target, RowAction::Remove, true, cx)),
-                )
-            })
+            .when(
+                entry.priority && entry.stage == DeferredStage::Waiting,
+                |row| {
+                    row.child(
+                        self.text(self.tr("下一轮", "Next turn"), 11.0, palette.muted)
+                            .flex_none(),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(self.queue_row_button(
+                        index,
+                        target.clone(),
+                        RowAction::Send,
+                        available,
+                        sending,
+                        cx,
+                    ))
+                    .child(self.queue_row_button(
+                        index,
+                        target.clone(),
+                        RowAction::Edit,
+                        available,
+                        false,
+                        cx,
+                    ))
+                    .child(self.queue_row_button(
+                        index,
+                        target,
+                        RowAction::Remove,
+                        available,
+                        false,
+                        cx,
+                    )),
+            )
     }
 
     pub(super) fn resume_run_button(
@@ -1384,6 +1431,8 @@ impl Shell {
                                     let available =
                                         self.queued_row_available(index, item, controls);
                                     let editable = available && can_take_node_item(item);
+                                    let sending =
+                                        self.queue.recalling_to_send(index, &item.entry_id);
                                     let text = node_item_preview(item).unwrap_or(non_text);
                                     let entry = QueueEntry::Node(item.entry_id.clone());
                                     div()
@@ -1432,6 +1481,7 @@ impl Shell {
                                                     entry.clone(),
                                                     RowAction::Send,
                                                     editable,
+                                                    sending,
                                                     cx,
                                                 ))
                                                 .child(self.queue_row_button(
@@ -1439,6 +1489,7 @@ impl Shell {
                                                     entry.clone(),
                                                     RowAction::Edit,
                                                     editable,
+                                                    false,
                                                     cx,
                                                 ))
                                                 .child(self.queue_row_button(
@@ -1446,6 +1497,7 @@ impl Shell {
                                                     entry,
                                                     RowAction::Remove,
                                                     available,
+                                                    false,
                                                     cx,
                                                 )),
                                         )

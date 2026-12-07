@@ -454,7 +454,12 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn node_share_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn node_share_dialog(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
         let share = &self.node_share;
         let busy = self.node_share_busy();
@@ -473,71 +478,19 @@ impl Shell {
             "Scan in WorkrPi on your phone, or import a QR image in WorkrPi on desktop. The code can be used once and expires within two minutes.",
         )
         };
-        let dialog = div()
-            .id("node-share-dialog")
-            .track_focus(&share.scope)
-            .tab_index(0)
-            .tab_stop(false)
-            .tab_group()
-            .on_key_down(
-                cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
-                    if shell.node_share.is_background() && event.keystroke.key == "escape"
-                        && !event.keystroke.modifiers.modified()
-                    {
-                        shell.close_node_share(window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if shell.node_share.is_background() && event.keystroke.key == "tab"
-                        && !event.keystroke.modifiers.platform
-                        && !event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.alt
-                    {
-                        let initial = window.focused(cx);
-                        loop {
-                            if event.keystroke.modifiers.shift {
-                                window.focus_prev();
-                            } else {
-                                window.focus_next();
-                            }
-                            if shell.node_share.scope.contains_focused(window, cx) || window.focused(cx) == initial {
-                                break;
-                            }
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if shell.node_share.scope.is_focused(window)
-                        && event.keystroke.key == "enter"
-                        && !event.is_held
-                        && !event.keystroke.modifiers.modified()
-                    {
-                        shell.generate_node_qr(window, cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .w_full()
-            .max_w(px(440.0))
-            .max_h_full()
-            .overflow_y_scroll()
+        let width = (width - 32.0).clamp(0.0, 440.0);
+        let max_height = (height - 32.0).max(0.0);
+        let title = if background {
+            self.tr("后台模式", "Background Mode")
+        } else {
+            self.tr("扫码授权", "QR Authorization")
+        };
+        let contents = div()
             .flex()
+            .flex_none()
             .flex_col()
+            .min_w_0()
             .gap_3()
-            .p(px(20.0))
-            .rounded(px(16.0))
-            .border_1()
-            .border_color(palette.line)
-            .bg(palette.bg)
-            .shadow_lg()
-            .child(
-                self.text(if background {
-                    self.tr("后台模式", "Background Mode")
-                } else {
-                    self.tr("扫码授权", "QR Authorization")
-                }, 17.0, palette.text)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
             .child(self.text(summary, 13.0, palette.muted))
             .when_some(share.ready.as_ref(), |dialog, (address, code)| {
                 dialog
@@ -545,8 +498,8 @@ impl Shell {
                         "用手机 WorkrPi 扫码连接。授权仅可使用一次，最多有效两分钟。",
                         "Scan in WorkrPi on your phone. This single-use code expires within two minutes.",
                     ), 13.0, palette.muted)))
-                    .child(code.element(px(208.0)))
-                    .child(self.text(address.clone(), 12.0, palette.muted).truncate())
+                    .child(div().flex_none().child(code.element(px(208.0))))
+                    .child(self.text(address.clone(), 12.0, palette.muted))
             })
             .when(!ready && !background, |dialog| match target {
                 Some((address, _)) => dialog
@@ -567,11 +520,18 @@ impl Shell {
             })
             .when_some(share.error.as_ref(), |dialog, error| {
                 dialog.child(self.text(error.clone(), 13.0, palette.danger))
-            })
-            .when(!background, |dialog| dialog.child(
+            });
+        #[cfg(target_os = "macos")]
+        let contents = contents.when(background, |contents| {
+            contents.child(self.background_controls(cx))
+        });
+        let actions =
+            (!background).then(|| {
                 div()
                     .flex()
                     .justify_end()
+                    .flex_none()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         self.dialog_button(
@@ -603,12 +563,84 @@ impl Shell {
                                     ))
                                 }),
                         )
-                    }),
-            ));
-        #[cfg(target_os = "macos")]
-        let dialog = dialog.when(background, |dialog| {
-            dialog.child(self.background_controls(cx))
-        });
+                    })
+            });
+        let dialog = div()
+            .id("node-share-dialog")
+            .track_focus(&share.scope)
+            .tab_index(0)
+            .tab_stop(false)
+            .tab_group()
+            .on_key_down(
+                cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
+                    if shell.node_share.is_background()
+                        && event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        shell.close_node_share(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if shell.node_share.is_background()
+                        && event.keystroke.key == "tab"
+                        && !event.keystroke.modifiers.platform
+                        && !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.alt
+                    {
+                        let initial = window.focused(cx);
+                        loop {
+                            if event.keystroke.modifiers.shift {
+                                window.focus_prev();
+                            } else {
+                                window.focus_next();
+                            }
+                            if shell.node_share.scope.contains_focused(window, cx)
+                                || window.focused(cx) == initial
+                            {
+                                break;
+                            }
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if shell.node_share.scope.is_focused(window)
+                        && event.keystroke.key == "enter"
+                        && !event.is_held
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        shell.generate_node_qr(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .w(px(width))
+            .max_h(px(max_height))
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p(px(20.0))
+            .rounded(px(16.0))
+            .border_1()
+            .border_color(palette.line)
+            .bg(palette.bg)
+            .shadow_lg()
+            .child(
+                self.text(title, 17.0, palette.text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .id("node-share-content")
+                    .flex_auto()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .child(contents),
+            )
+            .children(actions);
         div()
             .id("node-share-scrim")
             .absolute()

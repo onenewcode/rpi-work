@@ -34,6 +34,7 @@ class MessageQueuePanel extends StatefulWidget {
     required this.authorizationLost,
     required this.updates,
     required this.maxListHeight,
+    this.prioritySending = false,
     this.pendingResume = false,
     this.resume,
   });
@@ -50,6 +51,7 @@ class MessageQueuePanel extends StatefulWidget {
   final VoidCallback authorizationLost;
   final ValueListenable<int> updates;
   final double maxListHeight;
+  final bool prioritySending;
   final bool pendingResume;
   final VoidCallback? resume;
 
@@ -74,6 +76,7 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
   bool _reading = false;
   bool _refreshRequested = false;
   bool _writing = false;
+  String? _sendingEntryId;
 
   bool get _canRead => widget.commands.contains('get_queue');
 
@@ -157,6 +160,7 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
     final keepCopy = widget.keepCopy;
     setState(() {
       _writing = true;
+      if (action == _QueueAction.send) _sendingEntryId = item.entryId;
       _notice = null;
     });
     try {
@@ -212,19 +216,35 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
       if (error.authorizationLost) widget.authorizationLost();
     } finally {
       if (mounted) {
-        setState(() => _writing = false);
+        setState(() {
+          _writing = false;
+          _sendingEntryId = null;
+        });
         _requestRefresh();
       }
     }
   }
 
-  Widget _button(String zh, String en, IconData icon, VoidCallback? press) =>
-      IconButton(
-        visualDensity: VisualDensity.compact,
-        tooltip: context.tr(zh, en),
-        icon: Icon(icon, size: 17),
-        onPressed: press,
-      );
+  Widget _button(
+    String zh,
+    String en,
+    IconData icon,
+    VoidCallback? press, {
+    bool sending = false,
+  }) => IconButton(
+    visualDensity: VisualDensity.compact,
+    tooltip: sending ? context.tr('正在发送', 'Sending') : context.tr(zh, en),
+    icon: sending
+        ? SizedBox.square(
+            dimension: 17,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          )
+        : Icon(icon, size: 17),
+    onPressed: press,
+  );
 
   String _preview(String text) {
     final line = text.trimLeft().split('\n').first.trimRight();
@@ -253,6 +273,7 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
           'Send now',
           LucideIcons300.arrowUp,
           available ? () => _actOnNodeItem(item, _QueueAction.send) : null,
+          sending: _sendingEntryId == item.entryId,
         ),
       if (item.canEdit)
         _button(
@@ -272,6 +293,8 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
 
   Widget _priorityRow(PriorityMessage item) {
     final available = item.stage != PriorityMessageStage.sending;
+    // The priority stage also locks the row while delivery is being verified.
+    final sending = !available && widget.prioritySending;
     return _row(
       item.text,
       [
@@ -281,6 +304,7 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
             'Send now',
             LucideIcons300.arrowUp,
             available ? () => widget.prioritize(item) : null,
+            sending: sending,
           ),
         _button(
           '放回草稿',
@@ -302,7 +326,10 @@ class _MessageQueuePanelState extends State<MessageQueuePanel> {
       ],
       status: switch (item.stage) {
         PriorityMessageStage.waiting => context.tr('下一轮优先', 'Next turn'),
-        PriorityMessageStage.sending => context.tr('正在发送', 'Sending'),
+        PriorityMessageStage.sending =>
+          sending
+              ? context.tr('正在发送', 'Sending')
+              : context.tr('等待节点确认', 'Waiting for node confirmation'),
         PriorityMessageStage.paused => context.tr('已暂停', 'Paused'),
         PriorityMessageStage.recallUnconfirmed => context.tr(
           '撤回未确认，已保留副本',

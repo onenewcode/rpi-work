@@ -1,7 +1,7 @@
 //! Online discovery/acquisition only. The configured native executable verifies
 //! the prebuilt protocol in an isolated store; native management still owns install,
 //! in-use fences and receipts. No catalog-provided command is parsed or executed.
-use super::resources::{invalid, plain_directory};
+use super::resources::{conflict, invalid, plain_directory};
 use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError};
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 use std::{io::Read, process::Stdio, time::Duration};
 use work_downloads::{NetworkSettings, Url, append_path, optional_url, required_url};
 use work_node_api::api::{
-    NativeKind, NativeManagement, NativeScope, PortalCatalog, PortalInstall, PortalInstallReceipt,
-    PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
+    NativeKind, NativeManagement, NativeResource, NativeScope, PortalCatalog, PortalInstall,
+    PortalInstallReceipt, PortalOrigin, PortalPackage, PortalQuery, ProviderExtensionInstall,
+    ProviderExtensionStatus, newer_resource_version,
 };
 
 const PROVIDER: &str = "rpi-provider";
@@ -62,6 +63,18 @@ fn validate_request(request: &PortalInstall) -> Result<(), WorkspaceError> {
     {
         return Err(invalid(
             "expected exact package name, semantic version and HTTPS GitHub owner/repository",
+        ));
+    }
+    if let Some(update) = &request.update
+        && (update.reference.len() != 64
+            || !update
+                .reference
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || !newer_resource_version(&request.version, &update.version))
+    {
+        return Err(invalid(
+            "expected the exact installed reference and a newer release",
         ));
     }
     Ok(())
@@ -166,6 +179,56 @@ async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| unavailable("portal returned invalid metadata"))
+}
+
+pub(super) fn installed_portal_origin(
+    data: &Path,
+    resource: &NativeResource,
+) -> Option<PortalOrigin> {
+    if resource.facts["ownership"] != "resource" || resource.facts["installed"] != true {
+        return None;
+    }
+    let root = data.join("artifacts/portal");
+    let source = Path::new(resource.facts["source"].as_str()?)
+        .strip_prefix(&root)
+        .ok()?;
+    let mut parts = source.components();
+    let stage_name = parts.next()?.as_os_str().to_str()?;
+    if !stage_name.starts_with("acquire-") || parts.next()?.as_os_str() != "agent" {
+        return None;
+    }
+    let stage = root.join(stage_name);
+    plain_directory(&stage, false).ok()?;
+    let previous: PortalInstall =
+        serde_json::from_value(read_json(&stage.join("request.json")).ok()?).ok()?;
+    let origin = PortalOrigin {
+        kind: previous.kind.unwrap_or(NativeKind::Extension),
+        repository: previous.repository,
+    };
+    (repository(&origin.repository).is_some()
+        && source
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && origin.installed_kind() == resource.kind
+        && previous.scope == resource.scope
+        && previous.name == resource.name
+        && resource.facts["version"] == previous.version)
+        .then_some(origin)
+}
+
+pub(super) fn matches_portal_update(request: &PortalInstall, resource: &NativeResource) -> bool {
+    let origin = PortalOrigin {
+        kind: request.kind.unwrap_or(NativeKind::Extension),
+        repository: request.repository.clone(),
+    };
+    request.update.as_ref().is_some_and(|update| {
+        resource.reference == update.reference
+            && resource.scope == request.scope
+            && resource.kind == origin.installed_kind()
+            && resource.name == request.name
+            && resource.facts["version"] == update.version
+            && resource.facts["portal"] == serde_json::json!(origin)
+    })
 }
 
 /// Fixed argv, same binary as the node host, no shell/build/force flags. HOME and
@@ -525,6 +588,21 @@ impl LocalWorkspace {
                 "portal resource type changed or no prebuilt release is available",
             ));
         }
+        if request.update.is_some() {
+            let current = match project {
+                Some(project) => self.native_catalog(project).await?,
+                None => self.native_global_catalog().await?,
+            };
+            if !current
+                .resources
+                .iter()
+                .any(|resource| matches_portal_update(&request, resource))
+            {
+                return Err(conflict(
+                    "installed portal resource changed; refresh and review the update again",
+                ));
+            }
+        }
         let (stage, source, provenance) = self
             .acquire_portal_release(&request, network.as_ref())
             .await?;
@@ -533,18 +611,29 @@ impl LocalWorkspace {
             NativeKind::Skill | NativeKind::Package => NativeKind::Package,
             NativeKind::Extension => NativeKind::Extension,
         };
+        let source = source.to_string_lossy().into_owned();
+        let operation = match &request.update {
+            Some(update) => NativeManagement::Update {
+                reference: update.reference.clone(),
+                source,
+                version: Some(request.version.clone()),
+                trusted: true,
+            },
+            None => NativeManagement::Install {
+                scope: request.scope,
+                kind: installed_kind,
+                name: request.name.clone(),
+                source,
+                version: Some(request.version.clone()),
+                trusted: true,
+            },
+        };
         let native = self
             .manage_resource_at(
                 project,
-                NativeManagement::Install {
-                    scope: request.scope,
-                    kind: installed_kind,
-                    name: request.name,
-                    source: source.to_string_lossy().into_owned(),
-                    version: Some(request.version),
-                    trusted: true,
-                },
+                operation,
                 installed_kind == NativeKind::Extension,
+                request.update.is_some().then_some(request),
             )
             .await?;
         let receipt = PortalInstallReceipt { native, provenance };
@@ -603,6 +692,7 @@ impl LocalWorkspace {
             scope: NativeScope::Global,
             kind: Some(NativeKind::Extension),
             trusted: true,
+            update: None,
         };
         validate_request(&request)?;
         let (stage, source, provenance) = self
@@ -726,8 +816,60 @@ mod tests {
             scope: NativeScope::Project,
             kind: None,
             trusted: true,
+            update: None,
         }
     }
+    #[test]
+    fn portal_update_is_pinned_to_the_owned_installation_and_a_newer_release() {
+        use work_node_api::api::PortalUpdate;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().canonicalize().unwrap();
+        let stage = data.join("artifacts/portal/acquire-original");
+        std::fs::create_dir_all(stage.join("agent/extensions")).unwrap();
+        let original = request();
+        std::fs::write(
+            stage.join("request.json"),
+            serde_json::to_vec(&original).unwrap(),
+        )
+        .unwrap();
+        let reference = "1".repeat(64);
+        let mut resource = NativeResource {
+            reference: reference.clone(),
+            scope: original.scope,
+            kind: NativeKind::Extension,
+            name: original.name.clone(),
+            facts: serde_json::json!({
+                "ownership": "resource", "installed": true, "version": original.version,
+                "source": stage.join("agent/extensions/library")
+            }),
+        };
+        let origin = installed_portal_origin(&data, &resource).unwrap();
+        resource.facts["portal"] = serde_json::json!(origin);
+        let mut update = PortalInstall {
+            version: "0.3.10".into(),
+            update: Some(PortalUpdate {
+                reference,
+                version: original.version.clone(),
+            }),
+            ..original
+        };
+        assert!(validate_request(&update).is_ok());
+        assert!(matches_portal_update(&update, &resource));
+        resource.scope = NativeScope::Global;
+        assert!(installed_portal_origin(&data, &resource).is_none());
+        assert!(!matches_portal_update(&update, &resource));
+        resource.scope = NativeScope::Project;
+        resource.facts["version"] = serde_json::json!("0.3.5");
+        assert!(!matches_portal_update(&update, &resource));
+        resource.facts["version"] = serde_json::json!("0.3.4");
+        update.repository = "https://github.com/example/other".into();
+        assert!(!matches_portal_update(&update, &resource));
+        update.version = "0.3.3".into();
+        assert!(validate_request(&update).is_err());
+        resource.facts["source"] = serde_json::json!(data.join("local/library"));
+        assert!(installed_portal_origin(&data, &resource).is_none());
+    }
+
     #[test]
     fn command_is_structured_pinned_and_isolated() {
         let req = request();

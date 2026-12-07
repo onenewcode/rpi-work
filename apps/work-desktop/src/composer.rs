@@ -1364,7 +1364,7 @@ impl Element for InputElement {
                 } else if shell.node_connection.open {
                     shell.tr("https://电脑地址:13030", "https://computer-address:13030")
                 } else if shell.editing_sharing_password() {
-                    shell.tr("输入新的共享密码", "Enter a new shared password")
+                    shell.tr("留空保留原密码", "Leave blank to keep the current password")
                 } else if shell.editing_web_port() {
                     shell.tr("留空使用默认端口", "Leave empty for the default port")
                 } else if shell.rpi_host_modal_focus().is_some() {

@@ -342,13 +342,22 @@ impl LocalWorkspace {
                     .ok_or_else(|| invalid("invalid installed name"))?
                     .to_owned();
                 let reference = resource_reference(&project, s, k, &name, &facts)?;
-                resources.push(NativeResource {
+                let mut resource = NativeResource {
                     reference,
                     scope: s,
                     kind: k,
                     name,
                     facts,
-                });
+                };
+                if let Some(facts) = resource.facts.as_object_mut() {
+                    facts.remove("portal");
+                }
+                if let Some(origin) =
+                    super::portal::installed_portal_origin(&self.inner.data, &resource)
+                {
+                    resource.facts["portal"] = json!(origin);
+                }
+                resources.push(resource);
             }
         }
         Ok(NativeCatalog {
@@ -504,7 +513,7 @@ impl LocalWorkspace {
         request: NativeManagement,
         retry_after_idle_release: bool,
     ) -> Result<NativeReceipt, WorkspaceError> {
-        self.manage_resource_at(Some(project), request, retry_after_idle_release)
+        self.manage_resource_at(Some(project), request, retry_after_idle_release, None)
             .await
     }
 
@@ -513,8 +522,12 @@ impl LocalWorkspace {
         project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
+        portal_update: Option<work_node_api::api::PortalInstall>,
     ) -> Result<NativeReceipt, WorkspaceError> {
         if project.is_none()
+            && !portal_update
+                .as_ref()
+                .is_some_and(|update| update.scope == NativeScope::Global)
             && !matches!(
                 request,
                 NativeManagement::Install {
@@ -527,7 +540,7 @@ impl LocalWorkspace {
         }
         if matches!(request, NativeManagement::Inspect { .. }) {
             let _lease = self.inner.lifecycle.read().await;
-            return self.manage_resource(project, request, false).await;
+            return self.manage_resource(project, request, false, None).await;
         }
         let lease = self.inner.lifecycle.clone().write_owned().await;
         let owner = self.clone();
@@ -536,7 +549,12 @@ impl LocalWorkspace {
         tokio::spawn(async move {
             let _lease = lease;
             owner
-                .manage_resource(project.as_deref(), request, retry_after_idle_release)
+                .manage_resource(
+                    project.as_deref(),
+                    request,
+                    retry_after_idle_release,
+                    portal_update.as_ref(),
+                )
                 .await
         })
         .await
@@ -551,6 +569,7 @@ impl LocalWorkspace {
         project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
+        portal_update: Option<&work_node_api::api::PortalInstall>,
     ) -> Result<NativeReceipt, WorkspaceError> {
         let (service, catalog, project) = if let Some(project) = project {
             let service = self.project_service(project)?;
@@ -645,6 +664,13 @@ impl LocalWorkspace {
                     return Err(invalid("explicit trusted-source authorization required"));
                 }
                 let r = Self::resolve(&catalog, reference, None)?;
+                if portal_update
+                    .is_some_and(|update| !super::portal::matches_portal_update(update, r))
+                {
+                    return Err(conflict(
+                        "installed portal resource changed; refresh and review the update again",
+                    ));
+                }
                 let source = self.authorized_source(&service, source)?;
                 self.check_resource_references(project, r)?;
                 let op = if matches!(request, NativeManagement::Update { .. }) {

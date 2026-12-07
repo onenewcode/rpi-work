@@ -6,7 +6,7 @@ use gpui::{
     Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle,
     FontWeight, SharedString, Stateful, Task, Window, WindowHandle, div, prelude::*, px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use work_host::node_client::{self, DiscoveredNode};
 use work_viewmodel::connection::normalize_address;
 
@@ -39,6 +39,7 @@ pub(super) struct Panel {
     port_notice: Option<String>,
     sharing_settings_result: Option<Result<&'static str, String>>,
     web_domain_input: Option<Entity<InputState>>,
+    device_name_input: Option<Entity<InputState>>,
     login_code_required: Option<bool>,
     authenticator_qr: Option<Qr>,
     enrollment_code: Option<Entity<InputState>>,
@@ -55,6 +56,7 @@ enum ConnectionList {
 enum Modal {
     Web,
     SharingPassword,
+    DeviceName,
 }
 
 pub(super) struct OpenNode {
@@ -616,12 +618,7 @@ impl Shell {
         let open = self.collaboration_button("open-web", self.tr("打开网页", "Open Web Page"));
         let (copy, open) = match address.as_deref() {
             Ok(url) => {
-                let copy = self.copy_node_address(
-                    "copy-web",
-                    self.tr("复制网页地址", "Copy Web Address"),
-                    url,
-                    cx,
-                );
+                let copy = self.copy_web_address(url, cx);
                 let url = url.to_owned();
                 (copy, open.on_click(move |_, _, cx| cx.open_url(&url)))
             }
@@ -702,9 +699,21 @@ impl Shell {
         self.collaboration.port_notice = None;
         self.collaboration.copied = None;
         self.collaboration.modal = Some((modal, scope));
+        self.collaboration.sharing_settings_result = None;
         match modal {
+            Modal::DeviceName => {
+                let current = self.device_name().unwrap_or_default().to_owned();
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+                cx.subscribe(&input, |shell, _, event, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { secondary: false } => shell.save_device_name(cx),
+                    _ => {}
+                })
+                .detach();
+                input.update(cx, |input, cx| input.focus(window, cx));
+                self.collaboration.device_name_input = Some(input);
+            }
             Modal::SharingPassword => {
-                self.collaboration.sharing_settings_result = None;
                 self.collaboration.login_code_required = self
                     .collaboration
                     .local
@@ -747,6 +756,7 @@ impl Shell {
         }
         self.collaboration.modal = None;
         self.collaboration.web_domain_input = None;
+        self.collaboration.device_name_input = None;
         self.collaboration.login_code_required = None;
         self.collaboration.authenticator_qr = None;
         self.collaboration.enrollment_code = None;
@@ -771,6 +781,120 @@ impl Shell {
 
     pub(super) fn collaboration_modal_focus(&self) -> Option<&FocusHandle> {
         self.collaboration.modal.as_ref().map(|(_, scope)| scope)
+    }
+
+    fn device_name(&self) -> Result<&str, &str> {
+        self.local_access()?.device_name.as_deref().ok_or_else(|| {
+            self.tr(
+                "本机协同节点未提供设备名称设置。",
+                "The local collaboration node does not support device names.",
+            )
+        })
+    }
+
+    pub(super) fn device_name_settings_control(&self, cx: &Context<Self>) -> Div {
+        let name = self.device_name();
+        let edit = self.collaboration_button("edit-device-name", self.tr("编辑", "Edit"));
+        let edit = match name {
+            Ok(_) if !self.sharing_status_pending() => {
+                edit.on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_collaboration_modal(Modal::DeviceName, window, cx)
+                }))
+            }
+            state => self.unavailable_control(
+                edit,
+                state
+                    .err()
+                    .unwrap_or_else(|| self.tr("正在更新…", "Updating…")),
+            ),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .max_w(px(280.0))
+            .min_w_0()
+            .when_some(name.ok().filter(|name| !name.is_empty()), |row, name| {
+                row.child(
+                    self.text(name.to_owned(), 13.0, self.palette.muted)
+                        .min_w_0(),
+                )
+            })
+            .child(edit)
+    }
+
+    fn save_device_name(&mut self, cx: &mut Context<Self>) {
+        if self.sharing_status_pending() {
+            return;
+        }
+        let (Some(input), Some(node), Ok(current)) = (
+            self.collaboration.device_name_input.as_ref(),
+            self.node.as_ref().filter(|node| node.is_local()),
+            self.device_name(),
+        ) else {
+            return;
+        };
+        let name = input.read(cx).value();
+        if name.trim() == current {
+            return;
+        }
+        let read = node.save_device_name(name.to_string());
+        let name = name.trim().to_owned();
+        self.collaboration.sharing_settings_result = None;
+        self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
+            let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.local_pending = None;
+                shell.collaboration.sharing_settings_result =
+                    Some(result.and_then(|sharing| {
+                        if sharing.device_name.as_deref() != Some(name.as_str()) {
+                            return Err(shell.tr(
+                            "节点未能确认设备名称，请刷新后核对。",
+                            "The node could not confirm the device name. Refresh to check it.",
+                        ).into());
+                        }
+                        shell.collaboration.local = Some(sharing);
+                        Ok(shell.tr("设备名称已保存。", "Device name saved."))
+                    }));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn device_name_body(&self, cx: &Context<Self>) -> Div {
+        let panel = &self.collaboration;
+        let busy = self.sharing_status_pending();
+        let changed = panel
+            .device_name_input
+            .as_ref()
+            .zip(self.device_name().ok())
+            .is_some_and(|(input, current)| input.read(cx).value().trim() != current);
+        div().w_full().min_w_0().flex().flex_col().gap_3()
+            .child(self.text(self.tr(
+                "附近设备刷新查找后会显示新名称。留空时显示节点地址。",
+                "Nearby devices will see the new name when they search again. Leave it blank to show the node address.",
+            ), 13.0, self.palette.muted))
+            .when_some(panel.device_name_input.as_ref(), |body, input| {
+                body.child(div().flex().min_w_0().child(Input::new(input).flex_1().min_w_0().disabled(busy)))
+            })
+            .when_some(panel.sharing_settings_result.as_ref(), |body, result| {
+                let (text, color) = match result {
+                    Ok(text) => (*text, self.palette.text),
+                    Err(error) => (error.as_str(), self.palette.danger),
+                };
+                body.child(self.text(text.to_owned(), 13.0, color))
+            })
+            .child(div().flex().justify_end().child(
+                self.dialog_button(
+                    "save-device-name",
+                    if busy { self.tr("正在保存…", "Saving…") } else { self.tr("保存", "Save") },
+                    changed && !busy,
+                    true,
+                ).when(changed && !busy, |button| {
+                    button.tab_index(0).on_click(cx.listener(|shell, _, _, cx| shell.save_device_name(cx)))
+                }),
+            ))
     }
 
     pub(super) fn discovery_settings_control(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -1139,6 +1263,10 @@ impl Shell {
     ) -> Option<Div> {
         let (modal, scope) = self.collaboration.modal.as_ref()?;
         let (title, body) = match modal {
+            Modal::DeviceName => (
+                self.tr("设备名称", "Device Name"),
+                self.device_name_body(cx),
+            ),
             Modal::SharingPassword => (
                 self.tr("共享密码与域名", "Shared Password and Domain"),
                 self.sharing_password_body(cx),
@@ -1455,19 +1583,7 @@ impl Shell {
             .children(self.local_node_recovery_status(true, cx))
             .when(!local, |body| {
                 body.when_some(self.collaboration_address(), |body, address| {
-                    body.child(div().flex().child(self.node_address(&address).flex_1()))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(self.copy_node_address(
-                                    "copy-current",
-                                    self.tr("复制节点地址", "Copy Node Address"),
-                                    &address,
-                                    cx,
-                                )),
-                        )
+                    body.child(self.copyable_node_address("copy-current", &address, cx))
                 })
             })
             .when(!windows.is_empty(), |body| {
@@ -1969,6 +2085,7 @@ impl Shell {
                 self.connection_row(
                     address,
                     None,
+                    None,
                     current.then_some(self.tr("当前窗口", "Current Window")),
                     "connect-recent",
                     cx,
@@ -1996,6 +2113,7 @@ impl Shell {
                         Some(self.connection_row(
                             &address,
                             Some(identity),
+                            node.probe.device_name.as_deref(),
                             Some(detail),
                             "connect-nearby",
                             cx,
@@ -2028,6 +2146,7 @@ impl Shell {
         &self,
         address: &str,
         identity: Option<&str>,
+        name: Option<&str>,
         detail: Option<&str>,
         kind: &str,
         cx: &Context<Self>,
@@ -2044,6 +2163,12 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .when_some(name, |text, name| {
+                        text.child(
+                            self.text(name.to_owned(), 14.0, palette.text)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                    })
                     .child(self.node_address(address))
                     .when_some(detail, |text, detail| {
                         text.child(self.text(detail.to_owned(), 12.0, palette.muted))
@@ -2074,22 +2199,10 @@ impl Shell {
             "请先开启「允许 WorkrPi 连接」。",
             "Turn on Allow WorkrPi Connections first.",
         );
-        let address = match access {
-            Ok(true) => self.collaboration_address().ok_or_else(|| {
-                self.tr(
-                    "尚无可用的跨设备节点地址。",
-                    "No node address for other devices is available yet.",
-                )
-            }),
-            Ok(false) => Err(needs_sharing),
-            Err(reason) => Err(reason),
-        };
-        let copy_label = self.tr("复制节点地址", "Copy Node Address");
-        let copy = match address.as_deref() {
-            Ok(address) => self.copy_node_address("copy-node", copy_label, address, cx),
-            Err(reason) => {
-                self.unavailable_control(self.collaboration_button("copy-node", copy_label), reason)
-            }
+        let address = if access == Ok(true) {
+            self.collaboration_address()
+        } else {
+            None
         };
         let authorization =
             self.collaboration_button("authorize-device", self.tr("扫码授权", "QR Authorization"));
@@ -2129,11 +2242,10 @@ impl Shell {
                     .flex_wrap()
                     .gap_2()
                     .child(password)
-                    .child(authorization)
-                    .child(copy),
+                    .child(authorization),
             )
-            .when_some(address.ok(), |body, address| {
-                body.child(div().flex().child(self.node_address(&address).flex_1()))
+            .when_some(address, |body, address| {
+                body.child(self.copyable_node_address("copy-node", &address, cx))
             })
     }
 
@@ -2162,26 +2274,62 @@ impl Shell {
             .truncate()
     }
 
-    fn copy_node_address(
-        &self,
-        kind: &'static str,
-        label: &'static str,
-        address: &str,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let copied = self.collaboration.copied.as_deref() == Some(kind);
+    fn copyable_node_address(&self, id: &'static str, address: &str, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        let key = format!("{id}/{address}");
+        let copied = self.collaboration.copied.as_deref() == Some(key.as_str());
+        let label = if copied {
+            self.tr("已复制", "Copied")
+        } else {
+            self.tr("复制节点地址", "Copy Node Address")
+        };
+        let button = self
+            .button_frame(id)
+            .size(px(26.0))
+            .px_0()
+            .tab_index(0)
+            .hover(move |button| button.bg(palette.hover))
+            .focus(move |button| button.bg(palette.hover))
+            .child(icon(
+                if copied { "check" } else { "copy" },
+                14.0,
+                if copied {
+                    palette.success
+                } else {
+                    palette.muted
+                },
+            ))
+            .on_click(cx.listener({
+                let address = address.to_owned();
+                move |shell, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+                    shell.collaboration.copied = Some(key.clone());
+                    cx.notify();
+                }
+            }));
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(self.node_address(address))
+            .child(self.navigation_tooltip(button, label))
+    }
+
+    fn copy_web_address(&self, address: &str, cx: &Context<Self>) -> Stateful<Div> {
+        let copied = self.collaboration.copied.as_deref() == Some("copy-web");
         let address = address.to_owned();
         self.collaboration_button(
-            kind,
+            "copy-web",
             if copied {
                 self.tr("已复制", "Copied")
             } else {
-                label
+                self.tr("复制网页地址", "Copy Web Address")
             },
         )
         .on_click(cx.listener(move |shell, _, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
-            shell.collaboration.copied = Some(kind.into());
+            shell.collaboration.copied = Some("copy-web".into());
             cx.notify();
         }))
     }

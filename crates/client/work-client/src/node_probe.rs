@@ -25,6 +25,7 @@ pub struct NodeProbe {
     pub discovery: NodeDiscoveryDocument,
     pub health: Health,
     pub auth: AuthState,
+    pub device_name: Option<String>,
 }
 
 impl NodeProbe {
@@ -65,6 +66,12 @@ impl NodeProbe {
                 "node identity changed during probe".into(),
             ));
         }
+        let device_name = health_value["deviceName"]
+            .as_str()
+            .filter(|name| !name.chars().any(char::is_control))
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.chars().count() <= 64)
+            .map(str::to_owned);
         let health = serde_json::from_value(health_value)?;
 
         let auth: AuthState = get_json(http, endpoint.join("api/v1/auth")?, MAX_AUTH_BYTES).await?;
@@ -73,6 +80,7 @@ impl NodeProbe {
             discovery,
             health,
             auth,
+            device_name,
         })
     }
 

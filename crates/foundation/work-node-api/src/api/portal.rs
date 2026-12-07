@@ -80,6 +80,50 @@ pub struct PortalInstall {
     pub kind: Option<NativeKind>,
     #[serde(default)]
     pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<PortalUpdate>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortalUpdate {
+    pub reference: String,
+    pub version: String,
+}
+
+/// The verified portal identity attached by the owner to a catalog resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortalOrigin {
+    pub kind: NativeKind,
+    pub repository: String,
+}
+
+impl PortalOrigin {
+    #[must_use]
+    pub fn installed_kind(&self) -> NativeKind {
+        match self.kind {
+            NativeKind::Skill | NativeKind::Package => NativeKind::Package,
+            NativeKind::Extension => NativeKind::Extension,
+        }
+    }
+
+    #[must_use]
+    pub fn catalog_kind(&self) -> &'static str {
+        match self.kind {
+            NativeKind::Skill => "skill",
+            NativeKind::Package => "package",
+            NativeKind::Extension => "extension",
+        }
+    }
+}
+
+#[must_use]
+pub fn newer_resource_version(candidate: &str, current: &str) -> bool {
+    semver::Version::parse(candidate)
+        .ok()
+        .zip(semver::Version::parse(current).ok())
+        .is_some_and(|(candidate, current)| candidate.cmp_precedence(&current).is_gt())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

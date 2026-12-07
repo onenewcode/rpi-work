@@ -454,7 +454,10 @@ impl Shell {
     ) -> Option<Div> {
         let actions = [Action::Update, Action::Reinstall, Action::Remove]
             .into_iter()
-            .filter(|&action| self.can_change_resource(resource, action));
+            .filter(|&action| self.can_change_resource(resource, action))
+            .filter(|&action| {
+                action != Action::Update || self.resource_update_offer(resource).is_none()
+            });
         (actions.clone().next().is_some()).then(|| {
             div()
                 .flex()

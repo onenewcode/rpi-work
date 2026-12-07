@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use gpui::{
     Context, Div, PathPromptOptions, Pixels, Point, Stateful, Task, div, point, prelude::*, px,
 };
+use work_core::api::newer_resource_version;
 use work_host::plugins::{ExportError, Preferences, Record, catalog};
 use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, UiSlot, kind_name};
 
@@ -20,6 +21,7 @@ use crate::{
 pub(super) struct Page {
     pub(super) official: bool,
     index: Option<Result<Arc<OfficialIndex>, String>>,
+    index_read: Option<Task<()>>,
     development_status: Option<Result<(), String>>,
     pending: Option<Task<()>>,
     preview: Option<Arc<Preview>>,
@@ -37,6 +39,15 @@ struct Installation {
 struct OfficialIndex {
     url: reqwest::Url,
     catalog: catalog::Catalog,
+}
+
+impl OfficialIndex {
+    fn is_update(&self, record: &Record, entry: &catalog::Entry) -> bool {
+        !record.development
+            && record.source.as_deref() == Some(self.url.as_str())
+            && record.manifest.id == entry.id
+            && newer_resource_version(&entry.version, &record.manifest.version)
+    }
 }
 
 struct Preview {
@@ -58,6 +69,15 @@ impl Shell {
             self.read_official_plugins(cx);
         } else {
             self.read_plugin_registrations(true, cx);
+            self.read_official_plugins(cx);
+        }
+    }
+
+    pub(super) fn read_plugin_updates(&mut self, cx: &mut Context<Self>) {
+        if self.resource_settings.plugins.index.is_none()
+            && !self.desktop_plugins.archives.records().is_empty()
+        {
+            self.read_official_plugins(cx);
         }
     }
 
@@ -133,9 +153,11 @@ impl Shell {
     fn read_official_plugins(&mut self, cx: &mut Context<Self>) {
         let network = self.download_network().clone();
         let page = &mut self.resource_settings.plugins;
-        page.notice = None;
+        if page.index_read.is_some() {
+            return;
+        }
         let background = cx.background_executor().clone();
-        page.pending = Some(cx.spawn(async move |this, cx| {
+        page.index_read = Some(cx.spawn(async move |this, cx| {
             let index = background
                 .spawn(async move {
                     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -153,7 +175,7 @@ impl Shell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 let page = &mut shell.resource_settings.plugins;
-                page.pending = None;
+                page.index_read = None;
                 page.index = Some(index);
                 cx.notify();
             });
@@ -293,8 +315,50 @@ impl Shell {
                 } else {
                     self.tr("已停用", "Disabled")
                 };
+                let update = page
+                    .index
+                    .as_ref()
+                    .and_then(|index| index.as_ref().ok())
+                    .and_then(|index| {
+                        index
+                            .catalog
+                            .plugins
+                            .iter()
+                            .enumerate()
+                            .find(|(_, entry)| index.is_update(record, entry))
+                    });
                 self.plugin_card(manifest)
                     .child(self.text(label, 13.0, palette.muted))
+                    .when_some(update, |card, (position, entry)| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(self.text(
+                                    format!(
+                                        "{} v{}",
+                                        self.tr("可更新至", "Update available"),
+                                        entry.version
+                                    ),
+                                    13.0,
+                                    palette.info,
+                                ))
+                                .child(
+                                    self.catalog_action_button(
+                                        ("update-installed-plugin", position),
+                                        self.tr("更新", "Update"),
+                                        "arrow-up",
+                                        !busy,
+                                    )
+                                    .when(!busy, |button| {
+                                        button.on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.preview_official_plugin(position, cx)
+                                        }))
+                                    }),
+                                ),
+                        )
+                    })
                     .when(record.development, |card| {
                         card.child(self.text(
                             self.tr("开发归档", "Development archive"),
@@ -550,6 +614,7 @@ impl Shell {
                         .iter()
                         .find(|record| record.manifest.id == entry.id);
                     let exact = installed.is_some_and(|record| record.sha256 == entry.sha256);
+                    let update = installed.is_some_and(|record| index.is_update(record, entry));
                     let operation = page
                         .installation
                         .as_ref()
@@ -573,8 +638,12 @@ impl Shell {
                         let can_open = page.pending.is_none();
                         self.catalog_action_button(
                             ("preview-official-plugin", position),
-                            self.tr("安装", "Install"),
-                            "plus",
+                            if update {
+                                self.tr("更新", "Update")
+                            } else {
+                                self.tr("安装", "Install")
+                            },
+                            if update { "arrow-up" } else { "plus" },
                             can_open,
                         )
                         .when(can_open, |button| {
@@ -905,13 +974,23 @@ impl Shell {
                 .dependencies
                 .iter()
                 .any(|dependency| dependency.kind == NativeKind::Extension);
-        let confirm = if archive
+        let update = self
+            .desktop_plugins
+            .archives
+            .records()
+            .iter()
+            .any(|record| {
+                record.manifest.id == manifest.id
+                    && newer_resource_version(&manifest.version, &record.manifest.version)
+            });
+        let grants = archive
             .inspector_bundle()
-            .is_some_and(|panel| !panel.actions().is_empty())
-        {
-            self.tr("信任、授权并安装", "Trust, Grant and Install")
-        } else {
-            self.tr("信任并安装", "Trust and Install")
+            .is_some_and(|panel| !panel.actions().is_empty());
+        let confirm = match (update, grants) {
+            (true, true) => self.tr("信任、授权并更新", "Trust, Grant and Update"),
+            (true, false) => self.tr("信任并更新", "Trust and Update"),
+            (false, true) => self.tr("信任、授权并安装", "Trust, Grant and Install"),
+            (false, false) => self.tr("信任并安装", "Trust and Install"),
         };
         let back = if self.resource_settings.plugins.official {
             self.tr("返回官方", "Back to Official")

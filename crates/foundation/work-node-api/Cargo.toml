@@ -11,5 +11,6 @@ description = "Transport-neutral workspace node contracts shared by native exten
 
 [dependencies]
 futures-core = "0.3"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

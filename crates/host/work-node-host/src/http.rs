@@ -11,7 +11,8 @@ type NodeConnection = Arc<LocalWorkspace>;
 use rpi_node::{MdnsAdvertisement, MdnsDiscoveryProvider};
 use rpi_node_core::NodeIdentity;
 use work_node_service::{
-    HttpServer, MobileTlsIdentity, PasswordVerifier, ServerConfig, SharingControl, Totp,
+    DiscoveryName, HttpServer, MobileTlsIdentity, PasswordVerifier, ServerConfig, SharingControl,
+    Totp,
 };
 #[path = "local_http_address.rs"]
 mod address;
@@ -50,6 +51,8 @@ pub struct Sharing {
     pub web_hosted: bool,
     pub web: WebAccess,
     pub discovery_enabled: Option<bool>,
+    /// A supported but unconfigured name is represented by an empty string.
+    pub device_name: Option<String>,
     pub login_code_required: Option<bool>,
     pub web_port: Option<WebPort>,
     pub web_public_url: Option<WebPublicUrl>,
@@ -95,10 +98,11 @@ struct MdnsState {
     advertisement: Option<MdnsAdvertisement>,
     identity: NodeIdentity,
     port: u16,
+    name: DiscoveryName,
 }
 
 impl MdnsState {
-    fn new(node_id: String, owner_epoch: String, port: u16) -> Self {
+    fn new(node_id: String, owner_epoch: String, server: &HttpServer) -> Self {
         Self {
             provider: None,
             advertisement: None,
@@ -106,8 +110,15 @@ impl MdnsState {
                 node_id,
                 owner_epoch,
             },
-            port,
+            port: server.address().port(),
+            name: server.discovery_name(),
         }
+    }
+
+    fn publish_name(&self, info: &Sharing) {
+        self.name.set(info.device_name.as_deref().filter(|name| {
+            info.enabled && info.discovery_enabled == Some(true) && !name.is_empty()
+        }));
     }
 
     fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -161,6 +172,10 @@ pub fn configure(request: Configure) -> Result<(), String> {
     let configuration_changed = request.configuration.is_some();
     let web_public_url_changed = request.web_public_url.is_some();
     let login_code_changed = request.login_code_required.is_some();
+    let device_name_changed = request.device_name.is_some();
+    if device_name_changed && state.info.device_name.is_none() {
+        return Err("本机节点目前无法设置设备名称。".into());
+    }
     if login_code_changed && state.control.is_none() {
         return Err("请先启动本机协同节点".into());
     }
@@ -194,6 +209,12 @@ pub fn configure(request: Configure) -> Result<(), String> {
         request,
         enrollment.map(|pair| pair.0),
     )?;
+    if device_name_changed {
+        state.info.device_name = Some(saved.device_name.unwrap_or_default());
+        if let Some(discovery) = &state.discovery {
+            discovery.publish_name(&state.info);
+        }
+    }
     if web_public_url_changed {
         let configured = saved.web_public_url.unwrap_or_default();
         let restart_required = configured != state.startup_web_public_url;
@@ -265,11 +286,13 @@ pub fn set_shared(enabled: bool) -> Result<Sharing, String> {
 }
 fn update_discovery(state: &mut OwnedSharing) {
     state.info.warning.clear();
-    if let Some(discovery) = state.discovery.as_mut()
-        && let Err(error) =
+    if let Some(discovery) = state.discovery.as_mut() {
+        discovery.publish_name(&state.info);
+        if let Err(error) =
             discovery.set_enabled(state.info.enabled && state.info.discovery_enabled == Some(true))
-    {
-        state.info.warning = format!("局域网节点发现不可用：{error}");
+        {
+            state.info.warning = format!("局域网节点发现不可用：{error}");
+        }
     }
 }
 pub fn set_discovery_enabled(enabled: bool) -> Result<(), String> {
@@ -390,12 +413,14 @@ fn start_discovery(
     preference: Result<bool, String>,
 ) -> Option<MdnsState> {
     let enabled = preference == Ok(true);
+    info.discovery_enabled = Some(enabled);
     let discovery = servers.first().filter(|_| info.listening).map(|server| {
         let mut discovery = MdnsState::new(
             info.node_id.clone(),
             client.remote_operations().owner_epoch().to_owned(),
-            server.address().port(),
+            server,
         );
+        discovery.publish_name(info);
         if let Err(error) = discovery.set_enabled(info.enabled && enabled) {
             info.warning = format!("局域网节点发现不可用：{error}");
         }
@@ -404,7 +429,6 @@ fn start_discovery(
     if let Err(error) = preference {
         info.warning = error;
     }
-    info.discovery_enabled = Some(enabled);
     discovery
 }
 
@@ -785,6 +809,12 @@ fn prepare(
             listening,
             enabled: listening && enabled,
             login_code_required: listening.then_some(login_code_required),
+            device_name: collaboration.then(|| {
+                saved
+                    .as_ref()
+                    .and_then(|saved| saved.device_name.clone())
+                    .unwrap_or_default()
+            }),
             status,
             warning: preference_warning,
             public_url: if collaboration {

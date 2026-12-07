@@ -620,21 +620,35 @@ impl Node {
         login_code_required: Option<bool>,
         enrollment_code: Option<String>,
     ) -> JoinHandle<Result<work_host::http::Sharing, String>> {
+        let mut args = serde_json::json!({});
+        if let Some(password) = password {
+            args["newPassword"] = password.into();
+        }
+        if let Some(url) = web_public_url {
+            args["webPublicUrl"] = url.into();
+        }
+        if let Some(required) = login_code_required {
+            args["loginCodeRequired"] = required.into();
+        }
+        if let Some(code) = enrollment_code {
+            args["enrollmentCode"] = code.into();
+        }
+        self.configure_sharing(args)
+    }
+
+    pub(super) fn save_device_name(
+        &self,
+        name: String,
+    ) -> JoinHandle<Result<work_host::http::Sharing, String>> {
+        self.configure_sharing(serde_json::json!({"deviceName": name}))
+    }
+
+    fn configure_sharing(
+        &self,
+        args: serde_json::Value,
+    ) -> JoinHandle<Result<work_host::http::Sharing, String>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
-            let mut args = serde_json::json!({});
-            if let Some(password) = password {
-                args["newPassword"] = password.into();
-            }
-            if let Some(url) = web_public_url {
-                args["webPublicUrl"] = url.into();
-            }
-            if let Some(required) = login_code_required {
-                args["loginCodeRequired"] = required.into();
-            }
-            if let Some(code) = enrollment_code {
-                args["enrollmentCode"] = code.into();
-            }
             work_viewmodel::config_requests::bounded(
                 "保存共享设置",
                 client.component_capability("node.sharing.configure", args),
@@ -719,13 +733,13 @@ impl Node {
         })
     }
 
-    pub(super) fn reload_providers(
+    pub(super) fn release_idle_session_hosts(
         &self,
     ) -> JoinHandle<Result<work_core::api::NativeReleaseReport, ClientError>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
             work_viewmodel::config_requests::bounded(
-                "重载节点供应商",
+                "重启空闲会话宿主",
                 client.provider_release_hosts(),
             )
             .await
@@ -803,31 +817,35 @@ impl Node {
             .spawn(async move { client.portal_packages(query).await })
     }
 
-    pub(super) fn read_extension_descriptions(
+    pub(super) fn read_resource_offers(
         &self,
+        kinds: Vec<&'static str>,
     ) -> JoinHandle<Result<Vec<work_core::api::PortalPackage>, ClientError>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
-            work_viewmodel::config_requests::bounded("读取扩展说明", async {
-                let mut query = work_core::api::PortalQuery {
-                    kind: "extension".into(),
-                    per_page: 100,
-                    ..Default::default()
-                };
-                let mut extensions = Vec::new();
-                loop {
-                    let catalog = client.portal_packages(query.clone()).await?;
-                    let pages = catalog
-                        .meta
-                        .total
-                        .div_ceil(u64::from(catalog.meta.per_page.max(1)));
-                    let empty = catalog.items.is_empty();
-                    extensions.extend(catalog.items);
-                    if empty || u64::from(query.page) >= pages || query.page == 10_000 {
-                        return Ok(extensions);
+            work_viewmodel::config_requests::bounded("读取资源发行版本", async {
+                let mut offers = Vec::new();
+                for kind in kinds {
+                    let mut query = work_core::api::PortalQuery {
+                        kind: kind.into(),
+                        per_page: 100,
+                        ..Default::default()
+                    };
+                    loop {
+                        let catalog = client.portal_packages(query.clone()).await?;
+                        let pages = catalog
+                            .meta
+                            .total
+                            .div_ceil(u64::from(catalog.meta.per_page.max(1)));
+                        let empty = catalog.items.is_empty();
+                        offers.extend(catalog.items);
+                        if empty || u64::from(query.page) >= pages || query.page == 10_000 {
+                            break;
+                        }
+                        query.page += 1;
                     }
-                    query.page += 1;
                 }
+                Ok(offers)
             })
             .await
         })

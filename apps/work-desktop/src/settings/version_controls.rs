@@ -7,7 +7,11 @@ use gpui::{
 use work_update::native::gpui::{NetworkField, NetworkSettings};
 
 use super::{Field, HostStatus, InstallFeedback, SaveStatus, Shell, UpdateStatus, Updates};
-use crate::{icons::icon, shell::editor::SearchInput, updates::HostPathStatus};
+use crate::{
+    icons::icon,
+    shell::editor::SearchInput,
+    updates::{HostInstallProgress, HostPathStatus, HostReload},
+};
 
 pub(in crate::shell) struct NetworkForm {
     github_prefix: SearchInput,
@@ -306,8 +310,8 @@ impl Shell {
             PromptLevel::Info,
             &format!("{action} · v{current} → v{version}"),
             Some(self.tr(
-                "将下载并验证官方 rpi 版本。下次打开 WorkrPi 时启用，当前会话可继续运行。",
-                "Download and verify the official rpi release. It takes effect the next time you open WorkrPi. Current conversations can keep running.",
+                "将下载并验证官方 rpi 版本。新会话自动使用新版，已有会话可以在空闲后重启。",
+                "Download and verify the official rpi release. New conversations use it automatically. Existing conversations can restart once idle.",
             )),
             &[PromptButton::ok(action), PromptButton::cancel(self.tr("稍后", "Later"))],
             cx,
@@ -340,6 +344,45 @@ impl Shell {
                 _ => Err(picker_error.to_owned()),
             };
             let _ = cx.update(|cx| Updates::finish_host_path_choice(selection, cx));
+        })
+        .detach();
+    }
+
+    fn restart_idle_session_hosts(&mut self, cx: &mut Context<Self>) {
+        let update = cx.global::<Updates>();
+        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+            return;
+        };
+        if !matches!(
+            update.host_reload,
+            Some(HostReload::Ready | HostReload::Blocked | HostReload::Failed)
+        ) || matches!(update.host_status, HostStatus::Installing { .. })
+            || self.local_node_unavailable()
+        {
+            return;
+        }
+        let work = node.release_idle_session_hosts();
+        cx.global_mut::<Updates>().host_reload = Some(HostReload::Restarting);
+        cx.spawn(async move |this, cx| {
+            let report = work.await.ok().and_then(Result::ok);
+            let _ = cx.update(|cx| {
+                cx.global_mut::<Updates>().host_reload = Some(match &report {
+                    Some(report) if report.blocked.is_empty() => HostReload::Done,
+                    Some(_) => HostReload::Blocked,
+                    None => HostReload::Failed,
+                });
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.node.as_ref().is_some_and(|node| node.is_local())
+                        && report.is_some_and(|report| {
+                            shell.session.is_some_and(|index| {
+                                report.released.contains(&shell.snapshot.sessions[index].id)
+                            })
+                        })
+                    {
+                        shell.rebind_session(cx);
+                    }
+                });
+            });
         })
         .detach();
     }
@@ -382,9 +425,30 @@ impl Shell {
                 self.tr("可更新至", "Update available"),
                 release.version
             ),
-            HostStatus::Installing(version) => format!(
-                "{} v{version}",
-                self.tr("正在下载并验证", "Downloading and verifying")
+            HostStatus::Installing { version, progress } => match progress {
+                HostInstallProgress::Preparing => format!(
+                    "{} v{version}",
+                    self.tr("正在准备下载", "Preparing download")
+                ),
+                HostInstallProgress::Downloading(percent) => format!(
+                    "{} v{version} · {percent}%",
+                    self.tr("正在下载", "Downloading")
+                ),
+                HostInstallProgress::Verifying => {
+                    format!("{} v{version}", self.tr("正在校验", "Verifying"))
+                }
+                HostInstallProgress::Extracting => format!(
+                    "{} v{version}",
+                    self.tr("正在解压并验证宿主", "Extracting and validating host")
+                ),
+            },
+            HostStatus::Installed(host) => format!(
+                "v{} {}",
+                host.version,
+                self.tr(
+                    "已安装，新会话将自动使用此版本。",
+                    "installed. New conversations use this version automatically."
+                )
             ),
             HostStatus::Staged(host) => format!(
                 "v{} {}",
@@ -438,11 +502,47 @@ impl Shell {
                         status,
                         InstallFeedback::UpdateAvailable,
                     ),
+                    HostStatus::Installed(_) => self.install_feedback(
+                        "settings-host-update-status",
+                        status,
+                        InstallFeedback::Success,
+                    ),
                     HostStatus::Failed { .. } => self.text(status, 13.0, palette.danger),
                     _ => self.text(status, 13.0, palette.muted),
                 }
                 .mt_1(),
             )
+            .map(|details| match update.host_status {
+                HostStatus::Installing {
+                    progress: HostInstallProgress::Downloading(percent),
+                    ..
+                } => details.child(self.install_progress_bar(percent).mt_2().max_w(px(280.0))),
+                _ => details,
+            })
+            .when_some(update.host_reload, |details, reload| {
+                let message = match reload {
+                    HostReload::Ready => self.tr(
+                        "已有会话可在空闲后重启，历史会保留。",
+                        "Restart existing conversations when idle. Their history is preserved.",
+                    ),
+                    HostReload::Restarting => {
+                        self.tr("正在重启空闲会话宿主…", "Restarting idle session hosts…")
+                    }
+                    HostReload::Done => self.tr(
+                        "已重启空闲会话宿主。",
+                        "Idle session hosts have been restarted.",
+                    ),
+                    HostReload::Blocked => self.tr(
+                        "部分会话仍在运行或排队。请在结束后重试。",
+                        "Some conversations are running or queued. Retry after they finish.",
+                    ),
+                    HostReload::Failed => self.tr(
+                        "未能确认会话重启结果，请重试。",
+                        "Could not confirm the session restart. Try again.",
+                    ),
+                };
+                details.child(self.text(message, 13.0, palette.muted).mt_1())
+            })
             .map(|details| match &update.host_path_status {
                 HostPathStatus::Verifying => details.child(
                     self.text(
@@ -493,6 +593,26 @@ impl Shell {
                         .tab_index(0)
                         .on_click(cx.listener(|shell, _, _, cx| shell.choose_host_path(cx)))
                 }),
+            )
+            .when(
+                matches!(
+                    update.host_reload,
+                    Some(HostReload::Ready | HostReload::Blocked | HostReload::Failed)
+                ) && !matches!(update.host_status, HostStatus::Installing { .. })
+                    && self.node.as_ref().is_some_and(|node| node.is_local())
+                    && !self.local_node_unavailable(),
+                |actions| {
+                    actions.child(
+                        self.setting_choice(
+                            "settings-restart-idle-sessions",
+                            self.tr("重启空闲会话", "Restart Idle Conversations"),
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|shell, _, _, cx| shell.restart_idle_session_hosts(cx)),
+                        ),
+                    )
+                },
             )
             .when(update.can_check_host(), |actions| {
                 actions.child(

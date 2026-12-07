@@ -13,6 +13,7 @@ fn request() -> PortalInstall {
         scope: NativeScope::Project,
         kind: None,
         trusted: false,
+        update: None,
     }
 }
 async fn check_port(port: &dyn NodeApi, project: &str) {

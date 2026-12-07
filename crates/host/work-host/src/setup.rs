@@ -196,6 +196,16 @@ struct Preference {
     // An explicit user choice may replace this particular invalid environment
     // override. A later changed environment override takes precedence again.
     replaced_override: Option<PathBuf>,
+    // The private launcher directory identifies the live owner. A fresh owner
+    // starts from `path` and ignores overrides belonging to a previous launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_update: Option<SessionUpdate>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionUpdate {
+    launcher_dir: PathBuf,
+    path: PathBuf,
 }
 
 impl DesktopSetup {
@@ -547,34 +557,78 @@ pub async fn stage_runtime_path(path: PathBuf) -> Result<RuntimeExecutable, Stri
     Ok(RuntimeExecutable { path, version })
 }
 
-/// Verify and select an official rpi release for the next desktop launch.
-/// The running owner continues to use its existing executable.
-///
-/// # Errors
-/// Returns an error if downloading, verification, or saving the runtime selection fails.
-pub async fn stage_runtime_update(
-    release: rpi_runtime::RuntimeRelease,
-    network: &NetworkSettings,
-) -> Result<RuntimeExecutable, String> {
-    let prepared = rpi_runtime::prepare_release(release, network, |_| {})
-        .await
-        .map_err(|error| error.to_string())?;
-    let (_cancel, mut receiver) = watch::channel(false);
-    let version = probe(prepared.executable(), &mut receiver)
-        .await
-        .map_err(|error| error.message)?;
-    if version != prepared.release.version {
-        return Err("下载程序的版本与发布信息不一致，原有版本已保留。".into());
+impl DesktopSetup {
+    /// Install a verified release and select it for newly launched session hosts.
+    /// The current node and already-running RPC hosts retain their executables.
+    ///
+    /// # Errors
+    /// Download, validation or committing the new selection can fail.
+    pub async fn install_runtime_update(
+        &self,
+        release: rpi_runtime::RuntimeRelease,
+        network: &NetworkSettings,
+        progress: impl FnMut(RuntimeInstallProgress),
+    ) -> Result<RuntimeExecutable, String> {
+        let prepared = rpi_runtime::prepare_release(release, network, progress)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (_cancel, mut receiver) = watch::channel(false);
+        let version = probe(prepared.executable(), &mut receiver)
+            .await
+            .map_err(|error| error.message)?;
+        if version != prepared.release.version {
+            return Err("下载程序的版本与发布信息不一致，原有版本已保留。".into());
+        }
+        let control = self.control.lock().map_err(|_| "本机节点状态不可用")?;
+        let Some(Owner::Extension(node)) = &control.guard else {
+            return Err("请恢复本机工作区连接后重试宿主更新。".into());
+        };
+        let path = prepared.activate_versioned(|path| {
+            write_preference(
+                path,
+                Some(SessionUpdate {
+                    launcher_dir: node.session_launcher_dir().to_owned(),
+                    path: path.to_owned(),
+                }),
+            )
+        })?;
+        // If the node later exits, its existing recovery flow starts with the updated runtime.
+        self.status.send_modify(|status| {
+            status.path = Some(path.clone());
+            status.version = Some(version.clone());
+        });
+        Ok(RuntimeExecutable { path, version })
     }
-    let path = prepared.activate_versioned(save_preference)?;
-    Ok(RuntimeExecutable { path, version })
+}
+
+/// Resolve the executable for a child spawned by this specific desktop node.
+#[must_use]
+pub fn session_runtime_path(initial: PathBuf, extension: &Path) -> PathBuf {
+    read_preference()
+        .and_then(|saved| saved.session_update)
+        .filter(|update| {
+            extension.parent() == Some(update.launcher_dir.as_path()) && update.path.is_absolute()
+        })
+        .map_or(initial, |update| update.path)
 }
 
 fn preference_path() -> Result<PathBuf, String> {
     Ok(rpi_runtime::install_dir()?.join("selection.json"))
 }
 
+fn read_preference() -> Option<Preference> {
+    let bytes = std::fs::read(preference_path().ok()?).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn save_preference(path: &Path) -> Result<(), String> {
+    write_preference(
+        path,
+        read_preference().and_then(|saved| saved.session_update),
+    )
+}
+
+fn write_preference(path: &Path, session_update: Option<SessionUpdate>) -> Result<(), String> {
     use std::io::Write;
     let destination = preference_path()?;
     let directory = destination.parent().ok_or("无法定位运行环境配置目录")?;
@@ -582,6 +636,7 @@ fn save_preference(path: &Path) -> Result<(), String> {
     let preference = Preference {
         path: path.to_owned(),
         replaced_override: std::env::var_os("RPI_WORK_RPI_BIN").map(PathBuf::from),
+        session_update,
     };
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
     file.write_all(&serde_json::to_vec(&preference).map_err(|error| error.to_string())?)
@@ -615,11 +670,7 @@ pub fn runtime_executable() -> Result<PathBuf, String> {
 #[must_use]
 pub fn configured_runtime_path() -> Option<PathBuf> {
     let explicit = std::env::var_os("RPI_WORK_RPI_BIN").map(PathBuf::from);
-    let saved = preference_path()
-        .ok()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<Preference>(&bytes).ok());
-    saved
+    read_preference()
         .filter(|saved| explicit.is_none() || saved.replaced_override == explicit)
         .map(|saved| saved.path)
         .or(explicit)

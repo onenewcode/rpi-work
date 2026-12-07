@@ -113,6 +113,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub discovery_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_code_required: Option<bool>,
     #[serde(default)]
     pub web_port: Option<WebPort>,
@@ -168,6 +170,8 @@ pub struct Configure {
     pub enrollment_code: Option<String>,
     /// Omitted preserves the setting. An empty string clears the saved domain.
     pub web_public_url: Option<String>,
+    /// Omitted preserves the name. An empty string restores the address label.
+    pub device_name: Option<String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -301,8 +305,8 @@ pub fn register(
         "node.sharing.configure",
         true,
         std::sync::Arc::new(move |args, local| {
-            let request: Configure = serde_json::from_value(args)
-                .map_err(|_| "Expected listener configuration, webPublicUrl or newPassword")?;
+            let request: Configure =
+                serde_json::from_value(args).map_err(|_| "Expected node sharing settings")?;
             configure.configure(request)?;
             let mut snapshot = configure.snapshot();
             snapshot.can_configure = local;

@@ -28,6 +28,8 @@ struct SharingView {
     #[serde(default)]
     discovery_enabled: Option<bool>,
     #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
     login_code_required: Option<bool>,
     #[serde(default)]
     web_port: Option<work_node_host::http::WebPort>,
@@ -70,6 +72,7 @@ pub async fn sharing() -> Sharing {
         web_hosted: snapshot.web_hosted,
         web: snapshot.web,
         discovery_enabled: snapshot.discovery_enabled,
+        device_name: snapshot.device_name,
         login_code_required: snapshot.login_code_required,
         web_port: snapshot.web_port,
         web_public_url: snapshot.web_public_url,

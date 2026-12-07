@@ -366,7 +366,10 @@ class _ConnectScreenState extends State<ConnectScreen>
           for (final node in nearby)
             WorkPanelAction(
               icon: LucideIcons300.monitor,
-              label: node.origin.authority,
+              label: node.deviceName ?? node.origin.authority,
+              description: node.deviceName == null
+                  ? null
+                  : node.origin.authority,
               onPressed: busy ? null : () => _openNearby(node),
             ),
           const SizedBox(height: 16),

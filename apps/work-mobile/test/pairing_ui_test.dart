@@ -93,6 +93,7 @@ void main() {
       final node = NearbyNode(
         Uri.parse('http://192.0.2.20:13031'),
         'studio-01',
+        deviceName: 'Studio Mac',
       );
       final pairing = _Pairing(tester);
       var scans = 0;
@@ -113,7 +114,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(scans, 1);
-      await tester.tap(find.text(node.origin.authority));
+      expect(find.text(node.origin.authority), findsOneWidget);
+      await tester.tap(find.text('Studio Mac'));
       await tester.pumpAndSettle();
       final wrong = _code(60).replaceFirst('studio-01', 'other-node');
       await pairing.select([wrong]);

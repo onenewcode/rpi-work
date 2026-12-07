@@ -411,7 +411,12 @@ async fn perform(
             json!(w.project_git_draft(id, request.model).await?)
         }
         ("GET", ["health"]) => {
-            json!({"ok":true,"service":"rpi-work-desktop","version":env!("CARGO_PKG_VERSION"),"protocol":"rpi","nodeId":state.node_id,"sharingEnabled":state.sharing.enabled()})
+            let enabled = state.sharing.enabled();
+            let mut health = json!({"ok":true,"service":"rpi-work-desktop","version":env!("CARGO_PKG_VERSION"),"protocol":"rpi","nodeId":state.node_id,"sharingEnabled":enabled});
+            if enabled && let Some(name) = state.discovery_name.get() {
+                health["deviceName"] = name.into();
+            }
+            health
         }
         ("POST", ["tts"]) => {
             let text = text(&body, "text")?.trim();
