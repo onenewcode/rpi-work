@@ -1,54 +1,64 @@
-//! Workbench controls for rpi's own local Host modes.
-
-use std::path::PathBuf;
-
-#[cfg(not(target_os = "macos"))]
-use gpui::ClipboardItem;
-use gpui::{Context, Div, FocusHandle, FontWeight, PathPromptOptions, Window, div, prelude::*, px};
+//! Settings for WorkrPi's session launch mode.
+use gpui::{
+    Context, Div, Entity, FocusHandle, FontWeight, PromptButton, PromptLevel, Window, div,
+    prelude::*,
+};
+use gpui_component::input::{Input, InputState};
 
 use super::Shell;
-use control::{Area, Catalog, Launch, PreferenceChange, Preferences, Status, Target};
-
-#[path = "rpi_hosts/control.rs"]
-mod control;
+use crate::host_mode::{self, Preferences};
 
 #[derive(Default)]
 pub(super) struct Panel {
-    catalog: Option<Catalog>,
-    extra_config: Option<PathBuf>,
-    refreshing: bool,
-    choosing: bool,
-    opening: bool,
+    preferences: Option<Preferences>,
+    supported: Option<bool>,
+    current: Option<u16>,
+    reading: bool,
+    saving: bool,
     notice: Option<(String, bool)>,
-    preferences: Option<Result<Preferences, String>>,
-    preference_busy: bool,
-    preference_notice: Option<(String, bool)>,
-    modal: Option<FocusHandle>,
+    modal: Option<Advanced>,
+}
+
+struct Advanced {
+    focus: FocusHandle,
+    area: Entity<InputState>,
+    max: Entity<InputState>,
+    idle: Entity<InputState>,
 }
 
 impl Shell {
-    pub(super) fn read_rpi_hosts(&mut self, cx: &mut Context<Self>) {
-        let panel = &mut self.rpi_hosts;
-        if !cfg!(unix) || panel.refreshing {
+    pub(super) fn read_rpi_host_preferences(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(unix) || self.rpi_hosts.reading || self.rpi_hosts.saving {
             return;
         }
-        let config = panel.extra_config.clone();
-        panel.refreshing = true;
-        panel.notice = None;
-        let job = cx
-            .background_executor()
-            .spawn(async move { control::read_catalog(config) });
+        self.rpi_hosts.reading = true;
+        let selected = cx
+            .global::<crate::updates::Updates>()
+            .host_runtime
+            .as_ref()
+            .map(|runtime| runtime.path.clone());
+        let job = cx.background_executor().spawn(async move {
+            let prefs = host_mode::read_preferences()?;
+            let runtime = selected.or_else(|| work_host::setup::runtime_executable().ok());
+            let supported = runtime.as_deref().is_some_and(host_mode::supported);
+            let current = runtime
+                .as_deref()
+                .filter(|_| supported)
+                .and_then(|runtime| host_mode::current_sessions(runtime, &prefs));
+            Ok::<_, String>((prefs, supported, current))
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |shell, cx| {
                 let panel = &mut shell.rpi_hosts;
-                panel.refreshing = false;
+                panel.reading = false;
                 match result {
-                    Ok(catalog) => panel.catalog = Some(catalog),
-                    Err(error) => {
-                        panel.catalog = None;
-                        panel.notice = Some((error, true));
+                    Ok((prefs, supported, current)) => {
+                        panel.preferences = Some(prefs);
+                        panel.supported = Some(supported);
+                        panel.current = current;
                     }
+                    Err(error) => panel.notice = Some((error, true)),
                 }
                 cx.notify();
             });
@@ -57,253 +67,204 @@ impl Shell {
         cx.notify();
     }
 
-    fn choose_host_config(&mut self, cx: &mut Context<Self>) {
-        if self.rpi_hosts.choosing || self.rpi_hosts.refreshing {
-            return;
-        }
-        self.rpi_hosts.choosing = true;
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择 rpi Host 的私有配置文件".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let path = picker
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .and_then(|paths| paths.into_iter().next());
-            let _ = this.update(cx, |shell, cx| {
-                shell.rpi_hosts.choosing = false;
-                if let Some(path) = path.filter(|path| path.is_absolute()) {
-                    shell.rpi_hosts.extra_config = Some(path);
-                    shell.read_rpi_hosts(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn enter_rpi_host(
+    fn save_host_preferences(
         &mut self,
-        area: String,
-        native: bool,
-        target: Option<Target>,
-        workspace: Option<PathBuf>,
+        prefs: Preferences,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let panel = &mut self.rpi_hosts;
-        if panel.refreshing || panel.choosing || panel.opening {
-            return;
-        }
-        let Some(catalog) = &panel.catalog else {
+        let Some(expected) = panel.preferences.clone() else {
             return;
         };
-        let workspace = target
-            .as_ref()
-            .map(|target| target.workspace.clone())
-            .or(workspace);
-        let launch = Launch {
-            executable: catalog.executable.clone(),
-            root: catalog.root.clone(),
-            area,
-            agent: target.map(|target| target.alias),
-            native,
-        };
-        let local_project = self
-            .node
-            .as_ref()
-            .is_some_and(crate::data::Node::is_local)
-            .then(|| {
-                self.project
-                    .and_then(|index| self.snapshot.projects.get(index))
-            })
-            .flatten()
-            .map(|project| PathBuf::from(&project.path));
-        if let Some(workspace) = workspace.or(local_project) {
-            self.launch_rpi_terminal(launch, workspace, cx);
+        if panel.saving || panel.reading || expected == prefs {
             return;
         }
-        self.rpi_hosts.choosing = true;
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择 Host 的本机工作目录".into()),
+        panel.saving = true;
+        panel.notice = None;
+        let save = cx.background_executor().spawn(async move {
+            host_mode::save_preferences(&expected, &prefs)?;
+            Ok::<_, String>(prefs)
         });
-        cx.spawn(async move |this, cx| {
-            let path = picker
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .and_then(|paths| paths.into_iter().next());
-            let _ = this.update(cx, |shell, cx| {
-                shell.rpi_hosts.choosing = false;
-                if let Some(path) = path {
-                    shell.launch_rpi_terminal(launch, path, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn launch_rpi_terminal(&mut self, launch: Launch, workspace: PathBuf, cx: &mut Context<Self>) {
-        let Some(command) = workspace
-            .is_absolute()
-            .then(|| launch.command(&workspace))
-            .flatten()
-        else {
-            self.rpi_hosts.notice = Some(("无法使用此工作目录或 rpi 路径进入 Host。".into(), true));
-            cx.notify();
-            return;
-        };
-        #[cfg(target_os = "macos")]
-        {
-            self.rpi_hosts.opening = true;
-            self.rpi_hosts.notice = None;
-            let job = cx
-                .background_executor()
-                .spawn(async move { control::open_terminal(&command) });
-            cx.spawn(async move |this, cx| {
-                let opened = job.await.is_ok();
-                let _ = this.update(cx, |shell, cx| {
-                    shell.rpi_hosts.opening = false;
-                    shell.rpi_hosts.notice = Some((
-                        if opened {
-                            "已打开终端。可刷新查看 Host 连接状态。"
-                        } else {
-                            "无法打开 macOS 终端。"
-                        }
-                        .into(),
-                        !opened,
-                    ));
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(command));
-            self.rpi_hosts.notice = Some(("已复制命令。请在本机终端运行。".into(), false));
-        }
-        cx.notify();
-    }
-
-    pub(super) fn read_rpi_host_preferences(&mut self, cx: &mut Context<Self>) {
-        if !cfg!(target_os = "macos") || self.rpi_hosts.preference_busy {
-            return;
-        }
-        self.rpi_hosts.preference_busy = true;
-        let job = cx
-            .background_executor()
-            .spawn(async { control::read_preferences() });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.rpi_hosts.preferences = Some(result);
-                shell.rpi_hosts.preference_busy = false;
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn change_rpi_host_preference(&mut self, change: PreferenceChange, cx: &mut Context<Self>) {
-        if !cfg!(target_os = "macos") || self.rpi_hosts.preference_busy {
-            return;
-        }
-        let Some(Ok(expected)) = self.rpi_hosts.preferences.clone() else {
-            return;
-        };
-        self.rpi_hosts.preference_busy = true;
-        self.rpi_hosts.preference_notice = None;
-        let job = cx
-            .background_executor()
-            .spawn(async move { control::save_preferences(expected, change) });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.rpi_hosts.preference_busy = false;
-                match result {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = save.await;
+            let prompt = cx.update(|window, cx| this.update(cx, |shell, cx| {
+                let supported = shell.rpi_hosts.supported == Some(true);
+                shell.rpi_hosts.saving = false;
+                let answer = match result {
                     Ok(saved) => {
-                        shell.rpi_hosts.preferences = Some(Ok(saved));
-                        shell.rpi_hosts.preference_notice = Some((
-                            shell
-                                .tr(
-                                    "已保存。可能需要重启 rpi 才能生效。",
-                                    "Saved. You may need to restart rpi.",
-                                )
-                                .into(),
-                            false,
-                        ));
+                        shell.rpi_hosts.preferences = Some(saved);
+                        shell.rpi_hosts.current = None;
+                        let notice = shell.tr("已保存。新会话将使用此设置。", "Saved. New conversations will use this setting.");
+                        shell.rpi_hosts.notice = Some((notice.to_owned(), false));
+                        if supported && shell.node.as_ref().is_some_and(crate::data::Node::is_local) && !shell.local_node_unavailable() {
+                            Some(window.prompt(PromptLevel::Warning,
+                                shell.tr("将新设置应用到已有会话？", "Apply the new settings to existing conversations?"),
+                                Some(shell.tr("重启会话可能中断正在执行的任务。立即应用只会重启空闲会话。选择取消后，设置只在新开的会话中生效。", "Restarting conversations can interrupt tasks. Apply now restarts idle conversations only. Cancel keeps the change for newly opened conversations.")),
+                                &[PromptButton::ok(shell.tr("重启空闲会话", "Restart Idle Conversations")), PromptButton::cancel(shell.tr("取消，仅用于新会话", "Cancel and Apply to New Conversations"))], cx))
+                        } else { None }
                     }
                     Err(error) => {
-                        shell.rpi_hosts.preference_notice = Some((error, true));
-                        shell.read_rpi_host_preferences(cx);
+                        shell.rpi_hosts.notice = Some((error, true));
+                        None
                     }
+                };
+                cx.notify();
+                answer
+            }));
+            if let Ok(Ok(Some(answer))) = prompt && answer.await == Ok(0) {
+                let _ = this.update(cx, |shell, cx| shell.apply_host_preferences(cx));
+            } else {
+                let _ = this.update(cx, |shell, cx| shell.read_rpi_host_preferences(cx));
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn apply_host_preferences(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+            return;
+        };
+        let request = node.release_idle_session_hosts();
+        self.rpi_hosts.saving = true;
+        cx.spawn(async move |this, cx| {
+            let report = request.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |shell, cx| {
+                shell.rpi_hosts.saving = false;
+                let (notice, error) = match &report {
+                    Some(report) if report.blocked.is_empty() => (shell.tr("空闲会话已应用新设置。", "The new settings were applied to idle conversations."), false),
+                    Some(_) => (shell.tr("部分会话仍在使用，新设置会在下次打开时生效。", "Some conversations are still in use and will pick up the settings when reopened."), false),
+                    None => (shell.tr("设置已保存。无法重启已有会话。", "The settings were saved. Existing conversations could not be restarted."), true),
+                };
+                shell.rpi_hosts.notice = Some((notice.to_owned(), error));
+                if report.is_some_and(|report| shell.session.is_some_and(|index| {
+                    shell.snapshot.sessions.get(index).is_some_and(|row| report.released.contains(&row.id))
+                })) {
+                    shell.rebind_session(cx);
                 }
+                shell.read_rpi_host_preferences(cx);
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
         cx.notify();
     }
 
     pub(super) fn rpi_host_settings(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.palette;
-        let state = &self.rpi_hosts;
-        let current = state
-            .preferences
-            .as_ref()
-            .and_then(|result| result.as_ref().ok());
-        let enabled = current.is_some_and(|settings| settings.default_terminal);
-        let available = cfg!(target_os = "macos");
-        let ready = available && current.is_some() && !state.preference_busy;
-        div().flex().flex_col().gap_2().border_t_1().border_color(palette.line).pt_3()
-            .child(div().flex().items_center().gap_3()
-                .child(div().flex_1().min_w_0()
-                    .child(self.text(self.tr("Host 模式", "Host Mode"), 14.0, palette.text).font_weight(FontWeight::MEDIUM))
-                    .child(self.text(if available {
-                        self.tr("让匹配工作目录的新终端 rpi 进入已初始化的 Native Host。更改后可能需要重启 rpi。", "Join the initialized Native Host from new rpi terminal processes in the matching directory. Changes may require restarting rpi.")
+        let panel = &self.rpi_hosts;
+        let enabled = panel.preferences.as_ref().is_none_or(|prefs| prefs.enabled);
+        let ready = cfg!(unix) && panel.preferences.is_some() && !panel.reading && !panel.saving;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(self.palette.line)
+            .pt_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                self.text(
+                                    self.tr("Host 模式", "Host Mode"),
+                                    14.0,
+                                    self.palette.text,
+                                )
+                                .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(self.text(
+                                self.tr(
+                                    "新会话在同一 Host 域中运行。",
+                                    "New conversations run in a shared Host area.",
+                                ),
+                                12.0,
+                                self.palette.muted,
+                            )),
+                    )
+                    .child(
+                        self.setting_choice(
+                            "rpi-host-advanced",
+                            self.tr("高级", "Advanced"),
+                            false,
+                        )
+                        .tab_stop(ready)
+                        .when(!ready, |button| button.opacity(0.55))
+                        .when(ready, |button| {
+                            button.on_click(cx.listener(|shell, _, window, cx| {
+                                shell.open_rpi_host_modal(window, cx)
+                            }))
+                        }),
+                    )
+                    .child(
+                        self.setting_switch("rpi-host-mode", cfg!(unix) && enabled)
+                            .tab_stop(ready)
+                            .when(!ready, |switch| switch.opacity(0.55))
+                            .when(ready, |switch| {
+                                switch.on_click(cx.listener(move |shell, _, window, cx| {
+                                    if let Some(mut prefs) = shell.rpi_hosts.preferences.clone() {
+                                        prefs.enabled = !enabled;
+                                        shell.save_host_preferences(prefs, window, cx);
+                                    }
+                                }))
+                            }),
+                    ),
+            )
+            .when(!cfg!(unix) || panel.supported == Some(false), |body| {
+                body.child(self.text(
+                    if cfg!(unix) {
+                        self.tr(
+                            "当前 rpi 版本暂不支持 WorkrPi Host 模式。",
+                            "This rpi version does not yet support WorkrPi Host mode.",
+                        )
                     } else {
-                        self.tr("终端 Native Host 模式目前仅支持 macOS。", "Terminal Native Host mode currently requires macOS.")
-                    }, 12.0, palette.muted).mt_1()))
-                .when(enabled, |row| row.child(self.setting_choice("rpi-host-advanced", self.tr("高级", "Advanced"), false)
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        let focus = cx.focus_handle();
-                        focus.focus(window);
-                        shell.rpi_hosts.modal = Some(focus);
-                        shell.search.clear();
-                        if let Some(Ok(settings)) = &shell.rpi_hosts.preferences {
-                            shell.search.buffer.replace(None, &settings.default_area);
-                        }
-                        shell.read_rpi_hosts(cx);
-                        cx.notify();
-                    }))))
-                .child(self.setting_switch("rpi-host-mode", enabled)
-                    .tab_stop(ready).when(!ready, |switch| switch.opacity(0.55))
-                    .when(ready, |switch| switch.on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.change_rpi_host_preference(PreferenceChange::DefaultTerminal(!enabled), cx);
-                    })))))
-            .when_some(state.preferences.as_ref().and_then(|result| result.as_ref().err()), |row, error| {
-                row.child(self.text(error.clone(), 12.0, palette.danger))
-                    .child(self.setting_choice("rpi-host-preference-refresh", self.tr("重新读取", "Reload"), false)
-                        .on_click(cx.listener(|shell, _, _, cx| shell.read_rpi_host_preferences(cx))))
+                        self.tr(
+                            "Host 模式目前支持 macOS 和 Linux。",
+                            "Host mode is available on macOS and Linux.",
+                        )
+                    },
+                    12.0,
+                    self.palette.muted,
+                ))
             })
-            .when_some(state.preference_notice.as_ref(), |row, (notice, error)| row.child(self.text(notice.clone(), 12.0, if *error { palette.danger } else { palette.muted })))
+            .when_some(panel.notice.as_ref(), |row, (notice, error)| {
+                row.child(self.text(
+                    notice.clone(),
+                    12.0,
+                    if *error {
+                        self.palette.danger
+                    } else {
+                        self.palette.muted
+                    },
+                ))
+            })
+    }
+
+    fn open_rpi_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prefs) = self.rpi_hosts.preferences.clone() else {
+            return;
+        };
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        self.rpi_hosts.modal = Some(Advanced {
+            focus,
+            area: cx.new(|cx| InputState::new(window, cx).default_value(prefs.area)),
+            max: cx
+                .new(|cx| InputState::new(window, cx).default_value(prefs.max_agents.to_string())),
+            idle: cx.new(|cx| {
+                InputState::new(window, cx).default_value(prefs.idle_timeout_seconds.to_string())
+            }),
+        });
+        self.read_rpi_host_preferences(cx);
+        cx.notify();
     }
 
     pub(super) fn rpi_host_modal_focus(&self) -> Option<&FocusHandle> {
-        self.rpi_hosts.modal.as_ref()
+        self.rpi_hosts.modal.as_ref().map(|modal| &modal.focus)
     }
 
     pub(super) fn reset_rpi_host_modal(&mut self) {
@@ -318,19 +279,35 @@ impl Shell {
         if self.rpi_hosts.modal.take().is_none() {
             return false;
         }
-        self.search.clear();
         self.focus_settings_title(window);
         cx.notify();
         true
     }
 
-    pub(super) fn save_rpi_host_area(&mut self, cx: &mut Context<Self>) {
-        if self.rpi_hosts.modal.is_some() && self.search.buffer.is_committed() {
-            self.change_rpi_host_preference(
-                PreferenceChange::DefaultArea(self.search.buffer.text.trim().to_owned()),
-                cx,
-            );
-        }
+    pub(super) fn save_rpi_host_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(form), Some(mut prefs)) =
+            (&self.rpi_hosts.modal, self.rpi_hosts.preferences.clone())
+        else {
+            return;
+        };
+        let max = form.max.read(cx).value().trim().parse();
+        let idle = form.idle.read(cx).value().trim().parse();
+        let (Ok(max), Ok(idle)) = (max, idle) else {
+            self.rpi_hosts.notice = Some((
+                self.tr(
+                    "请输入有效的最大数量和闲置超时秒数。",
+                    "Enter a valid session limit and idle timeout in seconds.",
+                )
+                .to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        prefs.area = form.area.read(cx).value().trim().to_owned();
+        prefs.max_agents = max;
+        prefs.idle_timeout_seconds = idle;
+        self.save_host_preferences(prefs, window, cx);
     }
 
     pub(super) fn rpi_host_modal(
@@ -338,320 +315,91 @@ impl Shell {
         viewport: (f32, f32),
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let scope = self.rpi_hosts.modal.as_ref()?;
-        let palette = self.palette;
-        let ready = !self.rpi_hosts.preference_busy;
+        let panel = &self.rpi_hosts;
+        let form = panel.modal.as_ref()?;
+        let ready = !panel.saving && !panel.reading;
+        let field = |label: &str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(self.text(label.to_owned(), 13.0, self.palette.text))
+                .child(Input::new(input).disabled(!ready))
+        };
+        let count = panel
+            .current
+            .map_or_else(|| "—".into(), |count| count.to_string());
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.text(
-                self.tr("默认 Host area", "Default Host Area"),
-                14.0,
-                palette.text,
+            .child(field(self.tr("域名称", "Area name"), &form.area))
+            .child(field(
+                self.tr("最大会话数", "Maximum conversations"),
+                &form.max,
+            ))
+            .child(field(
+                self.tr(
+                    "闲置超时（秒，0 为关闭）",
+                    "Idle timeout in seconds (0 disables it)",
+                ),
+                &form.idle,
             ))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(34.0))
-                            .px_2()
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(palette.line)
-                            .child(self.search_input_element(cx)),
-                    )
+                    .child(self.text(
+                        format!("{} {count}", self.tr("当前会话数", "Current conversations")),
+                        13.0,
+                        self.palette.text,
+                    ))
                     .child(
                         self.dialog_button(
-                            "rpi-host-save",
-                            self.tr("保存配置", "Save Configuration"),
+                            "refresh-host-count",
+                            self.tr("刷新", "Refresh"),
                             ready,
-                            true,
+                            false,
                         )
-                        .tab_index(0)
                         .when(ready, |button| {
                             button.on_click(
-                                cx.listener(|shell, _, _, cx| shell.save_rpi_host_area(cx)),
+                                cx.listener(|shell, _, _, cx| shell.read_rpi_host_preferences(cx)),
                             )
                         }),
                     ),
             )
-            .when_some(
-                self.rpi_hosts
-                    .preferences
-                    .as_ref()
-                    .and_then(|result| result.as_ref().ok())
-                    .filter(|settings| !settings.areas.is_empty()),
-                |body, settings| {
-                    body.child(self.text(
-                        format!(
-                            "{} {}",
-                            self.tr("已配置 area", "Configured areas"),
-                            settings.areas.join(", ")
-                        ),
-                        12.0,
-                        palette.muted,
-                    ))
-                },
-            )
-            .when_some(
-                self.rpi_hosts.preference_notice.as_ref(),
-                |body, (notice, error)| {
-                    body.child(self.text(
-                        notice.clone(),
-                        12.0,
-                        if *error {
-                            palette.danger
-                        } else {
-                            palette.muted
-                        },
-                    ))
-                },
-            )
-            .child(self.rpi_host_areas(cx));
+            .when_some(panel.notice.as_ref(), |body, (notice, error)| {
+                body.child(self.text(
+                    notice.clone(),
+                    12.0,
+                    if *error {
+                        self.palette.danger
+                    } else {
+                        self.palette.muted
+                    },
+                ))
+            })
+            .child(
+                div().flex().justify_end().child(
+                    self.dialog_button("save-host-settings", self.tr("保存", "Save"), ready, true)
+                        .when(ready, |button| {
+                            button.on_click(cx.listener(|shell, _, window, cx| {
+                                shell.save_rpi_host_settings(window, cx)
+                            }))
+                        }),
+                ),
+            );
         Some(self.settings_modal(
             (
                 "rpi-host-advanced-modal",
-                self.tr("Host 高级配置", "Advanced Host Configuration"),
+                self.tr("Host 高级设置", "Advanced Host Settings"),
             ),
-            scope,
+            &form.focus,
             viewport,
             body,
             Self::close_rpi_host_modal,
             cx,
         ))
-    }
-
-    fn rpi_host_areas(&self, cx: &Context<Self>) -> Div {
-        let panel = &self.rpi_hosts;
-        let palette = self.palette;
-        let mut content = div().flex().flex_col().gap_3();
-        if !cfg!(unix) {
-            return content.child(self.text(
-                "rpi Host 模式目前需要 macOS 或 Linux。",
-                13.0,
-                palette.muted,
-            ));
-        }
-        let enabled = !panel.refreshing && !panel.choosing && !panel.opening;
-        let catalog = panel.catalog.as_ref();
-        content = content
-            .child(self.text(
-                "管理此电脑上的 rpi Host area 和 Agent。",
-                13.0,
-                palette.muted,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .when(enabled, |row| {
-                        row.child(
-                            self.setting_choice("rpi-host-refresh", "刷新状态", false)
-                                .on_click(cx.listener(|shell, _, _, cx| shell.read_rpi_hosts(cx))),
-                        )
-                    })
-                    .when(panel.refreshing, |row| {
-                        row.child(self.text("正在读取 Host…", 13.0, palette.muted))
-                    })
-                    .when(
-                        enabled && catalog.is_some_and(|catalog| catalog.control),
-                        |row| {
-                            row.child(
-                                self.setting_choice("rpi-host-config", "选择 Host 配置", false)
-                                    .on_click(
-                                        cx.listener(|shell, _, _, cx| shell.choose_host_config(cx)),
-                                    ),
-                            )
-                        },
-                    ),
-            )
-            .when_some(panel.notice.as_ref(), |content, (notice, error)| {
-                content.child(self.text(
-                    notice.clone(),
-                    13.0,
-                    if *error { palette.danger } else { palette.text },
-                ))
-            });
-        let Some(catalog) = catalog else {
-            return content;
-        };
-        if catalog.shared_areas.is_empty() && !catalog.native && !catalog.control {
-            return content.child(self.text("当前 rpi 不支持 Host 模式。", 13.0, palette.muted));
-        }
-        content = content.when_some(catalog.notice, |content, notice| {
-            content.child(self.text(notice, 13.0, palette.danger))
-        });
-        if catalog.native {
-            content = content.children(
-                catalog
-                    .areas
-                    .iter()
-                    .enumerate()
-                    .map(|(index, area)| self.host_area_row(index, area, true, enabled, cx)),
-            );
-        }
-        if let Some(area) = &catalog.extra {
-            content =
-                content.child(self.host_area_row(catalog.areas.len(), area, false, enabled, cx));
-        }
-        content.children(
-            catalog
-                .shared_areas
-                .iter()
-                .enumerate()
-                .map(|(index, area)| {
-                    let area = area.clone();
-                    div()
-                        .border_t_1()
-                        .border_color(palette.line)
-                        .pt_3()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(self.text(format!("共享 Host · {area}"), 14.0, palette.text))
-                        .when(enabled, |row| {
-                            row.child(
-                                div().child(
-                                    self.setting_choice(
-                                        ("rpi-host-shared", index),
-                                        if cfg!(target_os = "macos") {
-                                            "进入共享 Host"
-                                        } else {
-                                            "复制进入命令"
-                                        },
-                                        false,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |shell, _, _, cx| {
-                                            shell.enter_rpi_host(
-                                                area.clone(),
-                                                false,
-                                                None,
-                                                None,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                ),
-                            )
-                        })
-                }),
-        )
-    }
-
-    fn host_area_row(
-        &self,
-        index: usize,
-        area: &Area,
-        native: bool,
-        enabled: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let palette = self.palette;
-        let name = &area.name;
-        let status = match area.status {
-            Status::Uninitialized => "尚未初始化".to_owned(),
-            Status::Disconnected => "未连接 · 找不到 Host 端点".to_owned(),
-            Status::Unavailable => "无法查询 · 请检查 Host 配置或服务".to_owned(),
-            Status::Online {
-                registered,
-                resident,
-                busy,
-                stopping,
-            } => format!(
-                "{} · {registered} 已登记 · {resident} 驻留 · {busy} 忙碌",
-                if stopping {
-                    "正在停止"
-                } else {
-                    "已连接"
-                }
-            ),
-        };
-        div()
-            .border_t_1()
-            .border_color(palette.line)
-            .pt_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                self.text(
-                    if native {
-                        format!("持久化 Host · {name}")
-                    } else {
-                        name.clone()
-                    },
-                    14.0,
-                    palette.text,
-                )
-                .font_weight(FontWeight::MEDIUM),
-            )
-            .child(self.text(status, 13.0, palette.muted))
-            .when(!native, |row| {
-                row.when_some(self.rpi_hosts.extra_config.as_ref(), |row, path| {
-                    row.child(self.text(path.display().to_string(), 12.0, palette.muted))
-                })
-            })
-            .when(native && enabled && area.can_enter, |row| {
-                let name = name.clone();
-                let workspace = area.default_workspace.clone();
-                row.child(
-                    div().child(
-                        self.setting_choice(("rpi-host-enter", index), "进入 Host", false)
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.enter_rpi_host(
-                                    name.clone(),
-                                    true,
-                                    None,
-                                    workspace.clone(),
-                                    cx,
-                                );
-                            })),
-                    ),
-                )
-            })
-            .children(area.agents.iter().enumerate().map(|(agent_index, agent)| {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(self.text(agent.name.clone(), 13.0, palette.text))
-                    .child(self.text(agent.state, 12.0, palette.muted))
-                    .when_some(agent.target.as_ref().filter(|_| enabled), |row, target| {
-                        let name = name.clone();
-                        let target = target.clone();
-                        row.child(
-                            self.setting_choice(
-                                ("rpi-host-agent", index * 1024 + agent_index),
-                                "连接 Agent",
-                                false,
-                            )
-                            .on_click(cx.listener(
-                                move |shell, _, _, cx| {
-                                    shell.enter_rpi_host(
-                                        name.clone(),
-                                        true,
-                                        Some(target.clone()),
-                                        None,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                    })
-            }))
-            .when(area.incomplete, |row| {
-                row.child(self.text("Agent 列表未读取完整，可刷新后重试。", 12.0, palette.muted))
-            })
     }
 }

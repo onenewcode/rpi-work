@@ -36,7 +36,13 @@ pub(crate) fn forward(extension: &OsStr) -> Result<i32, String> {
         .ok_or("Missing native runtime for the desktop session launcher")?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let runtime = work_host::setup::session_runtime_path(runtime, std::path::Path::new(extension));
-    let mut command = Command::new(runtime);
+    let mut command = Command::new(&runtime);
+    if args
+        .windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1] == "rpc")
+    {
+        crate::host_mode::configure_launch(&mut command, &runtime)?;
+    }
     command.args(&args).env_remove(DESKTOP_AGENT_LIBRARY_ENV);
     if legacy_rpc(&args) {
         command.arg("--extension").arg(extension);

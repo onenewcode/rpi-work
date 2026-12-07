@@ -7,6 +7,8 @@
 
 mod agent;
 mod data;
+#[path = "rpi_hosts/control.rs"]
+mod host_mode;
 mod icons;
 #[cfg(target_os = "macos")]
 mod macos;
