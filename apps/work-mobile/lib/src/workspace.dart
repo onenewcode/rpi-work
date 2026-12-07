@@ -493,7 +493,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
-  ({IconData icon, String label})? _sessionStatusIndicator(
+  ({IconData? icon, String label})? _sessionStatusIndicator(
     SessionSummary session,
   ) {
     final liveStatus = session.id == _selected?.id ? _liveSessionStatus : null;
@@ -511,8 +511,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (status == 'idle') {
       return (icon: LucideIcons300.circle, label: context.tr('空闲', 'Idle'));
     }
+    if (status == 'running') {
+      if (liveStatus == null && !_online) {
+        return (
+          icon: LucideIcons300.unplug,
+          label: context.tr('离线', 'Offline'),
+        );
+      }
+      return (icon: null, label: context.tr('运行中', 'Running'));
+    }
     final icon = switch (status) {
-      'running' => LucideIcons300.activity,
       'starting' => LucideIcons300.clock,
       'awaiting_input' || 'waiting_for_input' => LucideIcons300.circleHelp,
       'cancelling' || 'stopping' => LucideIcons300.circleStop,
@@ -536,12 +544,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       ])
         SizedBox.square(
           dimension: 22,
-          child: Icon(
-            indicator.icon,
-            size: 15,
-            color: color,
-            semanticLabel: indicator.label,
-          ),
+          child: switch (indicator.icon) {
+            final icon? => Icon(
+              icon,
+              size: 15,
+              color: color,
+              semanticLabel: indicator.label,
+            ),
+            null => Semantics(
+              label: indicator.label,
+              child: const WorkRunningDot(),
+            ),
+          },
         ),
     ];
   }
@@ -937,6 +951,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     ),
   );
 
+  Widget _offlineNotice(NodeException error) {
+    final reauthorize = error.authorizationLost ? widget.reauthorize : null;
+    return WorkOfflineNotice(
+      label: reauthorize != null
+          ? context.tr('登录已失效', 'Sign-in expired')
+          : context.tr('节点离线', 'Node offline'),
+      actionLabel: reauthorize != null
+          ? context.tr('重新登录', 'Sign in again')
+          : context.tr('重连', 'Reconnect'),
+      onPressed: reauthorize ?? () => _refresh(manual: true),
+    );
+  }
+
   Widget _welcomeWorkspace(TextEditingController draft) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -1024,6 +1051,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 ),
               ),
               const Divider(),
+              if (_error case final error?) _offlineNotice(error),
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, constraints) {
@@ -1373,6 +1401,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   ? context.tr('正在保存更改', 'Saving changes')
                   : context.tr('正在读取项目和会话', 'Loading projects and sessions'),
             ),
+          if (_error case final error?
+              when widget.welcomeDraft != null ||
+                  (catalog != null && widget.node?.keepsHistory == true))
+            _offlineNotice(error),
           if (_error case final error?
               when widget.welcomeDraft == null &&
                   (catalog == null || !widget.node!.keepsHistory)) ...[

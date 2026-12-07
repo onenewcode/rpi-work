@@ -366,7 +366,6 @@ class _ConversationScreenState extends State<ConversationScreen>
       _loading = true;
       _online = false;
       _access = null;
-      if (!widget.node.keepsHistory) _connectionError = null;
     });
     try {
       NodeException? openError;
@@ -418,9 +417,9 @@ class _ConversationScreenState extends State<ConversationScreen>
         _canReadState =
             _knownState(snapshot.status) || _pendingResume || _canContinueRun;
         _loading = false;
-        _connectionError = openError == null
-            ? null
-            : workNodeErrorTranslation(openError);
+        if (openError != null) {
+          _connectionError = workNodeErrorTranslation(openError);
+        }
         _settledThrough(snapshot);
         if (!projection.running) _cancelRequested = false;
       });
@@ -513,8 +512,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     _runError = error is String && _canContinueRun ? error : null;
   }
 
-  void _reportSessionStatus() =>
-      widget.sessionStatusChanged?.call(_sessionStatus);
+  void _reportSessionStatus() => widget.sessionStatusChanged?.call(
+    _connectionError == null ? _sessionStatus : 'offline',
+  );
 
   void _onEvent(int generation, Transcript projection, WireEvent event) {
     if (!_current(generation)) return;
@@ -615,6 +615,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     try {
       final summary = await widget.node.getSession(_id);
       if (!_current(generation) || _live == null) return;
+      final restored = _connectionError != null;
       setState(() {
         if (summary.lastSeq > _targetSeq) _targetSeq = summary.lastSeq;
         if (summary.lastSeq >= (_transcript?.cursor ?? 0)) {
@@ -629,6 +630,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _online = true;
         _connectionError = null;
       });
+      if (restored) _reportSessionStatus();
       _sendFirstPrompt();
       _checkReadback();
       _schedulePendingWork();
@@ -656,6 +658,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _ => ('会话需要重新同步。', 'The session needs to resync.'),
       };
     });
+    _reportSessionStatus();
     _retry?.cancel();
     if (error is NodeException && error.status == 404) return;
     final seconds = 1 << _failures.clamp(0, 4);
@@ -923,6 +926,24 @@ class _ConversationScreenState extends State<ConversationScreen>
       _submissionFinished(submission);
     }
     return pending.receipt.future;
+  }
+
+  Widget _offlineNotice() {
+    final reauthorize =
+        widget.reauthorize != null && widget.node.needsAuthorization
+        ? widget.reauthorize
+        : null;
+    return WorkOfflineNotice(
+      label: reauthorize != null
+          ? context.tr('登录已失效', 'Sign-in expired')
+          : _loading
+          ? context.tr('正在重连…', 'Reconnecting…')
+          : context.tr('连接已断开', 'Connection lost'),
+      actionLabel: reauthorize != null
+          ? context.tr('重新登录', 'Sign in again')
+          : context.tr('重连', 'Reconnect'),
+      onPressed: _loading ? null : reauthorize ?? _sync,
+    );
   }
 
   void _showOfflineSend() {
@@ -2269,9 +2290,6 @@ class _ConversationScreenState extends State<ConversationScreen>
         transcript?.messages.any((message) => message.role == 'user') == true;
     final sessionStatus = _sessionStatus;
     final sessionLabel = sessionStatusLabel(sessionStatus, context: context);
-    final defaultIcon = running || _cancelRequested
-        ? LucideIcons300.activity
-        : LucideIcons300.circleCheck;
     final stoppingLabel = context.tr('正在停止…', 'Stopping…');
     final runningLabel = context.tr('执行中', 'Running');
     final (status, statusIcon) = switch (sessionStatus) {
@@ -2299,10 +2317,14 @@ class _ConversationScreenState extends State<ConversationScreen>
         context.tr('正在追赶会话记录…', 'Catching up on conversation history…'),
         LucideIcons300.clock,
       ),
-      _ when stopping => (stoppingLabel, defaultIcon),
+      _ when stopping => (stoppingLabel, LucideIcons300.circleStop),
       'awaiting_input' ||
       'waiting_for_input' => (sessionLabel!, LucideIcons300.circlePause),
-      _ when sessionLabel != null => (sessionLabel, defaultIcon),
+      'running' => (sessionLabel!, null),
+      'starting' => (sessionLabel!, LucideIcons300.clock),
+      'cancelling' || 'stopping' => (sessionLabel!, LucideIcons300.circleStop),
+      'offline' => (sessionLabel!, LucideIcons300.unplug),
+      'closed' => (sessionLabel!, LucideIcons300.circleX),
       _ when _pendingResume => (
         SessionIssue.needsResume.localizedLabel(context: context),
         LucideIcons300.circlePause,
@@ -2311,7 +2333,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         SessionIssue.interrupted.localizedLabel(context: context),
         LucideIcons300.circleAlert,
       ),
-      _ when running => (runningLabel, defaultIcon),
+      _ when running => (runningLabel, null),
       _ when _submission.unknown || _submission.queueOutcomeUnknown => (
         context.tr('正在确认消息…', 'Checking message delivery…'),
         LucideIcons300.clock,
@@ -2320,7 +2342,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         context.tr('等待节点确认', 'Waiting for node confirmation'),
         LucideIcons300.clock,
       ),
-      _ => (context.tr('已连接', 'Connected'), defaultIcon),
+      _ => (context.tr('已连接', 'Connected'), LucideIcons300.circleCheck),
     };
     final runtimeNotice = switch (_submission) {
       _ when _submission._writingRuntimeChoice => context.tr(
@@ -2454,7 +2476,9 @@ class _ConversationScreenState extends State<ConversationScreen>
                     child: Semantics(
                       liveRegion: true,
                       label: status,
-                      child: Icon(statusIcon, size: 19),
+                      child: statusIcon == null
+                          ? const WorkRunningDot()
+                          : Icon(statusIcon, size: 19),
                     ),
                   ),
                 ),
@@ -2605,7 +2629,9 @@ class _ConversationScreenState extends State<ConversationScreen>
                 final tight = constraints.maxHeight < 180;
                 return Column(
                   children: [
-                    if (_loading && transcript != null)
+                    if (_connectionError != null && !tight)
+                      _offlineNotice()
+                    else if (_loading && transcript != null)
                       const LinearProgressIndicator(),
                     Expanded(
                       child: Stack(
@@ -2645,6 +2671,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                     ),
                     if (!tight &&
                         !_reading &&
+                        _connectionError == null &&
                         (stopping || running && dialogs.isEmpty))
                       Padding(
                         padding: const EdgeInsetsDirectional.only(
@@ -3114,6 +3141,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _submission._attachments.isEmpty;
     final showAbort =
         !offline &&
+        _connectionError == null &&
         running &&
         !showQueue &&
         _access?.commands.contains('abort') == true;

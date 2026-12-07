@@ -998,18 +998,44 @@ void main() {
   testWidgets('053 realtime loss retains the history and draft across retry', (
     t,
   ) async {
-    final node = _Node()..frame = _snapshot(messages: [_saved]);
+    _display(t, const Size(320, 568), scale: 2);
+    final node = _Node()
+      ..frame = _snapshot(status: 'running', messages: [_saved]);
     final submission = await _open(t, node, draft: '未发送');
+    expect(find.byType(WorkRunningDot), findsOneWidget);
     node.stream!.addError(const NodeException('连接已断开'));
     await t.pump();
     expect(find.byTooltip('实时连接中断'), findsOneWidget);
-    expect(_notice.hitTestable(), findsOneWidget);
+    final offline = find.byType(WorkOfflineNotice);
+    final reconnect = find.widgetWithText(TextButton, '重连');
+    expect(
+      find.widgetWithText(WorkOfflineNotice, '连接已断开').hitTestable(),
+      findsOneWidget,
+    );
+    expect(reconnect.hitTestable(), findsOneWidget);
+    expect(find.byType(WorkRunningDot), findsNothing);
     expect(find.text(_saved['content']!), findsOneWidget);
     expect(_enabled(t, _send), isFalse);
+    final snapshot = Completer<SessionSnapshot>();
+    node.snapshotRequest = snapshot;
+    await t.tap(reconnect);
+    await t.pump();
+    expect(
+      find.widgetWithText(WorkOfflineNotice, '正在重连…').hitTestable(),
+      findsOneWidget,
+    );
+    expect(t.widget<TextButton>(reconnect).onPressed, isNull);
     node.frame = _snapshot(seq: 9, messages: [_saved]);
-    await t.pump(const Duration(seconds: 1));
+    node.autoSubscribe = false;
+    snapshot.complete(node.frame);
     await t.pumpAndSettle();
+    expect(offline.hitTestable(), findsOneWidget);
+    expect(_enabled(t, _send), isFalse);
+    node.subscribe!();
+    await t.pumpAndSettle();
+    expect(offline, findsNothing);
     expect(node.afterSequences, [7, 9]);
+    expect(node.prompts, isEmpty);
     expect(find.text(_saved['content']!), findsOneWidget);
     expect(submission.draft, '未发送');
     expect(_enabled(t, _send), isTrue);
@@ -1322,6 +1348,7 @@ void main() {
         matching: find.byKey(const ValueKey('waiting-dot-0')),
       );
       expect(find.byTooltip('运行中'), findsOneWidget);
+      expect(find.byType(WorkRunningDot), findsOneWidget);
       final running = find.byTooltip('执行中');
       expect(running, findsOneWidget);
       final composer = find.byType(WorkComposerFrame);
@@ -1330,6 +1357,7 @@ void main() {
       await t.tap(_stop);
       await t.pump();
       expect(stopping, findsOneWidget);
+      expect(find.byType(WorkRunningDot), findsNothing);
       expect(find.byTooltip('执行中'), findsNothing);
       expect(_enabled(t, _stop), isFalse);
       final beforeResponse = _waitingDots(t);

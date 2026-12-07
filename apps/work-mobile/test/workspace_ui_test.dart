@@ -147,6 +147,52 @@ void main() {
     });
     expect(find.text('Cached reply'), findsOneWidget);
     expect(find.byTooltip('离线'), findsOneWidget);
+    expect(find.byType(WorkOfflineNotice).hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('node loss is visible on the welcome screen and in the drawer', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(390, 820));
+    final node = _Node(
+      _catalog(sessions: [_session('a', 'Working session', status: 'running')]),
+    );
+    final draft = TextEditingController(text: '保留草稿');
+    addTearDown(draft.dispose);
+    await tester.pumpWidget(
+      WorkMobileApp(
+        home: WorkspaceScreen(
+          node: node,
+          welcomeDraft: draft,
+          disconnect: () => fail('Unexpected disconnect'),
+          authorizationLost: () => fail('Unexpected authorization loss'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final notice = find.widgetWithText(WorkOfflineNotice, '节点离线');
+    expect(notice, findsNothing);
+    node.nextCatalog = () async => throw const NodeException('节点暂时离线');
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(notice.hitTestable(), findsOneWidget);
+    await _openDrawer(tester);
+    expect(
+      find.descendant(of: _drawer, matching: notice).hitTestable(),
+      findsOneWidget,
+    );
+    expect(_drawerText('Working session'), findsOneWidget);
+    expect(
+      find.descendant(of: _drawer, matching: find.byType(WorkRunningDot)),
+      findsNothing,
+    );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, '重连'));
+    await tester.pumpAndSettle();
+    expect(notice, findsNothing);
+    expect(draft.text, '保留草稿');
+    expect(node.prompts, isEmpty);
   });
 
   testWidgets(
@@ -1076,10 +1122,24 @@ void main() {
         await tester.tap(find.text('First work'));
         await tester.pumpAndSettle();
         expect(node.openedSessions, ['a']);
+        node.emit('agent_start', 1);
+        await tester.pumpAndSettle();
 
         await tester.tap(find.byTooltip('切换会话'));
         await tester.pumpAndSettle();
         expect(find.byType(WorkPanel), findsOneWidget);
+        final first = find.byKey(const ValueKey('switch-a'));
+        expect(
+          find.descendant(of: first, matching: find.byType(WorkRunningDot)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: first,
+            matching: find.byIcon(LucideIcons300.check),
+          ),
+          findsOneWidget,
+        );
         final second = find.byKey(const ValueKey('switch-b'));
         expect(second, findsOneWidget);
         expect(find.widgetWithText(TextButton, 'Second work'), findsOneWidget);
@@ -1485,7 +1545,7 @@ void main() {
     },
   );
 
-  testWidgets('045 session status icons stay legible across theme changes', (
+  testWidgets('045 the running dot breathes and stays legible in both themes', (
     tester,
   ) async {
     final semantics = tester.ensureSemantics();
@@ -1503,19 +1563,47 @@ void main() {
       for (final brightness in Brightness.values) {
         platform.platformBrightnessTestValue = brightness;
         await tester.pumpAndSettle();
-        final status = _statusIcon('运行中');
-        final icon = tester.widget<Icon>(status);
+        final status = find.byType(WorkRunningDot);
+        final dot = find.descendant(
+          of: status,
+          matching: find.byType(DecoratedBox),
+        );
+        Color color() =>
+            (tester.widget<DecoratedBox>(dot).decoration as BoxDecoration)
+                .color!;
         final theme = Theme.of(tester.element(status));
         final surface = theme.colorScheme.surface;
-        final foreground = icon.color!;
-        expect(icon.icon, LucideIcons300.activity);
+        final initial = color();
+        expect(tester.getSize(dot), const Size.square(9));
         expect(find.bySemanticsLabel(RegExp('运行中')), findsOneWidget);
         expect(find.textContaining('运行中'), findsNothing);
         expect(find.byTooltip('运行中'), findsNothing);
         expect(theme.brightness, brightness);
         expect(theme.colorScheme, workTheme(brightness).colorScheme);
-        expect(_contrast(foreground, surface), greaterThanOrEqualTo(4.5));
+        await tester.pump(const Duration(milliseconds: 850));
+        await tester.pump(const Duration(milliseconds: 325));
+        final halfway = color();
+        await tester.pump(const Duration(milliseconds: 325));
+        expect(halfway, isNot(initial));
+        expect(halfway, isNot(color()));
+        for (final shade in [initial, halfway, color()]) {
+          expect(shade.g, greaterThan(shade.r));
+          expect(shade.g, greaterThan(shade.b));
+          expect(_contrast(shade, surface), greaterThanOrEqualTo(3));
+        }
       }
+      platform.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+        disableAnimations: true,
+      );
+      addTearDown(platform.clearAccessibilityFeaturesTestValue);
+      await tester.pumpAndSettle();
+      final dot = find.descendant(
+        of: find.byType(WorkRunningDot),
+        matching: find.byType(DecoratedBox),
+      );
+      final decoration = tester.widget<DecoratedBox>(dot).decoration;
+      await tester.pump(const Duration(seconds: 2));
+      expect(tester.widget<DecoratedBox>(dot).decoration, decoration);
     } finally {
       semantics.dispose();
     }
@@ -1606,9 +1694,11 @@ Future<void> _show(WidgetTester tester, _Node node) async {
 final _projectFilter = find.byKey(const ValueKey('project-filter'));
 final _drawer = find.byType(Drawer);
 
-Finder _statusIcon(String label) => find.byWidgetPredicate(
-  (widget) => widget is Icon && widget.semanticLabel == label,
-);
+Finder _statusIcon(String label) => label == '运行中'
+    ? find.byType(WorkRunningDot)
+    : find.byWidgetPredicate(
+        (widget) => widget is Icon && widget.semanticLabel == label,
+      );
 
 Finder _drawerText(String text) =>
     find.descendant(of: _drawer, matching: find.text(text));

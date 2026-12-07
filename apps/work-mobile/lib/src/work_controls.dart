@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // Keep Material for focus, ink, and route behavior.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -6,6 +8,102 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'node/work_node.dart';
 import 'work_language.dart';
 import 'work_theme.dart';
+
+class WorkRunningDot extends StatefulWidget {
+  const WorkRunningDot({super.key});
+
+  @override
+  State<WorkRunningDot> createState() => _WorkRunningDotState();
+}
+
+class _WorkRunningDotState extends State<WorkRunningDot> {
+  Timer? _pulse;
+  bool _bright = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context) ||
+        !TickerMode.valuesOf(context).enabled) {
+      _pulse?.cancel();
+      _pulse = null;
+      _bright = true;
+    } else {
+      _pulse ??= Timer.periodic(const Duration(milliseconds: 850), (_) {
+        setState(() => _bright = !_bright);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulse?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final (bright, dim) = dark
+        ? (const Color(0xff6be59e), const Color(0xff40a56b))
+        : (const Color(0xff086939), const Color(0xff24834e));
+    return Center(
+      child: AnimatedContainer(
+        duration: _pulse == null
+            ? Duration.zero
+            : const Duration(milliseconds: 650),
+        curve: Curves.easeInOut,
+        width: 9,
+        height: 9,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: _bright ? bright : dim,
+        ),
+      ),
+    );
+  }
+}
+
+class WorkOfflineNotice extends StatelessWidget {
+  const WorkOfflineNotice({
+    super.key,
+    required this.label,
+    required this.actionLabel,
+    required this.onPressed,
+  });
+
+  final String label;
+  final String actionLabel;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return ColoredBox(
+      color: Color.alphaBlend(
+        colors.error.withValues(alpha: 0.12),
+        colors.surface,
+      ),
+      child: Padding(
+        padding: const EdgeInsetsDirectional.only(start: 12, end: 6),
+        child: Row(
+          spacing: 8,
+          children: [
+            Icon(LucideIcons300.unplug, size: 18, color: colors.error),
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(label, style: theme.textTheme.bodySmall),
+              ),
+            ),
+            TextButton(onPressed: onPressed, child: Text(actionLabel)),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 class WorkComposerFrame extends StatelessWidget {
   const WorkComposerFrame({
