@@ -2,7 +2,8 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
-    Context, Div, PathPromptOptions, Pixels, Point, Stateful, Task, div, point, prelude::*, px,
+    Context, Div, PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, Stateful, Task,
+    Window, div, point, prelude::*, px,
 };
 use work_core::api::newer_resource_version;
 use work_host::plugins::{ExportError, Preferences, Record, catalog};
@@ -301,7 +302,6 @@ impl Shell {
                 let manifest = &record.manifest;
                 let compatible = manifest.validate(HOST_VERSION).is_ok();
                 let id = manifest.id.clone();
-                let remove_id = id.clone();
                 let enabled = record.enabled;
                 let label = if !compatible {
                     self.tr(
@@ -325,7 +325,21 @@ impl Shell {
                             .enumerate()
                             .find(|(_, entry)| index.is_update(record, entry))
                     });
-                self.plugin_card(manifest)
+                let uninstall = {
+                    let record = record.clone();
+                    self.plugin_button(
+                        gpui::SharedString::from(format!("plugin-remove-{}", id)),
+                        self.tr("卸载", "Uninstall"),
+                        !busy,
+                    )
+                    .flex_none()
+                    .when(!busy, |button| {
+                        button.on_click(cx.listener(move |shell, _, window, cx| {
+                            shell.confirm_plugin_uninstall(record.clone(), window, cx);
+                        }))
+                    })
+                };
+                self.plugin_card(manifest, Some(uninstall))
                     .child(self.text(label, 13.0, palette.muted))
                     .when_some(update, |card, (position, entry)| {
                         card.child(
@@ -540,22 +554,7 @@ impl Shell {
                                 )
                                 .on_click(cx.listener(
                                     move |shell, _, _, cx| {
-                                        shell.change_plugin(id.clone(), Some(!enabled), cx)
-                                    },
-                                )),
-                            )
-                            .child(
-                                self.plugin_button(
-                                    gpui::SharedString::from(format!(
-                                        "plugin-remove-{}",
-                                        manifest.id
-                                    )),
-                                    self.tr("移除工作台插件", "Remove Workbench Plugin"),
-                                    !busy,
-                                )
-                                .on_click(cx.listener(
-                                    move |shell, _, _, cx| {
-                                        shell.change_plugin(remove_id.clone(), None, cx)
+                                        shell.set_plugin_enabled(id.clone(), !enabled, cx)
                                     },
                                 )),
                             ),
@@ -824,7 +823,7 @@ impl Shell {
             .when(!enabled, |button| button.opacity(0.55))
     }
 
-    fn plugin_card(&self, manifest: &Manifest) -> Div {
+    fn plugin_card(&self, manifest: &Manifest, uninstall: Option<Stateful<Div>>) -> Div {
         let palette = self.palette;
         div()
             .flex()
@@ -834,12 +833,24 @@ impl Shell {
             .rounded(px(8.0))
             .border_1()
             .border_color(palette.line)
-            .child(self.text(manifest.name.clone(), 15.0, palette.text))
-            .child(self.text(
-                format!("{} · {}", manifest.id, manifest.version),
-                12.0,
-                palette.muted,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(self.text(manifest.name.clone(), 15.0, palette.text))
+                            .child(self.text(
+                                format!("{} · {}", manifest.id, manifest.version),
+                                12.0,
+                                palette.muted,
+                            )),
+                    )
+                    .children(uninstall),
+            )
             .children(manifest.resources.iter().map(|resource| {
                 let origin = match &resource.source {
                     Source::Global { .. } => self.tr("复用全局", "Reuse global"),
@@ -995,7 +1006,7 @@ impl Shell {
         } else {
             self.tr("取消", "Cancel")
         };
-        self.plugin_card(manifest)
+        self.plugin_card(manifest, None)
             .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
             .when_some(archive.inspector_bundle(), |card, panel| {
                 if panel.actions().is_empty() {
@@ -1184,22 +1195,64 @@ impl Shell {
         });
     }
 
-    fn change_plugin(&mut self, id: String, enabled: Option<bool>, cx: &mut Context<Self>) {
+    fn set_plugin_enabled(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         if self.resource_settings.plugins.pending.is_some() {
             return;
         }
-        let message = match enabled {
-            Some(true) => self.tr("已启用工作台插件。", "Workbench plugin enabled."),
-            Some(false) => self.tr("已停用工作台插件。", "Workbench plugin disabled."),
-            None => self.tr(
-                "已移除工作台插件。全局资源可继续使用。",
-                "Workbench plugin removed. Global resources remain available.",
-            ),
+        let message = if enabled {
+            self.tr("已启用工作台插件。", "Workbench plugin enabled.")
+        } else {
+            self.tr("已停用工作台插件。", "Workbench plugin disabled.")
         };
         self.run_plugin_write(None, cx, move || {
-            work_host::plugins::Store::change(&id, enabled, HOST_VERSION)
+            work_host::plugins::Store::change(&id, Some(enabled), HOST_VERSION)
                 .map(|store| (Store(store), vec![message.to_owned()]))
         });
+    }
+
+    fn confirm_plugin_uninstall(
+        &mut self,
+        record: Record,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resource_settings.plugins.pending.is_some() {
+            return;
+        }
+        let title = format!(
+            "{} {}?",
+            self.tr("卸载工作台插件", "Uninstall workbench plugin"),
+            record.manifest.name,
+        );
+        let detail = self.tr(
+            "此操作会卸载本机工作台插件。随插件安装的全局扩展、技能和 Package 可在资源目录中单独卸载。",
+            "This uninstalls the local workbench plugin. You can uninstall its global extensions, skills, and packages individually in the resource catalog.",
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(detail),
+            &[
+                PromptButton::ok(self.tr("卸载", "Uninstall")),
+                PromptButton::cancel(self.tr("取消", "Cancel")),
+            ],
+            cx,
+        );
+        let message = self.tr("已卸载工作台插件。", "Workbench plugin uninstalled.");
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| {
+                if shell.resource_settings.plugins.pending.is_none() {
+                    shell.run_plugin_write(None, cx, move || {
+                        work_host::plugins::Store::uninstall(&record)
+                            .map(|store| (Store(store), vec![message.to_owned()]))
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn run_plugin_write(

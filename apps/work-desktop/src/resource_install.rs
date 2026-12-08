@@ -4,7 +4,8 @@ use gpui::{Context, Div, FontWeight, Stateful, Window, div, point, prelude::*, p
 use rpi_extcore::reply::ReplyKind;
 use work_client::{ClientError, LocalError};
 use work_core::api::{
-    NativeCatalog, NativeKind, NativeManagement, NativeReceipt, NativeResource, NativeScope,
+    NativeCatalog, NativeKind, NativeManagement, NativeReceipt, NativeResource,
+    NativeResourceReferences, NativeResourceUsage, NativeScope,
 };
 
 use super::{ResourceTab, Shell};
@@ -240,6 +241,12 @@ impl Field {
     }
 }
 
+enum ReferenceCheck {
+    Pending { _task: gpui::Task<()> },
+    Ready(NativeResourceReferences),
+    Failed(String),
+}
+
 pub(super) struct Form {
     project: Option<Project>,
     kind: NativeKind,
@@ -251,6 +258,14 @@ pub(super) struct Form {
     query: String,
     error: Option<&'static str>,
     submitted: Option<gpui::FocusHandle>,
+    references: Option<ReferenceCheck>,
+}
+
+impl Form {
+    fn has_uninstall_clearance(&self) -> bool {
+        self.action != Action::Remove
+            || matches!(&self.references, Some(ReferenceCheck::Ready(report)) if report.entries.is_empty() && !report.more)
+    }
 }
 
 impl Shell {
@@ -384,6 +399,7 @@ impl Shell {
             query: self.resource_search.buffer.text.clone(),
             error: None,
             submitted: None,
+            references: None,
         });
         self.resource_search.clear();
         self.resource_settings
@@ -430,11 +446,67 @@ impl Shell {
             query,
             error: None,
             submitted: None,
+            references: None,
         });
         self.resource_settings
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
+        self.refresh_uninstall_references(cx);
         cx.notify();
+    }
+
+    fn refresh_uninstall_references(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = &self.node else { return };
+        let node_id = self.navigation_node_key();
+        let Some(form) = self.resource_settings.install_form.as_mut().filter(|form| {
+            form.action == Action::Remove
+                && form.submitted.is_none()
+                && !matches!(form.references, Some(ReferenceCheck::Pending { .. }))
+        }) else {
+            return;
+        };
+        let (Some(project), Some(resource)) = (&form.project, &form.previous) else {
+            return;
+        };
+        if project.node != node_id {
+            return;
+        }
+        let reference = resource.reference.clone();
+        let read = node.read_native_resource_references(project.id.clone(), reference.clone());
+        form.references = Some(ReferenceCheck::Pending {
+            _task: cx.spawn(async move |this, cx| {
+                let result = match read.await {
+                    Ok(Ok(report)) => ReferenceCheck::Ready(report),
+                    Ok(Err(error)) => ReferenceCheck::Failed(error.to_string()),
+                    Err(error) => ReferenceCheck::Failed(error.to_string()),
+                };
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.navigation_node_key() == node_id
+                        && let Some(form) = shell.resource_settings.install_form.as_mut()
+                        && form
+                            .previous
+                            .as_ref()
+                            .is_some_and(|resource| resource.reference == reference)
+                        && matches!(form.references, Some(ReferenceCheck::Pending { .. }))
+                    {
+                        form.references = Some(result);
+                        cx.notify();
+                    }
+                });
+            }),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn resume_resource_uninstall(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut form) = self.resource_settings.uninstall_return.take()
+            && form.project == self.resource_project()
+        {
+            form.references = None;
+            self.resource_settings.install_form = Some(form);
+            self.read_resource_catalog(cx);
+            self.refresh_uninstall_references(cx);
+        }
     }
 
     fn can_change_resource(&self, resource: &NativeResource, action: Action) -> bool {
@@ -447,13 +519,31 @@ impl Shell {
             && matches!(&self.resource_settings.catalog, Some(Ok(catalog)) if catalog.protects_saved_references)
     }
 
+    pub(super) fn resource_remove_button(
+        &self,
+        resource: &NativeResource,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        self.can_change_resource(resource, Action::Remove).then(|| {
+            let resource = resource.clone();
+            self.resource_action_button("remove-installed-resource", self.tr("卸载", "Uninstall"))
+                .h(px(34.0))
+                .flex_none()
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.begin_resource_change(resource.clone(), Action::Remove, window, cx);
+                }))
+        })
+    }
+
     pub(super) fn resource_change_buttons(
         &self,
         resource: &NativeResource,
+        show_remove: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let actions = [Action::Update, Action::Reinstall, Action::Remove]
             .into_iter()
+            .filter(|&action| show_remove || action != Action::Remove)
             .filter(|&action| self.can_change_resource(resource, action))
             .filter(|&action| {
                 action != Action::Update || self.resource_update_offer(resource).is_none()
@@ -521,7 +611,7 @@ impl Shell {
         let Some(form) = &mut panel.install_form else {
             return;
         };
-        if form.submitted.is_some() {
+        if form.submitted.is_some() || !form.has_uninstall_clearance() {
             return;
         }
         let (project, client, catalog, destination) = if let Some(picker) = &panel.destination {
@@ -626,7 +716,7 @@ impl Shell {
         };
         let (checking, phase) = tokio::sync::oneshot::channel();
         let write = node.manage_native_resource(client, project.id, request, checking);
-        if form.action == Action::Install {
+        if matches!(form.action, Action::Install | Action::Remove) {
             let back = cx.focus_handle();
             back.focus(window);
             form.submitted = Some(back);
@@ -716,9 +806,32 @@ impl Shell {
         if outcome == Outcome::Unconfirmed {
             activity.uncertain.push(target.clone());
         }
+        let retry_uninstall = outcome == Outcome::Referenced
+            && target.action == Action::Remove
+            && self
+                .resource_settings
+                .install_form
+                .as_ref()
+                .is_some_and(|form| {
+                    form.action == Action::Remove
+                        && form.submitted.is_some()
+                        && form.project.as_ref() == Some(&target.project)
+                        && form
+                            .previous
+                            .as_ref()
+                            .zip(target.previous.as_ref())
+                            .is_some_and(|(current, requested)| {
+                                current.reference == requested.reference
+                            })
+                });
         activity.notice = Some((target, outcome));
         if rebind {
             self.rebind_session(cx);
+        }
+        if retry_uninstall && let Some(form) = self.resource_settings.install_form.as_mut() {
+            form.submitted = None;
+            form.error = Some("资源引用已变化，请重新核对后再卸载。");
+            self.refresh_uninstall_references(cx);
         }
         cx.notify();
     }
@@ -834,6 +947,7 @@ impl Shell {
             return (body, actions);
         }
         let can_confirm = !self.resource_install_in_progress()
+            && form.has_uninstall_clearance()
             && self.resource_search.buffer.is_committed()
             && self.resource_settings.destination.as_ref().map_or_else(
                 || matches!(&self.resource_settings.catalog, Some(Ok(_))),
@@ -891,6 +1005,9 @@ impl Shell {
                             ))
                         },
                     )
+            })
+            .when(form.action == Action::Remove, |body| {
+                body.child(self.uninstall_references(form, cx))
             })
             .when_some(form.error, |body, error| {
                 body.child(self.text(error, 13.0, palette.danger))
@@ -974,6 +1091,198 @@ impl Shell {
                     }),
                 );
         (body, actions)
+    }
+
+    fn uninstall_references(&self, form: &Form, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let body = div().flex().flex_col().gap_2();
+        let retry = |label| {
+            self.resource_action_button("refresh-uninstall-references", label)
+                .on_click(cx.listener(|shell, _, _, cx| shell.refresh_uninstall_references(cx)))
+        };
+        let report = match &form.references {
+            Some(ReferenceCheck::Ready(report)) => report,
+            Some(ReferenceCheck::Failed(error)) => {
+                let message = self.tr("无法检查资源引用。", "Could not check resource references.");
+                return body
+                    .child(self.text(message, 13.0, palette.danger))
+                    .child(self.text(error.clone(), 12.0, palette.muted))
+                    .child(div().child(retry(self.tr("重试", "Retry"))));
+            }
+            _ => {
+                return body.child(self.text(
+                    self.tr(
+                        "正在检查项目和会话引用…",
+                        "Checking project and conversation references…",
+                    ),
+                    13.0,
+                    palette.muted,
+                ));
+            }
+        };
+        if report.entries.is_empty() && !report.more {
+            return body.child(self.text(
+                self.tr(
+                    "没有已保存的项目或会话引用。",
+                    "No saved project or conversation references.",
+                ),
+                13.0,
+                palette.muted,
+            ));
+        }
+        body.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .justify_between()
+                .child(self.text(
+                    self.tr("请先解除以下引用", "Remove these references first"),
+                    14.0,
+                    palette.text,
+                ))
+                .child(retry(self.tr("刷新引用", "Refresh References"))),
+        )
+        .children(
+            report
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, usage)| self.uninstall_reference_row(index, usage, cx)),
+        )
+        .when(report.more, |body| {
+            body.child(self.text(
+                self.tr(
+                    "还有更多引用。解除已列出的引用后可重新检查。",
+                    "More references remain. Refresh after removing the listed references.",
+                ),
+                12.0,
+                palette.muted,
+            ))
+        })
+    }
+
+    fn uninstall_reference_row(
+        &self,
+        index: usize,
+        usage: &NativeResourceUsage,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (project_id, session) = match usage {
+            NativeResourceUsage::ProjectDefault { project_id } => (project_id, None),
+            NativeResourceUsage::Session {
+                project_id,
+                session_id,
+                ..
+            } => (project_id, Some(session_id)),
+        };
+        let project = self
+            .snapshot
+            .projects
+            .iter()
+            .find(|item| item.id == *project_id && !item.removed);
+        let project_label = project.map_or(project_id.as_str(), |item| item.name.as_str());
+        let visible_session = session.and_then(|id| {
+            self.snapshot
+                .sessions
+                .iter()
+                .find(|item| item.id == *id && item.project_id == *project_id && item.visible())
+        });
+        let (title, description) = match usage {
+            NativeResourceUsage::ProjectDefault { .. } => (
+                project_label.to_owned(),
+                self.tr("项目默认配置", "Project defaults").to_owned(),
+            ),
+            NativeResourceUsage::Session {
+                title,
+                archived,
+                saved,
+                pending,
+                ..
+            } => {
+                let state = match (*saved, *pending) {
+                    (true, true) => self.tr(
+                        "已保存配置和待应用变更",
+                        "Saved configuration and pending change",
+                    ),
+                    (_, true) => self.tr("待应用变更", "Pending change"),
+                    _ => self.tr("已保存配置", "Saved configuration"),
+                };
+                let description = if *archived {
+                    format!(
+                        "{project_label} · {state} · {}",
+                        self.tr("已归档，请先恢复", "Archived. Unarchive to edit.")
+                    )
+                } else {
+                    format!("{project_label} · {state}")
+                };
+                let title = visible_session
+                    .map(|item| item.title.as_str())
+                    .filter(|title| !title.is_empty())
+                    .or(title.as_deref().filter(|title| !title.is_empty()))
+                    .unwrap_or_else(|| self.tr("未命名会话", "Untitled conversation"));
+                (title.to_owned(), description)
+            }
+        };
+        let can_edit = if session.is_some() {
+            visible_session.is_some()
+        } else {
+            project.is_some()
+        };
+        let palette = self.palette;
+        div()
+            .id(("uninstall-reference", index))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .rounded(px(6.0))
+            .bg(palette.subtle)
+            .px_2()
+            .py_1()
+            .child(
+                div()
+                    .min_w_0()
+                    .child(self.text(title, 13.0, palette.text))
+                    .child(self.text(description, 12.0, palette.muted)),
+            )
+            .when(can_edit, |row| {
+                let project = project_id.clone();
+                let session = session.cloned();
+                row.child(
+                    self.resource_action_button(
+                        "edit-uninstall-reference",
+                        self.tr("打开配置", "Open Configuration"),
+                    )
+                    .h(px(34.0))
+                    .flex_none()
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if shell.resource_settings.uninstall_return.is_some()
+                            || !shell
+                                .resource_settings
+                                .install_form
+                                .as_ref()
+                                .is_some_and(|form| {
+                                    form.action == Action::Remove && form.submitted.is_none()
+                                })
+                        {
+                            return;
+                        }
+                        match session.as_deref() {
+                            Some(id) => shell.open_session_resource_configuration(id, window, cx),
+                            None => shell.open_project_resource_form(&project, window, cx),
+                        }
+                        if shell.resource_settings.configuration_form.is_some()
+                            || shell.resource_settings.project_defaults.is_some()
+                        {
+                            shell.resource_settings.uninstall_return =
+                                shell.resource_settings.install_form.take();
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
     }
 
     fn resource_install_field(&self, form: &Form, field: Field, cx: &mut Context<Self>) -> Div {

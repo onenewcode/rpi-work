@@ -122,19 +122,19 @@ fn is_versioned_library(resource: &NativeResource, package: &str) -> bool {
 }
 
 impl LocalWorkspace {
-    pub(super) fn legacy_uninstall_package<'a>(
-        &self,
-        project: &str,
-        catalog: &NativeCatalog,
+    pub(super) fn legacy_uninstall_targets<'a>(
+        catalog: &'a NativeCatalog,
         resource: &'a NativeResource,
-    ) -> Result<&'a str, WorkspaceError> {
+    ) -> Result<(&'a str, Vec<&'a NativeResource>), WorkspaceError> {
         let package = resource.facts["uninstallPackage"]
             .as_str()
             .filter(|_| resource.scope == NativeScope::Global)
             .ok_or_else(|| conflict("extension uninstall requires a registered global artifact"))?;
         let normalized_package = normalized(package);
+        let mut targets = vec![resource];
         for candidate in catalog.resources.iter().filter(|candidate| {
-            candidate.scope == NativeScope::Global
+            candidate.reference != resource.reference
+                && candidate.scope == NativeScope::Global
                 && candidate.kind == NativeKind::Extension
                 && (candidate.facts["uninstallPackage"] == package
                     || is_versioned_library(candidate, &normalized_package))
@@ -146,11 +146,9 @@ impl LocalWorkspace {
                     "a versioned library is owned by another installation",
                 ));
             }
-            if candidate.reference != resource.reference {
-                self.check_resource_references(project, candidate)?;
-            }
+            targets.push(candidate);
         }
-        Ok(package)
+        Ok((package, targets))
     }
 }
 

@@ -87,6 +87,33 @@ pub enum NativeManagement {
         scope: NativeScope,
     },
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeResourceReferences {
+    pub entries: Vec<NativeResourceUsage>,
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum NativeResourceUsage {
+    ProjectDefault {
+        project_id: String,
+    },
+    Session {
+        project_id: String,
+        session_id: String,
+        title: Option<String>,
+        archived: bool,
+        saved: bool,
+        pending: bool,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeResource {

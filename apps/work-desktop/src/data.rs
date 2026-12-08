@@ -879,6 +879,21 @@ impl Node {
         })
     }
 
+    pub(super) fn read_native_resource_references(
+        &self,
+        project: String,
+        reference: String,
+    ) -> JoinHandle<Result<work_core::api::NativeResourceReferences, ClientError>> {
+        let client = self.resource_client();
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "检查资源引用",
+                client.native_resource_references(&project, &reference),
+            )
+            .await
+        })
+    }
+
     pub(super) fn manage_native_resource(
         &self,
         client: WorkspaceClient,

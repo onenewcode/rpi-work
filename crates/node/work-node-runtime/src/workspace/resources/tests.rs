@@ -141,8 +141,8 @@ fn concurrent_project_resource_writes_compete_for_one_revision() {
 #[test]
 fn global_mutations_protect_other_projects_and_offline_session_intents() {
     use super::{
-        LocalWorkspace, NativeApply, NativeKind, NativeResource, NativeScope, NativeSelection,
-        NativeTools, commit_project_resource_intent, resource_reference,
+        LocalWorkspace, NativeApply, NativeKind, NativeResource, NativeResourceUsage, NativeScope,
+        NativeSelection, NativeTools, commit_project_resource_intent, resource_reference,
     };
 
     let root = tempdir();
@@ -182,6 +182,14 @@ fn global_mutations_protect_other_projects_and_offline_session_intents() {
     };
     let configured = workspace.project_resource_path("beta");
     commit_project_resource_intent(&configured, &request).unwrap();
+    assert_eq!(
+        workspace
+            .resource_references("alpha", NativeScope::Global, &[&skill], 128)
+            .unwrap(),
+        [NativeResourceUsage::ProjectDefault {
+            project_id: "beta".into()
+        }]
+    );
     assert!(
         workspace
             .check_resource_references("alpha", &skill)
@@ -200,9 +208,12 @@ fn global_mutations_protect_other_projects_and_offline_session_intents() {
 
     let target = json!({"version":1,"main_package":{"name":"example-package","scope":"project"},"skills":[root.path().join("global/skill/SKILL.md")],"tools":{"mode":"default"}});
     let baseline = json!({"version":1,"tools":{"mode":"default"}});
+    let mut cleared_selection = target.clone();
+    cleared_selection["skills"] = json!([]);
     let registry = |selection, revision, operations| {
         json!({
-            "sessions":[{"sessionId":"offline","projectId":"beta"}],
+            "sessions":[{"sessionId":"offline","projectId":"beta","title":"Archived review"}],
+            "preferences":{"offline":{"archived":true}},
             "resources":{"offline":{"selection":selection,"revision":revision,"observation":null,"operations":operations}}
         })
     };
@@ -211,11 +222,24 @@ fn global_mutations_protect_other_projects_and_offline_session_intents() {
         "transition":{"version":1,"operation_id":"apply-skill","expected":{"revision":0,"fingerprint":null},"target":target},
         "status":"pending","result_revision":null,"observation":null,"error":null
     });
-    for snapshot in [
-        registry(baseline, 0, json!([pending])),
-        registry(target, 1, json!([])),
+    for (snapshot, saved, pending) in [
+        (registry(baseline, 0, json!([pending])), false, true),
+        (registry(target, 1, json!([])), true, false),
     ] {
         std::fs::write(&beta, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            workspace
+                .resource_references("alpha", NativeScope::Global, &[&skill], 128)
+                .unwrap(),
+            [NativeResourceUsage::Session {
+                project_id: "beta".into(),
+                session_id: "offline".into(),
+                title: Some("Archived review".into()),
+                archived: true,
+                saved,
+                pending,
+            }],
+        );
         assert!(
             workspace
                 .check_resource_references("alpha", &skill)
@@ -224,4 +248,9 @@ fn global_mutations_protect_other_projects_and_offline_session_intents() {
                 .contains("saved session")
         );
     }
+    let cleared = registry(cleared_selection, 1, json!([]));
+    std::fs::write(&beta, serde_json::to_vec(&cleared).unwrap()).unwrap();
+    workspace
+        .check_resource_references("alpha", &skill)
+        .unwrap();
 }

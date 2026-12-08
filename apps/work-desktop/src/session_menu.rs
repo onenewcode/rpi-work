@@ -16,18 +16,20 @@ enum Action {
     Fork,
     CopyId,
     Status,
+    Resources,
     Archive,
     Delete,
 }
 
 impl Action {
-    const ITEMS: [Self; 8] = [
+    const ITEMS: [Self; 9] = [
         Self::Rename,
         Self::Pin,
         Self::Unread,
         Self::Fork,
         Self::CopyId,
         Self::Status,
+        Self::Resources,
         Self::Archive,
         Self::Delete,
     ];
@@ -71,6 +73,11 @@ impl Action {
             Self::Status => (
                 "info",
                 locale.text("查看会话状态", "View Conversation Status"),
+                "",
+            ),
+            Self::Resources => (
+                "settings",
+                locale.text("会话资源配置", "Conversation Resources"),
                 "",
             ),
             Self::Archive => ("archive-box", locale.text("归档", "Archive"), "A"),
@@ -150,6 +157,7 @@ impl Shell {
             Action::Archive => self.quick_session_edit_available(index, true),
             Action::Delete => self.can_delete_session(index),
             Action::Fork => self.session == Some(index) && self.can_fork(),
+            Action::Resources => self.node.is_some(),
             Action::Unread | Action::CopyId | Action::Status => true,
         }
     }
@@ -186,6 +194,10 @@ impl Shell {
             Action::Fork => self.start_fork(None, cx),
             Action::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(session_id)),
             Action::Status => self.open_session_status(index, window, cx),
+            Action::Resources => {
+                self.open_project_resource_settings(window, cx);
+                self.open_session_resource_configuration(&session_id, window, cx);
+            }
             Action::Archive => self.quick_session_edit(index, true, cx),
             Action::Delete => self.confirm_session_deletion(index, window, cx),
         }
