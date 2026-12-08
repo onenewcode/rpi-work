@@ -285,6 +285,12 @@ enum Row {
         text: String,
         attachments: Vec<ContentRef>,
     },
+    Goal {
+        key: String,
+        durable_key: bool,
+        iteration: Option<u64>,
+        view: markdown::MarkdownView,
+    },
     Assistant {
         key: String,
         durable_key: bool,
@@ -324,6 +330,7 @@ impl Row {
     fn key(&self) -> &str {
         match self {
             Self::User { key, .. }
+            | Self::Goal { key, .. }
             | Self::Assistant { key, .. }
             | Self::Failure { key, .. }
             | Self::Stopped { key }
@@ -333,12 +340,25 @@ impl Row {
 
     fn has_durable_key(&self) -> bool {
         match self {
-            Self::User { durable_key, .. } | Self::Assistant { durable_key, .. } => *durable_key,
+            Self::User { durable_key, .. }
+            | Self::Goal { durable_key, .. }
+            | Self::Assistant { durable_key, .. } => *durable_key,
             Self::Failure { .. } | Self::Stopped { .. } => false,
             Self::Activity { items, .. } => items.iter().any(
                 |item| matches!(item, ActivityItem::Tool { block, .. } if !block.id.is_empty()),
             ),
         }
+    }
+
+    fn starts_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::User { .. }
+                | Self::Goal {
+                    iteration: Some(_),
+                    ..
+                }
+        )
     }
 
     fn is_progress_reply(&self, following: &[Self]) -> bool {
@@ -3247,7 +3267,7 @@ impl Shell {
             && matches!(rows.last(), Some(Row::Activity { .. }));
         let inline_progress = progress_label.filter(|_| !self.preferences.expand_tool_activity);
         let running_tool_visible = self.tool_timings.any_running()
-            && rows.iter().rev().take_while(|row| !matches!(row, Row::User { .. })).any(|row| {
+            && rows.iter().rev().take_while(|row| !row.starts_turn()).any(|row| {
                 matches!(row, Row::Activity { items, .. } if items.iter().any(|item| {
                     matches!(item, ActivityItem::Tool { block, .. } if matches!(
                         self.tool_timings.get(&block.id), Some(tool_timing::ToolTiming::Running(_))
@@ -3332,6 +3352,14 @@ impl Shell {
                         edit_messages,
                         cx,
                     ))
+                    .into_any_element(),
+                Row::Goal {
+                    key,
+                    iteration,
+                    view,
+                    ..
+                } => self
+                    .goal_transcript_row(key, *iteration, view, keyboard, cx)
                     .into_any_element(),
                 Row::Assistant {
                     key,
@@ -3456,13 +3484,18 @@ impl Shell {
                 )
                 .when(
                     matches!(row, Row::Assistant { reply: Some(_), .. })
-                        && match rows[index + 1..]
-                            .iter()
-                            .find(|row| !matches!(row, Row::Stopped { .. }))
-                        {
-                            Some(Row::User { .. }) => true,
+                        && match rows[index + 1..].iter().find(|row| {
+                            !matches!(
+                                row,
+                                Row::Stopped { .. }
+                                    | Row::Goal {
+                                        iteration: None,
+                                        ..
+                                    }
+                            )
+                        }) {
+                            Some(row) => row.starts_turn(),
                             None => tail_finished,
-                            _ => false,
                         },
                     |outer| {
                         outer.children(self.plugin_items(
@@ -3856,6 +3889,69 @@ impl Shell {
                 shell.schedule_reading_save(cx);
                 cx.notify();
             }))
+    }
+
+    fn goal_transcript_row(
+        &self,
+        key: &str,
+        iteration: Option<u64>,
+        view: &markdown::MarkdownView,
+        keyboard: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette;
+        let label = match iteration {
+            Some(1) => self.tr("Goal · 开始执行", "Goal · Started"),
+            Some(0) => self.tr("Goal · 继续执行", "Goal · Continuing"),
+            Some(_) => self.tr("Goal · 自动继续", "Goal · Auto-continued"),
+            None => self.tr("Goal · 状态更新", "Goal · Status update"),
+        };
+        let open = self.reading.is_open(self.session, key, iteration.is_none());
+        let has_details = !view.nodes.is_empty();
+        let title = || {
+            self.text(label, 12.0, palette.info)
+                .font_weight(FontWeight::MEDIUM)
+        };
+        let flag = || icon("goal", 14.0, palette.info).flex_none();
+        div()
+            .min_w_0()
+            .border_t_1()
+            .border_color(palette.line)
+            .pt_1()
+            .child(if has_details {
+                self.activity_disclosure("goal-details", key, open, cx)
+                    .px_0()
+                    .child(flag())
+                    .child(title())
+                    .child(icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        10.0,
+                        palette.muted,
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(flag())
+                    .child(title())
+                    .into_any_element()
+            })
+            .when(has_details && open, |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .pl_5()
+                        .pt_1()
+                        .child(self.render_markdown(key, view, false, keyboard)),
+                )
+            })
     }
 
     fn reply_failure(&self, key: &str, detail: &str, cx: &Context<Self>) -> Div {
@@ -5131,6 +5227,7 @@ impl Render for Shell {
                         "  row {}",
                         match row {
                             Row::User { text, .. } => format!("user {:?}", short(text)),
+                            Row::Goal { .. } => "goal".to_owned(),
                             Row::Assistant { source, .. } =>
                                 format!("assistant {:?}", short(source)),
                             Row::Activity { items, .. } =>
@@ -5664,6 +5761,17 @@ fn present_rows(
                 text,
                 attachments,
             }),
+            Part::Goal {
+                key,
+                reading_key,
+                iteration,
+                text,
+            } => rows.push(Row::Goal {
+                durable_key: reading_key.is_some(),
+                key: reading_key.unwrap_or(key),
+                iteration,
+                view: markdown::present(&text),
+            }),
             Part::Message {
                 key,
                 reading_key,
@@ -5728,7 +5836,7 @@ fn present_rows(
         && !rows
             .iter()
             .rev()
-            .take_while(|row| !matches!(row, Row::User { .. }))
+            .take_while(|row| !row.starts_turn())
             .any(|row| matches!(row, Row::Failure { .. }))
     {
         rows.push(Row::Failure {
@@ -5766,13 +5874,13 @@ fn retain_stop_messages(rows: &mut Vec<Row>, previous: &[Row], stopped: bool) {
     let mut turn: Option<String> = None;
     let mut inserts = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        if let Row::User { key, .. } = row {
+        if row.starts_turn() {
             if let Some(key) = turn.take()
                 && previous_stops.contains(key.as_str())
             {
                 inserts.push((index, key));
             }
-            turn = Some(format!("stopped/{key}"));
+            turn = Some(format!("stopped/{}", row.key()));
         }
     }
     if let Some(key) = turn {

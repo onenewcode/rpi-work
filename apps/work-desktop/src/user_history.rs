@@ -204,6 +204,16 @@ impl ContextPage {
             Default::default(),
             &[],
         );
+        let highlight = highlight.map(|key| {
+            // A legacy host can return an old automatic turn in a user-only window.
+            if let Some(id) = key.strip_prefix("user/") {
+                let goal_key = format!("goal/{id}");
+                if rows.iter().any(|row| row.key() == goal_key) {
+                    return goal_key;
+                }
+            }
+            key
+        });
         let scroll = ScrollHandle::new();
         let reading = if start_at_top {
             Reading::start_at_top()
@@ -270,7 +280,7 @@ fn reply_summary(rows: &[Row], key: &str) -> Option<String> {
     let index = rows.iter().position(|row| row.key() == key)?;
     rows[index + 1..]
         .iter()
-        .take_while(|row| !matches!(row, Row::User { .. }))
+        .take_while(|row| !row.starts_turn())
         .find_map(|row| match row {
             Row::Assistant { view, .. } => summary(&view.copy_text, 180),
             _ => None,
