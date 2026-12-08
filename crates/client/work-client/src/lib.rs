@@ -1937,8 +1937,7 @@ fn reconcile_messages(
             })
         })
         .collect();
-    // A bounded snapshot is a suffix. Retain pre-boundary entries *before* it;
-    // only missing recent live entries belong after the authoritative suffix.
+    // A bounded snapshot is a suffix. Keep entries before its first match.
     let boundary = if truncated {
         matches
             .iter()
@@ -1948,9 +1947,13 @@ fn reconcile_messages(
         0
     };
     let mut prefix = Vec::new();
+    let mut failures_between_matches = Vec::new();
+    let mut remaining_matches = matches.iter().flatten().copied().peekable();
+    let mut previous_match = None;
     for (index, live) in messages.iter().enumerate() {
         let owner = matches[index].map(|candidate| &canonical[candidate]);
         if let Some(owner) = owner {
+            previous_match = remaining_matches.next();
             if let (Some(old), Some(new)) = (entry_id(live), entry_id(owner)) {
                 for block in &mut projection.blocks {
                     let id = match block {
@@ -1973,10 +1976,22 @@ fn reconcile_messages(
             }
         } else if index < boundary {
             prefix.push(live.clone());
+        } else if message_role(live) == Some("assistant")
+            && assistant_failure(live).is_some()
+            && let Some(&successor) = remaining_matches.peek()
+            && previous_match.is_none_or(|previous| previous < successor)
+        {
+            // A failure missing from the snapshot still precedes the next
+            // matched message. Keep it there when restoring a later reply.
+            failures_between_matches.push((successor, live.clone()));
         } else {
             // Older nodes may omit a just-finished live message from snapshots.
             canonical.push(live.clone());
         }
+    }
+    failures_between_matches.sort_by_key(|(successor, _)| *successor);
+    for (successor, failure) in failures_between_matches.into_iter().rev() {
+        canonical.insert(successor, failure);
     }
     prefix.extend(canonical);
     *messages = prefix;
@@ -3402,6 +3417,35 @@ mod tests {
         assert_eq!(projection.cursor, None);
         reconcile_messages(&mut messages, &mut projection, Vec::new(), false);
         assert_eq!(messages, canonical);
+    }
+
+    #[test]
+    fn settlement_keeps_a_missing_failed_reply_before_its_successor() {
+        let first = json!({"entryId":"first","role":"assistant","content":"Partial reply"});
+        let failure = json!({
+            "entryId":"failed","role":"assistant","timestamp":42,"content":[],
+            "stopReason":"error","errorMessage":"HTTP 408: stream idle timeout"
+        });
+        let later = json!({"entryId":"later","role":"assistant","content":"Later reply"});
+        let latest_failure = json!({
+            "entryId":"latest-failure","role":"assistant","timestamp":43,"content":[],
+            "stopReason":"error","errorMessage":"HTTP 408: stream idle timeout"
+        });
+        let mut messages = vec![first.clone(), failure, later.clone(), latest_failure];
+        let expected = messages.clone();
+        let mut projection = RunProjection::new("session");
+        let partial_snapshot = vec![first, later];
+        for _ in 0..2 {
+            reconcile_messages(
+                &mut messages,
+                &mut projection,
+                partial_snapshot.clone(),
+                false,
+            );
+            assert_eq!(messages, expected);
+        }
+        reconcile_messages(&mut messages, &mut projection, expected.clone(), false);
+        assert_eq!(messages, expected);
     }
 
     #[test]
