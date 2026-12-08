@@ -31,7 +31,6 @@ use thiserror::Error;
 use work_core::api::events::WireEventProjection as _;
 use work_core::api::events::{
     assistant_failure, content_text, has_image_content, has_tool_call_content,
-    is_visible_goal_message,
 };
 use work_core::{ApplyResult, ConnectionState, Event, EventKind, RunProjection};
 #[cfg(test)]
@@ -78,6 +77,8 @@ mod run_timings;
 mod session_access;
 mod session_configuration;
 mod tool_program;
+mod transcript_extensions;
+pub use transcript_extensions::{ExtensionNotice, NoticePhase, extension_notice};
 #[cfg(target_arch = "wasm32")]
 mod wasm_realtime_client;
 pub use message_page::{MESSAGE_PAGE_SIZE, MessagePage, MessagePageInfo};
@@ -1903,8 +1904,13 @@ fn matching_message_index(
         }
     }
     let timestamp = incoming.get("timestamp").and_then(Value::as_u64)?;
+    let role = message_role(incoming);
+    let custom = transcript_extensions::custom_kind(incoming);
     let mut candidates = messages.iter().enumerate().filter(|(_, item)| {
-        message_role(item) == message_role(incoming)
+        message_role(item) == role
+            && (role != Some("custom")
+                || (transcript_extensions::custom_kind(item) == custom
+                    && item["data"]["display"] == incoming["data"]["display"]))
             && item.get("timestamp").and_then(Value::as_u64) == Some(timestamp)
             && !(canonical_entry_id(item).is_some()
                 && canonical_entry_id(incoming).is_some()
@@ -2333,13 +2339,9 @@ fn merge_message_data(
     let Some(message) = value.as_object() else {
         return LiveMessageMerge::default();
     };
-    let role = message
-        .get("role")
-        .or_else(|| message.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let goal = is_visible_goal_message(value);
-    if !goal
+    let role = message_role(value).unwrap_or_default();
+    let extension = transcript_extensions::visible_kind(value);
+    if extension.is_none()
         && !matches!(
             role,
             "user" | "assistant" | "tool" | "toolResult" | "tool_result"
@@ -2363,31 +2365,25 @@ fn merge_message_data(
     {
         return known_live_owner(messages, &Value::Object(message.clone()));
     }
-    let explicit_id = ["entryId", "messageId", "id"]
-        .iter()
-        .find_map(|key| {
-            message
-                .get(*key)?
-                .as_str()
-                .filter(|id| !id.trim().is_empty())
-        })
-        .or_else(|| {
-            // Goal events bypass the user/assistant stream identity tracker.
-            goal.then(|| {
-                ["messageId", "entryId"]
-                    .iter()
-                    .find_map(|key| data.get(*key)?.as_str().filter(|id| !id.trim().is_empty()))
-            })
-            .flatten()
-        });
+    let explicit_id = entry_id(value).or_else(|| {
+        // Extension events bypass the user/assistant stream identity tracker.
+        extension?;
+        ["messageId", "entryId"]
+            .iter()
+            .find_map(|key| data.get(*key)?.as_str().filter(|id| !id.trim().is_empty()))
+    });
     let id = explicit_id.map_or_else(
         || {
-            if let Some(call) = message.get("toolCallId").and_then(Value::as_str) {
+            let timestamp = message.get("timestamp").and_then(Value::as_u64);
+            if let Some(kind) = extension {
+                format!(
+                    "live-custom/{kind}/{}",
+                    timestamp.or(seq).unwrap_or_default()
+                )
+            } else if let Some(call) = message.get("toolCallId").and_then(Value::as_str) {
                 format!("tool-result-{call}")
-            } else if let Some(timestamp) = message.get("timestamp").and_then(Value::as_u64) {
-                format!("live-{role}-{timestamp}")
             } else {
-                format!("live-{role}-{}", seq.unwrap_or_default())
+                format!("live-{role}-{}", timestamp.or(seq).unwrap_or_default())
             }
         },
         str::to_owned,

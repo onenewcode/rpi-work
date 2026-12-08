@@ -18,11 +18,12 @@ fn goal_notices_and_automatic_turns_have_their_own_rows() {
     assert_eq!(parts.len(), 4);
     assert_eq!(parts[0]["readingKey"], "goal/notice");
     assert_eq!(parts[0]["text"], "**Goal paused.**");
-    assert!(parts[0].get("iteration").is_none());
+    assert_eq!(parts[0]["phase"], "status");
+    assert_eq!(parts[0]["source"], "Goal");
     for (part, entry) in parts[1..3].iter().zip(["goal/live", "goal/legacy"]) {
-        assert_eq!(part["kind"], "goal");
+        assert_eq!(part["kind"], "notice");
         assert_eq!(part["readingKey"], entry);
-        assert_eq!(part["iteration"], 3);
+        assert_eq!(part["phase"], "continued");
         assert_eq!(part["text"], "Build A & B");
         assert!(part.get("forkEntryId").is_none());
     }
@@ -46,12 +47,67 @@ fn goal_resume_and_revision_prompts_project_without_internal_instructions() {
     let parts = output["parts"].as_array().unwrap();
     assert_eq!(parts.len(), 4);
     for part in &parts[..3] {
-        assert_eq!(part["kind"], "goal");
-        assert_eq!(part["iteration"], 0);
+        assert_eq!(part["kind"], "notice");
+        assert_eq!(part["phase"], "resumed");
         assert_eq!(part["text"], "Improve the fixture");
     }
     assert_eq!(parts[3]["role"], "user");
     assert!(!output.to_string().contains("internal-guard"));
+}
+
+#[test]
+fn notice_projection_uses_the_registered_source_and_stable_key() {
+    let mut builder = Builder {
+        live_tools: HashMap::new(),
+        parts: Vec::new(),
+        activity: Vec::new(),
+        seen_tools: HashSet::new(),
+        collapsed: false,
+        streaming_tail: false,
+        attachment: None,
+        defer_tool_arguments: false,
+    };
+    builder.notice(
+        ExtensionNotice {
+            namespace: "test-checkpoint",
+            source: "Checkpoint",
+            phase: NoticePhase::Status,
+            text: "Checkpoint saved".into(),
+        },
+        Some("host-entry"),
+        1,
+    );
+    let [
+        Part::Notice {
+            key,
+            reading_key,
+            entry_id,
+            source,
+            phase,
+            text,
+        },
+    ] = builder.parts.as_slice()
+    else {
+        panic!("expected one status row");
+    };
+    assert_eq!(key, "test-checkpoint/row/1");
+    assert_eq!(reading_key.as_deref(), Some("test-checkpoint/host-entry"));
+    assert_eq!(entry_id.as_deref(), Some("host-entry"));
+    assert_eq!(*source, "Checkpoint");
+    assert!(!phase.starts_turn());
+    assert_eq!(text, "Checkpoint saved");
+}
+
+#[test]
+fn old_goal_prompt_with_an_attachment_stays_a_user_message() {
+    let prompt = "Work on the active goal until it is complete.\n\n<goal_objective>\nFixture\n</goal_objective>\n\n<goal_id>\nid\n</goal_id>\n\nGoal-mode rules:\nRules";
+    let history = [json!({"role":"user","content":[
+        {"type":"text","text":prompt},
+        {"type":"image","data":"fixture"},
+    ]})];
+    let output = view(&history, &[], RunPhase::Ready, PendingRequests::default());
+    assert_eq!(output["parts"][0]["kind"], "message");
+    assert_eq!(output["parts"][0]["role"], "user");
 }
 
 #[test]

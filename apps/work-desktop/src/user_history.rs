@@ -205,12 +205,13 @@ impl ContextPage {
             &[],
         );
         let highlight = highlight.map(|key| {
-            // A legacy host can return an old automatic turn in a user-only window.
-            if let Some(id) = key.strip_prefix("user/") {
-                let goal_key = format!("goal/{id}");
-                if rows.iter().any(|row| row.key() == goal_key) {
-                    return goal_key;
-                }
+            // An older host can index an extension turn as a user entry.
+            if let Some(id) = key.strip_prefix("user/")
+                && let Some(row) = rows.iter().find(
+                    |row| matches!(row, Row::Notice { entry_id: Some(entry), .. } if entry == id),
+                )
+            {
+                return row.key().to_owned();
             }
             key
         });
