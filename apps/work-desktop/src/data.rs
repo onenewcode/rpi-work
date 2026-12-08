@@ -9,7 +9,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use work_client::{
     ClientError, MessagePage, MessagePageInfo, MessageSummaryPage, MessageSummaryQuery,
     MessageWindowPage, MessageWindowQuery, Project, ProjectFolders, SessionAccess,
-    SessionConnection, SessionEvent, WorkspaceClient,
+    SessionConnection, SessionEvent, WorkspaceClient, canonical_entry_id,
 };
 use work_core::api::realtime::{OperationRef, OperationStatus};
 use work_core::api::{
@@ -1446,6 +1446,31 @@ impl Node {
         })
     }
 
+    pub(super) fn read_latest_compaction(
+        &self,
+        id: String,
+        previous: Option<CompactionDetails>,
+    ) -> JoinHandle<Option<CompactionDetails>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            // The progress event may precede the write of the native compaction entry.
+            for wait in [250, 750] {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let snapshot = work_viewmodel::config_requests::bounded(
+                    "读取压缩记录",
+                    client.snapshot_with_limit(&id, 12),
+                )
+                .await
+                .ok()?;
+                let details = CompactionDetails::from_snapshot(snapshot);
+                if details.is_some() && details != previous {
+                    return details;
+                }
+            }
+            None
+        })
+    }
+
     pub(super) fn read_runtime_state(
         &self,
         id: String,
@@ -1480,19 +1505,24 @@ impl Node {
         &self,
         id: String,
         before: String,
-    ) -> JoinHandle<Result<Option<MessageUsage>, ClientError>> {
+    ) -> (watch::Receiver<UsagePrefix>, AbortRead) {
+        let (sender, receiver) = watch::channel(UsagePrefix::default());
         let client = self.client.clone();
-        self.runtime.spawn(async move {
-            work_viewmodel::config_requests::bounded(
-                "读取历史 Token 用量",
-                read_message_usage(before, async |cursor| {
-                    client
-                        .message_page(&id, work_client::MESSAGE_PAGE_SIZE, &cursor)
-                        .await
-                }),
+        let task = self.runtime.spawn(async move {
+            let _ = read_message_usage(
+                before,
+                async |cursor| {
+                    work_viewmodel::config_requests::bounded(
+                        "读取历史 Token 用量",
+                        client.message_page(&id, work_client::MESSAGE_PAGE_SIZE, &cursor),
+                    )
+                    .await
+                },
+                |progress| sender.send(progress).is_ok(),
             )
-            .await
-        })
+            .await;
+        });
+        (receiver, AbortRead(task.abort_handle()))
     }
 
     pub fn read_queue(
@@ -1551,35 +1581,54 @@ impl Node {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct UsagePrefix {
+    pub(super) usage: MessageUsage,
+    pub(super) entries: usize,
+    pub(super) complete: bool,
+}
+
 async fn read_message_usage<F>(
     mut before: String,
     mut fetch: impl FnMut(String) -> F,
-) -> Result<Option<MessageUsage>, ClientError>
+    mut publish: impl FnMut(UsagePrefix) -> bool,
+) -> Result<(), ClientError>
 where
     F: std::future::Future<Output = Result<MessagePage, ClientError>>,
 {
-    const MAX_PAGES: usize = 16;
-    let mut usage = MessageUsage::default();
+    let mut progress = UsagePrefix::default();
     let mut seen = std::collections::HashSet::from([before.clone()]);
-    for _ in 0..MAX_PAGES {
+    // The initial page's total also bounds the immutable prefix before the cursor.
+    let mut scan_limit = None;
+    let mut pages = 0;
+    loop {
         let page = fetch(before).await?;
-        if page.messages.iter().any(|message| {
-            message["entryId"]
-                .as_str()
-                .is_none_or(|id| !seen.insert(id.to_owned()))
-        }) {
-            return Ok(None);
+        let limit = *scan_limit.get_or_insert(page.total);
+        if (pages > 0 && page.messages.is_empty())
+            || page.messages.iter().any(|message| {
+                message["entryId"]
+                    .as_str()
+                    .is_none_or(|id| !seen.insert(id.to_owned()))
+            })
+            || seen.len() as u64 > limit
+        {
+            return Err(ClientError::Protocol("历史 Token 分页不连续".into()));
         }
-        usage.extend(&page.messages);
-        if !page.has_more {
-            return Ok(Some(usage));
+        progress.usage.extend(&page.messages);
+        progress.entries += page.messages.len();
+        progress.complete = !page.has_more;
+        pages += 1;
+        if (progress.complete || pages % 8 == 1) && !publish(progress.clone()) {
+            return Ok(());
         }
-        let Some(first) = page.first_id else {
-            return Ok(None);
+        if progress.complete {
+            return Ok(());
+        }
+        let Some(first) = page.first_id.filter(|_| !page.messages.is_empty()) else {
+            return Err(ClientError::Protocol("历史 Token 分页缺少游标".into()));
         };
         before = first;
     }
-    Ok(None)
 }
 
 // Read only the catalog's newly observed cursor range, without loading a transcript.
@@ -1606,6 +1655,74 @@ async fn replay_settlement(
         }
     }
     Err(ClientError::Protocol("会话事件流已结束".into()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompactionDetails {
+    entry: Option<String>,
+    pub(super) summary: Option<String>,
+    pub(super) tokens_before: Option<u64>,
+    pub(super) tokens_after: Option<u64>,
+    pub(super) retained_messages: Option<u64>,
+}
+
+impl CompactionDetails {
+    fn read(value: &serde_json::Value, entry: Option<&str>) -> Self {
+        Self {
+            entry: entry.filter(|id| !id.is_empty()).map(str::to_owned),
+            summary: value["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+            tokens_before: value["tokensBefore"].as_u64(),
+            tokens_after: value["tokensAfter"].as_u64(),
+            retained_messages: value["retainedMessages"].as_u64(),
+        }
+    }
+
+    pub(super) fn latest_message(messages: &[serde_json::Value]) -> Option<&serde_json::Value> {
+        messages.iter().rev().find(|message| {
+            matches!(
+                message["role"].as_str(),
+                Some("compaction" | "compactionSummary")
+            )
+        })
+    }
+
+    pub(super) fn latest(messages: &[serde_json::Value]) -> Option<Self> {
+        let message = Self::latest_message(messages)?;
+        Some(Self::read(message, canonical_entry_id(message)))
+    }
+
+    pub(super) fn has_details(&self) -> bool {
+        self.summary.is_some()
+            || self.tokens_before.is_some()
+            || self.tokens_after.is_some()
+            || self.retained_messages.is_some()
+    }
+
+    fn from_snapshot(snapshot: work_client::Snapshot) -> Option<Self> {
+        let mut record = Self::latest(&snapshot.messages);
+        if let Some(settlement) = snapshot
+            .latest_settlement
+            .filter(|value| value["outcome"] == "compacted")
+        {
+            let settled = Self::read(&settlement, settlement["leafId"].as_str());
+            match record.as_mut() {
+                None => return Some(settled),
+                Some(record) if record.entry == settled.entry && settled.entry.is_some() => {
+                    record.summary = record.summary.take().or(settled.summary);
+                    record.tokens_before = record.tokens_before.or(settled.tokens_before);
+                    record.tokens_after = record.tokens_after.or(settled.tokens_after);
+                    record.retained_messages =
+                        record.retained_messages.or(settled.retained_messages);
+                }
+                _ => (),
+            }
+        }
+        record
+    }
 }
 
 pub struct SessionFrame {
@@ -1733,7 +1850,9 @@ async fn watch_session(
             _ => {}
         }
         let mut frame = SessionFrame::capture(&connection, access.as_ref(), kind);
-        if frame.event == "compaction_progress" {
+        if frame.event == "compaction_progress"
+            && matches!(event.wire.data["lane"].as_str(), None | Some("main"))
+        {
             frame.compaction_active = event.wire.data["active"].as_bool();
         }
         if matches!(
@@ -1804,6 +1923,45 @@ async fn coalesce_text_deltas(
 mod tests {
     use super::*;
 
+    #[test]
+    fn compaction_details_use_public_history_and_only_merge_matching_settlements() {
+        let snapshot = |settlement| {
+            serde_json::from_value(json!({
+            "sessionId": "session",
+            "messages": [
+                {"role": "compaction", "entryId": "old", "tokensBefore": 20000},
+                {"role": "compaction", "entryId": "new", "tokensBefore": 18000, "retainedMessages": 0,
+                 "retainedTail": [{"role": "assistant", "content": "private"}]},
+                {"role": "assistant", "entryId": "reply", "summary": "unrelated"}
+            ],
+            "latestSettlement": settlement,
+        })).unwrap()
+        };
+        let details = CompactionDetails::from_snapshot(snapshot(json!({
+            "outcome": "compacted", "leafId": "new", "summary": "Public summary", "tokensAfter": 1200,
+        }))).unwrap();
+        assert_eq!(details.entry.as_deref(), Some("new"));
+        assert_eq!(details.tokens_before, Some(18000));
+        assert_eq!(details.tokens_after, Some(1200));
+        assert_eq!(details.retained_messages, Some(0));
+        assert_eq!(details.summary.as_deref(), Some("Public summary"));
+        let details = CompactionDetails::from_snapshot(snapshot(json!({
+            "outcome": "compacted", "leafId": "old", "summary": "Previous summary",
+        })))
+        .unwrap();
+        assert_eq!(details.summary, None);
+        assert_eq!(details.tokens_after, None);
+        assert!(
+            CompactionDetails::from_snapshot(
+                serde_json::from_value(json!({
+                    "sessionId": "session", "latestSettlement": {"outcome": "declined"},
+                }))
+                .unwrap()
+            )
+            .is_none()
+        );
+    }
+
     fn frame(event: &str, sequence: u64) -> SessionFrame {
         let mut projection = RunProjection::new("session");
         projection.cursor = Some(sequence);
@@ -1840,31 +1998,91 @@ mod tests {
         }
 
         Node::runtime().unwrap().block_on(async {
-            let mut usage = read_message_usage("tail".into(), async |cursor| {
-                Ok(match cursor.as_str() {
-                    "tail" => page(&cursor, "middle", 20, true),
-                    "middle" => page(&cursor, "first", 10, false),
-                    _ => panic!("unexpected cursor {cursor}"),
-                })
-            })
+            let mut prefix = UsagePrefix::default();
+            read_message_usage(
+                "tail".into(),
+                async |cursor| {
+                    Ok(match cursor.as_str() {
+                        "tail" => page(&cursor, "middle", 20, true),
+                        "middle" => page(&cursor, "first", 10, false),
+                        _ => panic!("unexpected cursor {cursor}"),
+                    })
+                },
+                |update| {
+                    prefix = update;
+                    true
+                },
+            )
             .await
-            .unwrap()
             .unwrap();
-            usage.extend(&[json!({
+            assert!(prefix.complete);
+            prefix.usage.extend(&[json!({
                 "entryId": "tail", "role": "assistant", "usage": {"totalTokens": 30}
             })]);
-            assert_eq!(usage.into_metrics().total, Some(60.0));
+            assert_eq!(prefix.usage.into_metrics().total, Some(60.0));
 
-            let overlap = read_message_usage("tail".into(), async |cursor| {
-                Ok(match cursor.as_str() {
-                    "tail" => page(&cursor, "middle", 20, true),
-                    "middle" => page(&cursor, "tail", 30, false),
-                    _ => panic!("unexpected cursor {cursor}"),
-                })
-            })
+            let overlap = read_message_usage(
+                "tail".into(),
+                async |cursor| {
+                    Ok(match cursor.as_str() {
+                        "tail" => page(&cursor, "middle", 20, true),
+                        "middle" => page(&cursor, "tail", 30, false),
+                        _ => panic!("unexpected cursor {cursor}"),
+                    })
+                },
+                |update| {
+                    assert!(!update.complete);
+                    true
+                },
+            )
+            .await;
+            assert!(overlap.is_err());
+        });
+    }
+
+    #[test]
+    fn message_usage_keeps_scanning_after_sixteen_pages() {
+        Node::runtime().unwrap().block_on(async {
+            let mut updates = Vec::new();
+            read_message_usage(
+                "240".into(),
+                async |cursor| {
+                    let index = cursor.parse::<u64>().unwrap() - 1;
+                    let entry_id = index.to_string();
+                    let page = MessagePage {
+                        messages: vec![json!({
+                            "entryId": entry_id, "role": "assistant", "usage": {
+                                "input": 2, "cacheRead": 8, "cacheWrite": 0, "output": 1,
+                            },
+                        })],
+                        total: 241,
+                        first_id: Some(entry_id.clone()),
+                        last_id: Some(entry_id),
+                        before_id: Some(cursor.clone()),
+                        has_more: index > 0,
+                    };
+                    page.validate_before(&cursor)?;
+                    Ok(page)
+                },
+                |update| {
+                    updates.push(update);
+                    true
+                },
+            )
             .await
             .unwrap();
-            assert!(overlap.is_none());
+            assert!(
+                updates
+                    .iter()
+                    .any(|update| !update.complete && update.entries > 16)
+            );
+            let result = updates.pop().unwrap();
+            assert!(result.complete);
+            assert_eq!(result.entries, 240);
+            let counts = result.usage.into_metrics();
+            assert_eq!(counts.input, Some(2400.0));
+            assert_eq!(counts.output, Some(240.0));
+            assert_eq!(counts.cached, Some(1920.0));
         });
     }
 

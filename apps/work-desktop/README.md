@@ -216,7 +216,7 @@ cargo test --manifest-path apps/work-desktop/Cargo.toml
 cargo clippy --manifest-path apps/work-desktop/Cargo.toml --all-targets -- -D warnings
 ```
 
-macOS 上直接运行和从应用包启动都会在 Dock 与系统菜单栏显示 RPI 图标。关闭工作窗口后，点菜单栏的「显示工作窗口」可回到原会话。通过「退出 WorkrPi」结束应用及其拥有的本机节点。
+macOS 上直接运行和从应用包启动都会在 Dock 与系统菜单栏显示 RPI 图标。关闭工作窗口后，点菜单栏的「显示工作窗口」可回到原会话。按 `⌘Q` 或选择「退出 WorkrPi」可结束应用及其拥有的本机节点。
 
 打包脚本读取可执行文件的最低系统版本，默认生成带 Finder 图标和本地临时签名的 `dist/WorkrPi.app`。第二个参数可以指定输出路径。
 

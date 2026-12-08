@@ -2457,7 +2457,7 @@ impl Shell {
                 |scrim| scrim.child(self.node_share_dialog(width, height, cx)),
             )
             .children(self.provider_modal(height, cx))
-            .children(self.collaboration_modal((width, height), cx))
+            .children(self.collaboration_modal((width, height), window, cx))
             .children(self.rpi_host_modal((width, height), cx))
     }
 
@@ -2529,13 +2529,15 @@ impl Shell {
                     .child(
                         div()
                             .id("settings-modal-content")
+                            .flex()
+                            .flex_col()
                             .flex_auto()
                             .min_h_0()
                             .min_w_0()
                             .overflow_y_scroll()
                             .px_4()
                             .pb_4()
-                            .child(content),
+                            .child(content.flex_none()),
                     ),
             )
     }

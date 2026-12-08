@@ -22,15 +22,6 @@ impl ToolTiming {
     }
 }
 
-pub(super) fn format_elapsed(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds < 60 {
-        format!("{:.1}s", elapsed.as_secs_f64())
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ToolTimings {
     running: HashMap<String, Option<Instant>>,
@@ -64,7 +55,8 @@ impl ToolTimings {
             ("tool_execution_start", Some(id)) if !self.finished.contains_key(id) => {
                 self.running
                     .entry(id.clone())
-                    .or_insert(Some(frame.observed_at));
+                    .or_default()
+                    .get_or_insert(frame.observed_at);
             }
             ("tool_execution_end", Some(id)) => {
                 if let Some(start) = self.running.remove(id).flatten() {

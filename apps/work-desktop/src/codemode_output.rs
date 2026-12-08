@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{
     Shell,
     rich_text::{CODE_FONT, CopyCode, ReadingScroll, ToolSyntax},
-    tool_timing::format_elapsed,
+    session_context::format_run_duration,
 };
 
 #[derive(Deserialize)]
@@ -60,13 +60,7 @@ impl Shell {
     fn codemode_output(&self, summary: &Summary, raw: &str) -> Div {
         let palette = self.palette;
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
-        let elapsed = |millis| {
-            if millis < 1_000 {
-                format!("{millis} ms")
-            } else {
-                format_elapsed(std::time::Duration::from_millis(millis))
-            }
-        };
+        let elapsed = |millis| format_run_duration(std::time::Duration::from_millis(millis));
         let result = match &summary.result {
             Value::String(text) if !text.trim().is_empty() => text.clone(),
             value => serde_json::to_string_pretty(value).unwrap_or_default(),

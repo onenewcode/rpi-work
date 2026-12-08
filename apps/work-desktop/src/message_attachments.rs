@@ -431,6 +431,13 @@ impl Render for AttachmentPreview {
 }
 
 impl Shell {
+    pub(super) fn preview_tool_text(&self, label: &str, text: &str, cx: &mut Context<Self>) {
+        let label = label.to_owned();
+        let palette = self.palette;
+        let content = PreviewContent::text(text);
+        cx.defer(move |cx| open_preview(&label, palette, content, cx));
+    }
+
     pub(super) fn preview_encoded_image(
         label: String,
         mime: &str,

@@ -808,6 +808,41 @@ mod tests {
     use super::{MobileAuthorization, NodeCode, Qr, authorization_payload, parse_node_code};
 
     #[test]
+    fn authenticator_qr_scans_at_common_display_scales() {
+        let key = "A".repeat(32);
+        let uri = format!(
+            "otpauth://totp/WorkrPi:Device%20login?secret={key}&issuer=WorkrPi&algorithm=SHA1&digits=6&period=30"
+        );
+        let code = Qr::encode(&uri).unwrap();
+        let modules = code.0.size() as u32 + 8;
+        for pixels in [256, 320, 384, 512] {
+            let scale = pixels / modules;
+            let side = modules * scale;
+            let origin = (pixels - side) / 2;
+            let image = image::GrayImage::from_fn(pixels, pixels, |x, y| {
+                let dark = (origin..origin + side).contains(&x)
+                    && (origin..origin + side).contains(&y)
+                    && code.0.get_module(
+                        ((x - origin) / scale) as i32 - 4,
+                        ((y - origin) / scale) as i32 - 4,
+                    );
+                image::Luma([if dark { 0 } else { 255 }])
+            });
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            assert_eq!(
+                super::decode_image_qr(png.get_ref()).as_deref(),
+                Some(uri.as_str())
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                super::decode_qr(png.get_ref()).as_deref(),
+                Some(uri.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn app_authorization_qr_includes_the_pin_and_requires_a_matching_node_and_short_expiry() {
         let grant = |node: &str, expires_at| MobileAuthorization {
             ticket: "a".repeat(64),
