@@ -165,10 +165,8 @@ impl Shell {
                         .build()
                         .map_err(|error| error.to_string())?;
                     runtime.block_on(async {
-                        let url = catalog::source(Some("github"), None)?;
-                        let catalog =
-                            catalog::Catalog::fetch(&catalog::http_with_network(&network)?, &url)
-                                .await?;
+                        let client = catalog::http_with_network(&network)?;
+                        let (url, catalog) = catalog::desktop_index(&client).await?;
                         Ok(Arc::new(OfficialIndex { url, catalog }))
                     })
                 })
@@ -703,7 +701,7 @@ impl Shell {
                             .ok_or("Plugin entry is unavailable")?;
                         let (archive, bytes) = index
                             .catalog
-                            .archive_with_network(
+                            .desktop_archive(
                                 &catalog::http_with_network(&network)?,
                                 &index.url,
                                 entry,

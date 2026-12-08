@@ -6,7 +6,10 @@ pub use url::Url;
 #[cfg(not(target_arch = "wasm32"))]
 mod network;
 #[cfg(not(target_arch = "wasm32"))]
-pub use network::{DESKTOP_SETTINGS_ENV, GITHUB_PREFIX_PRESETS, NetworkField, NetworkSettings};
+pub use network::{
+    DESKTOP_SETTINGS_ENV, GITHUB_PREFIX_PRESETS, NetworkField, NetworkSettings, OFFICIAL_ASSET_CDN,
+    official_cdn_asset,
+};
 
 const DEFAULTS: &str = include_str!("../../../../config/downloads.json");
 

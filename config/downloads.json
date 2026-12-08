@@ -9,7 +9,7 @@
   "RPI_WORK_SKILLS_PORTAL_URL": null,
   "RPI_WORK_EXTENSIONS_PORTAL_URL": null,
   "RPI_WORK_PACKAGES_PORTAL_URL": null,
-  "RPI_CDN_BASE_URL": null,
+  "RPI_CDN_BASE_URL": "https://assets.bigfisharc.cn",
   "RPI_WORK_PROVIDER_CDN_URL": "https://assets.bigfisharc.cn",
   "RPI_WORK_PLUGIN_INDEX_URL": "https://github.com/pi-rust/rpi-plugins/releases/latest/download/plugin-index.json",
   "RPI_WORK_PLUGIN_CDN_INDEX_URL": "https://assets.bigfisharc.cn/rpi-plugins/releases/latest/download/plugin-index.json",

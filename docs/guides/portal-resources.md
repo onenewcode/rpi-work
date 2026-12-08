@@ -71,7 +71,7 @@ POST /api/v1/projects/{project}/portal/install
 | `RPI_WORK_SKILLS_PORTAL_URL` | Skills 目录根地址，空值沿用共用目录 |
 | `RPI_WORK_EXTENSIONS_PORTAL_URL` | 扩展目录根地址，含供应商扩展，空值沿用共用目录 |
 | `RPI_WORK_PACKAGES_PORTAL_URL` | Package 目录根地址，空值沿用共用目录 |
-| `RPI_CDN_BASE_URL` | 交给 `rpi` 的扩展归档 CDN，含桌面安装 `rpi-node` |
+| `RPI_CDN_BASE_URL` | 交给 `rpi` 的扩展归档 CDN，默认 `https://assets.bigfisharc.cn`，含桌面安装 `rpi-node` |
 | `RPI_WORK_PROVIDER_CDN_URL` | `rpi-provider` 默认归档 CDN，优先使用 `RPI_CDN_BASE_URL` 的设置 |
 | `RPI_WORK_PACKAGE_RELEASES_URL` | Package 发行镜像根地址，默认 `https://github.com` |
 | `RPI_WORK_UPDATE_METADATA_URL` / `RPI_WORK_UPDATE_RELEASES_URL` | RpiWork 正式版本元数据及桌面、Android 下载根地址 |
@@ -79,7 +79,7 @@ POST /api/v1/projects/{project}/portal/install
 | `RPI_WORK_RUNTIME_METADATA_URL` / `RPI_WORK_RUNTIME_RELEASES_URL` | `rpi` 正式版本元数据及下载根地址 |
 | `RPI_WORK_ANDROID_ASSET_REDIRECT_HOSTS` | Android 构建时配置的下载重定向主机，逗号分隔 |
 
-目录服务须提供 `/api/packages` 和 `/api/packages/<name>`。Package 镜像须提供 `<owner>/<repo>/releases/download/<name>-v<version>/release.json` 以及同目录的归档。Skills 领域包使用 `<owner>/<repo>/releases/download/v<version>/<name>.json` 和同目录的归档。扩展清单由 `rpi` 根据审核过的 GitHub 仓库和版本读取。归档按所用 `rpi` 版本支持的 CDN 仓库规则下载及回退。
+目录服务须提供 `/api/packages` 和 `/api/packages/<name>`。Package 镜像须提供 `<owner>/<repo>/releases/download/<name>-v<version>/release.json` 以及同目录的归档。Skills 领域包使用 `<owner>/<repo>/releases/download/v<version>/<name>.json` 和同目录的归档。扩展清单由 `rpi` 根据审核过的 GitHub 仓库和版本读取。归档按所用 `rpi` 版本支持的 CDN 仓库规则下载及回退。使用默认 GitHub 来源获取官方 Package 或 Skills 时，节点先尝试官方 CDN 的版本化清单与归档。获取或验证失败时，用新的暂存目录从 GitHub 获取同一版本。
 
 更新元数据使用 GitHub Releases API 的响应格式，更新下载根地址须保留 `download/v<version>/<asset>` 布局。桌面清单签名、归档摘要和 Android APK 签名继续校验。目录允许 HTTP 或 HTTPS，发行和镜像使用 HTTPS。Package 也支持回环地址上的 HTTP，与 `rpi` 的 Package 安装器一致。
 

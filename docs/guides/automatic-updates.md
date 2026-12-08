@@ -12,7 +12,7 @@
 
 ## 更新源配置
 
-在桌面「设置 → 下载网络」选择 GitHub 加速源。默认使用 `gh-proxy.org`，也可选 `gh-proxy.com`、直连或自定义 HTTPS 加速地址。自定义服务需要支持在 HTTPS 地址后拼接完整的 GitHub Release 文件 URL。下载加速适用于 WorkrPi、`rpi` 宿主和本机资源库。镜像失败或文件校验不通过时会尝试官方源。
+在桌面「设置 → 下载网络」选择 GitHub 加速源。默认使用 `gh-proxy.org`，也可选 `gh-proxy.com`、直连或自定义 HTTPS 加速地址。自定义服务需要支持在 HTTPS 地址后拼接完整的 GitHub Release 文件 URL。下载加速适用于 WorkrPi、`rpi` 宿主和本机资源库。官方桌面和 `rpi` 安装包会先试 `assets.bigfisharc.cn`。CDN 不可用或文件校验不通过时，按已配置的 GitHub 下载路线重试，再回退到原始发布地址。
 
 代理地址可以与加速源同时使用，支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H。保存后，新发起的下载采用新设置。扩展和 Agent Package 的 GitHub 加速需要宿主支持 `RPI_GITHUB_DOWNLOAD_PREFIX`。安装到远程节点时，资源下载使用目标节点的网络设置。
 

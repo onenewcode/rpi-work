@@ -178,17 +178,25 @@ pub async fn download(
     );
     let client = client(network)?;
     let package = download.path().join("package");
-    if let Some(mirror) = network.mirror_asset(&url) {
+    for mirror in network.release_mirrors(&url) {
         let partial = download.path().join("mirror.part");
-        if fetch_archive(&client, mirror, &release, &partial, &mut progress)
-            .await
-            .is_ok()
+        if fetch_archive(
+            client
+                .get(mirror)
+                .timeout(std::time::Duration::from_secs(45)),
+            &release,
+            &partial,
+            &mut progress,
+        )
+        .await
+        .is_ok()
         {
             fs::rename(partial, package).map_err(|error| error.to_string())?;
             return Ok(Prepared { download, release });
         }
+        let _ = fs::remove_file(partial);
     }
-    fetch_archive(&client, url, &release, &package, progress).await?;
+    fetch_archive(client.get(url), &release, &package, progress).await?;
     Ok(Prepared { download, release })
 }
 

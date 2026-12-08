@@ -4,6 +4,42 @@ use serde_json::Value;
 
 use crate::{Url, parse_url};
 
+pub const OFFICIAL_ASSET_CDN: &str = "https://assets.bigfisharc.cn";
+
+/// The release namespace differs between WorkrPi and the native resource mirrors.
+pub fn official_cdn_asset(url: &Url) -> Option<Url> {
+    if url.origin() != Url::parse("https://github.com").ok()?.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let segments: Vec<_> = url.path_segments()?.collect();
+    let [owner, repo, "releases", "download", tag, asset] = segments.as_slice() else {
+        return None;
+    };
+    if [*tag, *asset].iter().any(|segment| {
+        segment.is_empty()
+            || !segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+            })
+    }) {
+        return None;
+    }
+    let base = Url::parse(OFFICIAL_ASSET_CDN).ok()?;
+    let path: &[&str] = match (*owner, *repo) {
+        ("bigfish1913", "pi-rust") => &["rpi", "releases", tag, asset],
+        ("pi-rust", "rpi-work" | "rpi-plugins") => &[repo, "releases", "download", tag, asset],
+        ("pi-rust", "rpi-extension" | "rpi-package" | "rpi-skills") => {
+            &[repo, "releases", tag, asset]
+        }
+        _ => return None,
+    };
+    Some(crate::append_path(base, path))
+}
+
 pub const DEFAULT_GITHUB_PREFIX: &str = "https://gh-proxy.org/";
 pub const GITHUB_PREFIX_PRESETS: &[(&str, &str)] = &[
     ("gh-proxy.org", DEFAULT_GITHUB_PREFIX),
@@ -131,6 +167,16 @@ impl NetworkSettings {
         self.github_prefix.as_ref().map(Url::as_str)
     }
 
+    /// Verified downloads can try the official CDN before the configured
+    /// GitHub accelerator, then use the original publisher URL.
+    pub fn release_mirrors(&self, url: &Url) -> impl Iterator<Item = Url> {
+        let cdn = official_cdn_asset(url);
+        let accelerator = self
+            .mirror_asset(url)
+            .filter(|candidate| cdn.as_ref() != Some(candidate));
+        cdn.into_iter().chain(accelerator)
+    }
+
     /// Only public GitHub release assets use the accelerator. Metadata and
     /// digest verification still use the publisher's configured origin.
     pub fn asset(&self, url: Url) -> Url {
@@ -232,6 +278,43 @@ mod tests {
             direct.command_env().collect::<Vec<_>>(),
             [("RPI_GITHUB_DOWNLOAD_PREFIX", "")]
         );
+    }
+
+    #[test]
+    fn official_cdn_uses_the_published_layout_and_leaves_custom_sources_alone() {
+        let source = |path| Url::parse(&format!("https://github.com/{path}")).unwrap();
+        let entries = [
+            (
+                "bigfish1913/pi-rust/releases/download/v1.0.0/rpi.tar.gz",
+                "/rpi/releases/v1.0.0/rpi.tar.gz",
+            ),
+            (
+                "pi-rust/rpi-plugins/releases/download/v0.1.1/demo.tar",
+                "/rpi-plugins/releases/download/v0.1.1/demo.tar",
+            ),
+            (
+                "pi-rust/rpi-package/releases/download/demo-v1.0.0/release.json",
+                "/rpi-package/releases/demo-v1.0.0/release.json",
+            ),
+        ];
+        let settings = NetworkSettings::default();
+        for (original, expected) in entries {
+            let url = source(original);
+            let choices: Vec<_> = settings.release_mirrors(&url).collect();
+            assert_eq!(
+                choices[0].as_str(),
+                format!("{OFFICIAL_ASSET_CDN}{expected}")
+            );
+            assert_eq!(choices[1], settings.mirror_asset(&url).unwrap());
+        }
+        for path in [
+            "other/rpi-package/releases/download/demo-v1.0.0/release.json",
+            "pi-rust/rpi-plugins/releases/latest/download/demo.tar",
+            "pi-rust/rpi-work/releases/download/v1/a.tar?private=1",
+            "pi-rust/rpi-work/releases/download/v1/%2Fetc",
+        ] {
+            assert!(official_cdn_asset(&source(path)).is_none(), "{path}");
+        }
     }
 
     #[test]

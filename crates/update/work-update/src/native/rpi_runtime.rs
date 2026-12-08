@@ -327,19 +327,29 @@ async fn prepare_archive(
         .map_err(|error| error.to_string())?;
     let archive = staging.path().join(&release.archive_name);
     let url = Url::parse(&release.archive_url).map_err(|error| error.to_string())?;
-    let archive = if let Some(mirror) = network.mirror_asset(&url) {
-        let candidate = staging.path().join("mirror.part");
-        if download_archive(&client, &release, mirror, &candidate, &mut progress)
-            .await
-            .is_ok()
+    let candidate = staging.path().join("mirror.part");
+    let mut verified_mirror = false;
+    for mirror in network.release_mirrors(&url) {
+        if download_archive(
+            client
+                .get(mirror)
+                .timeout(std::time::Duration::from_secs(45)),
+            &release,
+            &candidate,
+            &mut progress,
+        )
+        .await
+        .is_ok()
         {
-            candidate
-        } else {
-            download_archive(&client, &release, url, &archive, &mut progress).await?;
-            archive
+            verified_mirror = true;
+            break;
         }
+        let _ = fs::remove_file(&candidate);
+    }
+    let archive = if verified_mirror {
+        candidate
     } else {
-        download_archive(&client, &release, url, &archive, &mut progress).await?;
+        download_archive(client.get(url), &release, &archive, &mut progress).await?;
         archive
     };
     let checksum = client
@@ -376,9 +386,8 @@ async fn prepare_archive(
 }
 
 async fn download_archive(
-    client: &reqwest::Client,
+    request: reqwest::RequestBuilder,
     release: &RuntimeRelease,
-    url: Url,
     archive: &Path,
     mut progress: impl FnMut(RuntimeInstallProgress),
 ) -> Result<(), RuntimeInstallError> {
@@ -386,8 +395,7 @@ async fn download_archive(
         received: 0,
         total: release.archive_size,
     });
-    let mut response = client
-        .get(url)
+    let mut response = request
         .send()
         .await
         .map_err(|error| RuntimeInstallError::http("rpi 下载失败", error))?

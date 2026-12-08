@@ -8,7 +8,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, process::Stdio, time::Duration};
-use work_downloads::{NetworkSettings, Url, append_path, optional_url, required_url};
+use work_downloads::{
+    NetworkSettings, Url, append_path, official_cdn_asset, optional_url, required_url,
+};
 use work_node_api::api::{
     NativeKind, NativeManagement, NativeResource, NativeScope, PortalCatalog, PortalInstall,
     PortalInstallReceipt, PortalOrigin, PortalPackage, PortalQuery, ProviderExtensionInstall,
@@ -144,7 +146,7 @@ fn endpoint(kind: &str, name: Option<&str>) -> Result<Url, WorkspaceError> {
 
 fn extension_cdn(request: &PortalInstall) -> Result<Option<Url>, WorkspaceError> {
     let override_url = optional_url("RPI_CDN_BASE_URL").map_err(|error| invalid(&error))?;
-    if override_url.is_none()
+    if std::env::var_os("RPI_CDN_BASE_URL").is_none()
         && PROVIDER_PACKAGES.contains(&request.name.as_str())
         && request.repository == PROVIDERS_REPO
     {
@@ -734,6 +736,38 @@ impl LocalWorkspace {
             }
             _ => (None, extension_cdn(request)?),
         };
+        if let Some(mirror) = manifest.as_ref().and_then(official_cdn_asset)
+            && let Ok(Ok(acquisition)) = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.acquire_portal_from(request, network, Some(mirror), None),
+            )
+            .await
+        {
+            return Ok(acquisition);
+        }
+        if let Some(cdn) = cdn {
+            // Older hosts allow a single CDN request to outlive our whole
+            // acquisition budget. Restart a stalled download in a fresh stage.
+            if let Ok(result) = tokio::time::timeout(
+                Duration::from_secs(55),
+                self.acquire_portal_from(request, network, None, Some(cdn)),
+            )
+            .await
+            {
+                return result;
+            }
+        }
+        self.acquire_portal_from(request, network, manifest, None)
+            .await
+    }
+
+    async fn acquire_portal_from(
+        &self,
+        request: &PortalInstall,
+        network: Option<&NetworkSettings>,
+        manifest: Option<Url>,
+        cdn: Option<Url>,
+    ) -> Result<(PathBuf, PathBuf, Value), WorkspaceError> {
         let root = std::fs::canonicalize(&self.inner.data)
             .map_err(LocalError::from)?
             .join("artifacts/portal");
@@ -773,7 +807,7 @@ impl LocalWorkspace {
         } else {
             log.try_clone().map_err(LocalError::from)?
         };
-        command.stdout(output).stderr(log);
+        command.stdout(output).stderr(log).kill_on_drop(true);
         let mut child = command.spawn().map_err(LocalError::from)?;
         let status = if let Ok(status) =
             tokio::time::timeout(Duration::from_secs(120), child.wait()).await
