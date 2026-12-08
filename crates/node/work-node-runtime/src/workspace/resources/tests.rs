@@ -1,4 +1,4 @@
-use super::{NativeBinding, ResourceObservation, immutable, json, observation_matches};
+use super::{NativeBinding, ResourceObservation, Value, immutable, json, observation_matches};
 #[test]
 fn fresh_native_null_operation_matches_typed_omitted_optional_binding() {
     let body = json!({"hostId":"real-generation","binding":{"revision":1,"fingerprint":"a".repeat(64),"operationId":null}});
@@ -206,30 +206,34 @@ fn global_mutations_protect_other_projects_and_offline_session_intents() {
     commit_project_resource_intent(&configured, &request).unwrap();
     assert!(workspace.check_resource_references("alpha", &skill).is_ok());
 
-    let target = json!({"version":1,"main_package":{"name":"example-package","scope":"project"},"skills":[root.path().join("global/skill/SKILL.md")],"tools":{"mode":"default"}});
+    protect_offline_session_intents(&workspace, &beta, &skill, root.path());
+}
+
+fn protect_offline_session_intents(
+    workspace: &super::LocalWorkspace,
+    registry_path: &std::path::Path,
+    skill: &super::NativeResource,
+    root: &std::path::Path,
+) {
+    use super::{NativeResourceUsage, NativeScope};
+
+    let target = json!({"version":1,"main_package":{"name":"example-package","scope":"project"},"skills":[root.join("global/skill/SKILL.md")],"tools":{"mode":"default"}});
     let baseline = json!({"version":1,"tools":{"mode":"default"}});
     let mut cleared_selection = target.clone();
     cleared_selection["skills"] = json!([]);
-    let registry = |selection, revision, operations| {
-        json!({
-            "sessions":[{"sessionId":"offline","projectId":"beta","title":"Archived review"}],
-            "preferences":{"offline":{"archived":true}},
-            "resources":{"offline":{"selection":selection,"revision":revision,"observation":null,"operations":operations}}
-        })
-    };
-    let pending = json!({
-        "request":{"expected_revision":0,"operation_id":"apply-skill","target":target},
-        "transition":{"version":1,"operation_id":"apply-skill","expected":{"revision":0,"fingerprint":null},"target":target},
-        "status":"pending","result_revision":null,"observation":null,"error":null
-    });
+    let pending = pending_offline_skill(&target);
     for (snapshot, saved, pending) in [
-        (registry(baseline, 0, json!([pending])), false, true),
-        (registry(target, 1, json!([])), true, false),
+        (
+            offline_skill_registry(&baseline, 0, &json!([pending])),
+            false,
+            true,
+        ),
+        (offline_skill_registry(&target, 1, &json!([])), true, false),
     ] {
-        std::fs::write(&beta, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        std::fs::write(registry_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         assert_eq!(
             workspace
-                .resource_references("alpha", NativeScope::Global, &[&skill], 128)
+                .resource_references("alpha", NativeScope::Global, &[skill], 128)
                 .unwrap(),
             [NativeResourceUsage::Session {
                 project_id: "beta".into(),
@@ -242,15 +246,29 @@ fn global_mutations_protect_other_projects_and_offline_session_intents() {
         );
         assert!(
             workspace
-                .check_resource_references("alpha", &skill)
+                .check_resource_references("alpha", skill)
                 .unwrap_err()
                 .to_string()
                 .contains("saved session")
         );
     }
-    let cleared = registry(cleared_selection, 1, json!([]));
-    std::fs::write(&beta, serde_json::to_vec(&cleared).unwrap()).unwrap();
-    workspace
-        .check_resource_references("alpha", &skill)
-        .unwrap();
+    let cleared = offline_skill_registry(&cleared_selection, 1, &json!([]));
+    std::fs::write(registry_path, serde_json::to_vec(&cleared).unwrap()).unwrap();
+    workspace.check_resource_references("alpha", skill).unwrap();
+}
+
+fn offline_skill_registry(selection: &Value, revision: u64, operations: &Value) -> Value {
+    json!({
+        "sessions":[{"sessionId":"offline","projectId":"beta","title":"Archived review"}],
+        "preferences":{"offline":{"archived":true}},
+        "resources":{"offline":{"selection":selection,"revision":revision,"observation":null,"operations":operations}}
+    })
+}
+
+fn pending_offline_skill(target: &Value) -> Value {
+    json!({
+        "request":{"expected_revision":0,"operation_id":"apply-skill","target":target},
+        "transition":{"version":1,"operation_id":"apply-skill","expected":{"revision":0,"fingerprint":null},"target":target},
+        "status":"pending","result_revision":null,"observation":null,"error":null
+    })
 }
