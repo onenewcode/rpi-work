@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref }}${{ inputs.cdn_release_tag && '-cdn' || '' }}
   cancel-in-progress: true
 
 env:
@@ -451,7 +451,7 @@ jobs:
       ${{ !cancelled() && (needs.release.result == 'success' ||
           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.cdn_release_tag != '')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     concurrency:
       group: rpi-work-release-cdn
       queue: max

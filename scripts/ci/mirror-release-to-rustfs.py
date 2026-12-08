@@ -2,6 +2,7 @@
 """Mirror a published RpiWork release and promote its verified CDN assets."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -118,8 +119,9 @@ def publish(path, key, expected, cache, storage, env, base, readback, bucket):
         url += f"?sha256={expected}"
     subprocess.run([
         "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-        "--proto-redir", "=https", "--retry", "3", "--retry-all-errors", "--connect-timeout", "10",
-        "--max-time", "180", "--output", str(readback), url,
+        "--proto-redir", "=https", "--retry", "2", "--retry-all-errors", "--connect-timeout", "10",
+        "--max-time", "900", "--speed-limit", "1024", "--speed-time", "60",
+        "--output", str(readback), url,
     ], check=True)
     if sha256(readback) != expected:
         raise ValueError(f"Public CDN checksum mismatch: {key}")
@@ -153,9 +155,21 @@ def mirror(repo, tag, base, require_config):
         check_assets(metadata, files)
         digests = {asset["name"]: asset["digest"].removeprefix("sha256:") for asset in assets}
         readback = root / "readback"
-        for name, expected in digests.items():
+        readback.mkdir()
+
+        def mirror_asset(item):
+            name, expected = item
+            local_copy = readback / name
             publish(files / name, f"{PREFIX}/download/{tag}/{name}", expected, IMMUTABLE,
-                    storage, env, base, readback, bucket)
+                    storage, env, base, local_copy, bucket)
+            local_copy.unlink()
+
+        # Each asset has its own readback file. Advance the latest pointer only
+        # when the CDN has returned matching bytes for every asset.
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            for _ in workers.map(mirror_asset, digests.items()):
+                pass
+        readback = root / "latest-readback"
         if run_json("gh", "api", f"repos/{repo}/releases/latest")["tag_name"] != tag:
             print(f"Mirrored {tag}. Keeping the current CDN latest entry.")
             return
