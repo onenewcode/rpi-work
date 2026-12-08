@@ -4190,7 +4190,8 @@ impl Shell {
         let status = ["failed", "cancelled", "unknown"]
             .into_iter()
             .find(|status| tools.iter().any(|tool| tool.status == *status));
-        let categories: [(fn(&str) -> bool, &str); 5] = [
+        type ToolCategory = (fn(&str) -> bool, &'static str);
+        let categories: [ToolCategory; 5] = [
             (tool_display::is_shell, self.tr("运行命令", "Run commands")),
             (tool_display::is_search, self.tr("搜索", "Search")),
             (tool_display::is_read, self.tr("读取文件", "Read files")),

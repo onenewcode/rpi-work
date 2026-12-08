@@ -240,7 +240,6 @@ mod tests {
             durable_key: true,
             entry_id: Some("next-user".into()),
             text: String::new(),
-            view: std::rc::Rc::new(work_viewmodel::conversation::markdown::present("")),
             attachments: vec![],
         };
         let rows = [reply("previous"), user, reply("latest")];
