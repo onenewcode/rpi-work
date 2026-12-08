@@ -4,7 +4,7 @@ use std::{collections::HashMap, time::Duration};
 
 use gpui::{Context, Task};
 use work_client::ClientError;
-use work_core::api::RunTimingsQuery;
+use work_core::{ConnectionState, RunPhase, SettlementOutcome, api::RunTimingsQuery};
 
 use super::{Row, Shell};
 use crate::data::AbortRead;
@@ -78,42 +78,81 @@ fn reply_entry(row: &Row) -> Option<&str> {
     }
 }
 
+fn latest_reply_entry(rows: &[Row]) -> Option<&str> {
+    rows.iter()
+        .rev()
+        .take_while(|row| !row.starts_turn())
+        .find_map(reply_entry)
+}
+
 impl Shell {
+    fn latest_completed_turn_entry(&self) -> Option<&str> {
+        let frame = self.frame.as_ref()?;
+        if self.session != self.transcript_session
+            || frame.pending_resume
+            || frame.projection.connection != ConnectionState::Online
+            || !matches!(
+                frame.projection.phase,
+                RunPhase::Ready | RunPhase::Settled(SettlementOutcome::Completed)
+            )
+        {
+            return None;
+        }
+        latest_reply_entry(&self.rows)
+    }
+
+    pub(super) fn latest_recorded_turn_duration(&self) -> Option<Duration> {
+        self.turn_timings
+            .finished
+            .get(self.latest_completed_turn_entry()?)
+            .copied()
+    }
+
     pub(super) fn refresh_turn_timings(&mut self, cx: &mut Context<Self>) {
         let Some((index, node)) = self.session.zip(self.node.as_ref()) else {
             return;
         };
-        if self.preferences.expand_tool_activity
-            || self.turn_timings.read.is_some()
-            || self.turn_timings.unavailable
-        {
+        if self.turn_timings.read.is_some() || self.turn_timings.unavailable {
             return;
         }
-        let rows = if let Some(page) = self.user_history.context.as_deref() {
-            &page.rows
-        } else if self.transcript_session == Some(index) && self.reply_progress().is_none() {
-            &self.rows
-        } else {
-            return;
-        };
+        let rows = self
+            .user_history
+            .context
+            .as_deref()
+            .map(|page| page.rows.as_slice())
+            .or_else(|| {
+                (self.transcript_session == Some(index) && self.reply_progress().is_none())
+                    .then_some(self.rows.as_slice())
+            });
         let mut entries = Vec::new();
-        let mut activity = false;
-        for row in rows {
-            match row {
-                row if row.starts_turn() => activity = false,
-                Row::Activity { .. } => activity = true,
-                _ if activity => {
-                    if let Some(entry) = reply_entry(row)
-                        && !entry.is_empty()
-                        && entry.len() <= 256
-                        && !self.turn_timings.finished.contains_key(entry)
-                        && !entries.iter().any(|id| id == entry)
-                    {
-                        entries.push(entry.to_owned());
-                    }
-                }
-                _ => (),
+        let mut add_entry = |entry: &str| {
+            if !entry.is_empty()
+                && entry.len() <= 256
+                && !self.turn_timings.finished.contains_key(entry)
+                && !entries.iter().any(|id| id == entry)
+            {
+                entries.push(entry.to_owned());
             }
+        };
+        if !self.preferences.expand_tool_activity
+            && let Some(rows) = rows
+        {
+            let mut activity = false;
+            for row in rows {
+                match row {
+                    row if row.starts_turn() => activity = false,
+                    Row::Activity { .. } => activity = true,
+                    _ if activity => {
+                        if let Some(entry) = reply_entry(row) {
+                            add_entry(entry);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        if let Some(entry) = self.latest_completed_turn_entry() {
+            add_entry(entry);
         }
         if entries.len() > 400 {
             entries.drain(..entries.len() - 400);
@@ -128,6 +167,9 @@ impl Shell {
         let read = cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |shell, cx| {
+                if shell.session != Some(index) {
+                    return;
+                }
                 let state = &mut shell.turn_timings;
                 state.read = None;
                 match result {
@@ -140,6 +182,7 @@ impl Shell {
                     Ok(Err(ClientError::Unsupported { .. })) => state.unavailable = true,
                     _ => (),
                 }
+                shell.refresh_turn_timings(cx);
                 cx.notify();
             });
         });
@@ -188,6 +231,20 @@ mod tests {
             reply("final"),
         ];
         assert_eq!(timing.for_rows(&rows), [("last", duration)].into());
+    }
+
+    #[test]
+    fn latest_reply_can_have_no_activity_and_never_matches_a_previous_turn() {
+        let user = Row::User {
+            key: "next-user".into(),
+            durable_key: true,
+            entry_id: Some("next-user".into()),
+            text: String::new(),
+            attachments: vec![],
+        };
+        let rows = [reply("previous"), user, reply("latest")];
+        assert_eq!(latest_reply_entry(&rows[..2]), None);
+        assert_eq!(latest_reply_entry(&rows), Some("latest"));
     }
 
     #[test]

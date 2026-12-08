@@ -19,7 +19,8 @@ use work_node_api::api::{
     NativeApply, NativeCatalog, NativeConfiguration, NativeCreate, NativeDesired, NativeKind,
     NativeManagement, NativeOperation, NativeOperationStatus, NativeProjectResources,
     NativeReadiness, NativeReceipt, NativeReference, NativeReleaseBlock, NativeReleaseReport,
-    NativeResource, NativeScope, NativeSelection, NativeSessionResources, NativeTools,
+    NativeResource, NativeResourceReferences, NativeResourceUsage, NativeScope, NativeSelection,
+    NativeSessionResources, NativeTools,
 };
 
 mod legacy_extensions;
@@ -393,6 +394,30 @@ impl LocalWorkspace {
             .await
     }
 
+    pub async fn native_resource_references(
+        &self,
+        project: &str,
+        reference: &str,
+    ) -> Result<NativeResourceReferences, WorkspaceError> {
+        const DISPLAY_LIMIT: usize = 128;
+        let _lease = self.inner.lifecycle.read().await;
+        let service = self.project_service(project)?;
+        let catalog = self.catalog_for(&service).await?;
+        let resource = Self::resolve(&catalog, reference, None)?;
+        let targets = if resource.kind == NativeKind::Extension
+            && resource.facts["ownership"] == "legacy-native"
+        {
+            Self::legacy_uninstall_targets(&catalog, resource)?.1
+        } else {
+            vec![resource]
+        };
+        let mut entries =
+            self.resource_references(project, resource.scope, &targets, DISPLAY_LIMIT + 1)?;
+        let more = entries.len() > DISPLAY_LIMIT;
+        entries.truncate(DISPLAY_LIMIT);
+        Ok(NativeResourceReferences { entries, more })
+    }
+
     fn resolve<'a>(
         catalog: &'a NativeCatalog,
         reference: &str,
@@ -603,12 +628,12 @@ impl LocalWorkspace {
             }
             NativeManagement::Remove { ref reference } => {
                 let r = Self::resolve(&catalog, reference, None)?;
-                self.check_resource_references(project, r)?;
                 if r.kind == NativeKind::Extension && r.facts["installed"] == true {
                     return self
                         .remove_installed_extension(project, &service, &catalog, r)
                         .await;
                 }
+                self.check_resource_references(project, r)?;
                 (
                     r.scope,
                     LocalResourceOperation::Remove {
@@ -713,8 +738,11 @@ impl LocalWorkspace {
         resource: &NativeResource,
     ) -> Result<NativeReceipt, WorkspaceError> {
         let legacy_package = if resource.facts["ownership"] == "legacy-native" {
-            Some(self.legacy_uninstall_package(project, catalog, resource)?)
+            let (package, targets) = Self::legacy_uninstall_targets(catalog, resource)?;
+            self.ensure_resources_unreferenced(project, resource.scope, &targets)?;
+            Some(package)
         } else {
+            self.check_resource_references(project, resource)?;
             None
         };
         let run = || async {
@@ -779,12 +807,43 @@ impl LocalWorkspace {
         project: &str,
         resource: &NativeResource,
     ) -> Result<(), WorkspaceError> {
-        if resource.scope == NativeScope::Project {
-            return self.check_project_resource_references(project, resource);
+        self.ensure_resources_unreferenced(project, resource.scope, &[resource])
+    }
+
+    fn ensure_resources_unreferenced(
+        &self,
+        project: &str,
+        scope: NativeScope,
+        resources: &[&NativeResource],
+    ) -> Result<(), WorkspaceError> {
+        match self
+            .resource_references(project, scope, resources, 1)?
+            .first()
+        {
+            Some(NativeResourceUsage::ProjectDefault { .. }) => Err(conflict(
+                "resource is referenced by a saved project configuration",
+            )),
+            Some(NativeResourceUsage::Session { .. }) => Err(conflict(
+                "resource is referenced by a saved session configuration",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn resource_references(
+        &self,
+        project: &str,
+        scope: NativeScope,
+        resources: &[&NativeResource],
+        limit: usize,
+    ) -> Result<Vec<NativeResourceUsage>, WorkspaceError> {
+        let mut entries = Vec::new();
+        if scope == NativeScope::Project {
+            self.collect_project_references(project, resources, limit, &mut entries)?;
+            return Ok(entries);
         }
 
-        // Each project with a saved configuration has a service registry directory.
-        // Include archived sessions and projects whose root is currently unavailable.
+        // Saved references survive archival and an unavailable project root.
         let projects = self.inner.data.join("rpc/projects");
         plain_directory(&projects, false)?;
         for entry in std::fs::read_dir(projects).map_err(LocalError::from)? {
@@ -793,55 +852,82 @@ impl LocalWorkspace {
             if entry_type.is_symlink() {
                 return Err(invalid("project registry directory symlink rejected"));
             }
-            if !entry_type.is_dir() {
-                continue;
+            if entry_type.is_dir() {
+                let name = entry.file_name();
+                let id = name
+                    .to_str()
+                    .ok_or_else(|| invalid("invalid project registry identity"))?;
+                self.collect_project_references(id, resources, limit, &mut entries)?;
+                if entries.len() == limit {
+                    break;
+                }
             }
-            let name = entry.file_name();
-            let id = name
-                .to_str()
-                .ok_or_else(|| invalid("invalid project registry identity"))?;
-            self.check_project_resource_references(id, resource)?;
         }
-        Ok(())
+        Ok(entries)
     }
 
-    fn check_project_resource_references(
+    fn collect_project_references(
         &self,
         project: &str,
-        resource: &NativeResource,
+        resources: &[&NativeResource],
+        limit: usize,
+        entries: &mut Vec<NativeResourceUsage>,
     ) -> Result<(), WorkspaceError> {
         if let Some(intent) = self.read_project_resource_intent(project)? {
-            let reference = resource_reference(
-                project,
-                resource.scope,
-                resource.kind,
-                &resource.name,
-                &resource.facts,
-            )?;
-            if intent.target.main_package == reference
-                || intent.target.skills.contains(&reference)
-                || intent.target.extensions.contains(&reference)
-            {
-                return Err(conflict(
-                    "resource is referenced by a saved project configuration",
-                ));
+            for resource in resources {
+                let reference = resource_reference(
+                    project,
+                    resource.scope,
+                    resource.kind,
+                    &resource.name,
+                    &resource.facts,
+                )?;
+                if intent.target.main_package == reference
+                    || intent.target.skills.contains(&reference)
+                    || intent.target.extensions.contains(&reference)
+                {
+                    entries.push(NativeResourceUsage::ProjectDefault {
+                        project_id: project.into(),
+                    });
+                    break;
+                }
             }
+        }
+        if entries.len() == limit {
+            return Ok(());
         }
         let registry =
             Registry::load(self.registry_path(project)).map_err(LocalError::Initialization)?;
+        let references = |selection: &ResourceSelection| {
+            resources
+                .iter()
+                .any(|resource| selection_references(selection, resource))
+        };
         for entry in registry.entries() {
-            if let Some(saved) = registry.resource_configuration(&entry.session_id) {
-                if (saved.revision != 0 && selection_references(&saved.selection, resource))
-                    || saved.operations.iter().any(|operation| {
-                        matches!(
-                            operation.status,
-                            ResourceOperationStatus::Pending | ResourceOperationStatus::Blocked
-                        ) && selection_references(&operation.request.target, resource)
-                    })
-                {
-                    return Err(conflict(
-                        "resource is referenced by a saved session configuration",
-                    ));
+            let Some(configuration) = registry.resource_configuration(&entry.session_id) else {
+                continue;
+            };
+            let saved = configuration.revision != 0 && references(&configuration.selection);
+            let pending = configuration.operations.iter().any(|operation| {
+                matches!(
+                    operation.status,
+                    ResourceOperationStatus::Pending | ResourceOperationStatus::Blocked
+                ) && references(&operation.request.target)
+            });
+            if saved || pending {
+                entries.push(NativeResourceUsage::Session {
+                    project_id: project.into(),
+                    session_id: entry.session_id.clone(),
+                    title: entry
+                        .title
+                        .as_ref()
+                        .map(|title| title.chars().take(160).collect()),
+                    archived: registry.preferences(&entry.session_id).archived,
+                    saved,
+                    pending,
+                });
+                if entries.len() == limit {
+                    break;
                 }
             }
         }

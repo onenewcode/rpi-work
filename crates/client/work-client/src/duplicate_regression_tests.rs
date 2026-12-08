@@ -69,7 +69,7 @@ fn native_goal_events_use_the_host_entry_id_and_keep_other_custom_events_hidden(
     );
     assert_eq!(messages.len(), 1);
     assert_eq!(canonical_entry_id(&messages[0]), Some("goal-entry"));
-    assert!(projection.blocks.is_empty());
+    assert_eq!(projection.blocks, []);
     let mut saved = goal;
     saved["entryId"] = json!("goal-entry");
     reconcile_messages(&mut messages, &mut projection, vec![saved.clone()], false);
@@ -115,7 +115,7 @@ fn extension_events_with_equal_timestamps_reconcile_by_custom_type() {
     let saved = vec![saved_checkpoint, saved_goal];
     reconcile_messages(&mut messages, &mut projection, saved.clone(), false);
     assert_eq!(messages, saved);
-    assert!(projection.blocks.is_empty());
+    assert_eq!(projection.blocks, []);
 }
 
 #[test]

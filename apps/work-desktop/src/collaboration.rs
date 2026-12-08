@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle,
-    FontWeight, SharedString, Stateful, Task, Window, WindowHandle, div, prelude::*, px,
+    Focusable, FontWeight, SharedString, Stateful, Task, Window, WindowHandle, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use work_host::node_client::{self, DiscoveredNode};
@@ -41,10 +41,55 @@ pub(super) struct Panel {
     web_domain_input: Option<Entity<InputState>>,
     device_name_input: Option<Entity<InputState>>,
     login_code_required: Option<bool>,
-    authenticator_qr: Option<Qr>,
+    authenticator_setup: Option<AuthenticatorSetup>,
     enrollment_code: Option<Entity<InputState>>,
     login_code_task: Option<Task<()>>,
     enrollment_expiry: Option<Task<()>>,
+}
+
+struct AuthenticatorSetup {
+    qr: Qr,
+    uri: String,
+    key: String,
+    copied: Option<AuthenticatorField>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthenticatorField {
+    Key,
+    Uri,
+}
+
+impl AuthenticatorSetup {
+    fn new(uri: String) -> Result<Self, String> {
+        let invalid = "本机节点返回了无效的验证器配置";
+        let url = reqwest::Url::parse(&uri).map_err(|_| invalid)?;
+        let key = url
+            .query_pairs()
+            .find(|(name, _)| name == "secret")
+            .map(|(_, key)| key.into_owned())
+            .filter(|key| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|byte| matches!(byte, b'A'..=b'Z' | b'2'..=b'7'))
+            })
+            .ok_or(invalid)?;
+        let qr = Qr::encode(&uri).map_err(|_| "无法生成验证器二维码")?;
+        Ok(Self {
+            qr,
+            uri,
+            key,
+            copied: None,
+        })
+    }
+
+    fn value(&self, field: AuthenticatorField) -> &str {
+        match field {
+            AuthenticatorField::Key => &self.key,
+            AuthenticatorField::Uri => &self.uri,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -757,7 +802,7 @@ impl Shell {
         self.collaboration.web_domain_input = None;
         self.collaboration.device_name_input = None;
         self.collaboration.login_code_required = None;
-        self.collaboration.authenticator_qr = None;
+        self.collaboration.authenticator_setup = None;
         self.collaboration.enrollment_code = None;
         self.collaboration.login_code_task = None;
         self.collaboration.enrollment_expiry = None;
@@ -861,7 +906,31 @@ impl Shell {
         cx.notify();
     }
 
-    fn device_name_body(&self, cx: &Context<Self>) -> Div {
+    fn collaboration_input(
+        &self,
+        input: &Entity<InputState>,
+        disabled: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Input {
+        let palette = self.palette;
+        let focused = !disabled && input.read(cx).focus_handle(cx).is_focused(window);
+        Input::new(input)
+            .appearance(false)
+            .disabled(disabled)
+            .w_full()
+            .min_w_0()
+            .h(px(34.0))
+            .px_2()
+            .py_0()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(if focused { palette.info } else { palette.line })
+            .bg(if disabled { palette.subtle } else { palette.bg })
+            .text_size(px(13.0))
+    }
+
+    fn device_name_body(&self, window: &Window, cx: &Context<Self>) -> Div {
         let panel = &self.collaboration;
         let busy = self.sharing_status_pending();
         let changed = panel
@@ -875,7 +944,7 @@ impl Shell {
                 "Nearby devices will see the new name when they search again. Leave it blank to show the node address.",
             ), 13.0, self.palette.muted))
             .when_some(panel.device_name_input.as_ref(), |body, input| {
-                body.child(div().flex().min_w_0().child(Input::new(input).flex_1().min_w_0().disabled(busy)))
+                body.child(self.collaboration_input(input, busy, window, cx))
             })
             .when_some(panel.sharing_settings_result.as_ref(), |body, result| {
                 let (text, color) = match result {
@@ -1085,7 +1154,7 @@ impl Shell {
                     }
                     shell.collaboration.local = Some(sharing);
                     if login_code_required.is_some() {
-                        shell.collaboration.authenticator_qr = None;
+                        shell.collaboration.authenticator_setup = None;
                         shell.collaboration.enrollment_code = None;
                         shell.collaboration.enrollment_expiry = None;
                     }
@@ -1121,26 +1190,28 @@ impl Shell {
             return;
         };
         let issue = node.begin_two_factor_setup();
-        self.collaboration.authenticator_qr = None;
+        self.collaboration.authenticator_setup = None;
         self.collaboration.enrollment_expiry = None;
-        self.collaboration.enrollment_code = Some(cx.new(|cx| InputState::new(window, cx)));
+        let placeholder = self.tr("6 位验证码", "Six-digit code");
+        self.collaboration.enrollment_code =
+            Some(cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
         self.collaboration.sharing_settings_result = None;
         self.collaboration.login_code_task = Some(cx.spawn(async move |this, cx| {
             let result = issue
                 .await
                 .unwrap_or_else(|_| Err("无法绑定验证器".into()))
-                .and_then(|uri| Qr::encode(&uri).map_err(|_| "无法生成验证器二维码".into()));
+                .and_then(AuthenticatorSetup::new);
             let _ = this.update(cx, |shell, cx| {
                 shell.collaboration.login_code_task = None;
                 match result {
-                    Ok(qr) => {
-                        shell.collaboration.authenticator_qr = Some(qr);
+                    Ok(setup) => {
+                        shell.collaboration.authenticator_setup = Some(setup);
                         let timer = cx.background_executor().timer(Duration::from_secs(300));
                         shell.collaboration.enrollment_expiry =
                             Some(cx.spawn(async move |this, cx| {
                                 timer.await;
                                 let _ = this.update(cx, |shell, cx| {
-                                    shell.collaboration.authenticator_qr = None;
+                                    shell.collaboration.authenticator_setup = None;
                                     shell.collaboration.enrollment_code = None;
                                     cx.notify();
                                 });
@@ -1154,7 +1225,55 @@ impl Shell {
         cx.notify();
     }
 
-    fn sharing_password_body(&self, cx: &mut Context<Self>) -> Div {
+    fn authenticator_enrollment(
+        &self,
+        setup: &AuthenticatorSetup,
+        code_input: Input,
+        cx: &Context<Self>,
+    ) -> Div {
+        let copy_buttons = [
+            (
+                AuthenticatorField::Key,
+                "copy-authenticator-key",
+                self.tr("复制设置密钥", "Copy Setup Key"),
+            ),
+            (
+                AuthenticatorField::Uri,
+                "copy-authenticator-uri",
+                self.tr("复制配置链接", "Copy Setup URI"),
+            ),
+        ];
+        let controls = copy_buttons.map(|(field, id, label)| {
+            let label = if setup.copied == Some(field) {
+                self.tr("已复制", "Copied")
+            } else {
+                label
+            };
+            self.collaboration_button(id, label)
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    if let Some(setup) = shell.collaboration.authenticator_setup.as_mut() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            setup.value(field).to_owned(),
+                        ));
+                        setup.copied = Some(field);
+                        cx.notify();
+                    }
+                }))
+        });
+        let palette = self.palette;
+        div().flex().flex_wrap().items_center().justify_center().gap_4().p_3()
+            .rounded(px(8.0)).border_1().border_color(palette.line).bg(palette.side)
+            .child(div().w(px(256.0)).max_w_full().flex_none().child(setup.qr.element(px(256.0))))
+            .child(div().flex().flex_col().flex_1().min_w(px(180.0)).max_w_full().gap_2()
+                .child(self.text(self.tr(
+                    "在验证器中扫描二维码，或手动粘贴设置密钥。然后输入验证器显示的 6 位验证码并保存。",
+                    "Scan the QR code in your authenticator or paste the setup key manually. Then enter the six-digit code and save.",
+                ), 12.0, palette.muted))
+                .child(div().flex().flex_wrap().gap_2().children(controls))
+                .child(code_input))
+    }
+
+    fn sharing_password_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let panel = &self.collaboration;
         let busy = panel.local_pending.is_some();
@@ -1173,7 +1292,7 @@ impl Shell {
             });
         let requires_enrollment = self.login_code_change() == Some(true);
         let can_save = !busy
-            && (!requires_enrollment || panel.authenticator_qr.is_some())
+            && (!requires_enrollment || panel.authenticator_setup.is_some())
             && (!self.search.buffer.text.is_empty()
                 || changed
                 || self.login_code_change().is_some());
@@ -1204,24 +1323,28 @@ impl Shell {
             )
             .when_some(panel.login_code_required, |body, required| {
                 body.child(div().flex().flex_col().gap_2()
-                    .child(self.setting_choice("require-login-code", self.tr("启用两步验证（2FA）", "Enable Two-Factor Authentication"), required)
-                        .when(can_issue, |choice| choice.on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.collaboration.login_code_required = Some(!required);
-                            if shell.login_code_change() == Some(true) && shell.collaboration.authenticator_qr.is_none() {
-                                shell.begin_two_factor_setup(window, cx);
-                            }
-                            cx.notify();
-                        }))))
+                    .child(div().flex().items_center().justify_between().gap_2()
+                        .child(self.text(self.tr("两步验证（2FA）", "Two-Factor Authentication"), 13.0, palette.text))
+                        .child(
+                            self.setting_switch("require-login-code", required).flex_none()
+                                .when(!can_issue, |switch| switch.opacity(0.55).tab_stop(false))
+                                .when(can_issue, |switch| switch.on_click(cx.listener(move |shell, _, window, cx| {
+                                    shell.collaboration.login_code_required = Some(!required);
+                                    if shell.login_code_change() == Some(true) && shell.collaboration.authenticator_setup.is_none() {
+                                        shell.begin_two_factor_setup(window, cx);
+                                    }
+                                    cx.notify();
+                                }))),
+                        ))
                     .when(required, |group| group.child(self.text(self.tr(
                         "设备密码登录需输入验证器的动态验证码。WorkrPi 扫码授权照常使用。",
                         "Device password sign-in requires an authenticator code. WorkrPi QR authorization works as usual.",
                     ), 12.0, palette.muted)))
                     .when(requires_enrollment, |group| group
-                        .when_some(panel.authenticator_qr.as_ref().zip(panel.enrollment_code.as_ref()), |group, (qr, input)| group
-                            .child(qr.element(px(176.0)))
-                            .child(self.text(self.tr("用验证器扫描此码，输入当前 6 位验证码后保存。", "Scan this QR code in your authenticator, then enter its six-digit code and save."), 12.0, palette.muted))
-                            .child(Input::new(input).disabled(busy)))
-                        .when(panel.authenticator_qr.is_none(), |group| group.child(
+                        .when_some(panel.authenticator_setup.as_ref().zip(panel.enrollment_code.as_ref()), |group, (setup, input)| {
+                            group.child(self.authenticator_enrollment(setup, self.collaboration_input(input, busy, window, cx), cx))
+                        })
+                        .when(panel.authenticator_setup.is_none(), |group| group.child(
                             self.dialog_button("issue-login-code", self.tr("生成绑定二维码", "Generate Setup QR Code"), can_issue, false)
                                 .when(can_issue, |button| button.on_click(cx.listener(|shell, _, window, cx| shell.begin_two_factor_setup(window, cx)))))))
                 )
@@ -1234,7 +1357,7 @@ impl Shell {
                 };
                 body.child(div().flex().flex_col().gap_1().min_w_0()
                     .child(self.text(self.tr("Web 公网域名（可选）", "Public Web domain (optional)"), 13.0, palette.text))
-                    .child(Input::new(input).disabled(status.overridden || busy))
+                    .child(self.collaboration_input(input, status.overridden || busy, window, cx))
                     .child(self.text(guidance, 12.0, palette.muted)))
             })
             .when_some(panel.sharing_settings_result.as_ref(), |body, result| {
@@ -1258,25 +1381,29 @@ impl Shell {
     pub(super) fn collaboration_modal(
         &self,
         viewport: (f32, f32),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let (modal, scope) = self.collaboration.modal.as_ref()?;
-        let (title, body) = match modal {
+        let (id, title, body) = match modal {
             Modal::DeviceName => (
+                "collaboration-device-name",
                 self.tr("设备名称", "Device Name"),
-                self.device_name_body(cx),
+                self.device_name_body(window, cx),
             ),
             Modal::SharingPassword => (
+                "collaboration-sharing-password",
                 self.tr("共享密码与域名", "Shared Password and Domain"),
-                self.sharing_password_body(cx),
+                self.sharing_password_body(window, cx),
             ),
             Modal::Web => (
+                "collaboration-web-access",
                 self.tr("Web 访问", "Web Access"),
                 self.web_settings_body(cx),
             ),
         };
         Some(self.settings_modal(
-            ("collaboration-modal", title),
+            (id, title),
             scope,
             viewport,
             body,
@@ -2336,7 +2463,24 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_authorization_target, matches_node, web_domain_origin};
+    use super::{
+        AuthenticatorField, AuthenticatorSetup, app_authorization_target, matches_node,
+        web_domain_origin,
+    };
+
+    #[test]
+    fn manual_authenticator_setup_accepts_standard_and_older_uris() {
+        let key = "A".repeat(32);
+        for params in ["", "&algorithm=SHA1&digits=6&period=30"] {
+            let uri = format!(
+                "otpauth://totp/WorkrPi:Device%20login?secret={key}&issuer=WorkrPi{params}"
+            );
+            let setup = AuthenticatorSetup::new(uri.clone()).unwrap();
+            assert_eq!(setup.value(AuthenticatorField::Key), key);
+            assert_eq!(setup.value(AuthenticatorField::Uri), uri);
+        }
+        assert!(AuthenticatorSetup::new("otpauth://totp/WorkrPi?issuer=WorkrPi".into()).is_err());
+    }
 
     #[test]
     fn web_domain_field_accepts_a_bare_host_and_a_blank_reset() {

@@ -7,8 +7,8 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Theme, ThemeMode,
-    input::{Input, InputEvent, InputState},
+    Theme,
+    input::{Input, InputEvent, InputState, Position},
 };
 use sha2::{Digest, Sha256};
 use work_core::api::{PROJECT_TEXT_MAX_BYTES, ProjectFileSave};
@@ -107,14 +107,6 @@ impl Shell {
         if file.path != id.path {
             return;
         }
-        if Theme::global(cx).is_dark() != self.dark {
-            let mode = if self.dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            Theme::change(mode, None, cx);
-        }
         let sequence = self.files.sequence;
         if let Some(document) = self.files.documents.get_mut(&id) {
             if document.sequence == sequence {
@@ -174,6 +166,37 @@ impl Shell {
                 outline: None,
             },
         );
+    }
+
+    pub(in crate::shell) fn reveal_source_line(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.result.is_none() {
+            return;
+        }
+        let Some(line) = self.files.source_line.take() else {
+            return;
+        };
+        let sequence = self.files.sequence;
+        // The editor needs one layout pass before it can scroll to the cursor.
+        cx.on_next_frame(window, move |shell, window, cx| {
+            if shell.files.sequence != sequence
+                || !(shell.desktop_inspector_open()
+                    || shell.overlay == Some(super::Overlay::Inspector))
+            {
+                return;
+            }
+            let Some((document, _)) = shell.active_document() else {
+                return;
+            };
+            let last_line = document.value.bytes().filter(|byte| *byte == b'\n').count() as u32;
+            let position = Position::new(line.saturating_sub(1).min(last_line), 0);
+            document.input.update(cx, |input, cx| {
+                input.set_cursor_position(position, window, cx);
+            });
+        });
     }
 
     pub(super) fn retained_source(&mut self) -> Option<Contents> {

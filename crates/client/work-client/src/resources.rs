@@ -207,6 +207,22 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn native_resource_references(
+        &self,
+        project: &str,
+        reference: &str,
+    ) -> Result<work_core::api::NativeResourceReferences, ClientError> {
+        match self {
+            Self::Remote(client) => client.native_resource_references(project, reference).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_resource_references(project, reference)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     pub async fn native_project_resources(
         &self,
         project: &str,
@@ -352,6 +368,17 @@ impl WorkClient {
         self.get(&format!("api/v1/projects/{project}/native-resources"))
             .await
     }
+    pub async fn native_resource_references(
+        &self,
+        project: &str,
+        reference: &str,
+    ) -> Result<work_core::api::NativeResourceReferences, ClientError> {
+        self.get(&format!(
+            "api/v1/projects/{project}/native-resources/{reference}/references"
+        ))
+        .await
+    }
+
     pub async fn native_project_resources(
         &self,
         project: &str,

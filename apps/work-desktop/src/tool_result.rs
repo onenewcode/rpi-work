@@ -6,7 +6,9 @@ use gpui::Div;
 use serde_json::Value;
 use work_viewmodel::conversation::{tool_display, transcript_view::ToolView};
 
-use super::{Shell, codemode_output, message_attachments, tool_preview::ToolDiff};
+use super::{
+    Shell, codemode_output, message_attachments, tool_files::CapturedFile, tool_preview::ToolDiff,
+};
 
 type Renderer = fn(&Shell, &str) -> Option<Div>;
 
@@ -68,6 +70,37 @@ impl<'a> ToolResult<'a> {
             diff: observed_diff.or_else(|| ToolDiff::requested(name, arguments)),
             renderer,
         }
+    }
+
+    pub(super) fn captured_file(
+        &self,
+        block: &ToolView,
+        history: &[Value],
+    ) -> Option<CapturedFile> {
+        if block.status != "completed" {
+            return None;
+        }
+        if !self.image_result {
+            return Some(CapturedFile::Text(self.text.to_string()));
+        }
+        self.live_images
+            .iter()
+            .chain(
+                block
+                    .attachments
+                    .iter()
+                    .filter_map(|reference| reference.get(history)),
+            )
+            .filter(|image| work_core::api::events::has_image_content(image))
+            .find_map(|image| {
+                let mime = image["mimeType"]
+                    .as_str()
+                    .or_else(|| image["mediaType"].as_str())?;
+                Some(CapturedFile::Image {
+                    mime: mime.to_owned(),
+                    data: image["data"].as_str()?.to_owned(),
+                })
+            })
     }
 
     pub(super) fn prefers_open(&self) -> bool {

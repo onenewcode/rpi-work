@@ -85,6 +85,8 @@ pub(crate) mod startup;
 mod static_html;
 #[path = "text_selection.rs"]
 mod text_selection;
+#[path = "tool_files.rs"]
+mod tool_files;
 #[path = "tool_preview.rs"]
 mod tool_preview;
 #[path = "tool_result.rs"]
@@ -1038,14 +1040,15 @@ impl Shell {
     }
 
     fn rebind_session(&mut self, cx: &mut Context<Self>) {
-        self.start_session_clock(cx);
         self.earlier_history.cancel_read();
         self.slash_catalog = composer_commands::SessionCatalog::default();
         self.btw = btw::Panel::default();
         self.queue.select();
         self.composer_config.reset_session();
         self.frame = None;
-        self.run_timing = session_context::RunTiming::default();
+        if self.session.is_none() || self.session != self.transcript_session {
+            self.run_timing = session_context::RunTiming::default();
+        }
         self.turn_timings = turn_timing::TurnTimings::default();
         self.tool_timings = tool_timing::ToolTimings::default();
         self.load_error = None;
@@ -1097,8 +1100,11 @@ impl Shell {
                                     shell.frame = None;
                                     shell.slash_catalog =
                                         composer_commands::SessionCatalog::default();
-                                    shell.run_timing = session_context::RunTiming::default();
                                     shell.tool_timings = tool_timing::ToolTimings::default();
+                                    shell.tool_timings.refresh_elapsed(
+                                        shell.run_timing.running_duration().is_some(),
+                                        cx,
+                                    );
                                     shell.composer_config.close_menu();
                                     shell.composer_config.reset_observation();
                                     shell.session_context.clear_observation();
@@ -1161,10 +1167,9 @@ impl Shell {
         if frame.event == "agent_start" {
             self.dismissed_conversation_error = None;
         }
-        if frame.event == "agent_start" && self.run_timing.running_duration().is_none() {
+        if self.run_timing.observe(&frame) {
             self.turn_timings.start(&self.rows);
         }
-        self.run_timing.observe(&frame.event, frame.observed_at);
         self.tool_timings.observe(&frame);
         self.tool_timings
             .refresh_elapsed(self.run_timing.running_duration().is_some(), cx);
@@ -1266,7 +1271,17 @@ impl Shell {
         let refresh_usage = final_access
             || matches!(frame.event.as_str(), "agent_start" | "turn_end")
             || frame.compaction_active == Some(false);
+        let refresh_turn_timing = final_access || frame.event == "agent_settled";
+        let read_compaction = frame.compaction_active == Some(false)
+            || (final_access || frame.event == "agent_settled")
+                && frame.projection.phase == RunPhase::Settled(SettlementOutcome::Compacted);
         self.frame = Some(frame);
+        if read_compaction {
+            self.refresh_compaction_details(cx);
+        }
+        if refresh_turn_timing {
+            self.refresh_turn_timings(cx);
+        }
         if refresh_usage {
             self.refresh_session_usage(cx);
         }
@@ -3261,19 +3276,27 @@ impl Shell {
         let reading_layout = self.transcript_search_layout(reading_layout, cx);
         let active_find_row = self.transcript_search.active_row();
         let has_messages = !rows.is_empty();
-        let progress_label = (!browsing).then(|| self.reply_progress()).flatten();
+        let compacting = !browsing && self.session_is_compacting();
+        let compaction_label = self.tr("正在压缩消息…", "Compacting messages…");
+        let progress_label = if compacting {
+            Some(compaction_label)
+        } else {
+            (!browsing).then(|| self.reply_progress()).flatten()
+        };
         let grouped_activity = !self.preferences.expand_tool_activity
             && matches!(rows.last(), Some(Row::Activity { .. }));
-        let inline_progress = progress_label.filter(|_| !self.preferences.expand_tool_activity);
+        let inline_progress =
+            progress_label.filter(|_| !compacting && !self.preferences.expand_tool_activity);
         let running_tool_visible = self.tool_timings.any_running()
             && rows.iter().rev().take_while(|row| !row.starts_turn()).any(|row| {
                 matches!(row, Row::Activity { items, .. } if items.iter().any(|item| {
                     matches!(item, ActivityItem::Tool { block, .. } if matches!(
-                        self.tool_timings.get(&block.id), Some(tool_timing::ToolTiming::Running(_))
+                        self.tool_timings.get(&block.id), Some(tool_timing::ToolTiming::Running(Some(_)))
                     ))
                 }))
             });
-        let footer_progress = progress_label.filter(|_| !grouped_activity && !running_tool_visible);
+        let footer_progress =
+            progress_label.filter(|_| compacting || !grouped_activity && !running_tool_visible);
         let streaming_reply = self.frame.as_ref().is_some_and(|frame| {
             frame.projection.phase == RunPhase::Text
                 && matches!(rows.last(), Some(Row::Assistant { source, .. }) if !source.trim().is_empty())
@@ -3628,8 +3651,24 @@ impl Shell {
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
+                                    .gap_2()
                                     .px(px(4.0))
-                                    .child(self.reply_wait_indicator(label, !streaming_reply)),
+                                    .child(self.reply_wait_indicator(
+                                        label,
+                                        compacting || !streaming_reply,
+                                    ))
+                                    .when(compacting, |row| {
+                                        row.child(self.text(
+                                            label,
+                                            self.preferences.activity_size(),
+                                            palette.muted,
+                                        ))
+                                    })
+                                    .children(self.run_timing.running_duration().map(|elapsed| {
+                                        self.live_activity_detail(
+                                            session_context::format_run_duration(elapsed),
+                                        )
+                                    })),
                             )
                         })
                         .when(
@@ -3821,21 +3860,19 @@ impl Shell {
         self.navigation_tooltip(slot, label)
     }
 
-    fn activity_progress_dot(&self, label: &'static str, animate: bool) -> gpui::Stateful<Div> {
-        let dot = div().size(px(6.0)).rounded_full().bg(self.palette.success);
-        let dot = if animate {
-            dot.with_animation(
-                "activity-breathing",
+    fn activity_progress_dot(&self, label: &'static str) -> gpui::Stateful<Div> {
+        let dot = div()
+            .size(px(6.0))
+            .rounded_full()
+            .bg(self.palette.success)
+            .with_animation(
+                "activity-progress-fade",
                 Animation::new(Duration::from_millis(1500)).repeat(),
                 |dot, phase| {
                     let pulse = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
-                    dot.size(px(5.0 + 3.0 * pulse)).opacity(0.35 + 0.65 * pulse)
+                    dot.opacity(0.35 + 0.65 * pulse)
                 },
-            )
-            .into_any_element()
-        } else {
-            dot.into_any_element()
-        };
+            );
         self.navigation_tooltip(
             div()
                 .id("activity-progress")
@@ -3852,7 +3889,7 @@ impl Shell {
     fn run_progress_text(&self) -> String {
         self.run_timing
             .running_duration()
-            .map_or_else(|| "—".into(), tool_timing::format_elapsed)
+            .map_or_else(|| "—".into(), session_context::format_run_duration)
     }
 
     fn live_activity_detail(&self, detail: String) -> Div {
@@ -4092,7 +4129,7 @@ impl Shell {
                     )
                     .when_some(progress, |button, label| {
                         button
-                            .child(self.activity_progress_dot(label, true))
+                            .child(self.activity_progress_dot(label))
                             .child(self.live_activity_detail(self.run_progress_text()))
                     })
                     .children(self.activity_duration(duration.filter(|_| !open))),
@@ -4153,49 +4190,58 @@ impl Shell {
         let status = ["failed", "cancelled", "unknown"]
             .into_iter()
             .find(|status| tools.iter().any(|tool| tool.status == *status));
-        type ToolCategory<'a> = (fn(&str) -> bool, &'static str, &'a str);
-        let categories: [ToolCategory<'_>; 5] = [
-            (
-                tool_display::is_read,
-                "folder",
-                self.tr("读取文件", "Read files"),
-            ),
-            (
-                tool_display::is_list,
-                "folder",
-                self.tr("列出文件", "List files"),
-            ),
-            (tool_display::is_search, "search", self.tr("搜索", "Search")),
-            (
-                tool_display::is_shell,
-                "terminal-square",
-                self.tr("运行命令", "Run command"),
-            ),
+        type ToolCategory = (fn(&str) -> bool, &'static str);
+        let categories: [ToolCategory; 5] = [
+            (tool_display::is_shell, self.tr("运行命令", "Run commands")),
+            (tool_display::is_search, self.tr("搜索", "Search")),
+            (tool_display::is_read, self.tr("读取文件", "Read files")),
+            (tool_display::is_list, self.tr("列出文件", "List files")),
             (
                 tool_display::is_file_change,
-                "pencil",
                 self.tr("编辑文件", "Edit files"),
             ),
         ];
-        let mut categories = categories
-            .into_iter()
-            .filter(|(matches, _, _)| tools.iter().any(|tool| matches(&tool.name)))
-            .peekable();
-        let shape = categories
-            .peek()
-            .map_or("list-checks", |(_, shape, _)| *shape);
-        let label = if categories.peek().is_some() {
-            categories
-                .map(|(_, _, label)| label)
-                .collect::<Vec<_>>()
-                .join(" · ")
-        } else {
-            let count = tools.len();
-            match count {
-                1 => self.tr("1 次工具调用", "1 tool call").to_owned(),
-                _ => format!("{count} {}", self.tr("次工具调用", "tool calls")),
+        let mut counts = [0; 5];
+        for tool in &tools {
+            if let Some(index) = categories
+                .iter()
+                .position(|(matches, _)| matches(&tool.name))
+            {
+                counts[index] += 1;
             }
+        }
+        let mut ranked: Vec<_> = categories
+            .iter()
+            .zip(counts)
+            .filter_map(|((_, label), count)| (count != 0).then_some((*label, count)))
+            .collect();
+        ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let times = self.tr("次", "");
+        let label = if ranked.is_empty() {
+            match tools.len() {
+                1 => self.tr("1 次工具调用", "1 tool call").to_owned(),
+                count => format!("{count} {}", self.tr("次工具调用", "tool calls")),
+            }
+        } else {
+            let shown = ranked.iter().take(2);
+            let remaining = tools.len() - shown.clone().map(|(_, count)| count).sum::<usize>();
+            let mut summary = shown
+                .map(|(label, count)| {
+                    if times.is_empty() {
+                        format!("{label} ×{count}")
+                    } else {
+                        format!("{label} {count} {times}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if remaining != 0 {
+                summary.push_str(&format!(" +{remaining}"));
+            }
+            summary
         };
+        let running = progress.and(self.run_timing.running_duration());
+        let elapsed = running.or(duration);
         div()
             .id(SharedString::from(key.to_owned()))
             .w_full()
@@ -4206,13 +4252,50 @@ impl Shell {
             .gap_1()
             .child(
                 self.activity_disclosure("activity-summary", key, open, cx)
-                    .child(icon(shape, 14.0, palette.muted).flex_none())
+                    .w_full()
+                    .px_2()
+                    .child(icon("layers", 14.0, palette.muted).flex_none())
                     .child(
                         self.text(label, self.preferences.activity_size(), palette.muted)
+                            .flex_1()
                             .min_w_0()
                             .line_clamp(1)
                             .truncate(),
                     )
+                    .when_some(status, |button, status| {
+                        button.child(self.tool_state_icon(status, false))
+                    })
+                    .when_some(progress, |button, label| {
+                        let label = if tools.iter().any(|tool| tool.status == "running") {
+                            self.tr("工具运行中", "Tool running")
+                        } else {
+                            label
+                        };
+                        button.child(self.activity_progress_dot(label))
+                    })
+                    .when_some(elapsed, |button, elapsed| {
+                        let label = if running.is_some() {
+                            self.tr("本轮实时耗时", "Current turn elapsed time")
+                        } else {
+                            self.tr("整轮耗时", "Total turn duration")
+                        };
+                        let time = div()
+                            .id("activity-elapsed")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(running.is_none(), |row| {
+                                row.child(icon("clock", 13.0, palette.muted))
+                            })
+                            .child(
+                                self.live_activity_detail(session_context::format_run_duration(
+                                    elapsed,
+                                ))
+                                .flex_none(),
+                            );
+                        button.child(self.navigation_tooltip(time, label))
+                    })
                     .child(
                         icon(
                             if open {
@@ -4224,24 +4307,7 @@ impl Shell {
                             palette.muted,
                         )
                         .flex_none(),
-                    )
-                    .when_some(progress, |button, label| {
-                        let label = if tools.iter().any(|tool| tool.status == "running") {
-                            self.tr("工具运行中", "Tool running")
-                        } else {
-                            label
-                        };
-                        button
-                            .child(self.activity_progress_dot(label, false))
-                            .child(
-                                self.live_activity_detail(self.run_progress_text())
-                                    .flex_none(),
-                            )
-                    })
-                    .when_some(status, |button, status| {
-                        button.child(self.tool_state_icon(status, false))
-                    })
-                    .children(self.activity_duration(duration.filter(|_| !open))),
+                    ),
             )
             .when(open, |group| {
                 group.child(
@@ -4282,12 +4348,35 @@ impl Shell {
         } = block;
         let shell_tool = tool_display::is_shell(name);
         let read_tool = tool_display::is_read(name);
+        let action = match tool_display::icon(name) {
+            "terminal" => self.tr("运行", "Run"),
+            "file" => self.tr("读取", "Read"),
+            "edit" => self.tr("修改", "Change"),
+            "search" if tool_display::is_list(name) => self.tr("列出", "List"),
+            "search" => self.tr("搜索", "Search"),
+            "globe" => self.tr("查看网页", "Fetch"),
+            _ => name.as_str(),
+        };
         let context = self.user_history.context.as_deref();
         let history = context.map_or(&self.transcript_history, |page| &page.messages);
         let arguments = block.display_arguments(history);
         let arguments = arguments.as_ref();
         let target = tool_display::target(name, arguments);
         let result = tool_result::ToolResult::present(block, history, arguments);
+        let file = tool_files::FileLocation::from_call(name, arguments);
+        let file_button = file.as_ref().and_then(|file| {
+            self.tool_file_button(
+                "tool-file-link",
+                file,
+                || {
+                    read_tool
+                        .then(|| result.captured_file(block, history))
+                        .flatten()
+                },
+                cx,
+            )
+        });
+        let has_file_button = file_button.is_some();
         let open =
             self.reading
                 .is_open(self.session, key, group.is_none() || result.prefers_open());
@@ -4301,7 +4390,7 @@ impl Shell {
         let has_output = !result.text.trim().is_empty() || has_attachments;
         let elapsed = timing
             .and_then(|timing| timing.duration(Instant::now()))
-            .map(tool_timing::format_elapsed);
+            .map(session_context::format_run_duration);
         let empty_result = !running && matches!(*status, "completed" | "failed") && !has_output;
         let has_raw_arguments = !matches!(arguments.trim(), "" | "{}");
         let expandable = has_output || empty_result || result.diff.is_some() || has_raw_arguments;
@@ -4317,9 +4406,16 @@ impl Shell {
             ..
         } = result;
         let result_text = text.as_ref();
+        let label = self.navigation_tooltip(
+            self.text(action.to_owned(), size, palette.text)
+                .id("tool-action")
+                .line_clamp(1)
+                .truncate(),
+            name.clone(),
+        );
         let detail = (open && expandable).then(|| {
             let arguments_key = format!("{key}/arguments");
-            let fold_arguments = diff.is_some() || has_structured;
+            let fold_arguments = diff.is_some() || has_structured || has_file_button;
             let show_arguments =
                 !fold_arguments || self.reading.is_open(self.session, &arguments_key, false);
             let (primary, other) = if show_arguments {
@@ -4334,7 +4430,9 @@ impl Shell {
                 rich_text::ToolSyntax::Output
             };
             let output_syntax = if read_tool {
-                rich_text::ToolSyntax::File(primary.as_deref().unwrap_or(&target))
+                rich_text::ToolSyntax::File(
+                    file.as_ref().map_or(target.as_str(), |file| &file.path),
+                )
             } else {
                 rich_text::ToolSyntax::Output
             };
@@ -4457,14 +4555,46 @@ impl Shell {
                                 result.pt(px(6.0)).border_t_1().border_color(palette.line)
                             })
                             .when(!image_result && !has_structured, |result| {
-                                result.child(self.text(
-                                    if has_output {
-                                        self.tr("输出", "Output")
-                                    } else {
-                                        self.tr("无输出", "No output")
-                                    },
-                                    size - 2.0,
-                                    palette.muted,
+                                result.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(self.text(
+                                            if !has_output {
+                                                self.tr("无输出", "No output")
+                                            } else if read_tool && *status == "completed" {
+                                                self.tr("读取结果", "Captured File Content")
+                                            } else if tool_display::is_search(name) {
+                                                self.tr("搜索结果", "Search Results")
+                                            } else {
+                                                self.tr("输出", "Output")
+                                            },
+                                            size - 2.0,
+                                            palette.muted,
+                                        ))
+                                        .when(!result_text.trim().is_empty(), |heading| {
+                                            heading.child(div().id("tool-output-copy").child(
+                                                rich_text::CopyCode {
+                                                    code: SharedString::from(
+                                                        result_text.to_owned(),
+                                                    ),
+                                                    label: self.tr("复制输出", "Copy Output"),
+                                                    keyboard: self.navigation_keyboard_enabled()
+                                                        && self.overlay.is_none(),
+                                                    palette: *palette,
+                                                },
+                                            ))
+                                        }),
+                                )
+                            })
+                            .when(*status == "completed", |result| {
+                                result.children(self.grep_file_links(
+                                    name,
+                                    arguments,
+                                    result_text,
+                                    cx,
                                 ))
                             })
                             .when(has_attachments, |result| {
@@ -4472,7 +4602,9 @@ impl Shell {
                                     history,
                                     attachments,
                                     live_images,
-                                    read_tool.then(|| primary.as_deref().unwrap_or(&target)),
+                                    read_tool.then(|| {
+                                        file.as_ref().map_or(target.as_str(), |file| &file.path)
+                                    }),
                                     READING_WIDTH,
                                 ))
                             })
@@ -4529,17 +4661,17 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(
-                                self.text(name.clone(), 13.0, palette.text)
-                                    .flex_none()
+                                div()
+                                    .min_w_0()
                                     .max_w(if target.is_empty() {
                                         relative(1.0)
                                     } else {
                                         relative(0.6)
                                     })
-                                    .line_clamp(1)
-                                    .truncate(),
+                                    .child(label),
                             )
-                            .when(!target.is_empty(), |row| {
+                            .children(file_button.map(|link| link.flex_1()))
+                            .when(!has_file_button && !target.is_empty(), |row| {
                                 row.child(
                                     self.text(target, 12.0, palette.muted)
                                         .flex_1()
@@ -4615,6 +4747,11 @@ impl Shell {
         let palette = self.palette;
         let compact = width < 570.0;
         let (context, metrics, source) = self.composer_usage();
+        let partial = if matches!(source, session_context::UsageSource::LoadedMessages) {
+            "≥"
+        } else {
+            ""
+        };
         let source = match source {
             session_context::UsageSource::Runtime => {
                 self.tr("会话累计 Token", "Total session tokens")
@@ -4645,30 +4782,22 @@ impl Shell {
                 metrics.writes.filter(|value| *value > 0.0),
             ),
         ];
-        let elapsed = self.run_timing.elapsed();
-        let session_total = self.session_total_time();
-        let duration_label = self.tr("最近一轮耗时", "Duration of the latest turn");
-        let total_label = self.tr(
-            "会话总时间（创建至今）",
-            "Total session time (since creation)",
-        );
-        let clock_tooltip = elapsed.as_ref().map_or_else(
-            || total_label.to_owned(),
-            |elapsed| format!("{total_label}\n{duration_label} {elapsed}"),
-        );
+        let turn_duration = self.turn_duration_metric();
         let context_label = self.tr("查看会话上下文", "View Session Context");
+        let compaction = if self.session_is_compacting() {
+            Some(self.tr("正在压缩消息…", "Compacting messages…"))
+        } else if self.has_compaction_details() {
+            Some(self.tr("压缩详情", "Compaction details"))
+        } else {
+            None
+        };
         let measured = self.last_measured_context();
         let usage_detail = if compact && self.session.is_some() {
             usage
                 .iter()
                 .filter_map(|(_, label, value)| {
-                    Some(format!("{label} {}", grouped(Some((*value)?))))
+                    Some(format!("{label} {partial}{}", grouped(Some((*value)?))))
                 })
-                .chain(
-                    elapsed
-                        .as_ref()
-                        .map(|value| format!("{duration_label} {value}")),
-                )
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
@@ -4690,8 +4819,8 @@ impl Shell {
                     let exact = grouped(value);
                     Some(self.composer_metric(
                         shape,
-                        tokens(value),
-                        format!("{label} {exact} · {source}"),
+                        format!("{partial}{}", tokens(value)),
+                        format!("{label} {partial}{exact} · {source}"),
                     ))
                 }))
             })
@@ -4762,6 +4891,14 @@ impl Shell {
                         cx,
                     )),
             )
+            .when_some(compaction, |row, label| {
+                row.child(self.button("open-compaction-details", "")
+                    .h(px(24.0)).px_1().tab_index(0)
+                    .tab_stop(self.navigation_keyboard_enabled() && self.overlay.is_none())
+                    .focus(|button| button.bg(palette.hover))
+                    .child(self.text(label, 11.0, palette.muted))
+                    .on_click(cx.listener(|shell, _, window, cx| shell.open_session_context(window, cx))))
+            })
             .when_some(status, |row, (label, detail)| {
                 let tooltip = if draft_save_failed && detail != save_error {
                     format!("{detail}\n{save_error}")
@@ -4783,13 +4920,8 @@ impl Shell {
                     ),
                 )
             })
-            .when(!compact, |row| {
-                row.when_some(elapsed, |row, elapsed| {
-                    row.child(self.composer_metric("timer", elapsed, duration_label))
-                })
-            })
-            .when_some(session_total, |row, session_total| {
-                row.child(self.composer_metric("clock", session_total, clock_tooltip))
+            .when_some(turn_duration, |row, (elapsed, label)| {
+                row.child(self.composer_metric("timer", elapsed, label))
             })
     }
 
@@ -4979,9 +5111,6 @@ impl Shell {
         let status = if stopping {
             let label = self.tr("正在停止…", "Stopping…");
             Some((label, status.unwrap_or(label)))
-        } else if action.is_none() && !checking && self.session_is_compacting() {
-            Some((self.tr("正在压缩上下文…", "Compacting context…"),
-                self.tr("节点正在压缩会话上下文。压缩结束后会刷新上下文用量。", "The node is compacting the conversation. Context usage updates when compaction finishes.")))
         } else {
             status.map(|detail| (detail.lines().next().unwrap_or(detail), detail))
         };
@@ -5215,7 +5344,17 @@ impl Render for Shell {
         self.reconcile_plugin_surfaces();
         self.desktop_plugins.begin_frame();
         self.apply_appearance(window.appearance(), false);
+        use gpui_component::{Theme, ThemeMode};
+        if Theme::global(cx).is_dark() != self.dark {
+            let mode = if self.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            Theme::change(mode, None, cx);
+        }
         self.sync_source_editor(window, cx);
+        self.reveal_source_line(window, cx);
         self.sync_file_preview(cx);
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);

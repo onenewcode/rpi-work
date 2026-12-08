@@ -591,6 +591,9 @@ async fn perform(
         ),
         ("GET", ["native-resources"]) => json!(w.native_global_catalog().await?),
         ("GET", ["projects", id, "native-resources"]) => json!(w.native_catalog(id).await?),
+        ("GET", ["projects", id, "native-resources", reference, "references"]) => {
+            json!(w.native_resource_references(id, reference).await?)
+        }
         ("GET", ["projects", id, "native-resource-config"]) => {
             json!(w.native_project_resources(id).await?)
         }
