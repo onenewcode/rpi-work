@@ -1147,7 +1147,8 @@ impl Shell {
         }
         self.run_timing.observe(&frame.event, frame.observed_at);
         self.tool_timings.observe(&frame);
-        self.tool_timings.refresh_elapsed(cx);
+        self.tool_timings
+            .refresh_elapsed(self.run_timing.running_duration().is_some(), cx);
         if self.preferences.notify_finish
             && frame.event == "agent_settled"
             && !self
@@ -3787,8 +3788,21 @@ impl Shell {
         self.navigation_tooltip(slot, label)
     }
 
-    fn activity_progress_dot(&self, label: &'static str) -> gpui::Stateful<Div> {
-        let color = self.palette.success;
+    fn activity_progress_dot(&self, label: &'static str, animate: bool) -> gpui::Stateful<Div> {
+        let dot = div().size(px(6.0)).rounded_full().bg(self.palette.success);
+        let dot = if animate {
+            dot.with_animation(
+                "activity-breathing",
+                Animation::new(Duration::from_millis(1500)).repeat(),
+                |dot, phase| {
+                    let pulse = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
+                    dot.size(px(5.0 + 3.0 * pulse)).opacity(0.35 + 0.65 * pulse)
+                },
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        };
         self.navigation_tooltip(
             div()
                 .id("activity-progress")
@@ -3797,14 +3811,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().rounded_full().bg(color).with_animation(
-                    "activity-breathing",
-                    Animation::new(Duration::from_millis(1500)).repeat(),
-                    |dot, phase| {
-                        let pulse = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
-                        dot.size(px(5.0 + 3.0 * pulse)).opacity(0.35 + 0.65 * pulse)
-                    },
-                )),
+                .child(dot),
             label,
         )
     }
@@ -3986,7 +3993,7 @@ impl Shell {
                     )
                     .when_some(progress, |button, label| {
                         button
-                            .child(self.activity_progress_dot(label))
+                            .child(self.activity_progress_dot(label, true))
                             .child(self.live_activity_detail(self.run_progress_text()))
                     })
                     .children(self.activity_duration(duration.filter(|_| !open))),
@@ -4120,33 +4127,17 @@ impl Shell {
                         .flex_none(),
                     )
                     .when_some(progress, |button, label| {
-                        let running = tools
-                            .iter()
-                            .filter(|tool| tool.status == "running")
-                            .map(|tool| (tool.id.as_str(), tool.name.as_str()));
-                        let (indicator, detail) = if running.clone().next().is_some() {
-                            let animate = !open
-                                && running.clone().any(|(id, _)| {
-                                    matches!(
-                                        self.tool_timings.get(id),
-                                        Some(tool_timing::ToolTiming::Running(_))
-                                    )
-                                });
-                            let indicator = if animate {
-                                self.tool_state_icon("running", true)
-                            } else {
-                                self.activity_progress_dot(self.tr("工具运行中", "Tool running"))
-                            };
-                            (
-                                indicator,
-                                self.tool_timings.running_detail(running, Instant::now()),
-                            )
+                        let label = if tools.iter().any(|tool| tool.status == "running") {
+                            self.tr("工具运行中", "Tool running")
                         } else {
-                            (self.activity_progress_dot(label), self.run_progress_text())
+                            label
                         };
                         button
-                            .child(indicator)
-                            .child(self.live_activity_detail(detail))
+                            .child(self.activity_progress_dot(label, false))
+                            .child(
+                                self.live_activity_detail(self.run_progress_text())
+                                    .flex_none(),
+                            )
                     })
                     .when_some(status, |button, status| {
                         button.child(self.tool_state_icon(status, false))
