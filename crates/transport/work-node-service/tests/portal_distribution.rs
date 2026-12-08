@@ -2,7 +2,9 @@
 //! any accidental install/host launch a test failure; no public network is needed.
 use std::sync::Arc;
 use work_client::{LocalWorkspace, WorkClient, WorkspaceClient};
-use work_core::api::{NativeScope, NodeApi, NodeErrorKind, PortalInstall, PortalQuery};
+use work_core::api::{
+    NativeScope, NodeApi, NodeErrorKind, PortalDownloadCancel, PortalInstall, PortalQuery,
+};
 use work_node_service::{HttpServer, ServerConfig};
 
 fn request() -> PortalInstall {
@@ -59,6 +61,18 @@ async fn check_http_admission(base: &str, project: &str) {
         .build()
         .unwrap();
     let url = format!("{base}/api/v1/projects/{project}/portal/install");
+    let download_url = format!("{base}/api/v1/portal/downloads/{}", "a".repeat(64));
+    let cancel_url = format!("{download_url}/cancel");
+    assert_eq!(
+        raw.post(&cancel_url)
+            .header("x-rpi-web", "1")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
     assert_eq!(
         raw.post(&url)
             .header("x-rpi-web", "1")
@@ -119,6 +133,40 @@ async fn check_http_admission(base: &str, project: &str) {
             .status(),
         400
     );
+    let invalid = serde_json::json!({"project":project,"request":request()});
+    let mut forged = invalid.clone();
+    forged["principal"] = serde_json::json!("local");
+    for (payload, diagnostic) in [
+        (forged, "invalid typed resource request"),
+        (invalid, "explicit trust authorization is required"),
+    ] {
+        let rejected = raw
+            .post(&download_url)
+            .header("x-rpi-web", "1")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400);
+        let error: serde_json::Value = rejected.json().await.unwrap();
+        assert!(
+            error["error"].as_str().unwrap().contains(diagnostic),
+            "{error}"
+        );
+    }
+    let cancelled: PortalDownloadCancel = raw
+        .post(&cancel_url)
+        .header("x-rpi-web", "1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled, PortalDownloadCancel::Missing);
 }
 #[tokio::test]
 async fn portal_ports_share_owner_and_fail_closed_before_network_or_native_execution() {

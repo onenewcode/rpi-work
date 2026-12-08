@@ -3,10 +3,18 @@
 use std::collections::HashMap;
 
 use axum::http::StatusCode;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use work_node_api::api::{PortalApi, PortalQuery};
+use work_node_api::api::{PortalApi, PortalInstall, PortalQuery};
 
 use super::{ApiError, typed_body};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadRequest {
+    project: Option<String>,
+    request: PortalInstall,
+}
 
 pub(super) async fn dispatch<P: PortalApi>(
     portal: &P,
@@ -14,6 +22,7 @@ pub(super) async fn dispatch<P: PortalApi>(
     path: &[&str],
     query: &HashMap<String, String>,
     body: &Value,
+    principal: Option<&str>,
 ) -> Result<Option<Value>, ApiError>
 where
     ApiError: From<P::Error>,
@@ -24,9 +33,30 @@ where
         ("POST", ["projects", project, "portal", "install"]) => {
             json!(portal.install(Some(project), typed_body(body)?).await?)
         }
+        ("POST", ["portal", "downloads", download]) => {
+            let request: DownloadRequest = typed_body(body)?;
+            let principal = require_principal(principal)?;
+            json!(
+                portal
+                    .start_download(
+                        request.project.as_deref(),
+                        request.request,
+                        download,
+                        principal
+                    )
+                    .await?
+            )
+        }
+        ("POST", ["portal", "downloads", download, "cancel"]) => {
+            json!(portal.cancel_download(download, require_principal(principal)?)?)
+        }
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+fn require_principal(principal: Option<&str>) -> Result<&str, ApiError> {
+    principal.ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "authentication required".into()))
 }
 
 fn catalog_query(query: &HashMap<String, String>) -> Result<PortalQuery, ApiError> {

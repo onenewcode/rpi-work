@@ -392,6 +392,7 @@ async fn perform(
         &parts,
         &query,
         &body,
+        auth.as_ref().map(security::AuthLease::principal),
     )
     .await?
     {

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{NativeKind, NativeReceipt, NativeScope};
 
-/// Portal operations on the existing node owner. The owner validates
-/// installation targets and requires explicit authorization.
+/// Portal operations on the existing node owner. The caller supplies an
+/// authenticated principal for download operations. The owner scopes each
+/// download to that principal and validates installation targets.
 pub trait PortalApi {
     type Error;
 
@@ -20,6 +21,20 @@ pub trait PortalApi {
         project: Option<&str>,
         request: PortalInstall,
     ) -> impl Future<Output = Result<PortalInstallReceipt, Self::Error>>;
+
+    fn start_download(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+        download: &str,
+        principal: &str,
+    ) -> impl Future<Output = Result<Option<PortalInstallReceipt>, Self::Error>>;
+
+    fn cancel_download(
+        &self,
+        download: &str,
+        principal: &str,
+    ) -> Result<PortalDownloadCancel, Self::Error>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +116,14 @@ pub struct PortalInstall {
     pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<PortalUpdate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortalDownloadCancel {
+    Cancelled,
+    Installing,
+    Missing,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

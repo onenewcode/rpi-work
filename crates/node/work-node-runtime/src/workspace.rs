@@ -170,6 +170,7 @@ struct Inner {
     usage_query: tokio::sync::Mutex<()>,
     packages: tokio::sync::Mutex<()>,
     portal_install: tokio::sync::Mutex<()>,
+    portal_downloads: portal::Downloads,
     providers: providers::Store,
     remote_operations: operations::RemoteOperations,
     components: work_component_api::host::Host,
@@ -364,6 +365,7 @@ impl LocalWorkspace {
                     usage_query: tokio::sync::Mutex::new(()),
                     packages: tokio::sync::Mutex::new(()),
                     portal_install: tokio::sync::Mutex::new(()),
+                    portal_downloads: portal::Downloads::default(),
                     providers: providers::Store::new()?,
                     remote_operations: operations::RemoteOperations::new().map_err(|_| {
                         LocalError::Initialization("remote operation entropy unavailable".into())

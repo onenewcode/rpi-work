@@ -90,6 +90,63 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn portal_install_cancellable(
+        &self,
+        project: Option<&str>,
+        request: work_core::api::PortalInstall,
+        download: &str,
+    ) -> Result<Option<work_core::api::PortalInstallReceipt>, ClientError> {
+        match self {
+            Self::Remote(client) => {
+                let result = client
+                    .post(
+                        &format!("api/v1/portal/downloads/{download}"),
+                        json!({"project":project,"request":request}),
+                    )
+                    .await;
+                if !matches!(&result, Err(ClientError::Api { status, message }) if *status == reqwest::StatusCode::NOT_FOUND && message == "unknown API endpoint")
+                {
+                    return result;
+                }
+                match project {
+                    Some(project) => self.portal_install(project, request).await.map(Some),
+                    None => self.portal_install_global(request).await.map(Some),
+                }
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => PortalApi::start_download(
+                client.node_owner().as_ref(),
+                project,
+                request,
+                download,
+                "local",
+            )
+            .await
+            .map_err(Into::into),
+        }
+    }
+
+    pub async fn cancel_portal_download(
+        &self,
+        download: &str,
+    ) -> Result<work_core::api::PortalDownloadCancel, ClientError> {
+        match self {
+            Self::Remote(client) => {
+                client
+                    .post(
+                        &format!("api/v1/portal/downloads/{download}/cancel"),
+                        json!({}),
+                    )
+                    .await
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => {
+                PortalApi::cancel_download(client.node_owner().as_ref(), download, "local")
+                    .map_err(Into::into)
+            }
+        }
+    }
+
     pub async fn native_global_catalog(
         &self,
     ) -> Result<work_core::api::NativeCatalog, ClientError> {
