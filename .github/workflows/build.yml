@@ -131,7 +131,7 @@ jobs:
           ditto -x -k "$archive" "$extracted"
           app="$extracted/WorkrPi.app"
           codesign --verify --strict "$app"
-          test "$(lipo -archs "$app/Contents/MacOS/work-gpui")" = "$GPUI_MACHINE"
+          test "$(lipo -archs "$app/Contents/MacOS/WorkrPi")" = "$GPUI_MACHINE"
           test "$(plutil -extract CFBundleDisplayName raw "$app/Contents/Info.plist")" = 'WorkrPi'
           cmp "$GITHUB_WORKSPACE/assets/branding/rpi.icns" "$app/Contents/Resources/rpi.icns"
           shasum -a 256 "$archive" > "$archive.sha256"
@@ -139,8 +139,8 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             # Older updaters require this archive root and filename.
             compat="$GPUI_COMPAT_PACKAGE.zip"
-            mv "$app" "$extracted/RPI Work.app"
-            codesign --verify --strict "$extracted/RPI Work.app"
+            bash "$GITHUB_WORKSPACE/apps/work-desktop/bundle-macos.sh" \
+              "$app/Contents/MacOS/WorkrPi" "$extracted/RPI Work.app" --legacy-update
             ditto -c -k --sequesterRsrc --keepParent "$extracted/RPI Work.app" "$compat"
             shasum -a 256 "$compat" > "$compat.sha256"
           fi

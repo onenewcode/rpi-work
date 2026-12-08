@@ -91,13 +91,13 @@ cargo run --locked --manifest-path apps/work-desktop/Cargo.toml
 
 在「设置 → 外观 → 主题方案」可以导入或导出 `rpi-work-theme` JSON。导入后立即应用并保存，导出包含当前主题的浅色和深色配色、明暗模式及密度。可从 [Codex 阅读示例](../../examples/themes/codex-reading.json) 开始，给自己的主题设置唯一的 `theme.id`。桌面端支持 v1 和 v2 主题，v2 的对话字号、代码块字号和消息行高也会应用。其余视觉规格随主题保存和导出。
 
-在「设置 → 外观 → 对话头像」可分别开关用户头像和 RPI 回复头像，两个开关默认关闭，开启后均默认显示 RPI Logo。RPI 回复头像和名称显示在回复正文上方。可选择本机的 PNG、JPEG、GIF 或 WebP，也可恢复为 RPI Logo。自定义图片会裁成 128 × 128 像素并保存到 `gpui-settings.json`，原文件移动后仍可显示。可在设置文件中编辑 `avatars.user.visible` 和 `avatars.assistant.visible`，将对应的 `png` 设为 `null` 即可恢复默认图片。
+在「设置 → 外观 → 对话头像」可分别开关用户头像和 RPI 回复头像，两个开关默认关闭，开启后均默认显示 RPI Logo。RPI 回复头像和名称显示在回复正文上方。可选择本机的 PNG、JPEG、GIF 或 WebP，也可恢复为 RPI Logo。自定义图片会裁成 128 × 128 像素并保存到 `settings.json`，原文件移动后仍可显示。可在设置文件中编辑 `avatars.user.visible` 和 `avatars.assistant.visible`，将对应的 `png` 设为 `null` 即可恢复默认图片。
 
 在「设置 → 常规」点击右侧的「高级编辑」，或在全局搜索执行 `> 编辑设置 JSON`，可在工作台内编辑本机设置文件。首次打开会生成带默认值的 JSON。点「保存」或按 `⌘S`（其他平台使用 `Ctrl+S`）后立即应用。格式无效或磁盘文件已有其他改动时，编辑器会提示并保留草稿。点击文件名右侧的「复制路径」可复制设置文件的完整路径。
 
-- macOS `~/Library/Application Support/rpi-work/gpui-settings.json`
-- Linux `$XDG_CONFIG_HOME/rpi-work/gpui-settings.json`，未设置时使用 `~/.config/rpi-work/gpui-settings.json`
-- Windows `%LOCALAPPDATA%\rpi-work\gpui-settings.json`
+- macOS `~/Library/Application Support/rpi-work/settings.json`
+- Linux `$XDG_CONFIG_HOME/rpi-work/settings.json`，未设置时使用 `~/.config/rpi-work/settings.json`
+- Windows `%LOCALAPPDATA%\rpi-work\settings.json`
 
 文件采用标准 JSON。省略字段会使用默认值。`color` 可设为 `light`、`dark` 或 `system`，`theme` 可设为 `codex`、`paper`、`ocean`、`graphite`、`reddit` 或已导入的自定义主题 ID。导入的主题定义存于 `customThemes` 数组，每个元素对应主题文件中的 `theme` 对象。可在设置文件中直接修改配色，或将选中项切换后从数组中移除不再使用的主题。下面的示例使用深色海湾蓝、18 像素正文和按节点分组的项目列表。
 
@@ -178,7 +178,7 @@ WorkrPi 复用 rpi 已有的本地 Host RPC，当前会话数由桌面启动适�
 
 在「资源目录 → 插件」导入 TAR。归档可在同一份清单中提供工作台模板、只读面板、原生 Package、Skills 和预构建扩展，也可引用本机 rpi 全局目录中的已有资源。确认时可查看版本、作用域和归档摘要。界面在此设备生效，内带原生资源安装到本机 rpi 全局目录，并可从多个项目的资源配置中选择。停用或移除工作台插件后，全局资源仍可单独管理。[插件规范与打包示例](../../docs/guides/work-plugin-spec.md)
 
-旧版模板仍可通过本机 `gpui-settings.json` 所在目录下的 `gpui-plugins` 使用。创建该目录，将 `.json` 清单放入其中，再打开新的工作台窗口或重启工作台。可复制 [示例清单](examples/workbench-starter.json) 使用 `/summarize` 整理当前会话，或用 `/test-plan` 拟定测试计划。键入 `/` 可浏览命令，点击或按 Tab、Enter 将所选模板填入草稿。编辑完成后，按正常发送流程提交。本机的模板也可用于远程会话。
+旧版模板仍可通过本机 `settings.json` 所在目录下的 `gpui-plugins` 使用。创建该目录，将 `.json` 清单放入其中，再打开新的工作台窗口或重启工作台。可复制 [示例清单](examples/workbench-starter.json) 使用 `/summarize` 整理当前会话，或用 `/test-plan` 拟定测试计划。键入 `/` 可浏览命令，点击或按 Tab、Enter 将所选模板填入草稿。编辑完成后，按正常发送流程提交。本机的模板也可用于远程会话。
 
 清单使用 `schemaVersion: 1`，每个文件声明一个插件及其 `promptTemplate` 贡献项。插件 `id` 与命令都以小写字母开头，可含小写字母、数字和连字符。插件 ID 还可含点。`command` 不含 `/`，最多 24 个字节。每份清单支持 1 至 8 个模板，每个正文最多 4,096 字节，目录最多容纳 32 份 64 KiB 以内的清单。`/new`、`/status` 和 `/review` 为内置命令。清单按文件名加载，重复 ID、命令冲突或不支持的内容会写入启动日志，并跳过整份清单。
 

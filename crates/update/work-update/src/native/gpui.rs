@@ -36,14 +36,15 @@ const INSTALLABLE_EXECUTABLES: &[&str] = if cfg!(windows) {
 } else if cfg!(target_os = "linux") {
     &["WorkrPi", "RpiWork", "rpi-work", EXECUTABLE]
 } else {
-    &[EXECUTABLE]
+    &["WorkrPi", EXECUTABLE]
 };
 pub const RESULT_ENV: &str = "RPI_WORK_GPUI_UPDATE_ERROR";
 const CLEANUP_ENV: &str = "RPI_WORK_GPUI_UPDATE_CLEANUP";
 const MAC_APP: &str = "RPI Work.app";
+const BRANDED_MAC_APP: &str = "WorkrPi.app";
 const MAC_BINARY: &str = "Contents/MacOS/work-gpui";
-const MAC_FILES: [&str; 4] = [
-    MAC_BINARY,
+const BRANDED_MAC_BINARY: &str = "Contents/MacOS/WorkrPi";
+const MAC_FILES: [&str; 3] = [
     "Contents/Info.plist",
     "Contents/Resources/rpi.icns",
     "Contents/_CodeSignature/CodeResources",
@@ -75,16 +76,49 @@ fn expected_package(target: &str) -> Option<&'static str> {
     })
 }
 
+fn branded_mac_package(target: &str) -> Option<&'static str> {
+    match target {
+        "x86_64-apple-darwin" => Some("WorkrPi-macos-x64.zip"),
+        "aarch64-apple-darwin" => Some("WorkrPi-macos-arm64.zip"),
+        _ => None,
+    }
+}
+
+fn mac_bundle_files(binary: &'static str) -> impl Iterator<Item = &'static str> {
+    std::iter::once(binary).chain(MAC_FILES)
+}
+
+fn mac_bundle(stage: &Path) -> Result<(PathBuf, &'static str), String> {
+    let branded = stage.join(BRANDED_MAC_APP);
+    let legacy = stage.join(MAC_APP);
+    match (branded.exists(), legacy.exists()) {
+        (true, false) => Ok((branded, BRANDED_MAC_BINARY)),
+        (false, true) => Ok((legacy, MAC_BINARY)),
+        _ => Err("更新包必须包含一个 macOS 应用".into()),
+    }
+}
+
 fn select(manifest: Manifest, current: &str, target: &str) -> Result<Option<Release>, String> {
     if Version::parse(&manifest.version).map_err(|_| "更新版本无效")?
         <= Version::parse(current).map_err(|_| "当前版本无效")?
     {
         return Ok(None);
     }
-    let expected = expected_package(target).ok_or("当前平台不支持自动更新")?;
+    let (key, expected) = if let Some(name) = branded_mac_package(target)
+        && manifest
+            .artifacts
+            .contains_key(&format!("{target}-workrpi"))
+    {
+        (format!("{target}-workrpi"), name)
+    } else {
+        (
+            target.to_owned(),
+            expected_package(target).ok_or("当前平台不支持自动更新")?,
+        )
+    };
     let artifact = manifest
         .artifacts
-        .get(target)
+        .get(&key)
         .cloned()
         .ok_or("签名清单缺少当前平台的更新包")?;
     if artifact.name != expected {
@@ -162,7 +196,11 @@ pub async fn download(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Prepared, String> {
     if release.target != crate::target()
-        || expected_package(&release.target) != Some(release.artifact.name.as_str())
+        || ![
+            expected_package(&release.target),
+            branded_mac_package(&release.target),
+        ]
+        .contains(&Some(release.artifact.name.as_str()))
     {
         return Err("更新包与当前平台不匹配".into());
     }
@@ -220,7 +258,9 @@ fn destination(executable: &Path) -> Result<PathBuf, String> {
             .nth(3)
             .filter(|bundle| {
                 bundle.extension() == Some(OsStr::new("app"))
-                    && bundle.join(MAC_BINARY) == executable
+                    && [MAC_BINARY, BRANDED_MAC_BINARY]
+                        .iter()
+                        .any(|binary| bundle.join(binary) == executable)
             })
             .map(Path::to_owned)
             .ok_or_else(|| "请从已解压的 WorkrPi.app 启动".into())
@@ -329,9 +369,13 @@ fn extract(archive: &Path, staging: &Path, target: &str) -> Result<PathBuf, Stri
                 continue;
             }
             let expected = if mac {
-                path.strip_prefix(MAC_APP).ok().is_some_and(|relative| {
-                    MAC_FILES.iter().any(|name| relative == Path::new(name))
-                })
+                [(MAC_APP, MAC_BINARY), (BRANDED_MAC_APP, BRANDED_MAC_BINARY)]
+                    .into_iter()
+                    .any(|(bundle, binary)| {
+                        path.strip_prefix(bundle).ok().is_some_and(|relative| {
+                            mac_bundle_files(binary).any(|name| relative == Path::new(name))
+                        })
+                    })
             } else {
                 path == Path::new("work-gpui.exe")
             };
@@ -344,17 +388,14 @@ fn extract(archive: &Path, staging: &Path, target: &str) -> Result<PathBuf, Stri
             copy_limited(&mut entry, &file)?;
         }
     }
-    let staged = staging.join(if mac {
-        MAC_APP
-    } else if linux {
-        "work-gpui"
+    let (staged, complete) = if mac {
+        let (bundle, binary) = mac_bundle(staging)?;
+        let complete = mac_bundle_files(binary).all(|file| bundle.join(file).is_file());
+        (bundle, complete)
     } else {
-        "work-gpui.exe"
-    });
-    let complete = if mac {
-        MAC_FILES.iter().all(|file| staged.join(file).is_file())
-    } else {
-        staged.is_file()
+        let staged = staging.join(if linux { "work-gpui" } else { "work-gpui.exe" });
+        let complete = staged.is_file();
+        (staged, complete)
     };
     if !complete {
         return Err("更新包缺少应用文件".into());
@@ -364,8 +405,8 @@ fn extract(archive: &Path, staging: &Path, target: &str) -> Result<PathBuf, Stri
 
 fn staged_hashes(staged: &Path) -> Result<Vec<String>, String> {
     if cfg!(target_os = "macos") {
-        MAC_FILES
-            .iter()
+        let (_, binary) = mac_bundle(staged.parent().ok_or("更新暂存路径无效")?)?;
+        mac_bundle_files(binary)
             .map(|file| sha256(&staged.join(file)))
             .collect()
     } else {
@@ -412,16 +453,17 @@ pub fn run_helper(plan_path: &Path) -> Result<(), String> {
         if sha256(&plan.executable)? != plan.previous_sha256 {
             return Ok(());
         }
-        let source = plan.stage.join(if cfg!(target_os = "macos") {
-            MAC_APP
+        let (source, installed_executable) = if cfg!(target_os = "macos") {
+            let (bundle, binary) = mac_bundle(&plan.stage)?;
+            (bundle, destination.join(binary))
         } else {
-            EXECUTABLE
-        });
+            (plan.stage.join(EXECUTABLE), plan.executable.clone())
+        };
         if staged_hashes(&source)? != plan.staged_sha256 {
             return Err("暂存更新文件已改变".into());
         }
         replace(&destination, &source, &plan.stage.join("previous"), || {
-            launch(&plan, helper, None)
+            launch(&plan, &installed_executable, helper, None)
         })
     })();
     // A failed restore leaves the backup in the staging directory for recovery.
@@ -431,7 +473,7 @@ pub fn run_helper(plan_path: &Path) -> Result<(), String> {
     let _ = fs::remove_file(plan_path);
     if let Err(error) = &outcome
         && plan.executable.is_file()
-        && let Err(relaunch) = launch(&plan, helper, Some(error))
+        && let Err(relaunch) = launch(&plan, &plan.executable, helper, Some(error))
     {
         return Err(format!("{error}。{relaunch}"));
     }
@@ -474,8 +516,13 @@ fn replace(
     Ok(())
 }
 
-fn launch(plan: &InstallPlan, helper: &Path, error: Option<&str>) -> Result<(), String> {
-    let mut command = Command::new(&plan.executable);
+fn launch(
+    plan: &InstallPlan,
+    executable: &Path,
+    helper: &Path,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let mut command = Command::new(executable);
     command
         .args(&plan.arguments)
         .env(CLEANUP_ENV, helper)
@@ -596,6 +643,10 @@ mod tests {
         for name in ["WorkrPi.app", "RpiWork.app", "RPI Work.app"] {
             let bundle = root.path().join(name);
             assert_eq!(destination(&bundle.join(MAC_BINARY)).unwrap(), bundle);
+            assert_eq!(
+                destination(&bundle.join(BRANDED_MAC_BINARY)).unwrap(),
+                bundle
+            );
         }
     }
 
@@ -621,7 +672,23 @@ mod tests {
         assert!(select(manifest.clone(), "1.2.2", target).unwrap().is_some());
         assert!(select(manifest.clone(), "1.2.2", "x86_64-apple-darwin").is_err());
         manifest.artifacts.get_mut(target).unwrap().name = "rpi-work-macos-x64.zip".into();
-        assert!(select(manifest, "1.2.2", target).is_err());
+        assert!(select(manifest.clone(), "1.2.2", target).is_err());
+        manifest.artifacts.insert(
+            format!("{target}-workrpi"),
+            Artifact {
+                name: "WorkrPi-macos-arm64.zip".into(),
+                size: 128,
+                sha256: "b".repeat(64),
+            },
+        );
+        assert_eq!(
+            select(manifest, "1.2.2", target)
+                .unwrap()
+                .unwrap()
+                .artifact
+                .name,
+            "WorkrPi-macos-arm64.zip"
+        );
     }
 
     fn zip_fixture(path: &Path, files: &[&str]) {
@@ -646,8 +713,7 @@ mod tests {
             windows.join("work-gpui.exe")
         );
 
-        let files: Vec<_> = MAC_FILES
-            .iter()
+        let files: Vec<_> = mac_bundle_files(MAC_BINARY)
             .map(|file| format!("{MAC_APP}/{file}"))
             .collect();
         let mut files: Vec<_> = files.iter().map(String::as_str).collect();
@@ -657,6 +723,26 @@ mod tests {
         assert_eq!(
             extract(&archive, &mac, "aarch64-apple-darwin").unwrap(),
             mac.join(MAC_APP)
+        );
+        let branded: Vec<_> = mac_bundle_files(BRANDED_MAC_BINARY)
+            .map(|file| format!("{BRANDED_MAC_APP}/{file}"))
+            .collect();
+        let branded: Vec<_> = branded.iter().map(String::as_str).collect();
+        zip_fixture(&archive, &branded);
+        let branded_stage = root.path().join("branded-mac");
+        assert_eq!(
+            extract(&archive, &branded_stage, "aarch64-apple-darwin").unwrap(),
+            branded_stage.join(BRANDED_MAC_APP)
+        );
+        let mixed: Vec<_> = files.iter().chain(&branded).copied().collect();
+        zip_fixture(&archive, &mixed);
+        assert!(
+            extract(
+                &archive,
+                &root.path().join("mixed-mac"),
+                "aarch64-apple-darwin"
+            )
+            .is_err()
         );
         zip_fixture(&archive, &files[..2]);
         assert!(

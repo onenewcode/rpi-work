@@ -16,6 +16,8 @@ GPUI_ARTIFACTS = {
     "aarch64-pc-windows-msvc": "rpi-work-windows-arm64.zip",
     "x86_64-apple-darwin": "rpi-work-macos-x64.zip",
     "aarch64-apple-darwin": "rpi-work-macos-arm64.zip",
+    "x86_64-apple-darwin-workrpi": "WorkrPi-macos-x64.zip",
+    "aarch64-apple-darwin-workrpi": "WorkrPi-macos-arm64.zip",
     "x86_64-unknown-linux-gnu": "rpi-work-linux-x64.tar.gz",
     "aarch64-unknown-linux-gnu": "rpi-work-linux-arm64.tar.gz",
 }

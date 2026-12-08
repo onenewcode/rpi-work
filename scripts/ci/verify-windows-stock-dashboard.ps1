@@ -107,7 +107,7 @@ if ($LASTEXITCODE) { throw 'Dashboard installation failed' }
 $seen = Join-Path $env:RPI_WORK_CONFIG_DIR 'changelog-seen'
 New-Item -ItemType Directory -Path $seen -Force | Out-Null
 New-Item -ItemType File -Path (Join-Path $seen $version) | Out-Null
-'{"locale":"en-US","color":"light","automaticUpdates":false}' | Set-Content -Path (Join-Path $env:RPI_WORK_CONFIG_DIR 'gpui-settings.json') -Encoding ascii
+'{"locale":"en-US","color":"light","automaticUpdates":false}' | Set-Content -Path (Join-Path $env:RPI_WORK_CONFIG_DIR 'settings.json') -Encoding ascii
 $env:RUST_BACKTRACE = '1'
 $stderr = Join-Path $runDirectory 'workrpi-stderr.log'
 $stdout = Join-Path $runDirectory 'workrpi-stdout.log'

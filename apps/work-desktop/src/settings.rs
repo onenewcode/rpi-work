@@ -767,7 +767,7 @@ settings_fields! {
             "在工作台内编辑本机设置，保存后立即生效。",
             "Edit local settings in the workbench. Changes apply when saved.",
         ),
-        terms: "高级设置 设置文件 自定义编辑配置文件 编辑设置 JSON settings file gpui-settings.json",
+        terms: "高级设置 设置文件 自定义编辑配置文件 编辑设置 JSON settings file settings.json",
         control: "settings-advanced-edit",
     },
     AppUpdate {
@@ -4037,7 +4037,7 @@ mod tests {
             ("高级设置", Section::General, Some(Field::SettingsFile)),
             ("SETTINGS JSON", Section::General, Some(Field::SettingsFile)),
             (
-                "gpui-settings.json",
+                "settings.json",
                 Section::General,
                 Some(Field::SettingsFile),
             ),

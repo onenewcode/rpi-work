@@ -354,7 +354,7 @@ mod tests {
         assert!(normalized.pixels().all(|pixel| pixel.0 == [255, 0, 0, 255]));
         std::fs::remove_file(source).unwrap();
 
-        let path = dir.path().join("gpui-settings.json");
+        let path = dir.path().join("settings.json");
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         assert!(!preferences.avatars.0[0].visible && !preferences.avatars.0[1].visible);
         preferences.avatars.0[0] = Avatar {
@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn settings_editor_rejects_invalid_avatar_images_and_flags() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gpui-settings.json");
+        let path = dir.path().join("settings.json");
         let original = br#"{"avatars":{"assistant":{"visible":true}}}"#;
         std::fs::write(&path, original).unwrap();
         let (mut file, preferences) = SettingsFile::load(Some(path.clone()));

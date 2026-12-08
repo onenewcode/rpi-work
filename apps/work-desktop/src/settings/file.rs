@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn message_width_persists_and_fits_the_available_space() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         fs::write(&path, b"{}").unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         assert_eq!(preferences.message_width(1400.0), 720.0);
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn update_network_persists_and_can_be_cleared() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         fs::write(&path, br#"{"automaticUpdates":false}"#).unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         assert!(preferences.update_network == NetworkSettings::default());
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn custom_theme_persists_and_invalid_external_edits_keep_the_active_theme() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         fs::write(&path, br#"{"theme":"ocean","future":{"value":7}}"#).unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         let mut custom = theme::preset("paper").unwrap().clone();
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn simultaneous_imports_with_the_same_id_cannot_corrupt_the_settings() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         let (mut first, mut a) = SettingsFile::load(Some(path.clone()));
         let (mut second, mut b) = SettingsFile::load(Some(path.clone()));
         let mut custom = theme::preset("paper").unwrap().clone();
@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn locale_persists_and_legacy_settings_default_to_chinese() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         fs::write(&path, br#"{"color":"dark"}"#).unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         assert_eq!(preferences.locale.id(), "zh-CN");
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn edit_creates_a_readable_default_file_and_leaves_existing_bytes_alone() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config/gpui-settings.json");
+        let path = root.path().join("config/settings.json");
         let (mut file, preferences) = SettingsFile::load(Some(path.clone()));
         assert_eq!(file.open(&preferences).unwrap(), path);
         let text = fs::read_to_string(&path).unwrap();
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn editor_save_validates_and_preserves_externally_changed_files() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         let initial = br#"{"color":"light","extra":1}"#;
         fs::write(&path, initial).unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn ui_save_merges_external_edits_and_navigation_ids() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         fs::write(&path, br#"{"navigation":{"collapsedNodes":["old"]}}"#).unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         let mut edited = preferences.value();
@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn malformed_edits_keep_previous_settings_and_can_be_fixed_before_retry() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gpui-settings.json");
+        let path = root.path().join("settings.json");
         fs::write(&path, br#"{"theme":"ocean","color":"dark"}"#).unwrap();
         let (mut file, mut preferences) = SettingsFile::load(Some(path.clone()));
         let broken = b"{\n  \"color\":\n}";
