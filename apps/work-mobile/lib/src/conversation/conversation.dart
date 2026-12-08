@@ -939,7 +939,10 @@ class _ConversationScreenState extends State<ConversationScreen>
         : null;
     return WorkOfflineNotice(
       label: reauthorize != null
-          ? context.tr('登录已失效', 'Sign-in expired')
+          ? context.tr(
+              '${widget.node.origin.authority} 的登录已失效',
+              'Sign-in expired for ${widget.node.origin.authority}',
+            )
           : _loading
           ? context.tr('正在重连…', 'Reconnecting…')
           : context.tr('连接已断开', 'Connection lost'),

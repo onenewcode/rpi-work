@@ -4,6 +4,7 @@ import 'dart:io';
 // The Markdown renderer reads the framework Material theme.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 
@@ -226,9 +227,13 @@ class _WorkHomeState extends State<WorkHome> {
     setState(() => _node = node);
   }
 
-  Future<void> _showConnections({bool forInput = false}) async {
+  Future<void> _showConnections(
+    ValueListenable<WorkNodeConnectionStatus> status, {
+    bool forInput = false,
+  }) async {
     if (_showingConnections) return;
     _showingConnections = true;
+    final activeKey = _node?.recentNode.key;
     try {
       await _loadRecent();
       if (!mounted) return;
@@ -239,6 +244,9 @@ class _WorkHomeState extends State<WorkHome> {
             login: _login,
             recent: _connections,
             openRecent: _openRecent,
+            activeNode: activeKey == null
+                ? null
+                : (key: activeKey, status: status),
             discover: _discover,
             showUpdates: _updates == null ? null : _showUpdates,
             notice: forInput
@@ -334,8 +342,9 @@ class _WorkHomeState extends State<WorkHome> {
       node: node,
       welcomeDraft: _welcomeDraft,
       showUpdates: _updates == null ? null : _showUpdates,
-      disconnect: () => unawaited(_showConnections()),
-      connectForInput: () => unawaited(_showConnections(forInput: true)),
+      disconnect: (status) => unawaited(_showConnections(status)),
+      connectForInput: (status) =>
+          unawaited(_showConnections(status, forInput: true)),
       authorizationLost: () => node?.markAuthorizationLost(),
       authorizationRevision: _authorizationRevision,
       reauthorize: node == null ? null : () => unawaited(_reauthorize(node)),

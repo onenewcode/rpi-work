@@ -82,7 +82,7 @@ class _Pairing {
 
   Future<void> confirm() async {
     await tester.tap(find.text('授权并打开'));
-    await tester.pumpAndSettle();
+    await tester.pump();
   }
 }
 
@@ -115,6 +115,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(scans, 1);
       expect(find.text(node.origin.authority), findsOneWidget);
+      expect(find.byTooltip('节点未连接'), findsOneWidget);
       await tester.tap(find.text('Studio Mac'));
       await tester.pumpAndSettle();
       final wrong = _code(60).replaceFirst('studio-01', 'other-node');
@@ -395,6 +396,14 @@ void main() {
           await flow.confirm();
           expect(flow.submitted?.origin.toString(), _origin);
           expect(find.text('正在授权…'), findsOneWidget);
+          final progress = find.descendant(
+            of: find.widgetWithText(FilledButton, '正在授权…'),
+            matching: find.byType(CircularProgressIndicator),
+          );
+          expect(
+            flow.tester.widget<CircularProgressIndicator>(progress).value,
+            isNull,
+          );
           expect(find.text(_origin), findsOneWidget);
           await flow.tester.tap(find.text('正在授权…'));
           await flow.tester.tap(find.text('取消'));

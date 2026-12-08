@@ -3,6 +3,7 @@ import 'dart:async';
 // Keep the framework Material theme shared with the Markdown renderer.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
@@ -47,6 +48,7 @@ class ConnectScreen extends StatefulWidget {
     this.pickImage,
     this.recent = const [],
     this.openRecent,
+    this.activeNode,
     this.discover,
     this.expectedNodeId,
     this.pairingLabel,
@@ -60,6 +62,8 @@ class ConnectScreen extends StatefulWidget {
   final Future<XFile?> Function()? pickImage;
   final List<RecentNode> recent;
   final Future<void> Function(RecentNode, bool Function())? openRecent;
+  final ({String key, ValueListenable<WorkNodeConnectionStatus> status})?
+  activeNode;
   final Future<List<NearbyNode>> Function()? discover;
   final String? expectedNodeId;
   final String? pairingLabel;
@@ -359,6 +363,26 @@ class _ConnectScreenState extends State<ConnectScreen>
     final nearby = _nearby.where(
       (node) => !known.contains((node.origin.host, node.nodeId)),
     );
+    Widget indicator(RecentNode node) {
+      if (_connectingRecent == node.key) {
+        return const WorkNodeConnectionIndicator(
+          WorkNodeConnectionStatus.connecting,
+        );
+      }
+      final active = widget.activeNode;
+      if (active != null &&
+          active.key == node.key &&
+          _recentFailure?.key != node.key) {
+        return ValueListenableBuilder(
+          valueListenable: active.status,
+          builder: (_, status, _) => WorkNodeConnectionIndicator(status),
+        );
+      }
+      return const WorkNodeConnectionIndicator(
+        WorkNodeConnectionStatus.disconnected,
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -370,18 +394,7 @@ class _ConnectScreenState extends State<ConnectScreen>
             WorkPanelAction(
               icon: workNodeIcon,
               label: node.origin.authority,
-              description: _connectingRecent == node.key
-                  ? context.tr('正在连接…', 'Connecting…')
-                  : null,
-              indicators: [
-                if (_connectingRecent == node.key)
-                  const ExcludeSemantics(
-                    child: SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  ),
-              ],
+              indicators: [indicator(node)],
               onPressed: busy ? null : () => _connectRecent(node),
             ),
             if (_recentFailure case final failure? when failure.key == node.key)
@@ -431,6 +444,11 @@ class _ConnectScreenState extends State<ConnectScreen>
               description: node.deviceName == null
                   ? null
                   : node.origin.authority,
+              indicators: const [
+                WorkNodeConnectionIndicator(
+                  WorkNodeConnectionStatus.disconnected,
+                ),
+              ],
               onPressed: busy ? null : () => _openNearby(node),
             ),
           const SizedBox(height: 16),
@@ -572,11 +590,15 @@ class _ConnectScreenState extends State<ConnectScreen>
                       : code != null
                       ? _authorize
                       : _openScanner,
-                  icon: Icon(
-                    code != null
-                        ? LucideIcons300.link
-                        : LucideIcons300.scanLine,
-                  ),
+                  icon: _connecting
+                      ? const WorkNodeConnectionIndicator(
+                          WorkNodeConnectionStatus.connecting,
+                        )
+                      : Icon(
+                          code != null
+                              ? LucideIcons300.link
+                              : LucideIcons300.scanLine,
+                        ),
                   label: Text(
                     _connecting
                         ? context.tr('正在授权…', 'Authorizing…')

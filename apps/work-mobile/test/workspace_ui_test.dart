@@ -108,9 +108,14 @@ void main() {
       matching: find.byType(CircularProgressIndicator),
     );
     await openConnections();
+    expect(_nodeStatus(tester, oldRow), WorkNodeConnectionStatus.connected);
+    expect(_nodeStatus(tester, nextRow), WorkNodeConnectionStatus.disconnected);
     await tester.tap(nextRow);
     await tester.pump();
+    expect(_nodeStatus(tester, oldRow), WorkNodeConnectionStatus.connected);
+    expect(_nodeStatus(tester, nextRow), WorkNodeConnectionStatus.connecting);
     expect(progress.hitTestable(), findsOneWidget);
+    expect(tester.widget<CircularProgressIndicator>(progress).value, isNull);
     expect(tester.widget<WorkPanelAction>(oldRow).onPressed, isNull);
     expect(next.catalogCalls, 0);
     expect(old.closes, 0);
@@ -121,6 +126,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('连接失败。无法连接到节点。'), findsOneWidget);
+    expect(_nodeStatus(tester, nextRow), WorkNodeConnectionStatus.disconnected);
+    expect(_nodeStatus(tester, oldRow), WorkNodeConnectionStatus.connected);
     expect(next.closes, 1);
     expect(old.closes, 0);
 
@@ -150,6 +157,8 @@ void main() {
 
     next.connection = Completer<void>();
     await openConnections();
+    expect(_nodeStatus(tester, oldRow), WorkNodeConnectionStatus.disconnected);
+    expect(_nodeStatus(tester, nextRow), WorkNodeConnectionStatus.connected);
     await tester.tap(nextRow);
     await tester.pump();
     expect(progress.hitTestable(), findsOneWidget);
@@ -161,7 +170,7 @@ void main() {
     expect(next.closes, 2);
   });
 
-  testWidgets('shows the last cached session on startup during an outage', (
+  testWidgets('shows the cached session when its node login has expired', (
     tester,
   ) async {
     _setViewport(tester, const Size(390, 820));
@@ -219,7 +228,16 @@ void main() {
         ),
       );
       await _waitForWidget(tester, find.text('Alpha'));
+      expect(find.byType(WorkOfflineNotice), findsNothing);
       await _openDrawer(tester);
+      final expired = _drawerText('登录已失效');
+      await _waitForWidget(tester, expired.hitTestable());
+      expect(
+        tester.getTopLeft(expired).dy,
+        greaterThan(
+          tester.getBottomLeft(_drawerText('workstation.example:13031')).dy,
+        ),
+      );
       expect(_drawerText('Cached work'), findsOneWidget);
       expect(find.text('附近节点'), findsNothing);
       await tester.tap(find.text('Cached work'));
@@ -227,10 +245,60 @@ void main() {
     });
     expect(find.text('Cached reply'), findsOneWidget);
     expect(find.byTooltip('离线'), findsOneWidget);
-    expect(find.byType(WorkOfflineNotice).hitTestable(), findsOneWidget);
+    expect(
+      find
+          .widgetWithText(WorkOfflineNotice, 'workstation.example:13031 的登录已失效')
+          .hitTestable(),
+      findsOneWidget,
+    );
   });
 
-  testWidgets('node loss is visible on the welcome screen and in the drawer', (
+  testWidgets(
+    'expired login stays with the node before its catalog is loaded',
+    (tester) async {
+      _setViewport(tester, const Size(390, 820));
+      FlutterSecureStorage.setMockInitialValues({});
+      final folder = Directory.systemTemp.createTempSync('rpi-workspace-ui.');
+      addTearDown(() => folder.delete(recursive: true));
+      final cache = Directory('${folder.path}/node-history-v1')..createSync();
+      const address = 'workstation.example:13031';
+      File('${cache.path}/connections.json').writeAsStringSync(
+        jsonEncode({
+          'nodes': [
+            {'origin': 'https://$address', 'nodeId': 'workstation-fixture'},
+          ],
+        }),
+      );
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          WorkMobileApp(
+            home: WorkHome(
+              recentNodes: RecentNodes(directory: () async => folder),
+              discover: () async => [],
+            ),
+          ),
+        );
+        await _waitForWidget(
+          tester,
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is WorkspaceScreen &&
+                widget.node?.origin.authority == address,
+          ),
+        );
+        await _openDrawer(tester);
+        await _waitForWidget(tester, _drawerText('登录已失效').hitTestable());
+        expect(_drawerText(address).hitTestable(), findsOneWidget);
+        expect(_drawerText('节点离线'), findsNothing);
+        await tester.tap(_drawerText('重新登录'));
+        await tester.pumpAndSettle();
+        expect(find.text('重新登录节点'), findsOneWidget);
+        expect(find.byType(WorkOfflineNotice), findsNothing);
+      });
+    },
+  );
+
+  testWidgets('a node shows disconnected, connecting, and online on retry', (
     tester,
   ) async {
     _setViewport(tester, const Size(390, 820));
@@ -244,19 +312,28 @@ void main() {
         home: WorkspaceScreen(
           node: node,
           welcomeDraft: draft,
-          disconnect: () => fail('Unexpected disconnect'),
+          disconnect: (_) => fail('Unexpected disconnect'),
           authorizationLost: () => fail('Unexpected authorization loss'),
         ),
       ),
     );
     await tester.pumpAndSettle();
     final notice = find.widgetWithText(WorkOfflineNotice, '节点离线');
-    expect(notice, findsNothing);
+    final connections = find.byTooltip('节点连接');
+    expect(
+      _nodeStatus(tester, connections),
+      WorkNodeConnectionStatus.connected,
+    );
     node.nextCatalog = () async => throw const NodeException('节点暂时离线');
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
-    expect(notice.hitTestable(), findsOneWidget);
+    expect(
+      _nodeStatus(tester, connections),
+      WorkNodeConnectionStatus.disconnected,
+    );
+    expect(notice, findsNothing);
     await _openDrawer(tester);
+    expect(_nodeStatus(tester, _drawer), WorkNodeConnectionStatus.disconnected);
     expect(
       find.descendant(of: _drawer, matching: notice).hitTestable(),
       findsOneWidget,
@@ -266,10 +343,21 @@ void main() {
       find.descendant(of: _drawer, matching: find.byType(WorkRunningDot)),
       findsNothing,
     );
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
+    final pending = Completer<WorkspaceCatalog>();
+    node.nextCatalog = () => pending.future;
     await tester.tap(find.widgetWithText(TextButton, '重连'));
+    await tester.pump();
+    expect(_nodeStatus(tester, _drawer), WorkNodeConnectionStatus.connecting);
+    expect(
+      find.descendant(
+        of: _drawer,
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsOneWidget,
+    );
+    pending.complete(node.data);
     await tester.pumpAndSettle();
+    expect(_nodeStatus(tester, _drawer), WorkNodeConnectionStatus.connected);
     expect(notice, findsNothing);
     expect(draft.text, '保留草稿');
     expect(node.prompts, isEmpty);
@@ -294,7 +382,7 @@ void main() {
         home: WorkspaceScreen(
           node: node,
           welcomeDraft: draft,
-          disconnect: () => fail('Unexpected disconnect'),
+          disconnect: (_) => fail('Unexpected disconnect'),
           authorizationLost: () => fail('Unexpected authorization loss'),
         ),
       ),
@@ -357,7 +445,7 @@ void main() {
             home: WorkspaceScreen(
               node: node,
               welcomeDraft: draft,
-              disconnect: () => fail('Unexpected disconnect'),
+              disconnect: (_) => fail('Unexpected disconnect'),
               authorizationLost: () => fail('Unexpected authorization loss'),
             ),
           ),
@@ -597,6 +685,10 @@ void main() {
       ..nextCatalog = () => pending.future;
     await _mount(tester, node);
 
+    expect(
+      _nodeStatus(tester, find.byType(WorkspaceScreen)),
+      WorkNodeConnectionStatus.connecting,
+    );
     final progress = find.byType(LinearProgressIndicator);
     expect(
       tester.widget<LinearProgressIndicator>(progress).semanticsLabel,
@@ -1814,7 +1906,7 @@ Future<void> _mount(
   WorkMobileApp(
     home: WorkspaceScreen(
       node: node,
-      disconnect: () => fail('Unexpected disconnect'),
+      disconnect: (_) => fail('Unexpected disconnect'),
       showUpdates: showUpdates,
       authorizationLost:
           authorizationLost ?? () => fail('Unexpected authorization loss'),
@@ -1829,6 +1921,16 @@ Future<void> _show(WidgetTester tester, _Node node) async {
 
 final _projectFilter = find.byKey(const ValueKey('project-filter'));
 final _drawer = find.byType(Drawer);
+
+WorkNodeConnectionStatus _nodeStatus(WidgetTester tester, Finder container) =>
+    tester
+        .widget<WorkNodeConnectionIndicator>(
+          find.descendant(
+            of: container,
+            matching: find.byType(WorkNodeConnectionIndicator),
+          ),
+        )
+        .status;
 
 Finder _statusIcon(String label) => label == '运行中'
     ? find.byType(WorkRunningDot)

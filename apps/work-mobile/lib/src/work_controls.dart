@@ -9,6 +9,51 @@ import 'node/work_node.dart';
 import 'work_language.dart';
 import 'work_theme.dart';
 
+enum WorkNodeConnectionStatus { connected, disconnected, connecting }
+
+class WorkNodeConnectionIndicator extends StatelessWidget {
+  const WorkNodeConnectionIndicator(this.status, {super.key});
+
+  final WorkNodeConnectionStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final (label, child) = switch (status) {
+      WorkNodeConnectionStatus.connected => (
+        context.tr('节点已连接', 'Node connected'),
+        Icon(
+          Icons.circle,
+          size: 9,
+          color: theme.brightness == Brightness.dark
+              ? const Color(0xff6be59e)
+              : const Color(0xff086939),
+        ),
+      ),
+      WorkNodeConnectionStatus.disconnected => (
+        context.tr('节点未连接', 'Node disconnected'),
+        Icon(LucideIcons300.x, size: 16, color: theme.colorScheme.error),
+      ),
+      WorkNodeConnectionStatus.connecting => (
+        context.tr('正在连接节点', 'Connecting to node'),
+        SizedBox.square(
+          dimension: 14,
+          child: ExcludeSemantics(
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              value: MediaQuery.disableAnimationsOf(context) ? 0.75 : null,
+            ),
+          ),
+        ),
+      ),
+    };
+    return Tooltip(
+      message: label,
+      child: SizedBox.square(dimension: 20, child: Center(child: child)),
+    );
+  }
+}
+
 class WorkRunningDot extends StatefulWidget {
   const WorkRunningDot({super.key});
 
