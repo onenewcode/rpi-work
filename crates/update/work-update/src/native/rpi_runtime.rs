@@ -330,16 +330,9 @@ async fn prepare_archive(
     let candidate = staging.path().join("mirror.part");
     let mut verified_mirror = false;
     for mirror in network.release_mirrors(&url) {
-        if download_archive(
-            client
-                .get(mirror)
-                .timeout(std::time::Duration::from_secs(45)),
-            &release,
-            &candidate,
-            &mut progress,
-        )
-        .await
-        .is_ok()
+        if download_archive(client.get(mirror), &release, &candidate, &mut progress)
+            .await
+            .is_ok()
         {
             verified_mirror = true;
             break;

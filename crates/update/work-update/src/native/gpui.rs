@@ -102,6 +102,7 @@ pub use work_downloads::{NetworkField, NetworkSettings};
 fn client(network: &NetworkSettings) -> Result<reqwest::Client, String> {
     network
         .configure(http_client_builder())?
+        .read_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())
 }
@@ -180,16 +181,9 @@ pub async fn download(
     let package = download.path().join("package");
     for mirror in network.release_mirrors(&url) {
         let partial = download.path().join("mirror.part");
-        if fetch_archive(
-            client
-                .get(mirror)
-                .timeout(std::time::Duration::from_secs(45)),
-            &release,
-            &partial,
-            &mut progress,
-        )
-        .await
-        .is_ok()
+        if fetch_archive(client.get(mirror), &release, &partial, &mut progress)
+            .await
+            .is_ok()
         {
             fs::rename(partial, package).map_err(|error| error.to_string())?;
             return Ok(Prepared { download, release });

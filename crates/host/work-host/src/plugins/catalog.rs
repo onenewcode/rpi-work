@@ -51,6 +51,7 @@ pub fn http_with_network(network: &NetworkSettings) -> Result<Client, String> {
         .configure(Client::builder())?
         .user_agent("rpi-work-plugin-catalog")
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(90))
         .redirect(Policy::custom(|attempt| {
             let url = attempt.url();
@@ -143,11 +144,7 @@ impl Catalog {
         if let Ok(cdn) = source(Some("cdn"), None)
             && (self.release_tag.is_some() || &cdn == index)
             && let Ok(url) = archive_url(&cdn, self.release_tag.as_deref(), &file)
-            && let Ok(Ok(bytes)) = tokio::time::timeout(
-                Duration::from_secs(30),
-                download(client, url, entry.size, &file),
-            )
-            .await
+            && let Ok(bytes) = download(client, url, entry.size, &file).await
             && let Ok(archive) = verify_archive(&bytes, entry, &file, host_version)
         {
             return Ok((archive, bytes));
