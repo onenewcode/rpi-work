@@ -102,8 +102,13 @@ def publish(path, key, expected, cache, storage, env, base, readback, bucket):
         result = subprocess.run([*storage, "head-object", *destination], env=env, capture_output=True, text=True)
         if result.returncode == 0:
             existing = json.loads(result.stdout)
-            if existing["ContentLength"] != path.stat().st_size or existing.get("Metadata", {}).get("sha256") != expected:
-                raise ValueError(f"Published CDN object differs from the release: {key}")
+            if existing.get("ContentLength") != path.stat().st_size or existing.get("Metadata", {}).get("sha256") != expected:
+                # Recover interrupted mirrors even when RustFS did not retain
+                # the digest metadata. Verify the origin object before reusing it.
+                subprocess.run([*storage, "get-object", *destination, str(readback)],
+                               env=env, check=True, stdout=subprocess.DEVNULL)
+                if readback.stat().st_size != path.stat().st_size or sha256(readback) != expected:
+                    raise ValueError(f"Published CDN object differs from the release: {key}")
             exists = True
         elif not re.search(r"NoSuchKey|\(404\)|status code: 404", result.stderr, re.IGNORECASE):
             raise RuntimeError(f"Unable to inspect RustFS object: {key}")
