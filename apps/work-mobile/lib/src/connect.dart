@@ -59,7 +59,7 @@ class ConnectScreen extends StatefulWidget {
   final VoidCallback? showUpdates;
   final Future<XFile?> Function()? pickImage;
   final List<RecentNode> recent;
-  final void Function(RecentNode)? openRecent;
+  final Future<void> Function(RecentNode, bool Function())? openRecent;
   final Future<List<NearbyNode>> Function()? discover;
   final String? expectedNodeId;
   final String? pairingLabel;
@@ -78,6 +78,8 @@ class _ConnectScreenState extends State<ConnectScreen>
   _ConnectError? _error;
   bool _picking = false;
   bool _connecting = false;
+  String? _connectingRecent;
+  ({String key, _ConnectError error})? _recentFailure;
   int _attempt = 0;
   List<NearbyNode> _nearby = const [];
   bool _discovering = false;
@@ -131,6 +133,7 @@ class _ConnectScreenState extends State<ConnectScreen>
     setState(() {
       _code = null;
       _error = null;
+      _recentFailure = null;
     });
   }
 
@@ -319,6 +322,35 @@ class _ConnectScreenState extends State<ConnectScreen>
     if (mounted && connected == true) widget.onConnected?.call();
   }
 
+  Future<void> _connectRecent(RecentNode node) async {
+    final open = widget.openRecent;
+    if (open == null || _picking || _connecting || _connectingRecent != null) {
+      return;
+    }
+    _reset();
+    final key = node.key;
+    final attempt = _attempt;
+    final route = ModalRoute.of(context);
+    bool isCurrent() =>
+        mounted && attempt == _attempt && route?.isCurrent == true;
+    setState(() => _connectingRecent = key);
+    try {
+      await open(node, isCurrent);
+      if (isCurrent()) widget.onConnected?.call();
+    } on NodeException catch (error) {
+      if (isCurrent()) {
+        setState(
+          () => _recentFailure = (
+            key: key,
+            error: _ConnectError('连接失败。', 'Connection failed. ', detail: error),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _connectingRecent = null);
+    }
+  }
+
   Widget _connectionLists(bool busy) {
     final openRecent = widget.openRecent;
     final known = widget.recent
@@ -334,12 +366,41 @@ class _ConnectScreenState extends State<ConnectScreen>
           _sectionTitle(context.tr('最近连接', 'Recent connections')),
           if (widget.recent.isEmpty)
             _sectionNote(context.tr('暂无最近连接', 'No recent connections')),
-          for (final node in widget.recent)
+          for (final node in widget.recent) ...[
             WorkPanelAction(
               icon: workNodeIcon,
               label: node.origin.authority,
-              onPressed: busy ? null : () => openRecent(node),
+              description: _connectingRecent == node.key
+                  ? context.tr('正在连接…', 'Connecting…')
+                  : null,
+              indicators: [
+                if (_connectingRecent == node.key)
+                  const ExcludeSemantics(
+                    child: SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+              ],
+              onPressed: busy ? null : () => _connectRecent(node),
             ),
+            if (_recentFailure case final failure? when failure.key == node.key)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    failure.error.label(context),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ),
+              ),
+          ],
           const SizedBox(height: 12),
         ],
         if (widget.discover != null) ...[
@@ -547,7 +608,7 @@ class _ConnectScreenState extends State<ConnectScreen>
   Widget build(BuildContext context) {
     final code = _code;
     final error = _error?.label(context);
-    final busy = _picking || _connecting;
+    final busy = _picking || _connecting || _connectingRecent != null;
     return Scaffold(
       appBar: AppBar(title: const WorkWordmark()),
       bottomNavigationBar: widget.pairingLabel == null

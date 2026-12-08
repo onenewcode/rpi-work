@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../node/work_node.dart';
 import '../work_controls.dart';
+import '../work_code_view.dart';
 import '../work_language.dart';
 import '../work_theme.dart';
 import 'chat_previews.dart';
@@ -20,6 +21,7 @@ import 'read_aloud.dart';
 import 'tool_icons.dart';
 
 part 'structured_tools.dart';
+part 'tool_diff.dart';
 
 class TranscriptResyncRequired implements Exception {
   const TranscriptResyncRequired(this.cursor, {this.receivedSeq});
@@ -453,6 +455,7 @@ class Transcript {
       toolArguments: _toolArguments(rawArguments),
       rawToolArguments: rawArguments,
       rawToolResult: rawResult,
+      toolPatch: _resultPatch(data) ?? previous?._toolPatch,
       toolError: error,
       toolStatus: switch (type) {
         'tool_execution_end' when failed => 'Failed',
@@ -484,6 +487,7 @@ class ChatMessage {
     this.toolArguments,
     this.rawToolArguments,
     this.rawToolResult,
+    this._toolPatch,
     this.toolError,
     this._sessionId,
     this.replyId,
@@ -518,6 +522,8 @@ class ChatMessage {
   final String? toolArguments;
   final Object? rawToolArguments;
   final Object? rawToolResult;
+  final String? _toolPatch;
+  late final _ToolDiff? _diff = _ToolDiff.forMessage(this);
   final String? toolError;
   bool get isTool => role == 'tool';
   IconData get toolIcon => toolKindIcon(toolName, rawToolArguments);
@@ -652,6 +658,7 @@ class ChatMessageTile extends StatelessWidget {
     this.openProjectLink,
     this.loadProjectImage,
     this.durationLabel,
+    this.compactDurationLabel,
     this.earlierTodoUpdates = const [],
     this.onToolExpansionChanged,
   });
@@ -661,9 +668,9 @@ class ChatMessageTile extends StatelessWidget {
   final bool Function(String? href)? openProjectLink;
   final Future<Uint8List> Function(String)? loadProjectImage;
   final String? durationLabel;
+  final String? compactDurationLabel;
   final List<ChatMessage> earlierTodoUpdates;
   final void Function(BuildContext, bool)? onToolExpansionChanged;
-  static const toolExpansionDuration = Duration(milliseconds: 200);
 
   @override
   Widget build(BuildContext context) {
@@ -809,10 +816,15 @@ class ChatMessageTile extends StatelessWidget {
 
   Widget _toolTile(BuildContext context, ThemeData theme) {
     final colors = theme.colorScheme;
-    final output = message._body;
+    final diff = message._diff;
+    final output = diff?.patch?.trim() == message._body.trim()
+        ? ''
+        : message._body;
     final arguments = message.toolArguments;
     final error = message.toolError;
-    final structured = structuredToolDetails(message, theme);
+    final structured = diff == null
+        ? structuredToolDetails(message, theme)
+        : null;
     final target = _toolField(_structuredArgs(message), const [
       'path',
       'filePath',
@@ -845,9 +857,7 @@ class ChatMessageTile extends StatelessWidget {
         onExpansionChanged: onToolExpansionChanged == null
             ? null
             : (expanded) => onToolExpansionChanged!(context, expanded),
-        expansionAnimationStyle: onToolExpansionChanged == null
-            ? null
-            : const AnimationStyle(duration: toolExpansionDuration),
+        expansionAnimationStyle: AnimationStyle.noAnimation,
         minTileHeight: 48,
         tilePadding: const EdgeInsets.symmetric(horizontal: 8),
         childrenPadding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
@@ -901,12 +911,19 @@ class ChatMessageTile extends StatelessWidget {
               Tooltip(
                 message: elapsed,
                 excludeFromSemantics: true,
-                child: Icon(
-                  LucideIcons300.timer,
-                  size: 16,
-                  color: colors.onSurfaceVariant,
-                  semanticLabel: elapsed,
-                ),
+                child: switch (compactDurationLabel) {
+                  final compact? => Text(
+                    compact,
+                    style: theme.textTheme.labelSmall,
+                    semanticsLabel: elapsed,
+                  ),
+                  null => Icon(
+                    LucideIcons300.timer,
+                    size: 16,
+                    color: colors.onSurfaceVariant,
+                    semanticLabel: elapsed,
+                  ),
+                },
               ),
           ],
         ),
@@ -915,8 +932,10 @@ class ChatMessageTile extends StatelessWidget {
             child: _toolSections([
               if (elapsed != null) _toolLabel(theme, elapsed),
               ?structured,
+              if (diff != null) _toolDiffPreview(context, theme, diff),
               if (earlierTodoUpdates.isNotEmpty)
                 ExpansionTile(
+                  expansionAnimationStyle: AnimationStyle.noAnimation,
                   tilePadding: EdgeInsets.zero,
                   title: Text(
                     context.tr(
@@ -928,6 +947,7 @@ class ChatMessageTile extends StatelessWidget {
                   children: [
                     for (final (index, update) in earlierTodoUpdates.indexed)
                       ExpansionTile(
+                        expansionAnimationStyle: AnimationStyle.noAnimation,
                         key: ValueKey(update.id),
                         leading: ToolStatusIcon(
                           kind: update.toolIcon,
@@ -954,32 +974,40 @@ class ChatMessageTile extends StatelessWidget {
                       ),
                   ],
                 ),
-              _ToolRawDetails(
-                structured: structured != null,
-                child: _toolSections([
-                  if (arguments != null)
-                    _toolDetail(
-                      theme,
-                      context.tr('工具参数', 'Tool arguments'),
-                      arguments,
-                    ),
-                  if (output.trim().isNotEmpty)
-                    _toolDetail(
-                      theme,
-                      context.tr('工具结果', 'Tool result'),
-                      output,
-                    )
-                  else if (error == null)
-                    _toolLabel(
-                      theme,
-                      message.toolStatus == 'Running'
-                          ? context.tr('暂无输出', 'No output yet')
-                          : context.tr('无输出', 'No output'),
-                    ),
-                  if (error != null)
-                    _toolDetail(theme, context.tr('工具错误', 'Tool error'), error),
-                ]),
-              ),
+              if (diff == null ||
+                  arguments != null ||
+                  output.trim().isNotEmpty ||
+                  error != null)
+                _ToolRawDetails(
+                  structured: structured != null || diff != null,
+                  child: _toolSections([
+                    if (arguments != null)
+                      _toolDetail(
+                        theme,
+                        context.tr('工具参数', 'Tool arguments'),
+                        arguments,
+                      ),
+                    if (output.trim().isNotEmpty)
+                      _toolDetail(
+                        theme,
+                        context.tr('工具结果', 'Tool result'),
+                        output,
+                      )
+                    else if (error == null && diff == null)
+                      _toolLabel(
+                        theme,
+                        message.toolStatus == 'Running'
+                            ? context.tr('暂无输出', 'No output yet')
+                            : context.tr('无输出', 'No output'),
+                      ),
+                    if (error != null)
+                      _toolDetail(
+                        theme,
+                        context.tr('工具错误', 'Tool error'),
+                        error,
+                      ),
+                  ]),
+                ),
             ]),
           ),
         ],
@@ -1077,6 +1105,7 @@ class _ToolRawDetails extends StatelessWidget {
   @override
   Widget build(BuildContext context) => structured
       ? ExpansionTile(
+          expansionAnimationStyle: AnimationStyle.noAnimation,
           title: Text(context.tr('原始参数和结果', 'Raw arguments and results')),
           tilePadding: EdgeInsets.zero,
           expandedCrossAxisAlignment: CrossAxisAlignment.start,

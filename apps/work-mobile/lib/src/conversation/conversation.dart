@@ -24,6 +24,7 @@ import 'message_queue.dart';
 import 'question_history.dart';
 import 'read_aloud.dart';
 import 'runtime_panel.dart';
+import 'tool_icons.dart';
 import 'transcript.dart';
 
 typedef _ConversationText = (String, String);
@@ -235,6 +236,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   String? _runtimeStatus;
   bool _pendingResume = false;
   bool _canContinueRun = false;
+  bool _runInterrupted = false;
   String? _runError;
   _ConversationText? _connectionError;
   _ConversationText? _actionError;
@@ -498,23 +500,25 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   void _setSettlement(Json? settlement) {
     final outcome = settlement?['outcome'];
+    const failures = {'failed', 'error', 'interrupted'};
+    _runInterrupted = failures.contains(outcome ?? _runtimeStatus);
     _canContinueRun =
-        const {
-          'failed',
-          'error',
-          'interrupted',
-          'aborted',
-          'cancelled',
-        }.contains(outcome) ||
-        (outcome == null &&
-            const {'failed', 'interrupted'}.contains(_runtimeStatus));
+        _runInterrupted || outcome == 'aborted' || outcome == 'cancelled';
     final error = settlement?['error'];
     _runError = error is String && _canContinueRun ? error : null;
   }
 
-  void _reportSessionStatus() => widget.sessionStatusChanged?.call(
-    _connectionError == null ? _sessionStatus : 'offline',
-  );
+  void _reportSessionStatus() {
+    final status = _sessionStatus;
+    widget.sessionStatusChanged?.call(switch (status) {
+      _ when _connectionError != null => 'offline',
+      'offline' || 'closed' => status,
+      _ when activeSessionStatusLabel(status) != null => status,
+      _ when _pendingResume => 'needs_resume',
+      _ when _runInterrupted => 'interrupted',
+      _ => status,
+    });
+  }
 
   void _onEvent(int generation, Transcript projection, WireEvent event) {
     if (!_current(generation)) return;
@@ -1630,11 +1634,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     return false;
   }
 
-  void _keepToolHeader(
-    BuildContext tileContext,
-    bool expanded, {
-    Duration duration = ChatMessageTile.toolExpansionDuration,
-  }) {
+  void _keepToolHeader(BuildContext tileContext, bool expanded) {
     if (!_scroll.hasClients) return;
     final tile = tileContext.findRenderObject();
     final viewport = RenderAbstractViewport.maybeOf(tile);
@@ -1652,17 +1652,17 @@ class _ConversationScreenState extends State<ConversationScreen>
           )
         : top;
     final expansion = _toolExpansion = Object();
-    final binding = WidgetsBinding.instance;
-    Duration? start;
-    void correct(Duration timestamp) {
+    // The reversed timeline grows from the bottom. Restore the header once
+    // the new row height is known so details appear below it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _toolExpansion != expansion) return;
+      _toolExpansion = null;
       if (!tile.attached ||
+          !viewport.attached ||
           !_scroll.hasClients ||
           _scroll.position != position) {
-        _toolExpansion = null;
         return;
       }
-      start ??= timestamp;
       final current = tile.localToGlobal(Offset.zero, ancestor: viewport).dy;
       final delta = position.axisDirection == AxisDirection.up
           ? target - current
@@ -1671,25 +1671,14 @@ class _ConversationScreenState extends State<ConversationScreen>
         position.minScrollExtent,
         position.maxScrollExtent,
       );
-      if ((next - position.pixels).abs() > 0.5) {
-        _correctingToolExpansion = true;
-        try {
-          position.jumpTo(next);
-        } finally {
-          _correctingToolExpansion = false;
-        }
+      if ((next - position.pixels).abs() <= 0.5) return;
+      _correctingToolExpansion = true;
+      try {
+        position.jumpTo(next);
+      } finally {
+        _correctingToolExpansion = false;
       }
-      if (timestamp - start! < duration) {
-        binding.addPostFrameCallback(correct);
-        binding.ensureVisualUpdate();
-      } else {
-        _toolExpansion = null;
-      }
-    }
-
-    // The reverse list lays out from the bottom. Compensate for each change
-    // in row height so the header stays in place while the detail grows below.
-    binding.addPostFrameCallback(correct);
+    });
   }
 
   Future<void> _openEarlierMessages() async {
@@ -2014,6 +2003,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                     tool.id,
                     context: context,
                   ),
+                  compactDurationLabel: _trace
+                      .toolDuration(tool.id)
+                      ?.elapsed
+                      .compactToolTime,
                 ),
               if (tools.isEmpty)
                 Padding(
@@ -2683,9 +2676,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                           alignment: AlignmentDirectional.centerStart,
                           child: _ExecutionWaiting(
                             label: stopping ? stoppingLabel : runningLabel,
-                            icon: stopping
-                                ? LucideIcons300.square
-                                : LucideIcons300.activity,
+                            stopping: stopping,
                           ),
                         ),
                       ),
@@ -2772,15 +2763,6 @@ class _ConversationScreenState extends State<ConversationScreen>
         ),
       );
     }
-    final mayCollapse =
-        _caughtUp &&
-        !transcript.running &&
-        dialogs.isEmpty &&
-        !_stopping &&
-        !_pendingResume &&
-        !_canContinueRun &&
-        !_submission.sending &&
-        _submission.cursor == null;
     final items = <({Key key, WidgetBuilder builder})>[];
     final questions = <HistoryMark>[];
     final loadedIds = <String>{};
@@ -2815,6 +2797,10 @@ class _ConversationScreenState extends State<ConversationScreen>
               message.id,
               context: context,
             ),
+            compactDurationLabel: _trace
+                .toolDuration(message.id)
+                ?.elapsed
+                .compactToolTime,
             earlierTodoUpdates: row.previousTodoUpdates,
             onToolExpansionChanged: _keepToolHeader,
           );
@@ -2855,24 +2841,19 @@ class _ConversationScreenState extends State<ConversationScreen>
         }
         final first = group.first;
         final id = (first.previousTodoUpdates.firstOrNull ?? first.message).id!;
-        final count = group.fold(
-          0,
-          (total, row) => total + 1 + row.previousTodoUpdates.length,
-        );
-        final attention = group.any(
-          (row) => row.message.toolStatus != 'Completed',
-        );
-        final open =
-            _submission._activityOverrides[id] ?? (!mayCollapse || attention);
+        final calls = [
+          for (final row in group)
+            ...row.previousTodoUpdates.followedBy([row.message]),
+        ];
+        final open = _submission._activityOverrides[id] ?? false;
         items.add((
           key: ValueKey(('activity', id)),
           builder: (_) => Builder(
             builder: (context) => _activityHeader(
-              count: count,
+              tools: calls,
               open: open,
-              attention: attention,
               onTap: () {
-                _keepToolHeader(context, !open, duration: Duration.zero);
+                _keepToolHeader(context, !open);
                 setState(() => _submission._activityOverrides[id] = !open);
               },
             ),
@@ -3024,35 +3005,125 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   Widget _activityHeader({
-    required int count,
+    required List<ChatMessage> tools,
     required bool open,
-    required bool attention,
     required VoidCallback onTap,
   }) {
     final theme = Theme.of(context);
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 4),
+    final colors = theme.colorScheme;
+    final kinds = tools.map((tool) => tool.toolIcon).toSet();
+    const listTools = {'ls', 'list', 'list_files', 'list_directory'};
+    final categories = [
+      if (kinds.contains(LucideIcons300.fileText) ||
+          kinds.contains(LucideIcons300.bookOpen))
+        context.tr('读取文件', 'Read files'),
+      if (tools.any(
+        (tool) => listTools.contains(normalizeToolName(tool.toolName)),
+      ))
+        context.tr('列出文件', 'List files'),
+      if (tools.any(
+        (tool) =>
+            tool.toolIcon == LucideIcons300.search &&
+            !listTools.contains(normalizeToolName(tool.toolName)),
+      ))
+        context.tr('搜索', 'Search'),
+      if (kinds.contains(LucideIcons300.terminal))
+        context.tr('运行命令', 'Run commands'),
+      if (kinds.contains(LucideIcons300.pencil))
+        context.tr('编辑文件', 'Edit files'),
+    ];
+    final attention = tools.any((tool) => tool.toolStatus == 'Failed');
+    final running =
+        _caughtUp &&
+        _transcript?.running == true &&
+        tools.any(
+          (tool) =>
+              tool.toolStatus == 'Running' || tool.toolStatus == 'Pending',
+        );
+    final durations = tools
+        .map((tool) => _trace.toolDuration(tool.id))
+        .nonNulls
+        .toList();
+    final total = durations.fold(
+      Duration.zero,
+      (sum, timing) => sum + timing.elapsed,
+    );
+    final complete = durations.length == tools.length;
+    final time = durations.isEmpty ? '—' : total.compactToolTime;
+    final timeLabel = durations.isEmpty
+        ? context.tr('分组耗时未记录', 'Group duration unavailable')
+        : complete
+        ? context.tr('分组耗时 $time', 'Group duration: $time')
+        : context.tr(
+            '已知工具耗时 $time（部分）',
+            'Known tool duration: $time (partial)',
+          );
+    return Material(
+      color: colors.surfaceContainerLow,
+      borderRadius: workControlRadius,
       child: Semantics(
         expanded: open,
         child: ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+          minLeadingWidth: 18,
+          horizontalTitleGap: 8,
           minTileHeight: 48,
           onTap: onTap,
-          leading: const Icon(LucideIcons300.layers, size: 17),
+          leading: Icon(
+            kinds.length == 1 ? kinds.single : LucideIcons300.layers,
+            size: 17,
+            color: colors.onSurfaceVariant,
+          ),
           title: Text(
-            context.tr('工具过程 · $count 项', 'Tool activity · $count'),
+            context.tr(
+              '工具过程 · ${tools.length} 项',
+              'Tool activity · ${tools.length}',
+            ),
             style: theme.textTheme.bodySmall,
           ),
-          subtitle: attention
-              ? Text(
-                  context.tr(
-                    '有进行中或未成功的工具',
-                    'Some tools are still running or did not succeed',
+          subtitle: categories.isEmpty
+              ? null
+              : Text(
+                  categories.join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall,
+                ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 5,
+            children: [
+              if (attention)
+                Tooltip(
+                  message: context.tr('有未成功的工具', 'Some tools failed'),
+                  child: Icon(
+                    LucideIcons300.circleAlert,
+                    size: 15,
+                    color: colors.error,
                   ),
                 )
-              : null,
-          trailing: Icon(
-            open ? LucideIcons300.chevronDown : LucideIcons300.chevronRight,
-            size: 17,
+              else if (running)
+                Tooltip(
+                  message: context.tr('工具运行中', 'Tools running'),
+                  child: const SizedBox.square(
+                    dimension: 14,
+                    child: WorkRunningDot(),
+                  ),
+                ),
+              Tooltip(
+                message: timeLabel,
+                child: Text(
+                  durations.isNotEmpty && !complete ? '$time+' : time,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Icon(
+                open ? LucideIcons300.chevronDown : LucideIcons300.chevronRight,
+                size: 17,
+              ),
+            ],
           ),
         ),
       ),
@@ -3647,10 +3718,10 @@ class _QuestionCardState extends State<_QuestionCard> {
 }
 
 class _ExecutionWaiting extends StatefulWidget {
-  const _ExecutionWaiting({required this.label, required this.icon});
+  const _ExecutionWaiting({required this.label, required this.stopping});
 
   final String label;
-  final IconData icon;
+  final bool stopping;
 
   @override
   State<_ExecutionWaiting> createState() => _ExecutionWaitingState();
@@ -3694,7 +3765,7 @@ class _ExecutionWaitingState extends State<_ExecutionWaiting> {
           mainAxisSize: MainAxisSize.min,
           spacing: 3,
           children: [
-            Icon(widget.icon, size: 14),
+            if (widget.stopping) const Icon(LucideIcons300.square, size: 14),
             for (var dot = 0; dot < 3; dot++)
               DecoratedBox(
                 key: ValueKey('waiting-dot-$dot'),

@@ -81,6 +81,86 @@ void main() {
     );
   });
 
+  testWidgets('recent connections wait for verification before switching', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(390, 820));
+    final old = _RecentTestNode('old.example');
+    final next = _RecentTestNode('next.example');
+    final recent = _RecentTestNodes([old, next]);
+    await tester.pumpWidget(
+      WorkMobileApp(
+        home: WorkHome(recentNodes: recent, discover: () async => []),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('old.example'), findsOneWidget);
+
+    Future<void> openConnections() async {
+      await tester.tap(find.byTooltip('节点连接'));
+      await tester.pumpAndSettle();
+    }
+
+    final nextRow = find.widgetWithText(WorkPanelAction, 'next.example');
+    final oldRow = find.widgetWithText(WorkPanelAction, 'old.example');
+    final progress = find.descendant(
+      of: nextRow,
+      matching: find.byType(CircularProgressIndicator),
+    );
+    await openConnections();
+    await tester.tap(nextRow);
+    await tester.pump();
+    expect(progress.hitTestable(), findsOneWidget);
+    expect(tester.widget<WorkPanelAction>(oldRow).onPressed, isNull);
+    expect(next.catalogCalls, 0);
+    expect(old.closes, 0);
+    expect(recent.remembered, isEmpty);
+
+    next.connection.completeError(
+      const NodeException('The connection to the node failed.'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('连接失败。无法连接到节点。'), findsOneWidget);
+    expect(next.closes, 1);
+    expect(old.closes, 0);
+
+    next.connection = Completer<void>();
+    await tester.tap(nextRow);
+    await tester.pump();
+    expect(progress.hitTestable(), findsOneWidget);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    next.connection.complete();
+    await tester.pumpAndSettle();
+    expect(next.closes, 2);
+    expect(find.text('old.example'), findsOneWidget);
+    expect(recent.remembered, isEmpty);
+
+    next.connection = Completer<void>();
+    await openConnections();
+    await tester.tap(nextRow);
+    await tester.pump();
+    expect(progress.hitTestable(), findsOneWidget);
+    next.connection.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('next.example'), findsOneWidget);
+    expect(old.closes, 1);
+    expect(next.closes, 2);
+    expect(recent.remembered, [next]);
+
+    next.connection = Completer<void>();
+    await openConnections();
+    await tester.tap(nextRow);
+    await tester.pump();
+    expect(progress.hitTestable(), findsOneWidget);
+    expect(recent.opens, 4);
+    next.connection.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('next.example'), findsOneWidget);
+    expect(recent.remembered, [next, next]);
+    expect(next.closes, 2);
+  });
+
   testWidgets('shows the last cached session on startup during an outage', (
     tester,
   ) async {
@@ -138,7 +218,7 @@ void main() {
           ),
         ),
       );
-      await _waitForWidget(tester, find.text('/work/alpha'));
+      await _waitForWidget(tester, find.text('Alpha'));
       await _openDrawer(tester);
       expect(_drawerText('Cached work'), findsOneWidget);
       expect(find.text('附近节点'), findsNothing);
@@ -195,36 +275,62 @@ void main() {
     expect(node.prompts, isEmpty);
   });
 
-  testWidgets(
-    'uses the project shown on the draft card and allows switching it',
-    (tester) async {
-      _setViewport(tester, const Size(390, 820));
-      final node = _Node(_catalog())..commands = {'prompt'};
-      final draft = TextEditingController(text: 'Review the project');
-      addTearDown(draft.dispose);
-      await tester.pumpWidget(
-        WorkMobileApp(
-          home: WorkspaceScreen(
-            node: node,
-            welcomeDraft: draft,
-            disconnect: () => fail('Unexpected disconnect'),
-            authorizationLost: () => fail('Unexpected authorization loss'),
-          ),
+  testWidgets('the welcome dropdown switches sessions and keeps the draft', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(390, 820));
+    final node = _Node(
+      _catalog(
+        sessions: [
+          _session('alpha-work', 'Alpha work'),
+          _session('beta-work', 'Beta work', project: 'beta'),
+        ],
+      ),
+    )..commands = {'prompt'};
+    final draft = TextEditingController(text: 'Review the project');
+    addTearDown(draft.dispose);
+    await tester.pumpWidget(
+      WorkMobileApp(
+        home: WorkspaceScreen(
+          node: node,
+          welcomeDraft: draft,
+          disconnect: () => fail('Unexpected disconnect'),
+          authorizationLost: () => fail('Unexpected authorization loss'),
         ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('/work/alpha'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('/work/beta'));
-      await tester.pumpAndSettle();
-      expect(find.text('/work/beta'), findsOneWidget);
-      expect(node.sessionProjects, isEmpty);
-      await tester.tap(find.byTooltip('发送消息'));
-      await tester.pumpAndSettle();
-      expect(node.sessionProjects, ['beta']);
-      expect(node.prompts, [('new', 'Review the project')]);
-    },
-  );
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('/work/alpha'), findsNothing);
+    expect(find.text('/work/beta'), findsNothing);
+    await tester.tap(find.byTooltip('切换会话'));
+    await tester.pumpAndSettle();
+    final search = find.descendant(
+      of: find.byType(WorkPanel),
+      matching: find.byType(TextField),
+    );
+    expect(search.hitTestable(), findsOneWidget);
+    expect(find.text('选择会话所属项目'), findsNothing);
+    await tester.enterText(search, 'Beta');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('switch-alpha-work')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('switch-beta-work')));
+    await tester.pumpAndSettle();
+    expect(node.openedSessions, ['beta-work']);
+    expect(find.byType(ConversationScreen), findsOneWidget);
+    expect(node.sessionProjects, isEmpty);
+    expect(node.prompts, isEmpty);
+    expect(draft.text, 'Review the project');
+
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('Beta'), findsOneWidget);
+    expect(find.text('/work/beta'), findsNothing);
+    await tester.tap(find.byTooltip('发送消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择会话所属项目'), findsNothing);
+    expect(node.sessionProjects, ['beta']);
+    expect(node.prompts, [('new', 'Review the project')]);
+  });
 
   for (final interrupted in [false, true]) {
     testWidgets(
@@ -1334,17 +1440,47 @@ void main() {
       findsNothing,
     );
 
+    final title = _drawerText('First work');
+    final row = find.descendant(
+      of: _drawer,
+      matching: find.byKey(const ValueKey('a')),
+    );
+    final height = tester.getSize(row).height;
     node.emit('agent_start', 1);
     await tester.pumpAndSettle();
+    final running = find.descendant(of: _drawer, matching: _statusIcon('运行中'));
+    expect(running, findsOneWidget);
     expect(
-      find.descendant(of: _drawer, matching: _statusIcon('运行中')),
+      find.descendant(of: _drawer, matching: find.byTooltip('运行中')),
       findsOneWidget,
     );
-
-    node.emit('agent_settled', 2);
-    await tester.pumpAndSettle();
     expect(
-      find.descendant(of: _drawer, matching: _statusIcon('运行中')),
+      tester.getTopLeft(running).dx,
+      greaterThanOrEqualTo(tester.getTopRight(title).dx),
+    );
+    expect(tester.getCenter(running).dy, tester.getCenter(title).dy);
+    expect(tester.getSize(row).height, height);
+
+    node.emit('agent_settled', 2, {'outcome': 'failed'});
+    await tester.pumpAndSettle();
+    expect(running, findsNothing);
+    final interrupted = find.descendant(
+      of: _drawer,
+      matching: _statusIcon('已中断'),
+    );
+    expect(interrupted, findsOneWidget);
+    expect(
+      tester.widget<Icon>(interrupted).color,
+      Theme.of(tester.element(interrupted)).colorScheme.error,
+    );
+
+    node.emit('agent_start', 3);
+    node.emit('agent_settled', 4, {'outcome': 'completed'});
+    await tester.pumpAndSettle();
+    expect(running, findsNothing);
+    expect(interrupted, findsNothing);
+    expect(
+      find.descendant(of: _drawer, matching: _statusIcon('空闲')),
       findsNothing,
     );
   });
@@ -1750,6 +1886,54 @@ double _contrast(Color foreground, Color background) {
   final light = foreground.computeLuminance() + 0.05;
   final dark = background.computeLuminance() + 0.05;
   return light > dark ? light / dark : dark / light;
+}
+
+class _RecentTestEntry extends Fake implements RecentNode {
+  _RecentTestEntry(String host) : origin = Uri.https(host);
+  @override
+  final Uri origin;
+  @override
+  String get nodeId => origin.host;
+  @override
+  String get key => nodeId;
+}
+
+class _RecentTestNode extends _Node {
+  _RecentTestNode(String host)
+    : recentNode = _RecentTestEntry(host),
+      super(
+        WorkspaceCatalog(
+          projects: [WorkProject(id: host, name: host, path: '/work/$host')],
+          sessions: const [],
+        ),
+      );
+  @override
+  final RecentNode recentNode;
+  Completer<void> connection = Completer<void>();
+  int closes = 0;
+  @override
+  Future<void> checkConnection() => connection.future;
+  @override
+  void close() => closes++;
+}
+
+class _RecentTestNodes extends Fake implements RecentNodes {
+  _RecentTestNodes(this.nodes);
+  final List<_RecentTestNode> nodes;
+  int opens = 0;
+  final remembered = <WorkNode>[];
+  @override
+  Future<List<RecentNode>> load() async => [
+    for (final node in nodes) node.recentNode,
+  ];
+  @override
+  WorkNode open(RecentNode entry) {
+    opens++;
+    return nodes.singleWhere((node) => node.recentNode == entry);
+  }
+
+  @override
+  Future<void> remember(WorkNode node) async => remembered.add(node);
 }
 
 class _Node extends Fake implements WorkNode {

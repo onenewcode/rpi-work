@@ -523,6 +523,7 @@ String workNodeErrorLabel(BuildContext context, NodeException error) {
       '授权码与已开启「工作协同」的节点不匹配。',
       message,
     ),
+    'The address belongs to a different node.' => ('此地址对应的节点已变更。', message),
     'The node did not confirm authorization.' => ('节点未确认授权。', message),
     'Node authorization has ended.' => ('节点授权已结束。', message),
     'Node authorization was denied or has ended.' => ('节点授权被拒绝或已结束。', message),

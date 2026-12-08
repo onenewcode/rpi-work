@@ -303,14 +303,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         projects.firstOrNull;
   }
 
-  Future<void> _selectWelcomeProject() async {
-    final projects = _catalog?.projects ?? const <WorkProject>[];
-    if (projects.isEmpty) return;
-    _welcomeFocus.unfocus();
-    final id = await _chooseProject(projects);
-    if (mounted && id != null) setState(() => _welcomeProjectId = id);
-  }
-
   Future<void> _sendWelcome() async {
     final draft = widget.welcomeDraft!;
     if (draft.text.trim().isEmpty) {
@@ -326,12 +318,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       await _createProject();
       return;
     }
-    final projectId = projects.any((project) => project.id == visibleProjectId)
-        ? visibleProjectId
-        : await _chooseProject(projects);
-    if (!mounted || projectId == null || _busy || draft.text.trim().isEmpty) {
+    if (visibleProjectId != null &&
+        !projects.any((project) => project.id == visibleProjectId)) {
+      _snack(
+        context.tr(
+          '原项目已不可用，草稿已保留。',
+          'The previous project is unavailable. Your draft was kept.',
+        ),
+      );
       return;
     }
+    final projectId = visibleProjectId ?? _welcomeProject!.id;
+    if (_busy || draft.text.trim().isEmpty) return;
     final text = draft.text;
     await _mutate(() async {
       final id = await node.createSession(projectId);
@@ -423,9 +421,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 icon: LucideIcons300.folder,
                 label: project.name,
                 description: project.path,
-                selected:
-                    widget.welcomeDraft != null &&
-                    project.id == _welcomeProject?.id,
                 onPressed: () => Navigator.pop(context, project.id),
               ),
           ],
@@ -493,11 +488,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     });
   }
 
+  String? _liveStatusFor(SessionSummary session) =>
+      session.id == _selected?.id ? _liveSessionStatus : null;
+
+  String _navigationSessionStatus(SessionSummary session) {
+    final live = _liveStatusFor(session);
+    final status = catalogSessionStatus(session);
+    if (live != null) return live;
+    return !_online && activeSessionStatusLabel(status) != null
+        ? 'offline'
+        : status;
+  }
+
   ({IconData? icon, String label})? _sessionStatusIndicator(
     SessionSummary session,
   ) {
-    final liveStatus = session.id == _selected?.id ? _liveSessionStatus : null;
-    final issue = sessionIssue(session, liveStatus: liveStatus);
+    final status = _navigationSessionStatus(session);
+    if (status == 'offline') {
+      return (icon: LucideIcons300.unplug, label: context.tr('离线', 'Offline'));
+    }
+    final issue = switch (_liveStatusFor(session)) {
+      'needs_resume' => SessionIssue.needsResume,
+      'interrupted' => SessionIssue.interrupted,
+      null => sessionIssue(session),
+      _ => null,
+    };
     if (issue != null) {
       return (
         icon: switch (issue) {
@@ -507,57 +522,66 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         label: issue.localizedLabel(context: context),
       );
     }
-    final status = liveStatus ?? catalogSessionStatus(session);
     if (status == 'idle') {
       return (icon: LucideIcons300.circle, label: context.tr('空闲', 'Idle'));
-    }
-    if (status == 'running') {
-      if (liveStatus == null && !_online) {
-        return (
-          icon: LucideIcons300.unplug,
-          label: context.tr('离线', 'Offline'),
-        );
-      }
-      return (icon: null, label: context.tr('运行中', 'Running'));
     }
     final icon = switch (status) {
       'starting' => LucideIcons300.clock,
       'awaiting_input' || 'waiting_for_input' => LucideIcons300.circleHelp,
       'cancelling' || 'stopping' => LucideIcons300.circleStop,
-      'offline' => LucideIcons300.unplug,
       'closed' => LucideIcons300.circleX,
       _ => null,
     };
     final label = sessionStatusLabel(status, context: context);
-    return icon == null || label == null ? null : (icon: icon, label: label);
+    return label == null ? null : (icon: icon, label: label);
   }
 
-  List<Widget> _sessionIndicators(SessionSummary session) {
-    final color = Theme.of(context).colorScheme.onSurfaceVariant;
+  List<Widget> _sessionIndicators(
+    SessionSummary session, {
+    bool compact = false,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    final status = _sessionStatusIndicator(session);
     return [
       for (final indicator in [
-        ?_sessionStatusIndicator(session),
+        if (status != null &&
+            (!compact || status.icon != LucideIcons300.circle))
+          status,
         if (_submissions[session.id]?.hasDraft == true)
           (icon: LucideIcons300.squarePen, label: context.tr('有草稿', 'Draft')),
         if (session.archived)
           (icon: LucideIcons300.archive, label: context.tr('已归档', 'Archived')),
       ])
         SizedBox.square(
-          dimension: 22,
-          child: switch (indicator.icon) {
-            final icon? => Icon(
-              icon,
-              size: 15,
-              color: color,
-              semanticLabel: indicator.label,
-            ),
-            null => Semantics(
-              label: indicator.label,
-              child: const WorkRunningDot(),
-            ),
-          },
+          dimension: compact ? 18 : 22,
+          child: _sessionIndicator(indicator, colors, tooltip: compact),
         ),
     ];
+  }
+
+  Widget _sessionIndicator(
+    ({IconData? icon, String label}) indicator,
+    ColorScheme colors, {
+    required bool tooltip,
+  }) {
+    final mark = switch (indicator.icon) {
+      final icon? => Icon(
+        icon,
+        size: 15,
+        color: icon == LucideIcons300.circleAlert
+            ? colors.error
+            : colors.onSurfaceVariant,
+        semanticLabel: indicator.label,
+      ),
+      null => Semantics(label: indicator.label, child: const WorkRunningDot()),
+    };
+    return tooltip
+        ? Tooltip(
+            message: indicator.label,
+            excludeFromSemantics: true,
+            child: mark,
+          )
+        : mark;
   }
 
   void _sessionStatusChanged(String id, String? status) {
@@ -855,6 +879,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   );
 
   Future<void> _showSessionSwitcher() async {
+    FocusScope.of(context).unfocus();
     final sessions = _switcherSessions();
     final projectNames = _projectNames;
     var query = '';
@@ -969,7 +994,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final colors = theme.colorScheme;
     final project = _welcomeProject;
     final busy = _busy || _checkingInput;
-    final chooseProject = project == null ? null : _selectWelcomeProject;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: theme.appBarTheme.systemOverlayStyle!,
       child: Scaffold(
@@ -995,45 +1019,47 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                         ),
                       ),
                       Expanded(
-                        child: InkWell(
-                          onTap: busy ? null : chooseProject,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 5,
-                            ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        project?.name ?? 'WorkrPi',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.labelMedium
-                                            ?.copyWith(
-                                              color: colors.onSurfaceVariant,
-                                            ),
-                                      ),
-                                      Text(
-                                        context.tr('新建会话', 'New session'),
-                                        style: theme.textTheme.titleMedium
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                      ),
-                                    ],
+                        child: Tooltip(
+                          message: context.tr('切换会话', 'Switch sessions'),
+                          child: InkWell(
+                            onTap: busy ? null : _showSessionSwitcher,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 5,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          project?.name ?? 'WorkrPi',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                                color: colors.onSurfaceVariant,
+                                              ),
+                                        ),
+                                        Text(
+                                          context.tr('新建会话', 'New session'),
+                                          style: theme.textTheme.titleMedium
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                                if (chooseProject != null)
                                   const Icon(
                                     LucideIcons300.chevronDown,
                                     size: 18,
                                   ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -1062,8 +1088,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                       busy: busy,
                       onInput: _focusWelcome,
                       onSend: _sendWelcome,
-                      project: project,
-                      onChooseProject: chooseProject,
                     );
                     if (constraints.maxWidth < 760) return welcome;
                     return Row(
@@ -1269,11 +1293,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final sessions = _switcherSessions().where((session) {
       return (_includeArchived || !session.archived) &&
           (!_onlyActive ||
-              activeSessionStatusLabel(
-                    session.id == _selected?.id
-                        ? _liveSessionStatus ?? catalogSessionStatus(session)
-                        : catalogSessionStatus(session),
-                  ) !=
+              activeSessionStatusLabel(_navigationSessionStatus(session)) !=
                   null) &&
           (_projectId == null || session.projectId == _projectId) &&
           _matchesSession(session, projectNames[session.projectId], query);
@@ -1612,7 +1632,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     }
     for (final session in sessions) {
       yield Padding(
-        padding: const EdgeInsetsDirectional.only(start: 24),
+        padding: const EdgeInsetsDirectional.only(start: 16),
         child: sessionRow(session, inDirectory: true),
       );
     }
@@ -1662,7 +1682,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final subject = projectName == null
         ? session.title
         : '$projectName · ${session.title}';
-    final indicators = _sessionIndicators(session);
+    final indicators = _sessionIndicators(session, compact: compact);
     final details = [
       if (compact && !inDirectory) ?projectName,
       if (!compact && !inDirectory && _projectId == null) ?projectName,
@@ -1684,6 +1704,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
       children: [
         Material(
           color: selected ? colors.surfaceContainerHighest : colors.surface,
+          borderRadius: compact ? workControlRadius : null,
           child: Row(
             children: [
               IconButton(
@@ -1705,6 +1726,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     decoration: BoxDecoration(
                       color: session.pinned
                           ? colors.primaryContainer
+                          : compact
+                          ? Colors.transparent
                           : colors.surfaceContainer,
                       borderRadius: BorderRadius.circular(8),
                     ),
@@ -1752,7 +1775,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           children: [
                             LayoutBuilder(
                               builder: (context, constraints) => Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                                crossAxisAlignment: compact
+                                    ? CrossAxisAlignment.center
+                                    : CrossAxisAlignment.start,
                                 children: [
                                   Expanded(
                                     child: Text(
@@ -1762,10 +1787,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                       style: theme.textTheme.titleSmall
                                           ?.copyWith(
                                             fontSize: 15,
-                                            fontWeight: FontWeight.w700,
+                                            fontWeight: compact && !selected
+                                                ? FontWeight.w500
+                                                : FontWeight.w700,
                                           ),
                                     ),
                                   ),
+                                  if (compact && indicators.isNotEmpty) ...[
+                                    const SizedBox(width: 6),
+                                    ...indicators,
+                                  ],
                                   if (time != null) ...[
                                     const SizedBox(width: 6),
                                     ConstrainedBox(
@@ -1784,11 +1815,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                 ],
                               ),
                             ),
-                            if (indicators.isNotEmpty || details.isNotEmpty)
+                            if ((!compact && indicators.isNotEmpty) ||
+                                details.isNotEmpty)
                               Row(
                                 children: [
-                                  ...indicators,
-                                  if (indicators.isNotEmpty &&
+                                  if (!compact) ...indicators,
+                                  if (!compact &&
+                                      indicators.isNotEmpty &&
                                       details.isNotEmpty)
                                     const SizedBox(width: 4),
                                   if (details.isNotEmpty)

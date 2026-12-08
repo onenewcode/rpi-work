@@ -393,7 +393,9 @@ void main() {
     },
   );
 
-  testWidgets('tool details expand below a stationary title', (t) async {
+  testWidgets('tool details open immediately below a stationary title', (
+    t,
+  ) async {
     _display(t, const Size(390, 780), scale: 1);
     final node = _Node()
       ..frame = _snapshot(
@@ -410,12 +412,14 @@ void main() {
     expect(title.hitTestable(), findsOneWidget);
     final top = t.getTopLeft(title).dy;
     await t.tap(title);
-    await t.pumpAndSettle();
+    await t.pump();
+    await t.pump();
     expect(t.getTopLeft(title).dy, closeTo(top, 1));
     expect(detail.hitTestable(), findsOneWidget);
     expect(t.getTopLeft(detail).dy, greaterThan(t.getBottomLeft(title).dy));
     await t.tap(title);
-    await t.pumpAndSettle();
+    await t.pump();
+    await t.pump();
     expect(detail, findsNothing);
     expect(t.getTopLeft(title).dy, closeTo(top, 1));
   });
@@ -477,6 +481,42 @@ void main() {
     expect(t.getTopLeft(edit).dy, greaterThan(t.getBottomLeft(read).dy));
   });
 
+  testWidgets('a live tool group stays closed and labels partial duration', (
+    t,
+  ) async {
+    _display(t, const Size(320, 568), scale: 2);
+    final node = _Node()
+      ..frame = _snapshot(
+        messages: [
+          {
+            ..._toolResult('a', 'read'),
+            'webTiming': {'running': false, 'elapsedMs': 500},
+          },
+        ],
+      );
+    await _open(t, node);
+    node.emit('agent_start', 8);
+    node.emit('tool_execution_start', 9, {
+      'toolCallId': 'b',
+      'toolName': 'bash',
+    });
+    await t.pumpAndSettle();
+    expect(find.text('工具过程 · 2 项').hitTestable(), findsOneWidget);
+    expect(find.text('read'), findsNothing);
+    expect(find.text('bash'), findsNothing);
+    expect(find.text('0.5s+').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('工具运行中'), findsOneWidget);
+    node.emit('tool_execution_end', 10, {
+      'toolCallId': 'b',
+      'webTiming': {'running': false, 'elapsedMs': 1000},
+    });
+    await t.pumpAndSettle();
+    expect(find.text('1.5s').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('工具运行中'), findsNothing);
+    expect(find.text('bash'), findsNothing);
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('grouped tools preserve message boundaries and toggle live', (
     t,
   ) async {
@@ -507,14 +547,14 @@ void main() {
     expect(group, findsNWidgets(2));
     expect(find.text('中间回复'), findsOneWidget);
     expect(find.text('最新回复'), findsOneWidget);
-    expect(find.text('有进行中或未成功的工具'), findsOneWidget);
+    expect(find.byTooltip('有未成功的工具'), findsOneWidget);
     expect(find.text('read'), findsNothing);
     expect(find.text('edit'), findsNothing);
-    expect(find.text('write'), findsOneWidget);
-    expect(find.text('bash'), findsOneWidget);
+    expect(find.text('write'), findsNothing);
+    expect(find.text('bash'), findsNothing);
     await t.tap(group.first);
     await t.pumpAndSettle();
-    expect(find.text('bash'), findsNothing);
+    expect(find.text('bash'), findsOneWidget);
     await t.tap(group.last);
     await t.pumpAndSettle();
     expect(find.text('read'), findsOneWidget);
@@ -525,7 +565,7 @@ void main() {
     await t.pumpAndSettle();
     expect(group, findsNWidgets(2));
     expect(find.text('read'), findsNothing);
-    expect(find.text('bash'), findsOneWidget);
+    expect(find.text('bash'), findsNothing);
     aggregate.value = false;
     await t.pumpAndSettle();
     expect(group, findsNothing);
@@ -1351,6 +1391,10 @@ void main() {
       expect(find.byType(WorkRunningDot), findsOneWidget);
       final running = find.byTooltip('执行中');
       expect(running, findsOneWidget);
+      expect(
+        find.descendant(of: running, matching: find.byType(Icon)),
+        findsNothing,
+      );
       final composer = find.byType(WorkComposerFrame);
       expect(t.getRect(running).bottom, lessThan(t.getRect(composer).top));
       expect(t.getSize(_stop).shortestSide, greaterThanOrEqualTo(48));

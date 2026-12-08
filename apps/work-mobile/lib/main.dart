@@ -148,14 +148,22 @@ class _WorkHomeState extends State<WorkHome> {
     unawaited(_recent.remember(node).then((_) => _loadRecent()));
   }
 
-  void _openRecent(RecentNode entry) {
-    if (_node?.recentNode.key == entry.key) {
-      setState(() => _authorizationRevision++);
-      return;
+  Future<void> _openRecent(RecentNode entry, bool Function() isCurrent) async {
+    final previous = _node;
+    final existing = previous?.recentNode.key == entry.key ? previous : null;
+    final node = existing ?? _recent.open(entry);
+    try {
+      await node.checkConnection();
+      if (!mounted || !isCurrent()) return;
+      _remember(node);
+      if (existing != null) {
+        setState(() => _authorizationRevision++);
+      } else {
+        _switchNode(node);
+      }
+    } finally {
+      if (existing == null && !identical(_node, node)) node.close();
     }
-    final node = _recent.open(entry);
-    _remember(node);
-    _switchNode(node);
   }
 
   void _notifyUpdate() {
@@ -230,10 +238,7 @@ class _WorkHomeState extends State<WorkHome> {
             connect: _connect,
             login: _login,
             recent: _connections,
-            openRecent: (entry) {
-              _openRecent(entry);
-              Navigator.of(connectionContext).pop();
-            },
+            openRecent: _openRecent,
             discover: _discover,
             showUpdates: _updates == null ? null : _showUpdates,
             notice: forInput

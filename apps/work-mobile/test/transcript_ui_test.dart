@@ -533,6 +533,76 @@ void main() {
     expect(find.textContaining('opaque', findRichText: true), findsNothing);
   });
 
+  testWidgets('tool diff renders recorded patch with line numbers and counts', (
+    tester,
+  ) async {
+    const patch =
+        '--- a/file.txt\n+++ b/file.txt\n@@ -4,2 +4,3 @@\n-old line\n+new line\n+extra\n \n';
+    final transcript = _snapshot()
+      ..apply(
+        _tool('start', 1, {
+          'toolName': 'edit',
+          'args': {
+            'path': 'file.txt',
+            'oldText': 'request old',
+            'newText': 'request new',
+          },
+        }),
+      )
+      ..apply(
+        _tool('end', 2, {
+          'details': {'patch': patch},
+          'result': patch,
+        }),
+      );
+    await _render(tester, transcript);
+    expect(_text('+new line'), findsNothing);
+    await tester.tap(_text('edit'));
+    await tester.pumpAndSettle();
+    expect(_text('变更差异').hitTestable(), findsOneWidget);
+    expect(_text('+2'), findsOneWidget);
+    expect(_text('−1'), findsOneWidget);
+    expect(_text('4'), findsNWidgets(2));
+    expect(_text('6'), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.text('-old line')).style?.color,
+      const Color(0xff82071e),
+    );
+    expect(
+      tester.widget<Text>(find.text('+new line')).style?.color,
+      const Color(0xff116329),
+    );
+    expect(_text('编辑预览'), findsNothing);
+    expect(_text(patch), findsNothing);
+  });
+
+  testWidgets('requested edit preview omits unavailable line numbers', (
+    tester,
+  ) async {
+    final transcript = _snapshot()
+      ..apply(
+        _tool('start', 1, {
+          'toolName': 'edit',
+          'args': {
+            'path': 'file.txt',
+            'oldText': 'same\nold',
+            'newText': 'same\nnew',
+          },
+        }),
+      );
+    await _render(tester, transcript, brightness: Brightness.dark, scale: 2);
+    await tester.tap(_text('edit'));
+    await tester.pumpAndSettle();
+    expect(_text('编辑预览').hitTestable(), findsOneWidget);
+    expect(_text('+1'), findsOneWidget);
+    expect(_text('−1'), findsOneWidget);
+    expect(_text('-old'), findsOneWidget);
+    expect(_text('+new'), findsOneWidget);
+    expect(_text('变更差异'), findsNothing);
+    expect(_text('1'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('086 long tool details scroll inside a bounded viewport', (
     tester,
   ) async {

@@ -97,10 +97,13 @@ class WorkNode {
     _http = _nodeHttpClient(origin, _certificatePin, _relay);
   }
 
-  Future<void> _ensureConnection() async {
+  /// Checks the saved credential and current node identity over the network.
+  Future<void> checkConnection() => _ensureConnection(refresh: true);
+
+  Future<void> _ensureConnection({bool refresh = false}) async {
     await _restoreCredential;
     _sessionCookie();
-    if (_confirmed) return;
+    if (_confirmed && !refresh) return;
     final pending = _reconnecting ??= _verifyConnection();
     try {
       await pending;
