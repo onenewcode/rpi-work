@@ -31,6 +31,7 @@ use thiserror::Error;
 use work_core::api::events::WireEventProjection as _;
 use work_core::api::events::{
     assistant_failure, content_text, has_image_content, has_tool_call_content,
+    is_visible_goal_message,
 };
 use work_core::{ApplyResult, ConnectionState, Event, EventKind, RunProjection};
 #[cfg(test)]
@@ -2326,10 +2327,10 @@ fn merge_message_data(
     patched: Option<&Value>,
     seq: Option<u64>,
 ) -> LiveMessageMerge {
-    let Some(message) = patched
-        .or_else(|| data.get("message"))
-        .and_then(Value::as_object)
-    else {
+    let Some(value) = patched.or_else(|| data.get("message")) else {
+        return LiveMessageMerge::default();
+    };
+    let Some(message) = value.as_object() else {
         return LiveMessageMerge::default();
     };
     let role = message
@@ -2337,10 +2338,13 @@ fn merge_message_data(
         .or_else(|| message.get("kind"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !matches!(
-        role,
-        "user" | "assistant" | "tool" | "toolResult" | "tool_result"
-    ) {
+    let goal = is_visible_goal_message(value);
+    if !goal
+        && !matches!(
+            role,
+            "user" | "assistant" | "tool" | "toolResult" | "tool_result"
+        )
+    {
         return LiveMessageMerge::default();
     }
     // During text streaming the assistant message_start/update often has no
@@ -2359,12 +2363,23 @@ fn merge_message_data(
     {
         return known_live_owner(messages, &Value::Object(message.clone()));
     }
-    let explicit_id = ["entryId", "messageId", "id"].iter().find_map(|key| {
-        message
-            .get(*key)?
-            .as_str()
-            .filter(|id| !id.trim().is_empty())
-    });
+    let explicit_id = ["entryId", "messageId", "id"]
+        .iter()
+        .find_map(|key| {
+            message
+                .get(*key)?
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+        })
+        .or_else(|| {
+            // Goal events bypass the user/assistant stream identity tracker.
+            goal.then(|| {
+                ["messageId", "entryId"]
+                    .iter()
+                    .find_map(|key| data.get(*key)?.as_str().filter(|id| !id.trim().is_empty()))
+            })
+            .flatten()
+        });
     let id = explicit_id.map_or_else(
         || {
             if let Some(call) = message.get("toolCallId").and_then(Value::as_str) {

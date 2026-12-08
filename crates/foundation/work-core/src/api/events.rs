@@ -331,6 +331,18 @@ fn number(object: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
     object.get(key).and_then(Value::as_u64)
 }
 
+/// Recognize the host's visible Goal custom messages in transcript and live events.
+#[must_use]
+pub fn is_visible_goal_message(message: &Value) -> bool {
+    message
+        .get("role")
+        .or_else(|| message.get("kind"))
+        .and_then(Value::as_str)
+        == Some("custom")
+        && message["data"]["customType"].as_str() == Some("goal")
+        && message["data"]["display"].as_bool() == Some(true)
+}
+
 // Public assistant text is an allowlist: never stringify unknown content
 // blocks, since images and private reasoning can carry non-public payloads.
 /// Extract allowlisted public text, never images or private reasoning.

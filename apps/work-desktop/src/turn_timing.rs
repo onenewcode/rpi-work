@@ -39,7 +39,7 @@ impl TurnTimings {
         let mut activity = None;
         for row in rows {
             match row {
-                Row::User { .. } => activity = None,
+                row if row.starts_turn() => activity = None,
                 Row::Activity { key, .. } => {
                     activity = Some(key.as_str());
                     if let Some(duration) = self.observed.get(key) {
@@ -62,7 +62,7 @@ impl TurnTimings {
 fn latest_activity(rows: &[Row]) -> Option<&str> {
     rows.iter()
         .rev()
-        .take_while(|row| !matches!(row, Row::User { .. }))
+        .take_while(|row| !row.starts_turn())
         .find_map(|row| match row {
             Row::Activity { key, .. } => Some(key.as_str()),
             _ => None,
@@ -100,7 +100,7 @@ impl Shell {
         let mut activity = false;
         for row in rows {
             match row {
-                Row::User { .. } => activity = false,
+                row if row.starts_turn() => activity = false,
                 Row::Activity { .. } => activity = true,
                 _ if activity => {
                     if let Some(entry) = reply_entry(row)

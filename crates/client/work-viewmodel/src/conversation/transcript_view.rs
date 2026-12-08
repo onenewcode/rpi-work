@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::Value;
-use work_core::api::events::{assistant_failure, content_text, has_image_content};
+use work_core::api::events::{
+    assistant_failure, content_text, has_image_content, is_visible_goal_message,
+};
 use work_core::{ConnectionState, MessageBlock, RunPhase, SettlementOutcome, ToolStatus};
 
 use crate::session_controls::PendingRequests;
@@ -32,6 +34,14 @@ pub enum Part {
         text: String,
         #[serde(skip)]
         attachments: Vec<ContentRef>,
+    },
+    Goal {
+        key: String,
+        #[serde(rename = "readingKey", skip_serializing_if = "Option::is_none")]
+        reading_key: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iteration: Option<u64>,
+        text: String,
     },
     Failure {
         key: String,
@@ -341,7 +351,111 @@ struct Builder<'a> {
     attachment: Option<AttachmentFilter>,
     defer_tool_arguments: bool,
 }
+fn goal_objective(text: &str) -> Option<&str> {
+    let (_, body) = text.split_once("\n<goal_objective>\n")?;
+    let (objective, guard) = body.split_once("\n</goal_objective>\n\n<goal_id>\n")?;
+    let (id, instructions) = guard.split_once("\n</goal_id>\n")?;
+    let has_rules = instructions.starts_with("\nGoal-mode rules:\n")
+        || instructions.contains("\n\nGoal-mode rules:\n");
+    (!id.trim().is_empty() && has_rules).then_some(objective.trim())
+}
+
+fn legacy_goal_iteration(text: &str) -> Option<u64> {
+    let heading = text.split_once("\n\n")?.0;
+    match heading {
+        "Work on the active goal until it is complete." => Some(1),
+        "The completion claim for the active goal was reviewed by an external verifier and rejected. Keep working on the same goal; do not narrow the objective to make the rejection go away."
+        | "The goal was waiting for an external event and the user resumed it. Recheck that external state before continuing."
+        | "The active goal objective was updated and supersedes every previous objective. Do not keep working on work that only served the previous objective." => {
+            Some(0)
+        }
+        heading
+            if heading
+                .strip_prefix("The user explicitly resumed the ")
+                .and_then(|rest| rest.strip_suffix(" goal. Continue working toward it."))
+                .is_some_and(|status| {
+                    matches!(
+                        status,
+                        "paused" | "blocked" | "waiting" | "usage_limited" | "budget_limited"
+                    )
+                }) =>
+        {
+            Some(0)
+        }
+        heading => heading
+            .strip_prefix(
+                "Continue the active goal until it is complete. This is automatic continuation #",
+            )?
+            .strip_suffix("; the full objective persists across turns.")?
+            .parse()
+            .ok(),
+    }
+}
+
+fn unescape_goal_objective(objective: &str) -> String {
+    objective
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 impl Builder<'_> {
+    fn goal(&mut self, message: &Value, key: u64) -> bool {
+        let content = &message["content"];
+        let (iteration, text) = if is_visible_goal_message(message) {
+            let details = &message["data"]["details"];
+            let iteration = details["status"]
+                .is_null()
+                .then(|| details["iteration"].as_u64())
+                .flatten();
+            let source = content_text(content);
+            match goal_objective(&source) {
+                Some(objective) => (
+                    iteration.or_else(|| legacy_goal_iteration(&source)),
+                    unescape_goal_objective(objective),
+                ),
+                None if iteration.is_some() => (
+                    iteration,
+                    details["title"].as_str().unwrap_or_default().to_owned(),
+                ),
+                None => (None, source),
+            }
+        } else {
+            // Older rpi-goal versions stored generated turns as user text.
+            // Require the full prompt shape and never reinterpret attached content.
+            let source = content
+                .as_str()
+                .or_else(|| match content.as_array()?.as_slice() {
+                    [block] if block["type"] == "text" => block["text"].as_str(),
+                    _ => None,
+                });
+            let Some((iteration, objective)) = source
+                .filter(|_| {
+                    message
+                        .get("role")
+                        .or_else(|| message.get("kind"))
+                        .and_then(Value::as_str)
+                        == Some("user")
+                })
+                .and_then(|source| Some((legacy_goal_iteration(source)?, goal_objective(source)?)))
+            else {
+                return false;
+            };
+            (Some(iteration), unescape_goal_objective(objective))
+        };
+        if iteration.is_some() || !text.trim().is_empty() {
+            self.flush();
+            self.parts.push(Part::Goal {
+                key: format!("goal/row/{key}"),
+                reading_key: work_client::canonical_entry_id(message)
+                    .map(|id| format!("goal/{id}")),
+                iteration,
+                text,
+            });
+        }
+        true
+    }
+
     fn attachment_refs(&self, content: &Value, message: usize, role: &str) -> Vec<ContentRef> {
         let Some(claim) = self.attachment else {
             return Vec::new();
@@ -445,6 +559,9 @@ impl Builder<'_> {
         key: u64,
         results: &HashMap<&str, (usize, &Value)>,
     ) {
+        if self.goal(message, key) {
+            return;
+        }
         let role = match message.get("role").and_then(Value::as_str) {
             Some("user") => "user",
             Some("assistant") => "assistant",

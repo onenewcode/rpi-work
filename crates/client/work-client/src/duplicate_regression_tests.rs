@@ -34,6 +34,40 @@ fn live(
 }
 
 #[test]
+fn native_goal_events_use_the_host_entry_id_and_keep_other_custom_events_hidden() {
+    let goal = json!({"kind":"custom","role":"custom","timestamp":1,"content":[{"type":"text","text":"goal notice"}],
+        "data":{"customType":"goal","display":true,"details":{"status":"active"}}});
+    let mut messages = Vec::new();
+    let mut identity = MessageIdentity::default();
+    let mut projection = RunProjection::new("fixture");
+    for (seq, kind) in [(1, "message_start"), (2, "message_end")] {
+        live(
+            &mut identity,
+            &mut messages,
+            &mut projection,
+            json!({"type":kind,"messageId":"goal-entry","message":goal}),
+            seq,
+        );
+    }
+    let mut hidden = goal.clone();
+    hidden["data"]["display"] = json!(false);
+    live(
+        &mut identity,
+        &mut messages,
+        &mut projection,
+        json!({"type":"message_end","messageId":"hidden-entry","message":hidden}),
+        3,
+    );
+    assert_eq!(messages.len(), 1);
+    assert_eq!(canonical_entry_id(&messages[0]), Some("goal-entry"));
+    assert!(projection.blocks.is_empty());
+    let mut saved = goal;
+    saved["entryId"] = json!("goal-entry");
+    reconcile_messages(&mut messages, &mut projection, vec![saved.clone()], false);
+    assert_eq!(messages, vec![saved]);
+}
+
+#[test]
 fn projection_only_stream_frames_share_history_until_a_message_changes() {
     let mut messages = Arc::new(vec![
         json!({"entryId":"prior","role":"user","content":"prior prompt"}),
