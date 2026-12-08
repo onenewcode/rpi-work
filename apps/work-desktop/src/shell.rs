@@ -1017,7 +1017,6 @@ impl Shell {
     }
 
     fn rebind_session(&mut self, cx: &mut Context<Self>) {
-        self.start_session_clock(cx);
         self.earlier_history.cancel_read();
         self.slash_catalog = composer_commands::SessionCatalog::default();
         self.btw = btw::Panel::default();
@@ -4575,15 +4574,9 @@ impl Shell {
             ),
         ];
         let elapsed = self.run_timing.elapsed();
-        let session_total = self.session_total_time();
-        let duration_label = self.tr("最近一轮耗时", "Duration of the latest turn");
-        let total_label = self.tr(
-            "会话总时间（创建至今）",
-            "Total session time (since creation)",
-        );
-        let clock_tooltip = elapsed.as_ref().map_or_else(
-            || total_label.to_owned(),
-            |elapsed| format!("{total_label}\n{duration_label} {elapsed}"),
+        let duration_label = self.tr(
+            "最近一轮耗时（桌面观测）",
+            "Duration of the latest turn (observed on desktop)",
         );
         let context_label = self.tr("查看会话上下文", "View Session Context");
         let measured = self.last_measured_context();
@@ -4593,11 +4586,6 @@ impl Shell {
                 .filter_map(|(_, label, value)| {
                     Some(format!("{label} {}", grouped(Some((*value)?))))
                 })
-                .chain(
-                    elapsed
-                        .as_ref()
-                        .map(|value| format!("{duration_label} {value}")),
-                )
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
@@ -4712,13 +4700,8 @@ impl Shell {
                     ),
                 )
             })
-            .when(!compact, |row| {
-                row.when_some(elapsed, |row, elapsed| {
-                    row.child(self.composer_metric("timer", elapsed, duration_label))
-                })
-            })
-            .when_some(session_total, |row, session_total| {
-                row.child(self.composer_metric("clock", session_total, clock_tooltip))
+            .when_some(elapsed, |row, elapsed| {
+                row.child(self.composer_metric("timer", elapsed, duration_label))
             })
     }
 
