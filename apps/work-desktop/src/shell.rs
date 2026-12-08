@@ -11,6 +11,8 @@ mod btw;
 mod changelog;
 #[path = "chat_integrations.rs"]
 mod chat_integrations;
+#[path = "codemode_output.rs"]
+mod codemode_output;
 #[path = "collaboration.rs"]
 mod collaboration;
 #[path = "composer_commands.rs"]
@@ -4192,6 +4194,7 @@ impl Shell {
         } = block;
         let shell_tool = tool_display::is_shell(name);
         let read_tool = tool_display::is_read(name);
+        let codemode = matches!(name.as_str(), "codemode" | "functions.codemode");
         let context = self.user_history.context.as_deref();
         let history = context.map_or(&self.transcript_history, |page| &page.messages);
         let arguments = block.display_arguments(history);
@@ -4235,7 +4238,7 @@ impl Shell {
         let open = self.reading.is_open(
             self.session,
             key,
-            group.is_none() || image_result || diff.is_some(),
+            group.is_none() || image_result || diff.is_some() || codemode,
         );
         let timing = context
             .is_none()
@@ -4252,9 +4255,13 @@ impl Shell {
         let has_raw_arguments = !matches!(arguments.trim(), "" | "{}");
         let expandable = has_output || empty_result || diff.is_some() || has_raw_arguments;
         let detail = (open && expandable).then(|| {
+            let summary = codemode
+                .then(|| codemode_output::Summary::parse(result_text))
+                .flatten();
             let arguments_key = format!("{key}/arguments");
+            let fold_arguments = diff.is_some() || summary.is_some();
             let show_arguments =
-                diff.is_none() || self.reading.is_open(self.session, &arguments_key, false);
+                !fold_arguments || self.reading.is_open(self.session, &arguments_key, false);
             let (primary, other) = if show_arguments {
                 tool_detail_arguments(arguments, shell_tool, read_tool)
             } else {
@@ -4327,10 +4334,10 @@ impl Shell {
                         )
                     },
                 )
-                .when(diff.is_some() && has_raw_arguments, |detail| {
+                .when(fold_arguments && has_raw_arguments, |detail| {
                     detail.child(
                         self.activity_disclosure(
-                            "tool-diff-arguments",
+                            "tool-arguments-toggle",
                             &arguments_key,
                             show_arguments,
                             cx,
@@ -4360,7 +4367,7 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .when(diff.is_none(), |section| {
+                                .when(!fold_arguments, |section| {
                                     section.child(self.text(
                                         if primary.is_some() && !image_result {
                                             self.tr("其他参数", "Other Arguments")
@@ -4389,7 +4396,7 @@ impl Shell {
                             .when(has_arguments, |result| {
                                 result.pt(px(6.0)).border_t_1().border_color(palette.line)
                             })
-                            .when(!image_result, |result| {
+                            .when(!image_result && summary.is_none(), |result| {
                                 result.child(self.text(
                                     if has_output {
                                         self.tr("输出", "Output")
@@ -4409,14 +4416,20 @@ impl Shell {
                                     READING_WIDTH,
                                 ))
                             })
-                            .when(!result_text.trim().is_empty(), |result| {
-                                result.child(self.tool_output(
-                                    "tool-result",
-                                    result_text,
-                                    output_syntax,
-                                    image_result,
-                                ))
-                            }),
+                            .when_some(summary.as_ref(), |result, summary| {
+                                result.child(self.codemode_output(summary, result_text))
+                            })
+                            .when(
+                                summary.is_none() && !result_text.trim().is_empty(),
+                                |result| {
+                                    result.child(self.tool_output(
+                                        "tool-result",
+                                        result_text,
+                                        output_syntax,
+                                        image_result,
+                                    ))
+                                },
+                            ),
                     )
                 })
         });
