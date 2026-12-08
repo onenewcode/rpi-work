@@ -12,7 +12,7 @@ use super::{
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Summary {
+struct Summary {
     status: String,
     result: Value,
     error: Option<String>,
@@ -36,7 +36,7 @@ struct Call {
 }
 
 impl Summary {
-    pub(super) fn parse(output: &str) -> Option<Self> {
+    fn parse(output: &str) -> Option<Self> {
         let trimmed = output.trim();
         if trimmed.len() > 1024 * 1024 || !trimmed.starts_with('{') {
             return None;
@@ -51,8 +51,13 @@ impl Summary {
     }
 }
 
+pub(super) fn render(shell: &Shell, raw: &str) -> Option<Div> {
+    let summary = Summary::parse(raw)?;
+    Some(shell.codemode_output(&summary, raw))
+}
+
 impl Shell {
-    pub(super) fn codemode_output(&self, summary: &Summary, raw: &str) -> Div {
+    fn codemode_output(&self, summary: &Summary, raw: &str) -> Div {
         let palette = self.palette;
         let keyboard = self.navigation_keyboard_enabled() && self.overlay.is_none();
         let elapsed = |millis| {

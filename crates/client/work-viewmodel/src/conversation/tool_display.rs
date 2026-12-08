@@ -57,6 +57,14 @@ fn edit_name(name: &str) -> bool {
     matches!(name, "edit" | "edit_file" | "multiedit")
 }
 
+fn file_change_name(name: &str) -> bool {
+    edit_name(name) || matches!(name, "write" | "write_file" | "apply_patch")
+}
+
+pub fn is_file_change(name: &str) -> bool {
+    file_change_name(&normalized_name(name))
+}
+
 pub fn is_read(name: &str) -> bool {
     read_name(&normalized_name(name))
 }
@@ -108,7 +116,7 @@ pub fn icon(name: &str) -> &'static str {
         "terminal"
     } else if read_name(&name) {
         "file"
-    } else if edit_name(&name) || matches!(name.as_str(), "write" | "write_file" | "apply_patch") {
+    } else if file_change_name(&name) {
         "edit"
     } else if search_name(&name) || list_name(&name) {
         "search"
@@ -449,6 +457,7 @@ mod tests {
             for name in names {
                 let raw = format!("  functions.{} \n", name.to_uppercase());
                 assert_eq!(icon(&raw), expected, "{raw}");
+                assert_eq!(is_file_change(&raw), expected == "edit", "{raw}");
                 assert!(raw.starts_with("  functions."));
             }
         }

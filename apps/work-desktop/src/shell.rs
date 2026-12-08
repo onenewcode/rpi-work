@@ -87,6 +87,8 @@ mod static_html;
 mod text_selection;
 #[path = "tool_preview.rs"]
 mod tool_preview;
+#[path = "tool_result.rs"]
+mod tool_result;
 #[path = "tool_timing.rs"]
 mod tool_timing;
 #[path = "transcript.rs"]
@@ -115,7 +117,7 @@ use gpui::{
 };
 use rpi_extcore::reply::ReplyKind;
 use serde_json::Value;
-use work_client::{ClientError, LocalError};
+use work_client::{ClientError, LocalError, NoticePhase};
 use work_core::{ConnectionState, MessageBlock, RunPhase, RunProjection, SettlementOutcome};
 use work_plugin_api::UiSlot;
 use work_viewmodel::conversation::transcript_view::{
@@ -285,10 +287,11 @@ enum Row {
         text: String,
         attachments: Vec<ContentRef>,
     },
-    Goal {
+    Notice {
         key: String,
-        durable_key: bool,
-        iteration: Option<u64>,
+        entry_id: Option<String>,
+        source: &'static str,
+        phase: NoticePhase,
         view: markdown::MarkdownView,
     },
     Assistant {
@@ -330,7 +333,7 @@ impl Row {
     fn key(&self) -> &str {
         match self {
             Self::User { key, .. }
-            | Self::Goal { key, .. }
+            | Self::Notice { key, .. }
             | Self::Assistant { key, .. }
             | Self::Failure { key, .. }
             | Self::Stopped { key }
@@ -340,9 +343,8 @@ impl Row {
 
     fn has_durable_key(&self) -> bool {
         match self {
-            Self::User { durable_key, .. }
-            | Self::Goal { durable_key, .. }
-            | Self::Assistant { durable_key, .. } => *durable_key,
+            Self::User { durable_key, .. } | Self::Assistant { durable_key, .. } => *durable_key,
+            Self::Notice { entry_id, .. } => entry_id.is_some(),
             Self::Failure { .. } | Self::Stopped { .. } => false,
             Self::Activity { items, .. } => items.iter().any(
                 |item| matches!(item, ActivityItem::Tool { block, .. } if !block.id.is_empty()),
@@ -351,14 +353,11 @@ impl Row {
     }
 
     fn starts_turn(&self) -> bool {
-        matches!(
-            self,
-            Self::User { .. }
-                | Self::Goal {
-                    iteration: Some(_),
-                    ..
-                }
-        )
+        match self {
+            Self::User { .. } => true,
+            Self::Notice { phase, .. } => phase.starts_turn(),
+            _ => false,
+        }
     }
 
     fn is_progress_reply(&self, following: &[Self]) -> bool {
@@ -3353,13 +3352,14 @@ impl Shell {
                         cx,
                     ))
                     .into_any_element(),
-                Row::Goal {
+                Row::Notice {
                     key,
-                    iteration,
+                    source,
+                    phase,
                     view,
                     ..
                 } => self
-                    .goal_transcript_row(key, *iteration, view, keyboard, cx)
+                    .transcript_notice(key, source, *phase, view, keyboard, cx)
                     .into_any_element(),
                 Row::Assistant {
                     key,
@@ -3488,8 +3488,8 @@ impl Shell {
                             !matches!(
                                 row,
                                 Row::Stopped { .. }
-                                    | Row::Goal {
-                                        iteration: None,
+                                    | Row::Notice {
+                                        phase: NoticePhase::Status,
                                         ..
                                     }
                             )
@@ -3891,38 +3891,41 @@ impl Shell {
             }))
     }
 
-    fn goal_transcript_row(
+    fn transcript_notice(
         &self,
         key: &str,
-        iteration: Option<u64>,
+        source: &str,
+        phase: NoticePhase,
         view: &markdown::MarkdownView,
         keyboard: bool,
         cx: &Context<Self>,
     ) -> Div {
         let palette = self.palette;
-        let label = match iteration {
-            Some(1) => self.tr("Goal · 开始执行", "Goal · Started"),
-            Some(0) => self.tr("Goal · 继续执行", "Goal · Continuing"),
-            Some(_) => self.tr("Goal · 自动继续", "Goal · Auto-continued"),
-            None => self.tr("Goal · 状态更新", "Goal · Status update"),
+        let status = match phase {
+            NoticePhase::Started => self.tr("开始执行", "Started"),
+            NoticePhase::Resumed => self.tr("继续执行", "Continuing"),
+            NoticePhase::Continued => self.tr("自动继续", "Auto-continued"),
+            NoticePhase::Status => self.tr("状态更新", "Status update"),
         };
-        let open = self.reading.is_open(self.session, key, iteration.is_none());
+        let label = format!("{source} · {status}");
+        let open = self
+            .reading
+            .is_open(self.session, key, !phase.starts_turn());
         let has_details = !view.nodes.is_empty();
-        let title = || {
-            self.text(label, 12.0, palette.info)
-                .font_weight(FontWeight::MEDIUM)
-        };
-        let flag = || icon("goal", 14.0, palette.info).flex_none();
+        let title = self
+            .text(label, 12.0, palette.info)
+            .font_weight(FontWeight::MEDIUM);
+        let flag = icon("goal", 14.0, palette.info).flex_none();
         div()
             .min_w_0()
             .border_t_1()
             .border_color(palette.line)
             .pt_1()
             .child(if has_details {
-                self.activity_disclosure("goal-details", key, open, cx)
+                self.activity_disclosure("notice-details", key, open, cx)
                     .px_0()
-                    .child(flag())
-                    .child(title())
+                    .child(flag)
+                    .child(title)
                     .child(icon(
                         if open {
                             "chevron-down"
@@ -3939,8 +3942,8 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .py_1()
-                    .child(flag())
-                    .child(title())
+                    .child(flag)
+                    .child(title)
                     .into_any_element()
             })
             .when(has_details && open, |row| {
@@ -4169,7 +4172,7 @@ impl Shell {
                 self.tr("运行命令", "Run command"),
             ),
             (
-                |name| tool_display::icon(name) == "edit",
+                tool_display::is_file_change,
                 "pencil",
                 self.tr("编辑文件", "Edit files"),
             ),
@@ -4273,80 +4276,50 @@ impl Shell {
         let size = self.preferences.activity_size();
         let ToolView {
             name,
-            output,
             status,
             attachments,
-            result_message,
             ..
         } = block;
         let shell_tool = tool_display::is_shell(name);
         let read_tool = tool_display::is_read(name);
-        let codemode = matches!(name.as_str(), "codemode" | "functions.codemode");
         let context = self.user_history.context.as_deref();
         let history = context.map_or(&self.transcript_history, |page| &page.messages);
         let arguments = block.display_arguments(history);
         let arguments = arguments.as_ref();
         let target = tool_display::target(name, arguments);
-        let (live_caption, live_images) = result_message
-            .is_none()
-            .then(|| message_attachments::live_tool_images(output))
-            .flatten()
-            .map_or_else(
-                || (None, Vec::new()),
-                |result| (Some(result.text), result.blocks),
-            );
-        let image_result = !live_images.is_empty()
-            || attachments.iter().any(|reference| {
-                reference
-                    .get(history)
-                    .is_some_and(work_core::api::events::has_image_content)
-            });
-        let result_text = live_caption.as_deref().unwrap_or(output);
-        let observed_patch = (tool_display::icon(name) == "edit")
-            .then(|| {
-                result_message
-                    .and_then(|index| history.get(index))
-                    .and_then(|message| message["details"]["patch"].as_str())
-                    .or_else(|| {
-                        result_text
-                            .starts_with("diff --git ")
-                            .then_some(result_text)
-                    })
-                    .or_else(|| result_text.starts_with("--- ").then_some(result_text))
-            })
-            .flatten();
-        let observed_diff = observed_patch.and_then(tool_preview::ToolDiff::observed);
-        let result_text = if observed_diff.is_some() && observed_patch == Some(result_text) {
-            ""
-        } else {
-            result_text
-        };
-        let diff = observed_diff.or_else(|| tool_preview::ToolDiff::requested(name, arguments));
-        let open = self.reading.is_open(
-            self.session,
-            key,
-            group.is_none() || image_result || diff.is_some() || codemode,
-        );
+        let result = tool_result::ToolResult::present(block, history, arguments);
+        let open =
+            self.reading
+                .is_open(self.session, key, group.is_none() || result.prefers_open());
         let timing = context
             .is_none()
             .then(|| self.tool_timings.get(&block.id))
             .flatten();
         let running = *status == "running";
         let animate = matches!(timing, Some(tool_timing::ToolTiming::Running(_)));
-        let has_attachments = image_result || !attachments.is_empty();
-        let has_output = !result_text.trim().is_empty() || has_attachments;
+        let has_attachments = result.image_result || !attachments.is_empty();
+        let has_output = !result.text.trim().is_empty() || has_attachments;
         let elapsed = timing
             .and_then(|timing| timing.duration(Instant::now()))
             .map(tool_timing::format_elapsed);
         let empty_result = !running && matches!(*status, "completed" | "failed") && !has_output;
         let has_raw_arguments = !matches!(arguments.trim(), "" | "{}");
-        let expandable = has_output || empty_result || diff.is_some() || has_raw_arguments;
+        let expandable = has_output || empty_result || result.diff.is_some() || has_raw_arguments;
+        let structured = (open && expandable)
+            .then(|| result.render_structured(self))
+            .flatten();
+        let has_structured = structured.is_some();
+        let tool_result::ToolResult {
+            text,
+            live_images,
+            image_result,
+            diff,
+            ..
+        } = result;
+        let result_text = text.as_ref();
         let detail = (open && expandable).then(|| {
-            let summary = codemode
-                .then(|| codemode_output::Summary::parse(result_text))
-                .flatten();
             let arguments_key = format!("{key}/arguments");
-            let fold_arguments = diff.is_some() || summary.is_some();
+            let fold_arguments = diff.is_some() || has_structured;
             let show_arguments =
                 !fold_arguments || self.reading.is_open(self.session, &arguments_key, false);
             let (primary, other) = if show_arguments {
@@ -4483,7 +4456,7 @@ impl Shell {
                             .when(has_arguments, |result| {
                                 result.pt(px(6.0)).border_t_1().border_color(palette.line)
                             })
-                            .when(!image_result && summary.is_none(), |result| {
+                            .when(!image_result && !has_structured, |result| {
                                 result.child(self.text(
                                     if has_output {
                                         self.tr("输出", "Output")
@@ -4503,11 +4476,9 @@ impl Shell {
                                     READING_WIDTH,
                                 ))
                             })
-                            .when_some(summary.as_ref(), |result, summary| {
-                                result.child(self.codemode_output(summary, result_text))
-                            })
+                            .children(structured)
                             .when(
-                                summary.is_none() && !result_text.trim().is_empty(),
+                                !has_structured && !result_text.trim().is_empty(),
                                 |result| {
                                     result.child(self.tool_output(
                                         "tool-result",
@@ -5227,7 +5198,7 @@ impl Render for Shell {
                         "  row {}",
                         match row {
                             Row::User { text, .. } => format!("user {:?}", short(text)),
-                            Row::Goal { .. } => "goal".to_owned(),
+                            Row::Notice { source, .. } => format!("notice {source}"),
                             Row::Assistant { source, .. } =>
                                 format!("assistant {:?}", short(source)),
                             Row::Activity { items, .. } =>
@@ -5761,15 +5732,18 @@ fn present_rows(
                 text,
                 attachments,
             }),
-            Part::Goal {
+            Part::Notice {
                 key,
                 reading_key,
-                iteration,
+                entry_id,
+                source,
+                phase,
                 text,
-            } => rows.push(Row::Goal {
-                durable_key: reading_key.is_some(),
+            } => rows.push(Row::Notice {
                 key: reading_key.unwrap_or(key),
-                iteration,
+                entry_id,
+                source,
+                phase,
                 view: markdown::present(&text),
             }),
             Part::Message {
@@ -5971,6 +5945,46 @@ fn short(text: &str) -> String {
 mod activity_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn extension_notices_preserve_goal_turns_and_row_identity() {
+        let history = [
+            json!({"entryId":"goal-start","role":"custom","content":"Internal instructions",
+                "data":{"customType":"goal","display":true,"details":{"iteration":1,"title":"Check layout"}}}),
+            json!({"entryId":"reply","role":"assistant","content":"Checking the layout."}),
+            json!({"entryId":"goal-paused","role":"custom","content":"Paused",
+                "data":{"customType":"goal","display":true,"details":{"status":"paused"}}}),
+        ];
+        let rows = present_rows(
+            &mut TranscriptOrder::default(),
+            "fixture",
+            &history,
+            &[],
+            None,
+            Default::default(),
+            &[],
+        );
+        let [started, Row::Assistant { .. }, paused] = rows.as_slice() else {
+            panic!("expected the start, assistant reply and status update");
+        };
+        let Row::Notice {
+            source,
+            phase,
+            view,
+            ..
+        } = started
+        else {
+            panic!("expected a generic notice for the Goal start");
+        };
+        assert_eq!(*source, "Goal");
+        assert_eq!(*phase, NoticePhase::Started);
+        assert_eq!(view.copy_text.trim(), "Check layout");
+        assert_eq!(started.key(), "goal/goal-start");
+        assert!(started.has_durable_key());
+        assert!(started.starts_turn());
+        assert_eq!(paused.key(), "goal/goal-paused");
+        assert!(!paused.starts_turn());
+    }
 
     #[test]
     fn stop_message_appears_at_settlement_and_stays_with_its_turn() {
