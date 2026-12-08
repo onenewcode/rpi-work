@@ -12,9 +12,9 @@ use work_downloads::{
     NetworkSettings, Url, append_path, official_cdn_asset, optional_url, required_url,
 };
 use work_node_api::api::{
-    NativeKind, NativeManagement, NativeResource, NativeScope, PortalCatalog, PortalInstall,
-    PortalInstallReceipt, PortalOrigin, PortalPackage, PortalQuery, ProviderExtensionInstall,
-    ProviderExtensionStatus, newer_resource_version,
+    NativeKind, NativeManagement, NativeResource, NativeScope, PortalApi, PortalCatalog,
+    PortalInstall, PortalInstallReceipt, PortalOrigin, PortalPackage, PortalQuery,
+    ProviderExtensionInstall, ProviderExtensionStatus, newer_resource_version,
 };
 
 const PROVIDER: &str = "rpi-provider";
@@ -518,6 +518,22 @@ fn verified_package(
     Ok((source, receipt))
 }
 
+impl PortalApi for LocalWorkspace {
+    type Error = WorkspaceError;
+
+    async fn catalog(&self, query: PortalQuery) -> Result<PortalCatalog, Self::Error> {
+        self.portal_packages(query).await
+    }
+
+    async fn install(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+    ) -> Result<PortalInstallReceipt, Self::Error> {
+        self.portal_install_at(project, request).await
+    }
+}
+
 impl LocalWorkspace {
     pub async fn portal_packages(
         &self,
@@ -541,14 +557,14 @@ impl LocalWorkspace {
         project: &str,
         request: PortalInstall,
     ) -> Result<PortalInstallReceipt, WorkspaceError> {
-        self.portal_install_at(Some(project), request).await
+        PortalApi::install(self, Some(project), request).await
     }
 
     pub async fn portal_install_global(
         &self,
         request: PortalInstall,
     ) -> Result<PortalInstallReceipt, WorkspaceError> {
-        self.portal_install_at(None, request).await
+        PortalApi::install(self, None, request).await
     }
 
     async fn portal_install_at(

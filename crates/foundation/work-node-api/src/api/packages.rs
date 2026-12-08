@@ -1,7 +1,34 @@
 //! Data-only distribution envelopes. Not an executable/native package manifest.
-use super::{NativeKind, NativeScope};
+use super::{NativeKind, NativeReceipt, NativeScope};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future};
+
+/// Project-scoped distribution on an existing node owner. The transport is
+/// responsible for request admission. The owner validates the project and
+/// package identity, and requires explicit consent before installation.
+pub trait PackageDistributionApi {
+    type Error;
+
+    fn catalog(&self, project: &str) -> impl Future<Output = Result<PackageCatalog, Self::Error>>;
+
+    fn bundle(
+        &self,
+        project: &str,
+        package: PackageRef,
+    ) -> impl Future<Output = Result<PackageBundle, Self::Error>>;
+
+    fn acquire(
+        &self,
+        project: &str,
+        package: PackageRef,
+    ) -> impl Future<Output = Result<PackageAcquisition, Self::Error>>;
+
+    fn install(
+        &self,
+        project: &str,
+        request: PackageInstall,
+    ) -> impl Future<Output = Result<NativeReceipt, Self::Error>>;
+}
 
 /// Metadata shipped with the application. Source text never grants permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

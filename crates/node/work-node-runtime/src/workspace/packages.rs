@@ -5,7 +5,7 @@ use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError};
 use std::{collections::BTreeSet, io::Read};
 use work_node_api::api::{
     NativeKind, NativeManagement, NativeReceipt, PackageAcquisition, PackageBundle, PackageCatalog,
-    PackageInstall, PackageManifest, PackageOffer, PackageRef,
+    PackageDistributionApi, PackageInstall, PackageManifest, PackageOffer, PackageRef,
 };
 
 const VERSION: &str = "1.0.0";
@@ -363,6 +363,38 @@ impl LocalWorkspace {
             },
         )
         .await
+    }
+}
+
+impl PackageDistributionApi for LocalWorkspace {
+    type Error = WorkspaceError;
+
+    async fn catalog(&self, project: &str) -> Result<PackageCatalog, Self::Error> {
+        self.package_catalog(project).await
+    }
+
+    async fn bundle(
+        &self,
+        project: &str,
+        package: PackageRef,
+    ) -> Result<PackageBundle, Self::Error> {
+        self.package_bundle(project, package).await
+    }
+
+    async fn acquire(
+        &self,
+        project: &str,
+        package: PackageRef,
+    ) -> Result<PackageAcquisition, Self::Error> {
+        self.package_acquire(project, package).await
+    }
+
+    async fn install(
+        &self,
+        project: &str,
+        request: PackageInstall,
+    ) -> Result<NativeReceipt, Self::Error> {
+        self.package_install(project, request).await
     }
 }
 

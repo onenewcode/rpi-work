@@ -1,6 +1,8 @@
 //! Native resource/authoring wire adapter; authority remains at the node.
 use crate::{ClientError, WorkClient, WorkspaceClient};
 use serde_json::{Value, json};
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+use work_core::api::PortalApi;
 
 impl WorkspaceClient {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
@@ -53,9 +55,7 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => client.portal_packages(query).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-            Self::Local(client) => client
-                .node_owner()
-                .portal_packages(query)
+            Self::Local(client) => PortalApi::catalog(client.node_owner().as_ref(), query)
                 .await
                 .map_err(Into::into),
         }
@@ -69,11 +69,11 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => client.portal_install(project, request).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-            Self::Local(client) => client
-                .node_owner()
-                .portal_install(project, request)
-                .await
-                .map_err(Into::into),
+            Self::Local(client) => {
+                PortalApi::install(client.node_owner().as_ref(), Some(project), request)
+                    .await
+                    .map_err(Into::into)
+            }
         }
     }
 
@@ -84,9 +84,7 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => client.post("api/v1/portal/install", json!(request)).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-            Self::Local(client) => client
-                .node_owner()
-                .portal_install_global(request)
+            Self::Local(client) => PortalApi::install(client.node_owner().as_ref(), None, request)
                 .await
                 .map_err(Into::into),
         }

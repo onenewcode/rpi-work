@@ -15,6 +15,8 @@ use work_node_runtime::{
     workspace::{LocalError, WorkspaceError},
 };
 
+mod packages;
+mod portal;
 pub(crate) mod session_operations;
 mod timeline;
 
@@ -384,6 +386,20 @@ async fn perform(
         serde_json::from_slice(&bytes)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid JSON".into()))?
     };
+    if let Some(value) = portal::dispatch(
+        w.as_ref(),
+        method.as_str(),
+        &parts,
+        &query,
+        &body,
+    )
+    .await?
+    {
+        return Ok(Json(value).into_response());
+    }
+    if let Some(value) = packages::dispatch(w.as_ref(), method.as_str(), &parts, &body).await? {
+        return Ok(Json(value).into_response());
+    }
     let path_query = query.get("path").map_or("", String::as_str);
     let value = match (method.as_str(), parts.as_slice()) {
         ("POST", ["local", "control-session"]) if state.security.is_control() => {
@@ -572,41 +588,7 @@ async fn perform(
             )
             .await?
         ),
-        ("GET", ["portal", "packages"]) => {
-            let mut fields = serde_json::Map::new();
-            for (key, value) in &query {
-                let value = if matches!(key.as_str(), "page" | "perPage") {
-                    json!(value.parse::<u32>().map_err(|_| ApiError(
-                        StatusCode::BAD_REQUEST,
-                        "invalid portal pagination".into()
-                    ))?)
-                } else {
-                    Value::String(value.clone())
-                };
-                fields.insert(key.clone(), value);
-            }
-            json!(
-                w.portal_packages(typed_body(&Value::Object(fields))?)
-                    .await?
-            )
-        }
-        ("POST", ["portal", "install"]) => {
-            json!(w.portal_install_global(typed_body(&body)?).await?)
-        }
         ("GET", ["native-resources"]) => json!(w.native_global_catalog().await?),
-        ("POST", ["projects", id, "portal", "install"]) => {
-            json!(w.portal_install(id, typed_body(&body)?).await?)
-        }
-        ("GET", ["projects", id, "packages"]) => json!(w.package_catalog(id).await?),
-        ("POST", ["projects", id, "packages", "bundle"]) => {
-            json!(w.package_bundle(id, typed_body(&body)?).await?)
-        }
-        ("POST", ["projects", id, "packages", "acquire"]) => {
-            json!(w.package_acquire(id, typed_body(&body)?).await?)
-        }
-        ("POST", ["projects", id, "packages", "install"]) => {
-            json!(w.package_install(id, typed_body(&body)?).await?)
-        }
         ("GET", ["projects", id, "native-resources"]) => json!(w.native_catalog(id).await?),
         ("GET", ["projects", id, "native-resource-config"]) => {
             json!(w.native_project_resources(id).await?)

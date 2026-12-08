@@ -1,7 +1,26 @@
 //! Public discovery metadata is not installation or execution authority.
+use std::future::Future;
+
 use serde::{Deserialize, Serialize};
 
 use super::{NativeKind, NativeReceipt, NativeScope};
+
+/// Portal operations on the existing node owner. The owner validates
+/// installation targets and requires explicit authorization.
+pub trait PortalApi {
+    type Error;
+
+    fn catalog(
+        &self,
+        query: PortalQuery,
+    ) -> impl Future<Output = Result<PortalCatalog, Self::Error>>;
+
+    fn install(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+    ) -> impl Future<Output = Result<PortalInstallReceipt, Self::Error>>;
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]

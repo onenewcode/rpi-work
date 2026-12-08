@@ -2,7 +2,10 @@
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use work_client::{LocalWorkspace, WorkClient, WorkspaceClient};
-use work_core::api::{NativeKind, NativeScope, NodeApi, NodeErrorKind, PackageInstall, PackageRef};
+use work_core::api::{
+    NativeKind, NativeScope, NodeApi, NodeErrorKind, PackageDistributionApi, PackageInstall,
+    PackageRef,
+};
 use work_node_service::{HttpServer, ServerConfig};
 
 fn config() -> ServerConfig {
@@ -92,6 +95,14 @@ async fn authenticated_distribution_shares_owner_without_executing_packages() {
             let initial = NodeApi::package_catalog(&local_port, &project.id)
                 .await
                 .unwrap();
+            assert_eq!(
+                data(&initial),
+                data(
+                    PackageDistributionApi::catalog(node.as_ref(), &project.id)
+                        .await
+                        .unwrap()
+                )
+            );
             assert_eq!(
                 data(&initial),
                 data(http.package_catalog(&project.id).await.unwrap())
@@ -265,6 +276,18 @@ async fn authenticated_distribution_shares_owner_without_executing_packages() {
                     remote_bundle
                 );
             }
+            let unknown = raw
+                .post(format!("{path}/unknown"))
+                .header("x-rpi-web", "1")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unknown.status(), 404);
+            assert_eq!(
+                unknown.json::<Value>().await.unwrap(),
+                json!({"error":"unknown API endpoint"})
+            );
             // Downloading all canonical JSON envelopes is read-only.
             assert_eq!(
                 data(&initial),
