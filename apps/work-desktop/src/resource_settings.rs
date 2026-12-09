@@ -297,6 +297,7 @@ impl Shell {
         if matches!(detail.inspection, Inspection::Pending { .. }) {
             return;
         }
+        let reference = detail.reference.clone();
         let read = node.inspect_native_resource(target.project.clone(), reference.clone());
         detail.inspection = Inspection::Pending {
             _task: cx.spawn(async move |this, cx| {
