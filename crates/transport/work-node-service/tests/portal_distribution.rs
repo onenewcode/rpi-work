@@ -55,6 +55,10 @@ async fn check_port(port: &dyn NodeApi, project: &str) {
         NodeErrorKind::NotFound
     );
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Check the admission cases against the same server and client session"
+)]
 async fn check_http_admission(base: &str, project: &str) {
     let raw = reqwest::Client::builder()
         .cookie_store(true)
