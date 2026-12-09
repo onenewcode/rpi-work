@@ -33,6 +33,10 @@ pub struct LaunchOverrides {
 }
 
 #[derive(Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The snapshot exposes independent listener, sharing and relay status flags"
+)]
 pub struct Sharing {
     pub listening: bool,
     pub enabled: bool,
@@ -454,6 +458,10 @@ fn start_discovery(
     discovery
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep startup state and its failure fallback initialized together"
+)]
 pub(crate) fn start(
     client: &NodeConnection,
     data: &Path,

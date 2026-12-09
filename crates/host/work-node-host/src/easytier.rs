@@ -1,4 +1,4 @@
-//! Control channel for the private EasyTier instance owned by `rpi-node`.
+//! Control channel for the private `EasyTier` instance owned by `rpi-node`.
 use serde_json::{Value, json};
 use std::{
     io::Read,
