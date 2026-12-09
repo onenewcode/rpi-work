@@ -4,6 +4,7 @@ import 'dart:io';
 // The Markdown renderer reads the framework Material theme.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 
@@ -148,14 +149,22 @@ class _WorkHomeState extends State<WorkHome> {
     unawaited(_recent.remember(node).then((_) => _loadRecent()));
   }
 
-  void _openRecent(RecentNode entry) {
-    if (_node?.recentNode.key == entry.key) {
-      setState(() => _authorizationRevision++);
-      return;
+  Future<void> _openRecent(RecentNode entry, bool Function() isCurrent) async {
+    final previous = _node;
+    final existing = previous?.recentNode.key == entry.key ? previous : null;
+    final node = existing ?? _recent.open(entry);
+    try {
+      await node.checkConnection();
+      if (!mounted || !isCurrent()) return;
+      _remember(node);
+      if (existing != null) {
+        setState(() => _authorizationRevision++);
+      } else {
+        _switchNode(node);
+      }
+    } finally {
+      if (existing == null && !identical(_node, node)) node.close();
     }
-    final node = _recent.open(entry);
-    _remember(node);
-    _switchNode(node);
   }
 
   void _notifyUpdate() {
@@ -218,9 +227,13 @@ class _WorkHomeState extends State<WorkHome> {
     setState(() => _node = node);
   }
 
-  Future<void> _showConnections({bool forInput = false}) async {
+  Future<void> _showConnections(
+    ValueListenable<WorkNodeConnectionStatus> status, {
+    bool forInput = false,
+  }) async {
     if (_showingConnections) return;
     _showingConnections = true;
+    final activeKey = _node?.recentNode.key;
     try {
       await _loadRecent();
       if (!mounted) return;
@@ -230,10 +243,10 @@ class _WorkHomeState extends State<WorkHome> {
             connect: _connect,
             login: _login,
             recent: _connections,
-            openRecent: (entry) {
-              _openRecent(entry);
-              Navigator.of(connectionContext).pop();
-            },
+            openRecent: _openRecent,
+            activeNode: activeKey == null
+                ? null
+                : (key: activeKey, status: status),
             discover: _discover,
             showUpdates: _updates == null ? null : _showUpdates,
             notice: forInput
@@ -329,8 +342,9 @@ class _WorkHomeState extends State<WorkHome> {
       node: node,
       welcomeDraft: _welcomeDraft,
       showUpdates: _updates == null ? null : _showUpdates,
-      disconnect: () => unawaited(_showConnections()),
-      connectForInput: () => unawaited(_showConnections(forInput: true)),
+      disconnect: (status) => unawaited(_showConnections(status)),
+      connectForInput: (status) =>
+          unawaited(_showConnections(status, forInput: true)),
       authorizationLost: () => node?.markAuthorizationLost(),
       authorizationRevision: _authorizationRevision,
       reauthorize: node == null ? null : () => unawaited(_reauthorize(node)),

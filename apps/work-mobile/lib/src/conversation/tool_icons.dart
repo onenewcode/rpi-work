@@ -32,6 +32,8 @@ IconData toolKindIcon(String? name, Object? arguments) =>
             ? LucideIcons300.bookOpen
             : LucideIcons300.fileText,
       'edit' ||
+      'edit_file' ||
+      'multiedit' ||
       'apply_patch' ||
       'write' ||
       'write_file' ||

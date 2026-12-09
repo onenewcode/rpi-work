@@ -116,6 +116,8 @@ pub struct Snapshot {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_code_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_available: bool,
     #[serde(default)]
     pub web_port: Option<WebPort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,24 +184,15 @@ pub struct Authorization {
 }
 /// A one-time App ticket bound to the owner's TLS certificate.
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MobileAuthorization {
     pub ticket: String,
     /// Unix epoch seconds.
     pub expires_at: u64,
     pub node_id: String,
     pub cert_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "easyTier")]
-    pub easytier: Option<EasyTierProfile>,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EasyTierProfile {
-    pub relay: String,
-    pub network: String,
-    pub secret: String,
-    pub port: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_relay: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -224,7 +217,14 @@ pub trait RemoteAccessOwner: Send + Sync {
     fn issue_authorization(&self) -> Result<Authorization, String> {
         Err("Authorization is unavailable".into())
     }
-    fn issue_app_authorization(&self, _address: &str) -> Result<MobileAuthorization, String> {
+    fn relay_credentials(&self, _revoke: Option<&str>) -> Result<serde_json::Value, String> {
+        Err("当前节点不支持 EasyTier 设备凭据管理".into())
+    }
+    fn issue_app_authorization(
+        &self,
+        _address: &str,
+        _allow_relay: bool,
+    ) -> Result<MobileAuthorization, String> {
         Err("App authorization is unavailable".into())
     }
 }
@@ -265,6 +265,21 @@ pub fn register(
                 serde_json::from_value(args).map_err(|_| "Expected enabled boolean")?;
             discovery.set_discovery_enabled(request.enabled)?;
             Ok(serde_json::Value::Null)
+        }),
+    )?;
+    let relay = owner.clone();
+    host.register_capability(
+        "node.easytier.credentials",
+        true,
+        std::sync::Arc::new(move |args, _| {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request {
+                revoke: Option<String>,
+            }
+            let request: Request =
+                serde_json::from_value(args).map_err(|_| "无效的 EasyTier 管理请求")?;
+            relay.relay_credentials(request.revoke.as_deref())
         }),
     )?;
     let web_port = owner.clone();
@@ -333,11 +348,15 @@ pub fn register(
             #[serde(deny_unknown_fields)]
             struct Request {
                 address: String,
+                #[serde(default, rename = "allowRelay")]
+                allow_relay: bool,
             }
             let request: Request =
                 serde_json::from_value(args).map_err(|_| "Expected App HTTPS address")?;
-            serde_json::to_value(authorize_app.issue_app_authorization(&request.address)?)
-                .map_err(|_| "Cannot encode App authorization".into())
+            serde_json::to_value(
+                authorize_app.issue_app_authorization(&request.address, request.allow_relay)?,
+            )
+            .map_err(|_| "Cannot encode App authorization".into())
         }),
     )?;
     host.register_capability(

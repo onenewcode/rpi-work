@@ -77,6 +77,8 @@ mod run_timings;
 mod session_access;
 mod session_configuration;
 mod tool_program;
+mod transcript_extensions;
+pub use transcript_extensions::{ExtensionNotice, NoticePhase, extension_notice};
 #[cfg(target_arch = "wasm32")]
 mod wasm_realtime_client;
 pub use message_page::{MESSAGE_PAGE_SIZE, MessagePage, MessagePageInfo};
@@ -1902,8 +1904,13 @@ fn matching_message_index(
         }
     }
     let timestamp = incoming.get("timestamp").and_then(Value::as_u64)?;
+    let role = message_role(incoming);
+    let custom = transcript_extensions::custom_kind(incoming);
     let mut candidates = messages.iter().enumerate().filter(|(_, item)| {
-        message_role(item) == message_role(incoming)
+        message_role(item) == role
+            && (role != Some("custom")
+                || (transcript_extensions::custom_kind(item) == custom
+                    && item["data"]["display"] == incoming["data"]["display"]))
             && item.get("timestamp").and_then(Value::as_u64) == Some(timestamp)
             && !(canonical_entry_id(item).is_some()
                 && canonical_entry_id(incoming).is_some()
@@ -1937,8 +1944,7 @@ fn reconcile_messages(
             })
         })
         .collect();
-    // A bounded snapshot is a suffix. Retain pre-boundary entries *before* it;
-    // only missing recent live entries belong after the authoritative suffix.
+    // A bounded snapshot is a suffix. Keep entries before its first match.
     let boundary = if truncated {
         matches
             .iter()
@@ -1948,9 +1954,13 @@ fn reconcile_messages(
         0
     };
     let mut prefix = Vec::new();
+    let mut failures_between_matches = Vec::new();
+    let mut remaining_matches = matches.iter().flatten().copied().peekable();
+    let mut previous_match = None;
     for (index, live) in messages.iter().enumerate() {
         let owner = matches[index].map(|candidate| &canonical[candidate]);
         if let Some(owner) = owner {
+            previous_match = remaining_matches.next();
             if let (Some(old), Some(new)) = (entry_id(live), entry_id(owner)) {
                 for block in &mut projection.blocks {
                     let id = match block {
@@ -1973,10 +1983,22 @@ fn reconcile_messages(
             }
         } else if index < boundary {
             prefix.push(live.clone());
+        } else if message_role(live) == Some("assistant")
+            && assistant_failure(live).is_some()
+            && let Some(&successor) = remaining_matches.peek()
+            && previous_match.is_none_or(|previous| previous < successor)
+        {
+            // A failure missing from the snapshot still precedes the next
+            // matched message. Keep it there when restoring a later reply.
+            failures_between_matches.push((successor, live.clone()));
         } else {
             // Older nodes may omit a just-finished live message from snapshots.
             canonical.push(live.clone());
         }
+    }
+    failures_between_matches.sort_by_key(|(successor, _)| *successor);
+    for (successor, failure) in failures_between_matches.into_iter().rev() {
+        canonical.insert(successor, failure);
     }
     prefix.extend(canonical);
     *messages = prefix;
@@ -2311,21 +2333,20 @@ fn merge_message_data(
     patched: Option<&Value>,
     seq: Option<u64>,
 ) -> LiveMessageMerge {
-    let Some(message) = patched
-        .or_else(|| data.get("message"))
-        .and_then(Value::as_object)
-    else {
+    let Some(value) = patched.or_else(|| data.get("message")) else {
         return LiveMessageMerge::default();
     };
-    let role = message
-        .get("role")
-        .or_else(|| message.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !matches!(
-        role,
-        "user" | "assistant" | "tool" | "toolResult" | "tool_result"
-    ) {
+    let Some(message) = value.as_object() else {
+        return LiveMessageMerge::default();
+    };
+    let role = message_role(value).unwrap_or_default();
+    let extension = transcript_extensions::visible_kind(value);
+    if extension.is_none()
+        && !matches!(
+            role,
+            "user" | "assistant" | "tool" | "toolResult" | "tool_result"
+        )
+    {
         return LiveMessageMerge::default();
     }
     // During text streaming the assistant message_start/update often has no
@@ -2344,20 +2365,25 @@ fn merge_message_data(
     {
         return known_live_owner(messages, &Value::Object(message.clone()));
     }
-    let explicit_id = ["entryId", "messageId", "id"].iter().find_map(|key| {
-        message
-            .get(*key)?
-            .as_str()
-            .filter(|id| !id.trim().is_empty())
+    let explicit_id = entry_id(value).or_else(|| {
+        // Extension events bypass the user/assistant stream identity tracker.
+        extension?;
+        ["messageId", "entryId"]
+            .iter()
+            .find_map(|key| data.get(*key)?.as_str().filter(|id| !id.trim().is_empty()))
     });
     let id = explicit_id.map_or_else(
         || {
-            if let Some(call) = message.get("toolCallId").and_then(Value::as_str) {
+            let timestamp = message.get("timestamp").and_then(Value::as_u64);
+            if let Some(kind) = extension {
+                format!(
+                    "live-custom/{kind}/{}",
+                    timestamp.or(seq).unwrap_or_default()
+                )
+            } else if let Some(call) = message.get("toolCallId").and_then(Value::as_str) {
                 format!("tool-result-{call}")
-            } else if let Some(timestamp) = message.get("timestamp").and_then(Value::as_u64) {
-                format!("live-{role}-{timestamp}")
             } else {
-                format!("live-{role}-{}", seq.unwrap_or_default())
+                format!("live-{role}-{}", timestamp.or(seq).unwrap_or_default())
             }
         },
         str::to_owned,
@@ -3402,6 +3428,35 @@ mod tests {
         assert_eq!(projection.cursor, None);
         reconcile_messages(&mut messages, &mut projection, Vec::new(), false);
         assert_eq!(messages, canonical);
+    }
+
+    #[test]
+    fn settlement_keeps_a_missing_failed_reply_before_its_successor() {
+        let first = json!({"entryId":"first","role":"assistant","content":"Partial reply"});
+        let failure = json!({
+            "entryId":"failed","role":"assistant","timestamp":42,"content":[],
+            "stopReason":"error","errorMessage":"HTTP 408: stream idle timeout"
+        });
+        let later = json!({"entryId":"later","role":"assistant","content":"Later reply"});
+        let latest_failure = json!({
+            "entryId":"latest-failure","role":"assistant","timestamp":43,"content":[],
+            "stopReason":"error","errorMessage":"HTTP 408: stream idle timeout"
+        });
+        let mut messages = vec![first.clone(), failure, later.clone(), latest_failure];
+        let expected = messages.clone();
+        let mut projection = RunProjection::new("session");
+        let partial_snapshot = vec![first, later];
+        for _ in 0..2 {
+            reconcile_messages(
+                &mut messages,
+                &mut projection,
+                partial_snapshot.clone(),
+                false,
+            );
+            assert_eq!(messages, expected);
+        }
+        reconcile_messages(&mut messages, &mut projection, expected.clone(), false);
+        assert_eq!(messages, expected);
     }
 
     #[test]

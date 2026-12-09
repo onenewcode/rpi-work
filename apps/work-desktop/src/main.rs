@@ -115,6 +115,8 @@ fn main() {
         gpui_component::init(cx);
         shell::editor::bind_keys(cx);
         shell::project_management::bind_keys(cx);
+        #[cfg(target_os = "macos")]
+        macos::install_app_menu(cx);
         updates::Updates::initialize(arguments, cx);
         if let Some((snapshot, node)) = workspace {
             open_workbench(snapshot, node, cx).expect("open workbench window");

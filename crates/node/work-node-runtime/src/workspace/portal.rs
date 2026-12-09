@@ -1,18 +1,24 @@
 //! Online discovery/acquisition only. The configured native executable verifies
 //! the prebuilt protocol in an isolated store; native management still owns install,
 //! in-use fences and receipts. No catalog-provided command is parsed or executed.
-use super::resources::{conflict, invalid, plain_directory};
+use super::resources::{conflict, digest, immutable, invalid, plain_directory};
 use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError};
 use futures_util::StreamExt;
+mod download;
+pub(super) use download::Downloads;
+use download::{Lease, cancelled};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, process::Stdio, time::Duration};
-use work_downloads::{NetworkSettings, Url, append_path, optional_url, required_url};
+use work_downloads::{
+    NetworkSettings, Url, append_path, official_cdn_asset, optional_url, required_url,
+};
 use work_node_api::api::{
-    NativeKind, NativeManagement, NativeResource, NativeScope, PortalCatalog, PortalInstall,
-    PortalInstallReceipt, PortalOrigin, PortalPackage, PortalQuery, ProviderExtensionInstall,
-    ProviderExtensionStatus, newer_resource_version,
+    NativeKind, NativeManagement, NativeReceipt, NativeResource, NativeScope, PortalApi,
+    PortalCatalog, PortalDownloadCancel, PortalInstall, PortalInstallReceipt, PortalOrigin,
+    PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
+    newer_resource_version,
 };
 
 const PROVIDER: &str = "rpi-provider";
@@ -64,6 +70,9 @@ fn validate_request(request: &PortalInstall) -> Result<(), WorkspaceError> {
         return Err(invalid(
             "expected exact package name, semantic version and HTTPS GitHub owner/repository",
         ));
+    }
+    if request.copy.is_some() && request.update.is_some() {
+        return Err(invalid("a portal copy requires an empty destination"));
     }
     if let Some(update) = &request.update
         && (update.reference.len() != 64
@@ -144,7 +153,7 @@ fn endpoint(kind: &str, name: Option<&str>) -> Result<Url, WorkspaceError> {
 
 fn extension_cdn(request: &PortalInstall) -> Result<Option<Url>, WorkspaceError> {
     let override_url = optional_url("RPI_CDN_BASE_URL").map_err(|error| invalid(&error))?;
-    if override_url.is_none()
+    if std::env::var_os("RPI_CDN_BASE_URL").is_none()
         && PROVIDER_PACKAGES.contains(&request.name.as_str())
         && request.repository == PROVIDERS_REPO
     {
@@ -181,12 +190,66 @@ async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<
     serde_json::from_slice(&bytes).map_err(|_| unavailable("portal returned invalid metadata"))
 }
 
+fn copy_origin_path(data: &Path, facts: &Value) -> Option<PathBuf> {
+    for field in [
+        "path",
+        "source",
+        "recordedDigest",
+        "kind",
+        "name",
+        "scope",
+        "version",
+    ] {
+        facts[field].as_str()?;
+    }
+    let identity = serde_json::to_vec(
+        &[
+            "path",
+            "source",
+            "recordedDigest",
+            "kind",
+            "name",
+            "scope",
+            "version",
+        ]
+        .map(|field| &facts[field]),
+    )
+    .ok()?;
+    Some(
+        data.join("artifacts/portal-copies")
+            .join(format!("{}.json", digest(&identity))),
+    )
+}
+
+pub(super) fn record_copy_origin(
+    data: &Path,
+    receipt: &NativeReceipt,
+    origin: &PortalOrigin,
+) -> Result<(), WorkspaceError> {
+    let facts = &receipt.observation["data"]["resource"];
+    let path = copy_origin_path(data, facts)
+        .ok_or_else(|| conflict("copied resource receipt is missing its provenance identity"))?;
+    let bytes = serde_json::to_vec(origin).map_err(LocalError::from)?;
+    immutable(&path, &bytes)
+}
+
 pub(super) fn installed_portal_origin(
     data: &Path,
     resource: &NativeResource,
 ) -> Option<PortalOrigin> {
     if resource.facts["ownership"] != "resource" || resource.facts["installed"] != true {
         return None;
+    }
+    if let Some(path) = copy_origin_path(data, &resource.facts)
+        && path
+            .parent()
+            .is_some_and(|parent| plain_directory(parent, false).is_ok())
+        && let Ok(value) = read_json(&path)
+        && let Ok(origin) = serde_json::from_value::<PortalOrigin>(value)
+        && origin.installed_kind() == resource.kind
+        && repository(&origin.repository).is_some()
+    {
+        return Some(origin);
     }
     let root = data.join("artifacts/portal");
     let source = Path::new(resource.facts["source"].as_str()?)
@@ -229,6 +292,17 @@ pub(super) fn matches_portal_update(request: &PortalInstall, resource: &NativeRe
             && resource.facts["version"] == update.version
             && resource.facts["portal"] == serde_json::json!(origin)
     })
+}
+
+pub(super) fn matches_portal_copy(request: &PortalInstall, resource: &NativeResource) -> bool {
+    let origin = PortalOrigin {
+        kind: request.kind.unwrap_or(NativeKind::Extension),
+        repository: request.repository.clone(),
+    };
+    resource.kind == origin.installed_kind()
+        && resource.copy_name() == Some(request.name.as_str())
+        && resource.facts["version"] == request.version
+        && resource.facts["portal"] == serde_json::json!(origin)
 }
 
 /// Fixed argv, same binary as the node host, no shell/build/force flags. HOME and
@@ -516,6 +590,43 @@ fn verified_package(
     Ok((source, receipt))
 }
 
+impl PortalApi for LocalWorkspace {
+    type Error = WorkspaceError;
+
+    async fn catalog(&self, query: PortalQuery) -> Result<PortalCatalog, Self::Error> {
+        self.portal_packages(query).await
+    }
+
+    async fn install(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+    ) -> Result<PortalInstallReceipt, Self::Error> {
+        self.portal_install_at(project, request, None)
+            .await?
+            .ok_or_else(|| conflict("portal download cancelled"))
+    }
+
+    async fn start_download(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+        download: &str,
+        principal: &str,
+    ) -> Result<Option<PortalInstallReceipt>, Self::Error> {
+        self.portal_install_cancellable(project, request, download, principal)
+            .await
+    }
+
+    fn cancel_download(
+        &self,
+        download: &str,
+        principal: &str,
+    ) -> Result<PortalDownloadCancel, Self::Error> {
+        self.cancel_portal_download(download, principal)
+    }
+}
+
 impl LocalWorkspace {
     pub async fn portal_packages(
         &self,
@@ -539,21 +650,42 @@ impl LocalWorkspace {
         project: &str,
         request: PortalInstall,
     ) -> Result<PortalInstallReceipt, WorkspaceError> {
-        self.portal_install_at(Some(project), request).await
+        PortalApi::install(self, Some(project), request).await
     }
 
     pub async fn portal_install_global(
         &self,
         request: PortalInstall,
     ) -> Result<PortalInstallReceipt, WorkspaceError> {
-        self.portal_install_at(None, request).await
+        PortalApi::install(self, None, request).await
+    }
+
+    pub async fn portal_install_cancellable(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+        id: &str,
+        owner: &str,
+    ) -> Result<Option<PortalInstallReceipt>, WorkspaceError> {
+        let download = self.inner.portal_downloads.register(id, owner)?;
+        self.portal_install_at(project, request, Some(&download))
+            .await
+    }
+
+    pub fn cancel_portal_download(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> Result<PortalDownloadCancel, WorkspaceError> {
+        self.inner.portal_downloads.cancel(id, owner)
     }
 
     async fn portal_install_at(
         &self,
         project: Option<&str>,
         request: PortalInstall,
-    ) -> Result<PortalInstallReceipt, WorkspaceError> {
+        download: Option<&Lease<'_>>,
+    ) -> Result<Option<PortalInstallReceipt>, WorkspaceError> {
         validate_request(&request)?;
         // Authorize the target before network, staging or process side effects.
         match project {
@@ -565,7 +697,26 @@ impl LocalWorkspace {
             }
             None => return Err(invalid("node-only installation requires global scope")),
         }
-        let _serial = self.inner.portal_install.lock().await;
+        if let Some(source) = request.copy.clone() {
+            let _serial = tokio::select! {
+                biased;
+                () = cancelled(download) => return Ok(None),
+                lock = self.inner.portal_install.lock() => lock,
+            };
+            if download.is_some_and(|download| !download.begin_install()) {
+                return Ok(None);
+            }
+            let provenance = serde_json::json!({"copiedFrom": source});
+            let operation = NativeManagement::Copy {
+                source,
+                scope: request.scope,
+                trusted: true,
+            };
+            let native = self
+                .manage_resource_at(project, operation, true, Some(request))
+                .await?;
+            return Ok(Some(PortalInstallReceipt { native, provenance }));
+        }
         let kind = request.kind.unwrap_or(NativeKind::Extension);
         let catalog = match kind {
             NativeKind::Package => "package",
@@ -573,39 +724,69 @@ impl LocalWorkspace {
             NativeKind::Extension => "extension",
         };
         let network = NetworkSettings::for_node();
-        let package: PortalPackage =
-            fetch(client(network.as_ref())?.get(endpoint(catalog, Some(&request.name))?)).await?;
-        if package.name != request.name
-            || package.version != request.version
-            || package.repository != request.repository
-        {
-            return Err(invalid(
-                "portal identity/version changed; refresh and explicitly review again",
-            ));
-        }
-        if package.build_mode != "prebuilt" || package.kind != catalog {
-            return Err(invalid(
-                "portal resource type changed or no prebuilt release is available",
-            ));
-        }
-        if request.update.is_some() {
-            let current = match project {
-                Some(project) => self.native_catalog(project).await?,
-                None => self.native_global_catalog().await?,
-            };
-            if !current
-                .resources
-                .iter()
-                .any(|resource| matches_portal_update(&request, resource))
+        let prepare = async {
+            let slot = self
+                .inner
+                .portal_downloads
+                .slots
+                .acquire()
+                .await
+                .map_err(|_| LocalError::Shutdown)?;
+            let package: PortalPackage =
+                fetch(client(network.as_ref())?.get(endpoint(catalog, Some(&request.name))?))
+                    .await?;
+            if package.name != request.name
+                || package.version != request.version
+                || package.repository != request.repository
             {
-                return Err(conflict(
-                    "installed portal resource changed; refresh and review the update again",
+                return Err(invalid(
+                    "portal identity/version changed; refresh and explicitly review again",
                 ));
             }
-        }
-        let (stage, source, provenance) = self
-            .acquire_portal_release(&request, network.as_ref())
+            if package.build_mode != "prebuilt" || package.kind != catalog {
+                return Err(invalid(
+                    "portal resource type changed or no prebuilt release is available",
+                ));
+            }
+            if request.update.is_some() {
+                let current = match project {
+                    Some(project) => self.native_catalog(project).await?,
+                    None => self.native_global_catalog().await?,
+                };
+                if !current
+                    .resources
+                    .iter()
+                    .any(|resource| matches_portal_update(&request, resource))
+                {
+                    return Err(conflict(
+                        "installed portal resource changed; refresh and review the update again",
+                    ));
+                }
+            }
+            Ok(slot)
+        };
+        let slot = tokio::select! {
+            biased;
+            () = cancelled(download) => return Ok(None),
+            result = prepare => result?,
+        };
+        let stage = self
+            .acquire_portal_release(&request, network.as_ref(), download)
             .await?;
+        drop(slot);
+        let Some((stage, source, provenance)) = stage else {
+            return Ok(None);
+        };
+        let _serial = tokio::select! {
+            biased;
+            () = cancelled(download) => return Ok(None),
+            lock = self.inner.portal_install.lock() => lock,
+        };
+        if download.is_some_and(|download| !download.begin_install()) {
+            return Ok(None);
+        }
+        // Keep the staged source across uncertain native commits.
+        let stage = stage.keep();
         // Each skill catalog entry is a versioned Package containing a set of skills.
         let installed_kind = match kind {
             NativeKind::Skill | NativeKind::Package => NativeKind::Package,
@@ -628,11 +809,12 @@ impl LocalWorkspace {
                 trusted: true,
             },
         };
+        // The native scope lease is shared by packages, skills and extensions.
         let native = self
             .manage_resource_at(
                 project,
                 operation,
-                installed_kind == NativeKind::Extension,
+                true,
                 request.update.is_some().then_some(request),
             )
             .await?;
@@ -642,7 +824,7 @@ impl LocalWorkspace {
             serde_json::to_vec(&receipt).map_err(LocalError::from)?,
         )
         .map_err(LocalError::from)?;
-        Ok(receipt)
+        Ok(Some(receipt))
     }
 
     pub async fn provider_extension_installed(&self) -> Result<bool, WorkspaceError> {
@@ -661,7 +843,6 @@ impl LocalWorkspace {
                 "explicit trust authorization is required for the provider extension",
             ));
         }
-        let _serial = self.inner.portal_install.lock().await;
         let service = {
             let _lease = self.inner.lifecycle.read().await;
             let service = self.service_for_root(&self.inner.control_root)?;
@@ -693,11 +874,15 @@ impl LocalWorkspace {
             kind: Some(NativeKind::Extension),
             trusted: true,
             update: None,
+            copy: None,
         };
         validate_request(&request)?;
         let (stage, source, provenance) = self
-            .acquire_portal_release(&request, network.as_ref())
-            .await?;
+            .acquire_portal_release(&request, network.as_ref(), None)
+            .await?
+            .ok_or_else(|| conflict("provider download cancelled"))?;
+        let _serial = self.inner.portal_install.lock().await;
+        let stage = stage.keep();
         let Some(native) = self
             .install_global_extension(service, request.name, source, request.version.clone())
             .await?
@@ -725,7 +910,8 @@ impl LocalWorkspace {
         &self,
         request: &PortalInstall,
         network: Option<&NetworkSettings>,
-    ) -> Result<(PathBuf, PathBuf, Value), WorkspaceError> {
+        download: Option<&Lease<'_>>,
+    ) -> Result<Option<(tempfile::TempDir, PathBuf, Value)>, WorkspaceError> {
         let (manifest, cdn) = match request.kind {
             Some(NativeKind::Package | NativeKind::Skill) => {
                 let base = required_url("RPI_WORK_PACKAGE_RELEASES_URL")
@@ -734,19 +920,50 @@ impl LocalWorkspace {
             }
             _ => (None, extension_cdn(request)?),
         };
+        if let Some(mirror) = manifest.as_ref().and_then(official_cdn_asset)
+            && let Ok(Ok(acquisition)) = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.acquire_portal_from(request, network, Some(mirror), None, download),
+            )
+            .await
+        {
+            return Ok(acquisition);
+        }
+        if let Some(cdn) = cdn {
+            // Older hosts allow a single CDN request to outlive our whole
+            // acquisition budget. Restart a stalled download in a fresh stage.
+            if let Ok(result) = tokio::time::timeout(
+                Duration::from_secs(55),
+                self.acquire_portal_from(request, network, None, Some(cdn), download),
+            )
+            .await
+            {
+                return result;
+            }
+        }
+        self.acquire_portal_from(request, network, manifest, None, download)
+            .await
+    }
+
+    async fn acquire_portal_from(
+        &self,
+        request: &PortalInstall,
+        network: Option<&NetworkSettings>,
+        manifest: Option<Url>,
+        cdn: Option<Url>,
+        download: Option<&Lease<'_>>,
+    ) -> Result<Option<(tempfile::TempDir, PathBuf, Value)>, WorkspaceError> {
         let root = std::fs::canonicalize(&self.inner.data)
             .map_err(LocalError::from)?
             .join("artifacts/portal");
         plain_directory(&root, true)?;
-        // Keep sources across caller cancellation/uncertain native commits. They are
-        // not installed resources, and are never loaded from this staging root.
         let stage = tempfile::Builder::new()
             .prefix("acquire-")
             .tempdir_in(&root)
-            .map_err(LocalError::from)?
-            .keep();
+            .map_err(LocalError::from)?;
+        let path = stage.path();
         std::fs::write(
-            stage.join("request.json"),
+            path.join("request.json"),
             serde_json::to_vec(request).map_err(LocalError::from)?,
         )
         .map_err(LocalError::from)?;
@@ -754,11 +971,11 @@ impl LocalWorkspace {
         let log = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(stage.join("installer.log"))
+            .open(path.join("installer.log"))
             .map_err(LocalError::from)?;
         let mut command = installer(
             &executable,
-            &stage,
+            path,
             request,
             manifest.as_ref(),
             cdn.as_ref(),
@@ -768,38 +985,54 @@ impl LocalWorkspace {
             std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(stage.join("acquisition.json"))
+                .open(path.join("acquisition.json"))
                 .map_err(LocalError::from)?
         } else {
             log.try_clone().map_err(LocalError::from)?
         };
-        command.stdout(output).stderr(log);
+        command.stdout(output).stderr(log).kill_on_drop(true);
         let mut child = command.spawn().map_err(LocalError::from)?;
-        let status = if let Ok(status) =
-            tokio::time::timeout(Duration::from_secs(120), child.wait()).await
-        {
+        let status = tokio::select! {
+            biased;
+            () = cancelled(download) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(None);
+            }
+            result = tokio::time::timeout(Duration::from_secs(120), child.wait()) => result,
+        };
+        let status = if let Ok(status) = status {
             status.map_err(LocalError::from)?
         } else {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            let _ = stage.keep();
             return Err(unavailable(
                 "prebuilt acquisition timed out; no native installation was attempted",
             ));
         };
         if !status.success() {
+            let _ = stage.keep();
             return Err(unavailable(
                 "prebuilt acquisition failed (platform, SDK ABI, release or network); no native installation was attempted. Inspect the node portal staging installer.log",
             ));
         }
-        let verify_stage = stage.clone();
         let verify_request = request.clone();
-        let (source, provenance) = tokio::task::spawn_blocking(move || match manifest {
-            Some(url) => verified_package(&verify_stage, &verify_request, &url),
-            None => verified_library(&verify_stage, &verify_request),
+        tokio::task::spawn_blocking(move || {
+            let verified = match manifest {
+                Some(url) => verified_package(stage.path(), &verify_request, &url),
+                None => verified_library(stage.path(), &verify_request),
+            };
+            match verified {
+                Ok((source, provenance)) => Ok(Some((stage, source, provenance))),
+                Err(error) => {
+                    let _ = stage.keep();
+                    Err(error)
+                }
+            }
         })
         .await
-        .map_err(|_| unavailable("prebuilt verification worker failed"))??;
-        Ok((stage, source, provenance))
+        .map_err(|_| unavailable("prebuilt verification worker failed"))?
     }
 }
 
@@ -817,6 +1050,7 @@ mod tests {
             kind: None,
             trusted: true,
             update: None,
+            copy: None,
         }
     }
     #[test]

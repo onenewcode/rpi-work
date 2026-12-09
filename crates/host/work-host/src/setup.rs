@@ -819,22 +819,32 @@ pub async fn prepare_node_client(path: &Path, network: &NetworkSettings) -> Resu
 }
 
 async fn install_node(path: &Path, network: &NetworkSettings) -> Result<(), String> {
-    let mut command = Command::new(path);
-    command.args(["install", "rpi-node", "--github", "pi-rust/rpi-extension"]);
-    command.envs(network.command_env());
-    if let Some(cdn) = work_downloads::optional_url("RPI_CDN_BASE_URL")? {
-        command.args(["--cdn", cdn.as_str()]);
+    let install = |cdn: Option<&str>| {
+        let mut command = Command::new(path);
+        command.args(["install", "rpi-node", "--github", "pi-rust/rpi-extension"]);
+        command.envs(network.command_env());
+        if let Some(cdn) = cdn {
+            command.args(["--cdn", cdn]);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        async move { command.output().await }
+    };
+    let cdn = work_downloads::optional_url("RPI_CDN_BASE_URL")?;
+    let output = if let Some(cdn) = cdn {
+        match tokio::time::timeout(Duration::from_secs(55), install(Some(cdn.as_str()))).await {
+            Ok(result) => Ok(result),
+            Err(_) => tokio::time::timeout(Duration::from_secs(120), install(Some(""))).await,
+        }
+    } else {
+        tokio::time::timeout(Duration::from_secs(180), install(None)).await
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    let output = tokio::time::timeout(Duration::from_secs(180), command.output())
-        .await
-        .map_err(|_| "安装 rpi-node 超时。")?
-        .map_err(|error| format!("无法运行 rpi-node 安装程序：{error}"))?;
+    .map_err(|_| "安装 rpi-node 超时。")?
+    .map_err(|error| format!("无法运行 rpi-node 安装程序：{error}"))?;
     if !output.status.success() {
         let details: String = String::from_utf8_lossy(&output.stderr)
             .trim()

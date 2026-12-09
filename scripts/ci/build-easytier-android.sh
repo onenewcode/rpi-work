@@ -13,6 +13,7 @@ revision=8428a89d2dabc94c97d370ec607c6ca142473626
 curl --fail --location --retry 3 --output "$build_dir/source.tar.gz" \
   "https://api.github.com/repos/EasyTier/EasyTier/tarball/$revision"
 tar -xzf "$build_dir/source.tar.gz" --strip-components=1 -C "$source_dir"
+(cd "$source_dir" && git apply "$project_root/scripts/ci/easytier-ffi-secure-mode.patch")
 
 case "$(uname -s)" in
   Darwin) host=darwin-x86_64 ;;

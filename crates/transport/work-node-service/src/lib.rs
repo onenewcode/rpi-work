@@ -371,11 +371,24 @@ impl HttpServer {
         }
         self.pairing.issue(&self.sharing, self.sharing.snapshot())
     }
+    /// Configure credential issuance on the dedicated App TLS entrance.
+    pub fn set_relay_issuer(&self, issuer: work_http_runtime::pairing::RelayIssuer) {
+        self.pairing.set_relay_issuer(issuer);
+    }
+
     /// Owner-only issuer without transferring ownership of the server guard.
     /// Issuance still checks shutdown and the current sharing generation.
     #[must_use]
     pub fn qr_authorization_issuer(
         &self,
+    ) -> Arc<dyn Fn() -> Result<QrAuthorization, String> + Send + Sync> {
+        self.qr_authorization_issuer_with_relay(false)
+    }
+
+    #[must_use]
+    pub fn qr_authorization_issuer_with_relay(
+        &self,
+        allow_relay: bool,
     ) -> Arc<dyn Fn() -> Result<QrAuthorization, String> + Send + Sync> {
         let pairing = self.pairing.clone();
         let sharing = self.sharing.clone();
@@ -384,7 +397,7 @@ impl HttpServer {
             if *shutdown.borrow() {
                 return Err("HTTP server is shutting down".into());
             }
-            pairing.issue(&sharing, sharing.snapshot())
+            pairing.issue_with_relay(&sharing, sharing.snapshot(), allow_relay)
         })
     }
     pub fn begin_shutdown(&self) {

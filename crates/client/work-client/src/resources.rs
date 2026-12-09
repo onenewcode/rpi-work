@@ -1,6 +1,8 @@
 //! Native resource/authoring wire adapter; authority remains at the node.
 use crate::{ClientError, WorkClient, WorkspaceClient};
 use serde_json::{Value, json};
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+use work_core::api::PortalApi;
 
 impl WorkspaceClient {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
@@ -53,9 +55,7 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => client.portal_packages(query).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-            Self::Local(client) => client
-                .node_owner()
-                .portal_packages(query)
+            Self::Local(client) => PortalApi::catalog(client.node_owner().as_ref(), query)
                 .await
                 .map_err(Into::into),
         }
@@ -69,11 +69,11 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => client.portal_install(project, request).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-            Self::Local(client) => client
-                .node_owner()
-                .portal_install(project, request)
-                .await
-                .map_err(Into::into),
+            Self::Local(client) => {
+                PortalApi::install(client.node_owner().as_ref(), Some(project), request)
+                    .await
+                    .map_err(Into::into)
+            }
         }
     }
 
@@ -84,11 +84,66 @@ impl WorkspaceClient {
         match self {
             Self::Remote(client) => client.post("api/v1/portal/install", json!(request)).await,
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-            Self::Local(client) => client
-                .node_owner()
-                .portal_install_global(request)
+            Self::Local(client) => PortalApi::install(client.node_owner().as_ref(), None, request)
                 .await
                 .map_err(Into::into),
+        }
+    }
+
+    pub async fn portal_install_cancellable(
+        &self,
+        project: Option<&str>,
+        request: work_core::api::PortalInstall,
+        download: &str,
+    ) -> Result<Option<work_core::api::PortalInstallReceipt>, ClientError> {
+        match self {
+            Self::Remote(client) => {
+                let result = client
+                    .post(
+                        &format!("api/v1/portal/downloads/{download}"),
+                        json!({"project":project,"request":request}),
+                    )
+                    .await;
+                if !matches!(&result, Err(ClientError::Api { status, message }) if *status == reqwest::StatusCode::NOT_FOUND && message == "unknown API endpoint")
+                {
+                    return result;
+                }
+                match project {
+                    Some(project) => self.portal_install(project, request).await.map(Some),
+                    None => self.portal_install_global(request).await.map(Some),
+                }
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => PortalApi::start_download(
+                client.node_owner().as_ref(),
+                project,
+                request,
+                download,
+                "local",
+            )
+            .await
+            .map_err(Into::into),
+        }
+    }
+
+    pub async fn cancel_portal_download(
+        &self,
+        download: &str,
+    ) -> Result<work_core::api::PortalDownloadCancel, ClientError> {
+        match self {
+            Self::Remote(client) => {
+                client
+                    .post(
+                        &format!("api/v1/portal/downloads/{download}/cancel"),
+                        json!({}),
+                    )
+                    .await
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => {
+                PortalApi::cancel_download(client.node_owner().as_ref(), download, "local")
+                    .map_err(Into::into)
+            }
         }
     }
 
@@ -101,6 +156,54 @@ impl WorkspaceClient {
             Self::Local(client) => client
                 .node_owner()
                 .native_global_catalog()
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_catalog_at(
+        &self,
+        project: Option<&str>,
+    ) -> Result<work_core::api::NativeCatalog, ClientError> {
+        match project {
+            Some(project) => self.native_catalog(project).await,
+            None => self.native_global_catalog().await,
+        }
+    }
+
+    pub async fn native_global_resource_references(
+        &self,
+        reference: &str,
+    ) -> Result<work_core::api::NativeResourceReferences, ClientError> {
+        match self {
+            Self::Remote(client) => {
+                client
+                    .get(&format!("api/v1/native-resources/{reference}/references"))
+                    .await
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_global_resource_references(reference)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_manage_at(
+        &self,
+        project: Option<&str>,
+        request: work_core::api::NativeManagement,
+    ) -> Result<work_core::api::NativeReceipt, ClientError> {
+        if let Some(project) = project {
+            return self.native_manage(project, request).await;
+        }
+        match self {
+            Self::Remote(client) => client.post("api/v1/native-resources", json!(request)).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_manage_global(request)
                 .await
                 .map_err(Into::into),
         }
@@ -147,6 +250,22 @@ impl WorkspaceClient {
             Self::Local(client) => client
                 .node_owner()
                 .native_catalog(project)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_resource_references(
+        &self,
+        project: &str,
+        reference: &str,
+    ) -> Result<work_core::api::NativeResourceReferences, ClientError> {
+        match self {
+            Self::Remote(client) => client.native_resource_references(project, reference).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_resource_references(project, reference)
                 .await
                 .map_err(Into::into),
         }
@@ -297,6 +416,17 @@ impl WorkClient {
         self.get(&format!("api/v1/projects/{project}/native-resources"))
             .await
     }
+    pub async fn native_resource_references(
+        &self,
+        project: &str,
+        reference: &str,
+    ) -> Result<work_core::api::NativeResourceReferences, ClientError> {
+        self.get(&format!(
+            "api/v1/projects/{project}/native-resources/{reference}/references"
+        ))
+        .await
+    }
+
     pub async fn native_project_resources(
         &self,
         project: &str,

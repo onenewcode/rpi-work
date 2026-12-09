@@ -11,6 +11,8 @@ mod btw;
 mod changelog;
 #[path = "chat_integrations.rs"]
 mod chat_integrations;
+#[path = "codemode_output.rs"]
+mod codemode_output;
 #[path = "collaboration.rs"]
 mod collaboration;
 #[path = "composer_commands.rs"]
@@ -83,8 +85,12 @@ pub(crate) mod startup;
 mod static_html;
 #[path = "text_selection.rs"]
 mod text_selection;
+#[path = "tool_files.rs"]
+mod tool_files;
 #[path = "tool_preview.rs"]
 mod tool_preview;
+#[path = "tool_result.rs"]
+mod tool_result;
 #[path = "tool_timing.rs"]
 mod tool_timing;
 #[path = "transcript.rs"]
@@ -113,7 +119,7 @@ use gpui::{
 };
 use rpi_extcore::reply::ReplyKind;
 use serde_json::Value;
-use work_client::{ClientError, LocalError};
+use work_client::{ClientError, LocalError, NoticePhase};
 use work_core::{ConnectionState, MessageBlock, RunPhase, RunProjection, SettlementOutcome};
 use work_plugin_api::UiSlot;
 use work_viewmodel::conversation::transcript_view::{
@@ -281,7 +287,15 @@ enum Row {
         durable_key: bool,
         entry_id: Option<String>,
         text: String,
+        view: Rc<markdown::MarkdownView>,
         attachments: Vec<ContentRef>,
+    },
+    Notice {
+        key: String,
+        entry_id: Option<String>,
+        source: &'static str,
+        phase: NoticePhase,
+        view: markdown::MarkdownView,
     },
     Assistant {
         key: String,
@@ -322,6 +336,7 @@ impl Row {
     fn key(&self) -> &str {
         match self {
             Self::User { key, .. }
+            | Self::Notice { key, .. }
             | Self::Assistant { key, .. }
             | Self::Failure { key, .. }
             | Self::Stopped { key }
@@ -332,10 +347,19 @@ impl Row {
     fn has_durable_key(&self) -> bool {
         match self {
             Self::User { durable_key, .. } | Self::Assistant { durable_key, .. } => *durable_key,
+            Self::Notice { entry_id, .. } => entry_id.is_some(),
             Self::Failure { .. } | Self::Stopped { .. } => false,
             Self::Activity { items, .. } => items.iter().any(
                 |item| matches!(item, ActivityItem::Tool { block, .. } if !block.id.is_empty()),
             ),
+        }
+    }
+
+    fn starts_turn(&self) -> bool {
+        match self {
+            Self::User { .. } => true,
+            Self::Notice { phase, .. } => phase.starts_turn(),
+            _ => false,
         }
     }
 
@@ -1023,7 +1047,9 @@ impl Shell {
         self.queue.select();
         self.composer_config.reset_session();
         self.frame = None;
-        self.run_timing = session_context::RunTiming::default();
+        if self.session.is_none() || self.session != self.transcript_session {
+            self.run_timing = session_context::RunTiming::default();
+        }
         self.turn_timings = turn_timing::TurnTimings::default();
         self.tool_timings = tool_timing::ToolTimings::default();
         self.load_error = None;
@@ -1075,8 +1101,11 @@ impl Shell {
                                     shell.frame = None;
                                     shell.slash_catalog =
                                         composer_commands::SessionCatalog::default();
-                                    shell.run_timing = session_context::RunTiming::default();
                                     shell.tool_timings = tool_timing::ToolTimings::default();
+                                    shell.tool_timings.refresh_elapsed(
+                                        shell.run_timing.running_duration().is_some(),
+                                        cx,
+                                    );
                                     shell.composer_config.close_menu();
                                     shell.composer_config.reset_observation();
                                     shell.session_context.clear_observation();
@@ -1139,12 +1168,12 @@ impl Shell {
         if frame.event == "agent_start" {
             self.dismissed_conversation_error = None;
         }
-        if frame.event == "agent_start" && self.run_timing.running_duration().is_none() {
+        if self.run_timing.observe(&frame) {
             self.turn_timings.start(&self.rows);
         }
-        self.run_timing.observe(&frame.event, frame.observed_at);
         self.tool_timings.observe(&frame);
-        self.tool_timings.refresh_elapsed(cx);
+        self.tool_timings
+            .refresh_elapsed(self.run_timing.running_duration().is_some(), cx);
         if self.preferences.notify_finish
             && frame.event == "agent_settled"
             && !self
@@ -1243,7 +1272,17 @@ impl Shell {
         let refresh_usage = final_access
             || matches!(frame.event.as_str(), "agent_start" | "turn_end")
             || frame.compaction_active == Some(false);
+        let refresh_turn_timing = final_access || frame.event == "agent_settled";
+        let read_compaction = frame.compaction_active == Some(false)
+            || (final_access || frame.event == "agent_settled")
+                && frame.projection.phase == RunPhase::Settled(SettlementOutcome::Compacted);
         self.frame = Some(frame);
+        if read_compaction {
+            self.refresh_compaction_details(cx);
+        }
+        if refresh_turn_timing {
+            self.refresh_turn_timings(cx);
+        }
         if refresh_usage {
             self.refresh_session_usage(cx);
         }
@@ -1345,7 +1384,14 @@ impl Shell {
                 .is_some_and(Draft::can_send)
     }
 
-    fn send(&mut self, cx: &mut Context<Self>) {
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if let Some(dialog) = self.pending_text_question().cloned() {
+            self.open_question(dialog, window, cx);
+            return;
+        }
         if self.send_slash_command(cx) {
             return;
         }
@@ -3238,19 +3284,27 @@ impl Shell {
         let reading_layout = self.transcript_search_layout(reading_layout, cx);
         let active_find_row = self.transcript_search.active_row();
         let has_messages = !rows.is_empty();
-        let progress_label = (!browsing).then(|| self.reply_progress()).flatten();
+        let compacting = !browsing && self.session_is_compacting();
+        let compaction_label = self.tr("正在压缩消息…", "Compacting messages…");
+        let progress_label = if compacting {
+            Some(compaction_label)
+        } else {
+            (!browsing).then(|| self.reply_progress()).flatten()
+        };
         let grouped_activity = !self.preferences.expand_tool_activity
             && matches!(rows.last(), Some(Row::Activity { .. }));
-        let inline_progress = progress_label.filter(|_| !self.preferences.expand_tool_activity);
+        let inline_progress =
+            progress_label.filter(|_| !compacting && !self.preferences.expand_tool_activity);
         let running_tool_visible = self.tool_timings.any_running()
-            && rows.iter().rev().take_while(|row| !matches!(row, Row::User { .. })).any(|row| {
+            && rows.iter().rev().take_while(|row| !row.starts_turn()).any(|row| {
                 matches!(row, Row::Activity { items, .. } if items.iter().any(|item| {
                     matches!(item, ActivityItem::Tool { block, .. } if matches!(
-                        self.tool_timings.get(&block.id), Some(tool_timing::ToolTiming::Running(_))
+                        self.tool_timings.get(&block.id), Some(tool_timing::ToolTiming::Running(Some(_)))
                     ))
                 }))
             });
-        let footer_progress = progress_label.filter(|_| !grouped_activity && !running_tool_visible);
+        let footer_progress =
+            progress_label.filter(|_| compacting || !grouped_activity && !running_tool_visible);
         let streaming_reply = self.frame.as_ref().is_some_and(|frame| {
             frame.projection.phase == RunPhase::Text
                 && matches!(rows.last(), Some(Row::Assistant { source, .. }) if !source.trim().is_empty())
@@ -3294,6 +3348,7 @@ impl Shell {
                     key,
                     entry_id,
                     text,
+                    view,
                     attachments,
                     ..
                 } => div()
@@ -3304,9 +3359,10 @@ impl Shell {
                     .when(!text.trim().is_empty(), |row| {
                         row.child(
                             div()
+                                .min_w_0()
                                 .text_size(px(font_size))
                                 .text_color(palette.text)
-                                .child(self.user_message_text(key, text, keyboard))
+                                .child(self.user_message_text(key, view, keyboard))
                                 .line_height(px(self.preferences.line_height()))
                                 .when(!classic, |text| {
                                     text.max_w(px(prompt_width))
@@ -3328,6 +3384,15 @@ impl Shell {
                         edit_messages,
                         cx,
                     ))
+                    .into_any_element(),
+                Row::Notice {
+                    key,
+                    source,
+                    phase,
+                    view,
+                    ..
+                } => self
+                    .transcript_notice(key, source, *phase, view, keyboard, cx)
                     .into_any_element(),
                 Row::Assistant {
                     key,
@@ -3452,13 +3517,18 @@ impl Shell {
                 )
                 .when(
                     matches!(row, Row::Assistant { reply: Some(_), .. })
-                        && match rows[index + 1..]
-                            .iter()
-                            .find(|row| !matches!(row, Row::Stopped { .. }))
-                        {
-                            Some(Row::User { .. }) => true,
+                        && match rows[index + 1..].iter().find(|row| {
+                            !matches!(
+                                row,
+                                Row::Stopped { .. }
+                                    | Row::Notice {
+                                        phase: NoticePhase::Status,
+                                        ..
+                                    }
+                            )
+                        }) {
+                            Some(row) => row.starts_turn(),
                             None => tail_finished,
-                            _ => false,
                         },
                     |outer| {
                         outer.children(self.plugin_items(
@@ -3591,8 +3661,24 @@ impl Shell {
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
+                                    .gap_2()
                                     .px(px(4.0))
-                                    .child(self.reply_wait_indicator(label, !streaming_reply)),
+                                    .child(self.reply_wait_indicator(
+                                        label,
+                                        compacting || !streaming_reply,
+                                    ))
+                                    .when(compacting, |row| {
+                                        row.child(self.text(
+                                            label,
+                                            self.preferences.activity_size(),
+                                            palette.muted,
+                                        ))
+                                    })
+                                    .children(self.run_timing.running_duration().map(|elapsed| {
+                                        self.live_activity_detail(
+                                            session_context::format_run_duration(elapsed),
+                                        )
+                                    })),
                             )
                         })
                         .when(
@@ -3785,7 +3871,18 @@ impl Shell {
     }
 
     fn activity_progress_dot(&self, label: &'static str) -> gpui::Stateful<Div> {
-        let color = self.palette.success;
+        let dot = div()
+            .size(px(6.0))
+            .rounded_full()
+            .bg(self.palette.success)
+            .with_animation(
+                "activity-progress-fade",
+                Animation::new(Duration::from_millis(1500)).repeat(),
+                |dot, phase| {
+                    let pulse = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
+                    dot.opacity(0.35 + 0.65 * pulse)
+                },
+            );
         self.navigation_tooltip(
             div()
                 .id("activity-progress")
@@ -3794,14 +3891,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().rounded_full().bg(color).with_animation(
-                    "activity-breathing",
-                    Animation::new(Duration::from_millis(1500)).repeat(),
-                    |dot, phase| {
-                        let pulse = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
-                        dot.size(px(5.0 + 3.0 * pulse)).opacity(0.35 + 0.65 * pulse)
-                    },
-                )),
+                .child(dot),
             label,
         )
     }
@@ -3809,7 +3899,7 @@ impl Shell {
     fn run_progress_text(&self) -> String {
         self.run_timing
             .running_duration()
-            .map_or_else(|| "—".into(), tool_timing::format_elapsed)
+            .map_or_else(|| "—".into(), session_context::format_run_duration)
     }
 
     fn live_activity_detail(&self, detail: String) -> Div {
@@ -3846,6 +3936,72 @@ impl Shell {
                 shell.schedule_reading_save(cx);
                 cx.notify();
             }))
+    }
+
+    fn transcript_notice(
+        &self,
+        key: &str,
+        source: &str,
+        phase: NoticePhase,
+        view: &markdown::MarkdownView,
+        keyboard: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette;
+        let status = match phase {
+            NoticePhase::Started => self.tr("开始执行", "Started"),
+            NoticePhase::Resumed => self.tr("继续执行", "Continuing"),
+            NoticePhase::Continued => self.tr("自动继续", "Auto-continued"),
+            NoticePhase::Status => self.tr("状态更新", "Status update"),
+        };
+        let label = format!("{source} · {status}");
+        let open = self
+            .reading
+            .is_open(self.session, key, !phase.starts_turn());
+        let has_details = !view.nodes.is_empty();
+        let title = self
+            .text(label, 12.0, palette.info)
+            .font_weight(FontWeight::MEDIUM);
+        let flag = icon("goal", 14.0, palette.info).flex_none();
+        div()
+            .min_w_0()
+            .border_t_1()
+            .border_color(palette.line)
+            .pt_1()
+            .child(if has_details {
+                self.activity_disclosure("notice-details", key, open, cx)
+                    .px_0()
+                    .child(flag)
+                    .child(title)
+                    .child(icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        10.0,
+                        palette.muted,
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(flag)
+                    .child(title)
+                    .into_any_element()
+            })
+            .when(has_details && open, |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .pl_5()
+                        .pt_1()
+                        .child(self.render_markdown(key, view, false, keyboard)),
+                )
+            })
     }
 
     fn reply_failure(&self, key: &str, detail: &str, cx: &Context<Self>) -> Div {
@@ -4044,49 +4200,58 @@ impl Shell {
         let status = ["failed", "cancelled", "unknown"]
             .into_iter()
             .find(|status| tools.iter().any(|tool| tool.status == *status));
-        type ToolCategory<'a> = (fn(&str) -> bool, &'static str, &'a str);
-        let categories: [ToolCategory<'_>; 5] = [
+        type ToolCategory = (fn(&str) -> bool, &'static str);
+        let categories: [ToolCategory; 5] = [
+            (tool_display::is_shell, self.tr("运行命令", "Run commands")),
+            (tool_display::is_search, self.tr("搜索", "Search")),
+            (tool_display::is_read, self.tr("读取文件", "Read files")),
+            (tool_display::is_list, self.tr("列出文件", "List files")),
             (
-                tool_display::is_read,
-                "folder",
-                self.tr("读取文件", "Read files"),
-            ),
-            (
-                tool_display::is_list,
-                "folder",
-                self.tr("列出文件", "List files"),
-            ),
-            (tool_display::is_search, "search", self.tr("搜索", "Search")),
-            (
-                tool_display::is_shell,
-                "terminal-square",
-                self.tr("运行命令", "Run command"),
-            ),
-            (
-                |name| tool_display::icon(name) == "edit",
-                "pencil",
+                tool_display::is_file_change,
                 self.tr("编辑文件", "Edit files"),
             ),
         ];
-        let mut categories = categories
-            .into_iter()
-            .filter(|(matches, _, _)| tools.iter().any(|tool| matches(&tool.name)))
-            .peekable();
-        let shape = categories
-            .peek()
-            .map_or("list-checks", |(_, shape, _)| *shape);
-        let label = if categories.peek().is_some() {
-            categories
-                .map(|(_, _, label)| label)
-                .collect::<Vec<_>>()
-                .join(" · ")
-        } else {
-            let count = tools.len();
-            match count {
-                1 => self.tr("1 次工具调用", "1 tool call").to_owned(),
-                _ => format!("{count} {}", self.tr("次工具调用", "tool calls")),
+        let mut counts = [0; 5];
+        for tool in &tools {
+            if let Some(index) = categories
+                .iter()
+                .position(|(matches, _)| matches(&tool.name))
+            {
+                counts[index] += 1;
             }
+        }
+        let mut ranked: Vec<_> = categories
+            .iter()
+            .zip(counts)
+            .filter_map(|((_, label), count)| (count != 0).then_some((*label, count)))
+            .collect();
+        ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let times = self.tr("次", "");
+        let label = if ranked.is_empty() {
+            match tools.len() {
+                1 => self.tr("1 次工具调用", "1 tool call").to_owned(),
+                count => format!("{count} {}", self.tr("次工具调用", "tool calls")),
+            }
+        } else {
+            let shown = ranked.iter().take(2);
+            let remaining = tools.len() - shown.clone().map(|(_, count)| count).sum::<usize>();
+            let mut summary = shown
+                .map(|(label, count)| {
+                    if times.is_empty() {
+                        format!("{label} ×{count}")
+                    } else {
+                        format!("{label} {count} {times}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if remaining != 0 {
+                summary.push_str(&format!(" +{remaining}"));
+            }
+            summary
         };
+        let running = progress.and(self.run_timing.running_duration());
+        let elapsed = running.or(duration);
         div()
             .id(SharedString::from(key.to_owned()))
             .w_full()
@@ -4097,13 +4262,50 @@ impl Shell {
             .gap_1()
             .child(
                 self.activity_disclosure("activity-summary", key, open, cx)
-                    .child(icon(shape, 14.0, palette.muted).flex_none())
+                    .w_full()
+                    .px_2()
+                    .child(icon("layers", 14.0, palette.muted).flex_none())
                     .child(
                         self.text(label, self.preferences.activity_size(), palette.muted)
+                            .flex_1()
                             .min_w_0()
                             .line_clamp(1)
                             .truncate(),
                     )
+                    .when_some(status, |button, status| {
+                        button.child(self.tool_state_icon(status, false))
+                    })
+                    .when_some(progress, |button, label| {
+                        let label = if tools.iter().any(|tool| tool.status == "running") {
+                            self.tr("工具运行中", "Tool running")
+                        } else {
+                            label
+                        };
+                        button.child(self.activity_progress_dot(label))
+                    })
+                    .when_some(elapsed, |button, elapsed| {
+                        let label = if running.is_some() {
+                            self.tr("本轮实时耗时", "Current turn elapsed time")
+                        } else {
+                            self.tr("整轮耗时", "Total turn duration")
+                        };
+                        let time = div()
+                            .id("activity-elapsed")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(running.is_none(), |row| {
+                                row.child(icon("clock", 13.0, palette.muted))
+                            })
+                            .child(
+                                self.live_activity_detail(session_context::format_run_duration(
+                                    elapsed,
+                                ))
+                                .flex_none(),
+                            );
+                        button.child(self.navigation_tooltip(time, label))
+                    })
                     .child(
                         icon(
                             if open {
@@ -4115,40 +4317,7 @@ impl Shell {
                             palette.muted,
                         )
                         .flex_none(),
-                    )
-                    .when_some(progress, |button, label| {
-                        let running = tools
-                            .iter()
-                            .filter(|tool| tool.status == "running")
-                            .map(|tool| (tool.id.as_str(), tool.name.as_str()));
-                        let (indicator, detail) = if running.clone().next().is_some() {
-                            let animate = !open
-                                && running.clone().any(|(id, _)| {
-                                    matches!(
-                                        self.tool_timings.get(id),
-                                        Some(tool_timing::ToolTiming::Running(_))
-                                    )
-                                });
-                            let indicator = if animate {
-                                self.tool_state_icon("running", true)
-                            } else {
-                                self.activity_progress_dot(self.tr("工具运行中", "Tool running"))
-                            };
-                            (
-                                indicator,
-                                self.tool_timings.running_detail(running, Instant::now()),
-                            )
-                        } else {
-                            (self.activity_progress_dot(label), self.run_progress_text())
-                        };
-                        button
-                            .child(indicator)
-                            .child(self.live_activity_detail(detail))
-                    })
-                    .when_some(status, |button, status| {
-                        button.child(self.tool_state_icon(status, false))
-                    })
-                    .children(self.activity_duration(duration.filter(|_| !open))),
+                    ),
             )
             .when(open, |group| {
                 group.child(
@@ -4183,77 +4352,82 @@ impl Shell {
         let size = self.preferences.activity_size();
         let ToolView {
             name,
-            output,
             status,
             attachments,
-            result_message,
             ..
         } = block;
         let shell_tool = tool_display::is_shell(name);
         let read_tool = tool_display::is_read(name);
+        let action = match tool_display::icon(name) {
+            "terminal" => self.tr("运行", "Run"),
+            "file" => self.tr("读取", "Read"),
+            "edit" => self.tr("修改", "Change"),
+            "search" if tool_display::is_list(name) => self.tr("列出", "List"),
+            "search" => self.tr("搜索", "Search"),
+            "globe" => self.tr("查看网页", "Fetch"),
+            _ => name.as_str(),
+        };
         let context = self.user_history.context.as_deref();
         let history = context.map_or(&self.transcript_history, |page| &page.messages);
         let arguments = block.display_arguments(history);
         let arguments = arguments.as_ref();
         let target = tool_display::target(name, arguments);
-        let (live_caption, live_images) = result_message
-            .is_none()
-            .then(|| message_attachments::live_tool_images(output))
-            .flatten()
-            .map_or_else(
-                || (None, Vec::new()),
-                |result| (Some(result.text), result.blocks),
-            );
-        let image_result = !live_images.is_empty()
-            || attachments.iter().any(|reference| {
-                reference
-                    .get(history)
-                    .is_some_and(work_core::api::events::has_image_content)
-            });
-        let result_text = live_caption.as_deref().unwrap_or(output);
-        let observed_patch = (tool_display::icon(name) == "edit")
-            .then(|| {
-                result_message
-                    .and_then(|index| history.get(index))
-                    .and_then(|message| message["details"]["patch"].as_str())
-                    .or_else(|| {
-                        result_text
-                            .starts_with("diff --git ")
-                            .then_some(result_text)
-                    })
-                    .or_else(|| result_text.starts_with("--- ").then_some(result_text))
-            })
-            .flatten();
-        let observed_diff = observed_patch.and_then(tool_preview::ToolDiff::observed);
-        let result_text = if observed_diff.is_some() && observed_patch == Some(result_text) {
-            ""
-        } else {
-            result_text
-        };
-        let diff = observed_diff.or_else(|| tool_preview::ToolDiff::requested(name, arguments));
-        let open = self.reading.is_open(
-            self.session,
-            key,
-            group.is_none() || image_result || diff.is_some(),
-        );
+        let result = tool_result::ToolResult::present(block, history, arguments);
+        let file = tool_files::FileLocation::from_call(name, arguments);
+        let file_button = file.as_ref().and_then(|file| {
+            self.tool_file_button(
+                "tool-file-link",
+                file,
+                || {
+                    read_tool
+                        .then(|| result.captured_file(block, history))
+                        .flatten()
+                },
+                cx,
+            )
+        });
+        let has_file_button = file_button.is_some();
+        let open =
+            self.reading
+                .is_open(self.session, key, group.is_none() || result.prefers_open());
         let timing = context
             .is_none()
             .then(|| self.tool_timings.get(&block.id))
             .flatten();
         let running = *status == "running";
         let animate = matches!(timing, Some(tool_timing::ToolTiming::Running(_)));
-        let has_attachments = image_result || !attachments.is_empty();
-        let has_output = !result_text.trim().is_empty() || has_attachments;
+        let has_attachments = result.image_result || !attachments.is_empty();
+        let has_output = !result.text.trim().is_empty() || has_attachments;
         let elapsed = timing
             .and_then(|timing| timing.duration(Instant::now()))
-            .map(tool_timing::format_elapsed);
+            .map(session_context::format_run_duration);
         let empty_result = !running && matches!(*status, "completed" | "failed") && !has_output;
         let has_raw_arguments = !matches!(arguments.trim(), "" | "{}");
-        let expandable = has_output || empty_result || diff.is_some() || has_raw_arguments;
+        let expandable = has_output || empty_result || result.diff.is_some() || has_raw_arguments;
+        let structured = (open && expandable)
+            .then(|| result.render_structured(self))
+            .flatten();
+        let has_structured = structured.is_some();
+        let tool_result::ToolResult {
+            text,
+            live_images,
+            image_result,
+            diff,
+            ..
+        } = result;
+        let result_text = text.as_ref();
+        let label = self.navigation_tooltip(
+            self.text(action.to_owned(), size, palette.text)
+                .id("tool-action")
+                .line_clamp(1)
+                .truncate(),
+            name.clone(),
+        );
         let detail = (open && expandable).then(|| {
             let arguments_key = format!("{key}/arguments");
+            let fold_arguments = diff.is_some() || has_structured || has_file_button;
             let show_arguments =
-                diff.is_none() || self.reading.is_open(self.session, &arguments_key, false);
+                !fold_arguments || self.reading.is_open(self.session, &arguments_key, false);
             let (primary, other) = if show_arguments {
                 tool_detail_arguments(arguments, shell_tool, read_tool)
             } else {
@@ -4266,7 +4440,9 @@ impl Shell {
                 rich_text::ToolSyntax::Output
             };
             let output_syntax = if read_tool {
-                rich_text::ToolSyntax::File(primary.as_deref().unwrap_or(&target))
+                rich_text::ToolSyntax::File(
+                    file.as_ref().map_or(target.as_str(), |file| &file.path),
+                )
             } else {
                 rich_text::ToolSyntax::Output
             };
@@ -4326,10 +4502,10 @@ impl Shell {
                         )
                     },
                 )
-                .when(diff.is_some() && has_raw_arguments, |detail| {
+                .when(fold_arguments && has_raw_arguments, |detail| {
                     detail.child(
                         self.activity_disclosure(
-                            "tool-diff-arguments",
+                            "tool-arguments-toggle",
                             &arguments_key,
                             show_arguments,
                             cx,
@@ -4359,7 +4535,7 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .when(diff.is_none(), |section| {
+                                .when(!fold_arguments, |section| {
                                     section.child(self.text(
                                         if primary.is_some() && !image_result {
                                             self.tr("其他参数", "Other Arguments")
@@ -4388,15 +4564,47 @@ impl Shell {
                             .when(has_arguments, |result| {
                                 result.pt(px(6.0)).border_t_1().border_color(palette.line)
                             })
-                            .when(!image_result, |result| {
-                                result.child(self.text(
-                                    if has_output {
-                                        self.tr("输出", "Output")
-                                    } else {
-                                        self.tr("无输出", "No output")
-                                    },
-                                    size - 2.0,
-                                    palette.muted,
+                            .when(!image_result && !has_structured, |result| {
+                                result.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(self.text(
+                                            if !has_output {
+                                                self.tr("无输出", "No output")
+                                            } else if read_tool && *status == "completed" {
+                                                self.tr("读取结果", "Captured File Content")
+                                            } else if tool_display::is_search(name) {
+                                                self.tr("搜索结果", "Search Results")
+                                            } else {
+                                                self.tr("输出", "Output")
+                                            },
+                                            size - 2.0,
+                                            palette.muted,
+                                        ))
+                                        .when(!result_text.trim().is_empty(), |heading| {
+                                            heading.child(div().id("tool-output-copy").child(
+                                                rich_text::CopyCode {
+                                                    code: SharedString::from(
+                                                        result_text.to_owned(),
+                                                    ),
+                                                    label: self.tr("复制输出", "Copy Output"),
+                                                    keyboard: self.navigation_keyboard_enabled()
+                                                        && self.overlay.is_none(),
+                                                    palette: *palette,
+                                                },
+                                            ))
+                                        }),
+                                )
+                            })
+                            .when(*status == "completed", |result| {
+                                result.children(self.grep_file_links(
+                                    name,
+                                    arguments,
+                                    result_text,
+                                    cx,
                                 ))
                             })
                             .when(has_attachments, |result| {
@@ -4404,18 +4612,24 @@ impl Shell {
                                     history,
                                     attachments,
                                     live_images,
-                                    read_tool.then(|| primary.as_deref().unwrap_or(&target)),
+                                    read_tool.then(|| {
+                                        file.as_ref().map_or(target.as_str(), |file| &file.path)
+                                    }),
                                     READING_WIDTH,
                                 ))
                             })
-                            .when(!result_text.trim().is_empty(), |result| {
-                                result.child(self.tool_output(
-                                    "tool-result",
-                                    result_text,
-                                    output_syntax,
-                                    image_result,
-                                ))
-                            }),
+                            .children(structured)
+                            .when(
+                                !has_structured && !result_text.trim().is_empty(),
+                                |result| {
+                                    result.child(self.tool_output(
+                                        "tool-result",
+                                        result_text,
+                                        output_syntax,
+                                        image_result,
+                                    ))
+                                },
+                            ),
                     )
                 })
         });
@@ -4457,17 +4671,17 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(
-                                self.text(name.clone(), 13.0, palette.text)
-                                    .flex_none()
+                                div()
+                                    .min_w_0()
                                     .max_w(if target.is_empty() {
                                         relative(1.0)
                                     } else {
                                         relative(0.6)
                                     })
-                                    .line_clamp(1)
-                                    .truncate(),
+                                    .child(label),
                             )
-                            .when(!target.is_empty(), |row| {
+                            .children(file_button.map(|link| link.flex_1()))
+                            .when(!has_file_button && !target.is_empty(), |row| {
                                 row.child(
                                     self.text(target, 12.0, palette.muted)
                                         .flex_1()
@@ -4543,6 +4757,11 @@ impl Shell {
         let palette = self.palette;
         let compact = width < 570.0;
         let (context, metrics, source) = self.composer_usage();
+        let partial = if matches!(source, session_context::UsageSource::LoadedMessages) {
+            "≥"
+        } else {
+            ""
+        };
         let source = match source {
             session_context::UsageSource::Runtime => {
                 self.tr("会话累计 Token", "Total session tokens")
@@ -4573,18 +4792,21 @@ impl Shell {
                 metrics.writes.filter(|value| *value > 0.0),
             ),
         ];
-        let elapsed = self.run_timing.elapsed();
-        let duration_label = self.tr(
-            "最近一轮耗时（桌面观测）",
-            "Duration of the latest turn (observed on desktop)",
-        );
+        let turn_duration = self.turn_duration_metric();
         let context_label = self.tr("查看会话上下文", "View Session Context");
+        let compaction = if self.session_is_compacting() {
+            Some(self.tr("正在压缩消息…", "Compacting messages…"))
+        } else if self.has_compaction_details() {
+            Some(self.tr("压缩详情", "Compaction details"))
+        } else {
+            None
+        };
         let measured = self.last_measured_context();
         let usage_detail = if compact && self.session.is_some() {
             usage
                 .iter()
                 .filter_map(|(_, label, value)| {
-                    Some(format!("{label} {}", grouped(Some((*value)?))))
+                    Some(format!("{label} {partial}{}", grouped(Some((*value)?))))
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -4607,8 +4829,8 @@ impl Shell {
                     let exact = grouped(value);
                     Some(self.composer_metric(
                         shape,
-                        tokens(value),
-                        format!("{label} {exact} · {source}"),
+                        format!("{partial}{}", tokens(value)),
+                        format!("{label} {partial}{exact} · {source}"),
                     ))
                 }))
             })
@@ -4679,6 +4901,14 @@ impl Shell {
                         cx,
                     )),
             )
+            .when_some(compaction, |row, label| {
+                row.child(self.button("open-compaction-details", "")
+                    .h(px(24.0)).px_1().tab_index(0)
+                    .tab_stop(self.navigation_keyboard_enabled() && self.overlay.is_none())
+                    .focus(|button| button.bg(palette.hover))
+                    .child(self.text(label, 11.0, palette.muted))
+                    .on_click(cx.listener(|shell, _, window, cx| shell.open_session_context(window, cx))))
+            })
             .when_some(status, |row, (label, detail)| {
                 let tooltip = if draft_save_failed && detail != save_error {
                     format!("{detail}\n{save_error}")
@@ -4700,8 +4930,8 @@ impl Shell {
                     ),
                 )
             })
-            .when_some(elapsed, |row, elapsed| {
-                row.child(self.composer_metric("timer", elapsed, duration_label))
+            .when_some(turn_duration, |row, (elapsed, label)| {
+                row.child(self.composer_metric("timer", elapsed, label))
             })
     }
 
@@ -4807,7 +5037,15 @@ impl Shell {
         let has_content = draft.is_some_and(Draft::has_content);
         let btw_draft =
             draft.is_some_and(|draft| composer_commands::btw_args(&draft.input.text).is_some());
-        let can_send = if btw_draft {
+        let skills_list = draft.is_some_and(|draft| {
+            draft.input.is_committed() && composer_commands::is_skills_list(&draft.input.text)
+        });
+        let pending_text_question = self.pending_text_question().is_some();
+        let can_send = if pending_text_question {
+            controls.reply && self.action_available()
+        } else if skills_list {
+            self.session.is_some() || self.can_create_session()
+        } else if btw_draft {
             !self.btw_command_pending() && draft.is_some_and(|draft| draft.input.is_committed())
         } else {
             self.welcome_can_send()
@@ -4869,7 +5107,11 @@ impl Shell {
                         .as_ref()
                         .is_some_and(|frame| !frame.dialogs.is_empty())
                 {
-                    Some(self.tr("等待审批回复", "Waiting for approval"))
+                    Some(if pending_text_question {
+                        self.tr("等待你的回答", "Waiting for your answer")
+                    } else {
+                        self.tr("等待审批回复", "Waiting for approval")
+                    })
                 } else {
                     let queue_status_visible = controls.online
                         && self
@@ -4891,9 +5133,6 @@ impl Shell {
         let status = if stopping {
             let label = self.tr("正在停止…", "Stopping…");
             Some((label, status.unwrap_or(label)))
-        } else if action.is_none() && !checking && self.session_is_compacting() {
-            Some((self.tr("正在压缩上下文…", "Compacting context…"),
-                self.tr("节点正在压缩会话上下文。压缩结束后会刷新上下文用量。", "The node is compacting the conversation. Context usage updates when compaction finishes.")))
         } else {
             status.map(|detail| (detail.lines().next().unwrap_or(detail), detail))
         };
@@ -5110,6 +5349,7 @@ impl Render for Shell {
                         "  row {}",
                         match row {
                             Row::User { text, .. } => format!("user {:?}", short(text)),
+                            Row::Notice { source, .. } => format!("notice {source}"),
                             Row::Assistant { source, .. } =>
                                 format!("assistant {:?}", short(source)),
                             Row::Activity { items, .. } =>
@@ -5126,7 +5366,17 @@ impl Render for Shell {
         self.reconcile_plugin_surfaces();
         self.desktop_plugins.begin_frame();
         self.apply_appearance(window.appearance(), false);
+        use gpui_component::{Theme, ThemeMode};
+        if Theme::global(cx).is_dark() != self.dark {
+            let mode = if self.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            Theme::change(mode, None, cx);
+        }
         self.sync_source_editor(window, cx);
+        self.reveal_source_line(window, cx);
         self.sync_file_preview(cx);
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
@@ -5166,6 +5416,7 @@ impl Render for Shell {
             0.0
         };
         let remaining = width - rail - navigation;
+        self.show_pending_text_question(window, cx);
         self.sync_composer_commands(window);
         self.sync_file_references(window, cx);
         let default_inspector_width = (width * 0.38)
@@ -5611,9 +5862,12 @@ fn present_rows(
             )
         })
         .map(|block| format!("text/{}", block.id()));
-    let previous_replies: HashMap<_, _> = previous
+    let previous_markdown: HashMap<_, _> = previous
         .iter()
         .filter_map(|row| match row {
+            Row::User {
+                key, text, view, ..
+            } => Some((key.as_str(), (text, false, view))),
             Row::Assistant {
                 key,
                 source,
@@ -5636,12 +5890,38 @@ fn present_rows(
                 text,
                 attachments,
                 ..
-            } => rows.push(Row::User {
-                durable_key: reading_key.is_some(),
-                key: reading_key.unwrap_or(key),
-                entry_id: fork_entry_id,
+            } => {
+                let durable_key = reading_key.is_some();
+                let key = reading_key.unwrap_or(key);
+                let view = previous_markdown
+                    .get(key.as_str())
+                    .filter(|(source, _, _)| *source == &text)
+                    .map_or_else(
+                        || Rc::new(markdown::present(&text)),
+                        |(_, _, view)| Rc::clone(view),
+                    );
+                rows.push(Row::User {
+                    key,
+                    durable_key,
+                    entry_id: fork_entry_id,
+                    text,
+                    view,
+                    attachments,
+                });
+            }
+            Part::Notice {
+                key,
+                reading_key,
+                entry_id,
+                source,
+                phase,
                 text,
-                attachments,
+            } => rows.push(Row::Notice {
+                key: reading_key.unwrap_or(key),
+                entry_id,
+                source,
+                phase,
+                view: markdown::present(&text),
             }),
             Part::Message {
                 key,
@@ -5655,7 +5935,7 @@ fn present_rows(
                 let durable_key = reading_key.is_some();
                 let key = reading_key.unwrap_or(key);
                 let streaming = streaming_key.as_deref() == Some(key.as_str());
-                let view = previous_replies
+                let view = previous_markdown
                     .get(key.as_str())
                     .filter(|(source, was_streaming, _)| {
                         *source == &text && *was_streaming == streaming
@@ -5707,7 +5987,7 @@ fn present_rows(
         && !rows
             .iter()
             .rev()
-            .take_while(|row| !matches!(row, Row::User { .. }))
+            .take_while(|row| !row.starts_turn())
             .any(|row| matches!(row, Row::Failure { .. }))
     {
         rows.push(Row::Failure {
@@ -5745,13 +6025,13 @@ fn retain_stop_messages(rows: &mut Vec<Row>, previous: &[Row], stopped: bool) {
     let mut turn: Option<String> = None;
     let mut inserts = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        if let Row::User { key, .. } = row {
+        if row.starts_turn() {
             if let Some(key) = turn.take()
                 && previous_stops.contains(key.as_str())
             {
                 inserts.push((index, key));
             }
-            turn = Some(format!("stopped/{key}"));
+            turn = Some(format!("stopped/{}", row.key()));
         }
     }
     if let Some(key) = turn {
@@ -5844,6 +6124,46 @@ mod activity_tests {
     use serde_json::json;
 
     #[test]
+    fn extension_notices_preserve_goal_turns_and_row_identity() {
+        let history = [
+            json!({"entryId":"goal-start","role":"custom","content":"Internal instructions",
+                "data":{"customType":"goal","display":true,"details":{"iteration":1,"title":"Check layout"}}}),
+            json!({"entryId":"reply","role":"assistant","content":"Checking the layout."}),
+            json!({"entryId":"goal-paused","role":"custom","content":"Paused",
+                "data":{"customType":"goal","display":true,"details":{"status":"paused"}}}),
+        ];
+        let rows = present_rows(
+            &mut TranscriptOrder::default(),
+            "fixture",
+            &history,
+            &[],
+            None,
+            Default::default(),
+            &[],
+        );
+        let [started, Row::Assistant { .. }, paused] = rows.as_slice() else {
+            panic!("expected the start, assistant reply and status update");
+        };
+        let Row::Notice {
+            source,
+            phase,
+            view,
+            ..
+        } = started
+        else {
+            panic!("expected a generic notice for the Goal start");
+        };
+        assert_eq!(*source, "Goal");
+        assert_eq!(*phase, NoticePhase::Started);
+        assert_eq!(view.copy_text.trim(), "Check layout");
+        assert_eq!(started.key(), "goal/goal-start");
+        assert!(started.has_durable_key());
+        assert!(started.starts_turn());
+        assert_eq!(paused.key(), "goal/goal-paused");
+        assert!(!paused.starts_turn());
+    }
+
+    #[test]
     fn stop_message_appears_at_settlement_and_stays_with_its_turn() {
         let mut order = TranscriptOrder::default();
         let mut run = RunProjection::new("session");
@@ -5906,6 +6226,60 @@ mod activity_tests {
                 Row::User { .. }
             ]
         ));
+    }
+
+    #[test]
+    fn sent_user_message_keeps_source_and_reuses_its_markdown_view() {
+        let source =
+            "First line\nSecond **bold** line\n\n- [Reference](https://example.test/)\n- `code`";
+        let history = [json!({"entryId":"person","role":"user","content":source})];
+        let mut order = TranscriptOrder::default();
+        let present = |order: &mut TranscriptOrder, previous: &[Row]| {
+            present_rows(
+                order,
+                "fixture",
+                &history,
+                &[],
+                None,
+                Default::default(),
+                previous,
+            )
+        };
+        let rows = present(&mut order, &[]);
+        let refreshed = present(&mut order, &rows);
+        let ([Row::User { text, view, .. }], [Row::User { view: next, .. }]) =
+            (rows.as_slice(), refreshed.as_slice())
+        else {
+            panic!("expected a user message");
+        };
+        let [
+            markdown::Node::Element {
+                tag: markdown::Element::P,
+                children,
+                ..
+            },
+            markdown::Node::Element {
+                tag: markdown::Element::Ul,
+                ..
+            },
+        ] = view.nodes.as_slice()
+        else {
+            panic!("expected a paragraph and list");
+        };
+        assert!(
+            children
+                .iter()
+                .any(|node| matches!(node, markdown::Node::Text { text } if text == "\n"))
+        );
+        assert!(children.iter().any(|node| matches!(
+            node,
+            markdown::Node::Element {
+                tag: markdown::Element::Strong,
+                ..
+            }
+        )));
+        assert_eq!(text, source);
+        assert!(Rc::ptr_eq(view, next));
     }
 
     #[test]

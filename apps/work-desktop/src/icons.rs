@@ -172,6 +172,7 @@ impl AssetSource for Icons {
             }
             "list" => r#"<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>"#,
             "arrow-up-down" => r#"<path d="m4 7 4-4 4 4M8 3v17m4-3 4 4 4-4M16 21V4"/>"#,
+            "layers" => r#"<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/>"#,
             "list-checks" => r#"<path d="m3 7 2 2 3-3M3 17l2 2 3-3M12 8h9m-9 10h9"/>"#,
             "git-branch" => {
                 r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#

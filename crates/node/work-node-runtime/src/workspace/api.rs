@@ -8,10 +8,10 @@ use serde_json::Value;
 use work_node_api::api::{
     AgentBackendOption, AuthState, AuthStatus, Capabilities, Diff, FileContent, FileListing,
     GitStatus, Health, History, HostResponse, ModelDescriptor, NodeApi, NodeError, NodeErrorKind,
-    NodeEventStream, NodeFuture, Project, ProjectFolders, QueueCancellation, QueueMutation,
-    QueueSnapshot, RuntimeState, SessionAccess, SessionAgentBinding, SessionBranch,
-    SessionConfiguration, SessionMutation, SessionPreferences, SessionSummary, Snapshot,
-    ToolCatalog,
+    NodeEventStream, NodeFuture, PackageDistributionApi, PortalApi, Project, ProjectFolders,
+    QueueCancellation, QueueMutation, QueueSnapshot, RuntimeState, SessionAccess,
+    SessionAgentBinding, SessionBranch, SessionConfiguration, SessionMutation, SessionPreferences,
+    SessionSummary, Snapshot, ToolCatalog,
 };
 
 impl NodeApi for LocalWorkspace {
@@ -19,11 +19,7 @@ impl NodeApi for LocalWorkspace {
         &self,
         query: work_node_api::api::PortalQuery,
     ) -> NodeFuture<'_, work_node_api::api::PortalCatalog> {
-        Box::pin(async move {
-            LocalWorkspace::portal_packages(self, query)
-                .await
-                .map_err(node_error)
-        })
+        Box::pin(async move { PortalApi::catalog(self, query).await.map_err(node_error) })
     }
     fn portal_install<'a>(
         &'a self,
@@ -31,7 +27,7 @@ impl NodeApi for LocalWorkspace {
         request: work_node_api::api::PortalInstall,
     ) -> NodeFuture<'a, work_node_api::api::PortalInstallReceipt> {
         Box::pin(async move {
-            LocalWorkspace::portal_install(self, project, request)
+            PortalApi::install(self, Some(project), request)
                 .await
                 .map_err(node_error)
         })
@@ -70,7 +66,7 @@ impl NodeApi for LocalWorkspace {
         project: &'a str,
     ) -> work_node_api::api::NodeFuture<'a, work_node_api::api::PackageCatalog> {
         Box::pin(async move {
-            LocalWorkspace::package_catalog(self, project)
+            PackageDistributionApi::catalog(self, project)
                 .await
                 .map_err(node_error)
         })
@@ -81,7 +77,7 @@ impl NodeApi for LocalWorkspace {
         package: work_node_api::api::PackageRef,
     ) -> work_node_api::api::NodeFuture<'a, work_node_api::api::PackageBundle> {
         Box::pin(async move {
-            LocalWorkspace::package_bundle(self, project, package)
+            PackageDistributionApi::bundle(self, project, package)
                 .await
                 .map_err(node_error)
         })
@@ -92,7 +88,7 @@ impl NodeApi for LocalWorkspace {
         package: work_node_api::api::PackageRef,
     ) -> work_node_api::api::NodeFuture<'a, work_node_api::api::PackageAcquisition> {
         Box::pin(async move {
-            LocalWorkspace::package_acquire(self, project, package)
+            PackageDistributionApi::acquire(self, project, package)
                 .await
                 .map_err(node_error)
         })
@@ -103,7 +99,7 @@ impl NodeApi for LocalWorkspace {
         request: work_node_api::api::PackageInstall,
     ) -> work_node_api::api::NodeFuture<'a, work_node_api::api::NativeReceipt> {
         Box::pin(async move {
-            LocalWorkspace::package_install(self, project, request)
+            PackageDistributionApi::install(self, project, request)
                 .await
                 .map_err(node_error)
         })

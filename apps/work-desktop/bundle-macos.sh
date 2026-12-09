@@ -2,13 +2,18 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: bash %s /path/to/work-desktop ["/path/to/WorkrPi.app"]\n' "$0" >&2
+    printf 'Usage: bash %s /path/to/work-desktop ["/path/to/WorkrPi.app" [--legacy-update]]\n' "$0" >&2
     exit 2
 }
 
-[[ $# -ge 1 && $# -le 2 && $(uname -s) == Darwin ]] || usage
+[[ $# -ge 1 && $# -le 3 && $(uname -s) == Darwin ]] || usage
 binary=$1
 output=${2-'dist/WorkrPi.app'}
+case ${3-} in
+    '') executable=WorkrPi ;;
+    --legacy-update) executable=work-gpui ;;
+    *) usage ;;
+esac
 [[ -f "$binary" && -x "$binary" && "$output" == *.app ]] || usage
 if [[ -e "$output" || -L "$output" ]]; then
     printf 'Destination already exists: %s\n' "$output" >&2
@@ -38,8 +43,7 @@ stage=$(mktemp -d "$parent/.work-desktop-bundle.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/$(basename "$output")"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-# Keep the executable name expected by already-installed auto-updaters.
-install -m 0755 "$binary" "$bundle/Contents/MacOS/work-gpui"
+install -m 0755 "$binary" "$bundle/Contents/MacOS/$executable"
 install -m 0644 "$app_dir/../../assets/branding/rpi.icns" "$bundle/Contents/Resources/rpi.icns"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -48,7 +52,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleName</key><string>WorkrPi</string>
     <key>CFBundleDisplayName</key><string>WorkrPi</string>
-    <key>CFBundleExecutable</key><string>work-gpui</string>
+    <key>CFBundleExecutable</key><string>$executable</string>
     <key>CFBundleIdentifier</key><string>com.pirust.rpiwork</string>
     <key>CFBundleIconFile</key><string>rpi.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>

@@ -5,6 +5,9 @@ use sha1::Sha1;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
+const PERIOD_SECONDS: u64 = 30;
+const DIGITS: usize = 6;
+
 pub struct Totp {
     secret: [u8; 20],
     last_used: Option<u64>,
@@ -30,18 +33,18 @@ impl Totp {
 
     pub fn provisioning_uri(&self) -> String {
         format!(
-            "otpauth://totp/WorkrPi:Device%20login?secret={}&issuer=WorkrPi",
+            "otpauth://totp/WorkrPi:Device%20login?secret={}&issuer=WorkrPi&algorithm=SHA1&digits={DIGITS}&period={PERIOD_SECONDS}",
             BASE32_NOPAD.encode(&self.secret)
         )
     }
 
     pub fn verify(&self, code: &str) -> Option<u64> {
-        let step = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() / 30;
+        let step = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() / PERIOD_SECONDS;
         self.verify_at(code, step)
     }
 
     fn verify_at(&self, code: &str, step: u64) -> Option<u64> {
-        if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        if code.len() != DIGITS || !code.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
         (step.saturating_sub(1)..=step.saturating_add(1))
@@ -67,7 +70,8 @@ impl Totp {
                 .try_into()
                 .expect("SHA-1 truncation window"),
         );
-        format!("{:06}", (value & 0x7fff_ffff) % 1_000_000)
+        let code = (value & 0x7fff_ffff) % 10_u32.pow(DIGITS as u32);
+        format!("{code:0DIGITS$}")
     }
 }
 
@@ -117,8 +121,26 @@ mod tests {
         assert_eq!(totp.verify_at("287082", 3), None);
         totp.consume(1);
         assert_eq!(totp.verify_at("287082", 1), None);
-        assert!(totp
-            .provisioning_uri()
-            .contains("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+    }
+
+    #[test]
+    fn provisioning_uri_exports_the_standard_authenticator_profile() {
+        let totp = Totp::new(*b"12345678901234567890");
+        let uri = url::Url::parse(&totp.provisioning_uri()).unwrap();
+        assert_eq!(uri.scheme(), "otpauth");
+        assert_eq!(uri.host_str(), Some("totp"));
+        assert_eq!(uri.path(), "/WorkrPi:Device%20login");
+        let params: std::collections::HashMap<_, _> = uri.query_pairs().collect();
+        assert_eq!(params.len(), 5);
+        assert_eq!(params["issuer"], "WorkrPi");
+        assert_eq!(params["algorithm"], "SHA1");
+        assert_eq!(params["digits"], "6");
+        assert_eq!(params["period"], "30");
+        assert_eq!(
+            super::BASE32_NOPAD
+                .decode(params["secret"].as_bytes())
+                .unwrap(),
+            totp.secret()
+        );
     }
 }

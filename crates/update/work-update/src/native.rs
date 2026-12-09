@@ -1,4 +1,4 @@
-use crate::{MAX_DOWNLOAD, Release, Url, http_client};
+use crate::{MAX_DOWNLOAD, Release, http_client};
 
 pub mod gpui;
 pub mod rpi_runtime;
@@ -70,8 +70,7 @@ pub async fn download(
     let partial = directory.join("download.part");
     let result = async {
         fetch_archive(
-            &http_client()?,
-            release.download_url()?,
+            http_client()?.get(release.download_url()?),
             release,
             &partial,
             &mut progress,
@@ -98,14 +97,12 @@ pub async fn download(
 }
 
 async fn fetch_archive(
-    client: &reqwest::Client,
-    url: Url,
+    request: reqwest::RequestBuilder,
     release: &Release,
     partial: &Path,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    let mut response = client
-        .get(url)
+    let mut response = request
         .send()
         .await
         .map_err(|e| e.to_string())?

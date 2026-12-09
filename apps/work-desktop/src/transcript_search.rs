@@ -71,6 +71,7 @@ impl Find {
                 let text = match row {
                     Row::User { text, .. } => text,
                     Row::Assistant { view, .. } => &view.copy_text,
+                    Row::Notice { view, .. } => &view.copy_text,
                     Row::Failure { detail, .. } => detail,
                     Row::Activity { .. } | Row::Stopped { .. } => return false,
                 };

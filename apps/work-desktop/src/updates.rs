@@ -119,6 +119,7 @@ pub(crate) enum HostPathStatus {
 
 pub(crate) struct Updates {
     pub enabled: bool,
+    pub install_support: installer::InstallSupport,
     pub status: Status,
     pub install_problem: Option<String>,
     pub host_runtime: Option<RuntimeExecutable>,
@@ -152,9 +153,14 @@ impl Global for Updates {}
 
 impl Updates {
     pub fn initialize(arguments: Vec<String>, cx: &mut App) {
-        let enabled = option_env!("RPI_WORK_GPUI_DISTRIBUTION") == Some("1")
-            && !arguments.iter().any(|argument| argument == "--sample")
-            && installer::supports_install();
+        let distribution = option_env!("RPI_WORK_GPUI_DISTRIBUTION") == Some("1")
+            && !arguments.iter().any(|argument| argument == "--sample");
+        let install_support = if distribution {
+            installer::install_support()
+        } else {
+            installer::InstallSupport::UnsupportedBuild
+        };
+        let enabled = install_support == installer::InstallSupport::Available;
         let (runtime, problem) = if enabled {
             match Self::runtime() {
                 Ok(runtime) => (Some(runtime), None),
@@ -173,6 +179,7 @@ impl Updates {
         };
         cx.set_global(Self {
             enabled: runtime.is_some(),
+            install_support,
             status,
             install_problem: None,
             host_runtime: None,

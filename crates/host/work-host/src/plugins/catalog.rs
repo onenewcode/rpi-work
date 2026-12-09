@@ -19,6 +19,29 @@ pub fn source(selected: Option<&str>, saved: Option<&str>) -> Result<Url, String
     }
 }
 
+/// Desktop prefers the official CDN index. A missing or invalid mirror can be
+/// bypassed without changing the meaning of an explicitly selected CLI source.
+pub async fn desktop_index(client: &Client) -> Result<(Url, Catalog), String> {
+    let cdn = source(Some("cdn"), None).ok();
+    let github = source(Some("github"), None)?;
+    fetch_preferred_index(client, cdn, github).await
+}
+
+async fn fetch_preferred_index(
+    client: &Client,
+    cdn: Option<Url>,
+    github: Url,
+) -> Result<(Url, Catalog), String> {
+    if let Some(url) = cdn
+        && let Ok(Ok(catalog)) =
+            tokio::time::timeout(Duration::from_secs(12), Catalog::fetch(client, &url)).await
+    {
+        return Ok((url, catalog));
+    }
+    let catalog = Catalog::fetch(client, &github).await?;
+    Ok((github, catalog))
+}
+
 pub fn http() -> Result<Client, String> {
     http_with_network(&NetworkSettings::direct())
 }
@@ -28,6 +51,7 @@ pub fn http_with_network(network: &NetworkSettings) -> Result<Client, String> {
         .configure(Client::builder())?
         .user_agent("rpi-work-plugin-catalog")
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(90))
         .redirect(Policy::custom(|attempt| {
             let url = attempt.url();
@@ -106,6 +130,28 @@ impl Catalog {
             &NetworkSettings::direct(),
         )
         .await
+    }
+
+    pub async fn desktop_archive(
+        &self,
+        client: &Client,
+        index: &Url,
+        entry: &Entry,
+        host_version: &str,
+        network: &NetworkSettings,
+    ) -> Result<(Archive, Vec<u8>), String> {
+        let file = format!("{}-{}.tar", entry.id, entry.version);
+        if let Ok(cdn) = source(Some("cdn"), None)
+            && (self.release_tag.is_some() || &cdn == index)
+            && let Ok(url) = archive_url(&cdn, self.release_tag.as_deref(), &file)
+            && let Ok(bytes) = download(client, url, entry.size, &file).await
+            && let Ok(archive) = verify_archive(&bytes, entry, &file, host_version)
+        {
+            return Ok((archive, bytes));
+        }
+        let github = source(Some("github"), None)?;
+        self.archive_with_network(client, &github, entry, host_version, network)
+            .await
     }
 
     pub async fn archive_with_network(
@@ -205,6 +251,55 @@ async fn download(client: &Client, url: Url, max: usize, label: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_index_prefers_a_valid_mirror_and_falls_back_on_failure() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        const VALID: &str = r#"{"schemaVersion":1,"releaseTag":"v1.0.0","plugins":[]}"#;
+        for (status, body, uses_mirror) in [
+            ("200 OK", VALID, true),
+            ("404 Not Found", "missing", false),
+            ("200 OK", "invalid index", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let mirror = append_path(origin.clone(), &["cdn", "plugin-index.json"]);
+            let github = append_path(origin, &["github", "plugin-index.json"]);
+            let server = std::thread::spawn(move || {
+                for (path, status, body) in [("/cdn/", status, body), ("/github/", "200 OK", VALID)]
+                    .into_iter()
+                    .take(if uses_mirror { 1 } else { 2 })
+                {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = [0; 2048];
+                    let count = stream.read(&mut request).unwrap();
+                    assert!(
+                        String::from_utf8_lossy(&request[..count])
+                            .starts_with(&format!("GET {path}"))
+                    );
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let (selected, _) =
+                fetch_preferred_index(&client, Some(mirror.clone()), github.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(selected, if uses_mirror { mirror } else { github });
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn archive_urls_pin_the_release_and_keep_mirror_prefixes() {

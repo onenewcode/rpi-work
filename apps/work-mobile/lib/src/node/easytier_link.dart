@@ -5,17 +5,24 @@ import 'dart:math';
 
 import 'package:ffi/ffi.dart';
 
-/// An EasyTier network issued by the node alongside the WorkrPi ticket.
+/// A device credential returned after redeeming an owner-issued ticket.
 final class EasyTierProfile {
-  EasyTierProfile._(this.relay, this.network, this.secret, this.port);
+  EasyTierProfile._(
+    this.relay,
+    this.network,
+    this.credential,
+    this.id,
+    this.port,
+  );
 
   factory EasyTierProfile.parse(Object? value) {
-    if (value is! Map<String, dynamic> || value.length != 4) {
+    if (value is! Map<String, dynamic> || value.length != 5) {
       throw const FormatException('Invalid EasyTier profile.');
     }
     final address = value['relay'];
     final network = value['network'];
-    final secret = value['secret'];
+    final credential = value['credential'];
+    final id = value['id'];
     final port = value['port'];
     final relay = address is String && address.length <= 512
         ? Uri.tryParse(address)
@@ -32,25 +39,29 @@ final class EasyTierProfile {
         relay.port > 65535 ||
         network is! String ||
         !RegExp(r'^work-[0-9a-f]{32}$').hasMatch(network) ||
-        secret is! String ||
-        !RegExp(r'^[0-9a-f]{64}$').hasMatch(secret) ||
+        credential is! String ||
+        !RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(credential) ||
+        id is! String ||
+        !RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$').hasMatch(id) ||
         port is! int ||
         port < 1 ||
         port > 65535) {
       throw const FormatException('Invalid EasyTier profile.');
     }
-    return EasyTierProfile._(relay, network, secret, port);
+    return EasyTierProfile._(relay, network, credential, id, port);
   }
 
   final Uri relay;
   final String network;
-  final String secret;
+  final String credential;
+  final String id;
   final int port;
 
   Map<String, Object> toJson() => {
     'relay': relay.toString(),
     'network': network,
-    'secret': secret,
+    'credential': credential,
+    'id': id,
     'port': port,
   };
 }
@@ -102,7 +113,10 @@ listeners = []
 
 [network_identity]
 network_name = "${profile.network}"
-network_secret = "${profile.secret}"
+
+[secure_mode]
+enabled = true
+local_private_key = "${profile.credential}"
 
 [flags]
 no_tun = true

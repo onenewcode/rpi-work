@@ -317,7 +317,7 @@ impl Shell {
         self.open_project_resource_form(&project, window, cx);
     }
 
-    fn open_project_resource_form(
+    pub(super) fn open_project_resource_form(
         &mut self,
         project: &str,
         window: &mut Window,
@@ -797,7 +797,7 @@ impl Shell {
             .child(self.text(self.tr("配置", "Configure"), 13.0, self.palette.text))
     }
 
-    fn open_session_resource_configuration(
+    pub(in crate::shell) fn open_session_resource_configuration(
         &mut self,
         id: &str,
         window: &mut Window,
@@ -847,6 +847,7 @@ impl Shell {
             .scroll
             .set_offset(point(px(0.0), px(0.0)));
         self.focus_settings_title(window);
+        self.resume_resource_uninstall(cx);
         cx.notify();
         true
     }
@@ -1528,7 +1529,11 @@ impl Shell {
             .child(
                 self.configuration_button(
                     "return-to-resource-sessions",
-                    self.tr("返回项目列表", "Back to Projects"),
+                    if self.resource_settings.uninstall_return.is_some() {
+                        self.tr("返回卸载确认", "Back to Uninstall")
+                    } else {
+                        self.tr("返回项目列表", "Back to Projects")
+                    },
                 )
                 .on_click(cx.listener(|shell, _, window, cx| {
                     shell.return_to_resource_sessions(window, cx);

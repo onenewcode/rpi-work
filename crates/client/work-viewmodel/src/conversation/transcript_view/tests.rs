@@ -3,6 +3,114 @@ use crate::transcript::TranscriptOrder;
 use serde_json::json;
 
 #[test]
+fn goal_notices_and_automatic_turns_have_their_own_rows() {
+    let generated = "Continue the active goal until it is complete. This is automatic continuation #3; the full objective persists across turns.\n\nSource notice\n\n<goal_objective>\nBuild A &amp; B\n</goal_objective>\n\n<goal_id>\ninternal-guard\n</goal_id>\nGuard text\n\nGoal-mode rules:\nInternal instructions";
+    let history = [
+        json!({"role":"custom","kind":"custom","entryId":"notice","content":[{"type":"text","text":"**Goal paused.**"}],"data":{"customType":"goal","display":true,"details":{"status":"paused","iteration":2}}}),
+        json!({"role":"custom","entryId":"hidden","content":"private","data":{"customType":"goal","display":false}}),
+        json!({"role":"custom","entryId":"other","content":"private","data":{"customType":"unrelated","display":true}}),
+        json!({"role":"custom","entryId":"live","content":generated,"data":{"customType":"goal","display":true,"details":{"goalId":"internal-guard","iteration":3}}}),
+        json!({"role":"user","entryId":"legacy","content":generated}),
+        json!({"role":"user","entryId":"user","content":"Work on the active goal until it is complete.\n\nMy instructions"}),
+    ];
+    let output = view(&history, &[], RunPhase::Ready, PendingRequests::default());
+    let parts = output["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0]["readingKey"], "goal/notice");
+    assert_eq!(parts[0]["text"], "**Goal paused.**");
+    assert_eq!(parts[0]["phase"], "status");
+    assert_eq!(parts[0]["source"], "Goal");
+    for (part, entry) in parts[1..3].iter().zip(["goal/live", "goal/legacy"]) {
+        assert_eq!(part["kind"], "notice");
+        assert_eq!(part["readingKey"], entry);
+        assert_eq!(part["phase"], "continued");
+        assert_eq!(part["text"], "Build A & B");
+        assert!(part.get("forkEntryId").is_none());
+    }
+    assert_eq!(parts[3]["role"], "user");
+    assert!(!output.to_string().contains("internal-guard"));
+}
+
+#[test]
+fn goal_resume_and_revision_prompts_project_without_internal_instructions() {
+    let mut history = Vec::new();
+    for (index, heading) in [
+        "The user explicitly resumed the paused goal. Continue working toward it.",
+        "The goal was waiting for an external event and the user resumed it. Recheck that external state before continuing.",
+        "The active goal objective was updated and supersedes every previous objective. Do not keep working on work that only served the previous objective.",
+    ].into_iter().enumerate() {
+        let prompt = format!("{heading}\n\nHeader\n\n<goal_objective>\nImprove the fixture\n</goal_objective>\n\n<goal_id>\ninternal-guard\n</goal_id>\n\nGoal-mode rules:\nInternal instructions");
+        history.push(json!({"kind":"user","entryId":format!("goal-{index}"),"content":[{"type":"text","text":prompt}]}));
+    }
+    history.push(json!({"role":"user","entryId":"user","content":"The user explicitly resumed the paused goal. Continue working toward it.\n\nA human message."}));
+    let output = view(&history, &[], RunPhase::Ready, PendingRequests::default());
+    let parts = output["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    for part in &parts[..3] {
+        assert_eq!(part["kind"], "notice");
+        assert_eq!(part["phase"], "resumed");
+        assert_eq!(part["text"], "Improve the fixture");
+    }
+    assert_eq!(parts[3]["role"], "user");
+    assert!(!output.to_string().contains("internal-guard"));
+}
+
+#[test]
+fn notice_projection_uses_the_registered_source_and_stable_key() {
+    let mut builder = Builder {
+        live_tools: HashMap::new(),
+        parts: Vec::new(),
+        activity: Vec::new(),
+        seen_tools: HashSet::new(),
+        collapsed: false,
+        streaming_tail: false,
+        attachment: None,
+        defer_tool_arguments: false,
+    };
+    builder.notice(
+        ExtensionNotice {
+            namespace: "test-checkpoint",
+            source: "Checkpoint",
+            phase: NoticePhase::Status,
+            text: "Checkpoint saved".into(),
+        },
+        Some("host-entry"),
+        1,
+    );
+    let [
+        Part::Notice {
+            key,
+            reading_key,
+            entry_id,
+            source,
+            phase,
+            text,
+        },
+    ] = builder.parts.as_slice()
+    else {
+        panic!("expected one status row");
+    };
+    assert_eq!(key, "test-checkpoint/row/1");
+    assert_eq!(reading_key.as_deref(), Some("test-checkpoint/host-entry"));
+    assert_eq!(entry_id.as_deref(), Some("host-entry"));
+    assert_eq!(*source, "Checkpoint");
+    assert!(!phase.starts_turn());
+    assert_eq!(text, "Checkpoint saved");
+}
+
+#[test]
+fn old_goal_prompt_with_an_attachment_stays_a_user_message() {
+    let prompt = "Work on the active goal until it is complete.\n\n<goal_objective>\nFixture\n</goal_objective>\n\n<goal_id>\nid\n</goal_id>\n\nGoal-mode rules:\nRules";
+    let history = [json!({"role":"user","content":[
+        {"type":"text","text":prompt},
+        {"type":"image","data":"fixture"},
+    ]})];
+    let output = view(&history, &[], RunPhase::Ready, PendingRequests::default());
+    assert_eq!(output["parts"][0]["kind"], "message");
+    assert_eq!(output["parts"][0]["role"], "user");
+}
+
+#[test]
 fn native_attachments_keep_order_and_tool_ownership_without_serializing_payloads() {
     let history = [
         json!({"role":"user","entryId":"u","content":{"type":"image","data":"user-payload"}}),

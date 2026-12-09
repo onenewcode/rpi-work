@@ -431,6 +431,13 @@ impl Render for AttachmentPreview {
 }
 
 impl Shell {
+    pub(super) fn preview_tool_text(&self, label: &str, text: &str, cx: &mut Context<Self>) {
+        let label = label.to_owned();
+        let palette = self.palette;
+        let content = PreviewContent::text(text);
+        cx.defer(move |cx| open_preview(&label, palette, content, cx));
+    }
+
     pub(super) fn preview_encoded_image(
         label: String,
         mime: &str,
@@ -638,6 +645,7 @@ struct BlockCard {
     keyboard: bool,
     project: Option<Arc<Path>>,
     tool_result: bool,
+    max_width: f32,
     image_name: Option<SharedString>,
 }
 
@@ -704,8 +712,11 @@ impl RenderOnce for BlockCard {
                     let dimensions = image.size(0);
                     let height = if self.tool_result { 240.0 } else { 180.0 };
                     let aspect = dimensions.width.0 as f32 / dimensions.height.0 as f32;
-                    let width = (height * aspect)
-                        .clamp(100.0, if self.tool_result { 440.0 } else { 360.0 });
+                    let width = if self.tool_result {
+                        (height * aspect).clamp(100.0, 440.0)
+                    } else {
+                        (height * aspect).min(self.max_width.min(360.0))
+                    };
                     let picture = img(image.clone())
                         .w_full()
                         .h(px(height.min(width / aspect)))
@@ -717,7 +728,22 @@ impl RenderOnce for BlockCard {
                             open_image_preview(&title, palette, image.clone(), cx);
                         }
                     };
-                    card_frame(palette)
+                    if !self.tool_result {
+                        return div()
+                            .id("attachment-image")
+                            .w(px(width))
+                            .max_w_full()
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .tab_stop(self.keyboard)
+                            .focus(|image| image.shadow_md())
+                            .on_click(open)
+                            .child(picture)
+                            .into_any_element();
+                    }
+                    card_frame(palette, true)
                         .w(px(width.max(220.0)))
                         .child(
                             card_title(kind, label, None, palette).child(
@@ -729,13 +755,10 @@ impl RenderOnce for BlockCard {
                             div()
                                 .id("attachment-image")
                                 .cursor_pointer()
-                                .when(self.tool_result, |image| {
-                                    image
-                                        .border_t_1()
-                                        .border_color(palette.line)
-                                        .bg(palette.bg)
-                                        .p_2()
-                                })
+                                .border_t_1()
+                                .border_color(palette.line)
+                                .bg(palette.bg)
+                                .p_2()
                                 .on_click(open)
                                 .child(picture),
                         )
@@ -751,7 +774,8 @@ impl RenderOnce for BlockCard {
                 .into_any_element();
         }
         if let Some(url) = url {
-            return link_card(kind, label, url, palette, self.keyboard).into_any_element();
+            return link_card(kind, label, url, palette, self.keyboard, self.tool_result)
+                .into_any_element();
         }
         self.card(kind, label, "没有可用的附件内容")
             .into_any_element()
@@ -760,12 +784,9 @@ impl RenderOnce for BlockCard {
 
 impl BlockCard {
     fn card(&self, kind: Kind, label: &str, status: &str) -> Div {
-        card_frame(self.palette).w(px(360.0)).child(card_title(
-            kind,
-            label,
-            Some(status),
-            self.palette,
-        ))
+        card_frame(self.palette, self.tool_result)
+            .w(px(360.0))
+            .child(card_title(kind, label, Some(status), self.palette))
     }
 
     fn project_card(
@@ -785,7 +806,7 @@ impl BlockCard {
         let current = state.read(cx);
         let system = system_preview_extension(label, "", kind).is_some();
         let title = label.to_owned();
-        card_frame(palette).w(px(400.0)).child(
+        card_frame(palette, self.tool_result).w(px(400.0)).child(
             card_title(
                 kind,
                 label,
@@ -945,7 +966,7 @@ impl BlockCard {
                 })
                 .into_any_element()
         });
-        card_frame(palette)
+        card_frame(palette, self.tool_result)
             .w(px(400.0))
             .child(title)
             .when_some(file_status, |card, status| {
@@ -967,17 +988,19 @@ fn has_extension(path: &Path, extension: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
 }
 
-fn card_frame(palette: Palette) -> Div {
+fn card_frame(palette: Palette, framed: bool) -> Div {
     div()
         .max_w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .border_1()
-        .border_color(palette.line)
-        .bg(palette.subtle)
-        .rounded(px(10.0))
-        .overflow_hidden()
+        .when(framed, |card| {
+            card.border_1()
+                .border_color(palette.line)
+                .bg(palette.subtle)
+                .rounded(px(10.0))
+                .overflow_hidden()
+        })
 }
 
 fn card_title(kind: Kind, label: &str, subtitle: Option<&str>, palette: Palette) -> Div {
@@ -1054,8 +1077,15 @@ fn action(
         .child(label)
 }
 
-fn link_card(kind: Kind, label: &str, url: String, palette: Palette, keyboard: bool) -> Div {
-    card_frame(palette).w(px(360.0)).child(
+fn link_card(
+    kind: Kind,
+    label: &str,
+    url: String,
+    palette: Palette,
+    keyboard: bool,
+    framed: bool,
+) -> Div {
+    card_frame(palette, framed).w(px(360.0)).child(
         card_title(kind, label, Some(kind.label(label)), palette).child(
             action("attachment-open", kind.open_label(), palette, keyboard)
                 .on_click(move |_, _, cx| cx.open_url(&url)),
@@ -1079,6 +1109,7 @@ pub(super) fn markdown_link(children: &[Node], palette: Palette, keyboard: bool)
             url.clone(),
             palette,
             keyboard,
+            true,
         ));
     }
     let [
@@ -1103,7 +1134,7 @@ pub(super) fn markdown_link(children: &[Node], palette: Palette, keyboard: bool)
         [Node::Text { text }] if !text.trim().is_empty() => text,
         _ => filename,
     };
-    Some(link_card(kind, label, url.clone(), palette, keyboard))
+    Some(link_card(kind, label, url.clone(), palette, keyboard, true))
 }
 
 fn attachment_link_kind(filename: &str) -> Option<Kind> {
@@ -1234,6 +1265,7 @@ impl Shell {
                                 keyboard,
                                 project: project.clone(),
                                 tool_result,
+                                max_width,
                                 image_name: image_name.clone(),
                             })
                     }),

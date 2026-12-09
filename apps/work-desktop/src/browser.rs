@@ -1,6 +1,7 @@
 //! Workbench webpage tabs backed by system web views.
 
-use gpui::{AnyElement, Context, Window, prelude::*, px};
+use gpui::{AnyElement, App, Context, Window, prelude::*, px};
+use work_viewmodel::conversation::markdown::safe_href;
 
 use super::{Shell, project_files::Tab};
 use crate::icons::icon;
@@ -123,7 +124,7 @@ impl Shell {
                     self.tr("打开网页", "Open Webpage"),
                 )
                 .on_click(cx.listener(|shell, _, window, cx| {
-                    shell.add_browser_tab(window, cx);
+                    shell.add_browser_tab(None, window, cx);
                 })),
             )
     }
@@ -137,16 +138,49 @@ impl Shell {
         {
             self.show_project_tab(Tab::Browser(id), cx);
         } else {
-            self.add_browser_tab(window, cx);
+            self.add_browser_tab(None, window, cx);
+        }
+    }
+
+    pub(super) fn open_message_link(url: &str, window: &mut Window, cx: &mut App) {
+        let Some(url) = safe_href(url) else { return };
+        #[cfg(not(target_os = "macos"))]
+        if !system::can_embed() {
+            cx.open_url(&url);
+            return;
+        }
+        let shell = window
+            .root::<gpui_component::Root>()
+            .flatten()
+            .and_then(|root| crate::workbench(root.read(cx)));
+        if let Some(shell) = shell {
+            shell.update(cx, |shell, cx| {
+                shell.add_browser_tab(Some(url), window, cx);
+                cx.notify();
+            });
+        } else {
+            cx.open_url(&url);
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn add_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_browser_tab(
+        &mut self,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (sender, mut selection) = tokio::sync::mpsc::channel(4);
         let Some(surface) = mac::Surface::new(sender) else {
+            if let Some(url) = url {
+                cx.open_url(&url);
+            }
             return;
         };
+        if let Some(url) = url {
+            self.reveal_inspector(window);
+            surface.navigate(&url);
+        }
         self.browser.next_id += 1;
         let id = self.browser.next_id;
         self.browser.items.push((id, surface));
@@ -182,7 +216,12 @@ impl Shell {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn add_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_browser_tab(
+        &mut self,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gpui_component::input::{InputEvent, InputState};
         let placeholder = self.tr("输入 HTTP(S) 地址", "Enter an HTTP(S) address");
         let address = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -197,12 +236,17 @@ impl Shell {
             .items
             .push((id, Surface::new(address.clone(), address_events)));
         self.show_project_tab(Tab::Browser(id), cx);
-        address.update(cx, |input, cx| input.focus(window, cx));
+        if let Some(url) = url {
+            self.reveal_inspector(window);
+            address.update(cx, |input, cx| input.set_value(url, window, cx));
+            self.navigate_browser(id, cx);
+        } else {
+            address.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     fn navigate_browser(&mut self, id: u64, cx: &mut Context<Self>) {
-        use work_viewmodel::conversation::markdown::safe_href;
         let Some((_, surface)) = self.browser.items.iter().find(|(key, _)| *key == id) else {
             return;
         };
@@ -297,7 +341,6 @@ impl Shell {
         cx: &Context<Self>,
     ) -> AnyElement {
         use gpui_component::input::Input;
-        use work_viewmodel::conversation::markdown::safe_href;
         let address = surface.address.clone();
         let external = address.clone();
         let preview = surface.clone();
@@ -378,7 +421,7 @@ impl Shell {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::{
-        ffi::{CStr, c_char, c_void},
+        ffi::{CStr, CString, c_char, c_void},
         ptr::NonNull,
         rc::Rc,
     };
@@ -403,6 +446,7 @@ mod mac {
             scope: u64,
             annotatable: bool,
         );
+        fn work_browser_navigate(view: *mut c_void, url: *const c_char);
         fn work_browser_restore_focus(view: *mut c_void);
         fn work_browser_hide(view: *mut c_void);
         fn work_browser_destroy(view: *mut c_void);
@@ -480,6 +524,12 @@ mod mac {
                     annotatable,
                 );
             }
+        }
+
+        pub(super) fn navigate(&self, url: &str) {
+            let Ok(url) = CString::new(url) else { return };
+            // SAFETY: The surface is retained and AppKit copies the URL on the main thread.
+            unsafe { work_browser_navigate(self.0.native.as_ptr(), url.as_ptr()) };
         }
 
         pub(super) fn restore_focus(&self) {

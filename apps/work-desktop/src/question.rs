@@ -137,6 +137,10 @@ impl Spec {
         })
     }
 
+    fn text_only(&self) -> bool {
+        self.text && self.options.is_empty()
+    }
+
     fn permits(&self, answer: &Answer) -> bool {
         match answer {
             Answer::Selection(values) => {
@@ -187,12 +191,45 @@ impl Question {
         Spec::from_dialog(dialog).is_some_and(|spec| spec.permits(answer))
     }
 
+    fn text_only(dialog: &PendingDialog) -> bool {
+        Spec::from_dialog(dialog).is_some_and(|spec| spec.text_only())
+    }
+
     pub(super) fn current(&self, session: usize, dialogs: &[PendingDialog]) -> bool {
         self.session == session && dialogs.contains(&self.dialog)
     }
 }
 
 impl Shell {
+    pub(super) fn pending_text_question(&self) -> Option<&PendingDialog> {
+        self.frame
+            .as_ref()?
+            .dialogs
+            .iter()
+            .find(|dialog| Question::text_only(dialog))
+    }
+
+    pub(super) fn show_pending_text_question(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.navigation_keyboard_enabled()
+            || self.overlay.is_some()
+            || self.question_draft.is_some()
+            || self.composer_is_marked()
+            || self
+                .frame
+                .as_ref()
+                .is_none_or(|frame| frame.dialogs.len() != 1)
+        {
+            return;
+        }
+        if let Some(dialog) = self.pending_text_question().cloned() {
+            self.open_question(dialog, window, cx);
+        }
+    }
+
     pub(super) fn open_question(
         &mut self,
         dialog: PendingDialog,
@@ -360,7 +397,9 @@ impl Shell {
             Some(context) => format!("{}\n\n{context}", spec.title),
             None => spec.title.clone(),
         };
-        let shortcut = if cfg!(target_os = "macos") {
+        let shortcut = if spec.text_only() {
+            "Enter"
+        } else if cfg!(target_os = "macos") {
             "⌘↵"
         } else {
             "Ctrl+Enter"
@@ -670,14 +709,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
+        let direct_reply = !modifiers.modified()
+            && self.focus.is_focused(window)
+            && self
+                .question
+                .as_ref()
+                .is_some_and(|question| question.spec.text_only());
         match event.keystroke.key.as_str() {
             "escape" if !modifiers.modified() && !self.composer_is_marked() => {
                 self.dismiss_question(window, cx);
             }
             "enter"
-                if super::primary_modifier(modifiers)
-                    && !modifiers.shift
-                    && !modifiers.alt
+                if (direct_reply
+                    || super::primary_modifier(modifiers)
+                        && !modifiers.shift
+                        && !modifiers.alt)
                     && !self.composer_is_marked() =>
             {
                 if !event.is_held {
@@ -729,6 +775,23 @@ mod tests {
         let spec = Spec::from_dialog(&dialog).unwrap();
         assert_eq!(spec.context.as_deref(), Some("Inner context"));
         assert_eq!(spec.options[0].description.as_deref(), Some("Explanation"));
+    }
+
+    #[test]
+    fn open_ended_questions_use_the_text_reply_path() {
+        let make_dialog = |ui| {
+            serde_json::from_value::<PendingDialog>(json!({"requestId":"q", "ui":ui})).unwrap()
+        };
+        assert!(Question::text_only(&make_dialog(json!({
+            "kind":"input", "question":"What should we do?", "options":[]
+        }))));
+        assert!(Question::text_only(&make_dialog(json!({
+            "kind":"selector", "question":"What should we do?", "allowFreeform":true
+        }))));
+        assert!(!Question::text_only(&make_dialog(json!({
+            "kind":"selector", "question":"Choose", "allowFreeform":true,
+            "options":[{"title":"A", "value":"a"}]
+        }))));
     }
 
     #[test]

@@ -1,7 +1,41 @@
 //! Public discovery metadata is not installation or execution authority.
+use std::future::Future;
+
 use serde::{Deserialize, Serialize};
 
-use super::{NativeKind, NativeReceipt, NativeScope};
+use super::{NativeCopySource, NativeKind, NativeReceipt, NativeScope};
+
+/// Portal operations on the existing node owner. The caller supplies an
+/// authenticated principal for download operations. The owner scopes each
+/// download to that principal and validates installation targets.
+pub trait PortalApi {
+    type Error;
+
+    fn catalog(
+        &self,
+        query: PortalQuery,
+    ) -> impl Future<Output = Result<PortalCatalog, Self::Error>>;
+
+    fn install(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+    ) -> impl Future<Output = Result<PortalInstallReceipt, Self::Error>>;
+
+    fn start_download(
+        &self,
+        project: Option<&str>,
+        request: PortalInstall,
+        download: &str,
+        principal: &str,
+    ) -> impl Future<Output = Result<Option<PortalInstallReceipt>, Self::Error>>;
+
+    fn cancel_download(
+        &self,
+        download: &str,
+        principal: &str,
+    ) -> Result<PortalDownloadCancel, Self::Error>;
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -82,6 +116,16 @@ pub struct PortalInstall {
     pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<PortalUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<NativeCopySource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortalDownloadCancel {
+    Cancelled,
+    Installing,
+    Missing,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

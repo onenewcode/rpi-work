@@ -307,6 +307,29 @@ void main() {
     expect((await restored.cachedSnapshot(_sessionId))?.lastSeq, 2);
   });
 
+  test(
+    'checking a recent connection verifies identity and authorization again',
+    () async {
+      final fixture = await _Fixture.start();
+      final node = await fixture.connect();
+      final start = fixture.requests.length;
+      await node.checkConnection();
+      expect(fixture.requests.skip(start).map((request) => request.path), [
+        '/api/v1/health',
+        '/api/v1/auth',
+      ]);
+      fixture.healthNodeId = 'replacement-node';
+      final replaced = fixture.requests.length;
+      await expectLater(node.checkConnection(), throwsA(isA<NodeException>()));
+      expect(
+        fixture.requests
+            .skip(replaced)
+            .map((request) => (request.path, request.cookie)),
+        [('/api/v1/health', null)],
+      );
+    },
+  );
+
   test('project links resolve paths and line anchors within the project', () {
     expect(projectFileLink('./docs/Setup%20Guide.md#L18'), (
       path: 'docs/Setup Guide.md',

@@ -14,6 +14,8 @@ enum Command {
     Status,
     Review,
     Compact,
+    Skills,
+    SuggestedSkill(String),
     Template(String),
     Native(usize),
 }
@@ -21,10 +23,11 @@ enum Command {
 type CommandOption = (Command, String, String, &'static str);
 
 impl Command {
-    const OPTIONS: [(Self, &str, &str, &str); 4] = [
+    const OPTIONS: [(Self, &str, &str, &str); 5] = [
         (Self::New, "/new", "新对话", "compose"),
         (Self::Status, "/status", "查看会话上下文", "message-circle"),
         (Self::Review, "/review", "审查当前改动", "file-diff"),
+        (Self::Skills, "/skills", "查看或调用技能", "blocks"),
         (
             Self::Compact,
             "/compact",
@@ -67,10 +70,28 @@ fn command_query(text: &str, head: usize) -> Option<(Range<usize>, &str)> {
     let token = prefix.trim_start();
     let name = token.strip_prefix('/')?;
     let partial = name.strip_suffix(':').unwrap_or(name);
-    if (!name.is_empty() && !is_slash_name(partial)) || !text[head..].trim().is_empty() {
+    if (!name.is_empty() && !is_slash_name(partial) && skill_query(name).is_none())
+        || !text[head..].trim().is_empty()
+    {
         return None;
     }
     Some((head - token.len()..head, name))
+}
+
+fn skill_query(name: &str) -> Option<&str> {
+    let args = name.strip_prefix("skills")?;
+    let query = args.trim_start();
+    (query.len() < args.len() && (query.is_empty() || is_slash_name(query))).then_some(query)
+}
+
+pub(super) fn is_skills_list(text: &str) -> bool {
+    split_command(text) == Some(("skills", ""))
+}
+
+fn skill_invocation(args: &str) -> Option<(&str, String)> {
+    let end = args.find(char::is_whitespace).unwrap_or(args.len());
+    let (name, instructions) = args.split_at(end);
+    is_slash_name(name).then(|| (name, format!("/skill:{name} {}", instructions.trim_start())))
 }
 
 pub(super) fn btw_args(text: &str) -> Option<&str> {
@@ -136,6 +157,34 @@ impl Shell {
         })
     }
 
+    fn has_skill(&self, name: &str) -> bool {
+        self.slash_catalog.result.as_ref().is_some_and(|catalog| {
+            catalog.commands.iter().any(|command| {
+                command.kind == SlashCommandKind::Skill
+                    && command.name.strip_prefix("skill:") == Some(name)
+            }) || !catalog.skills_complete
+                && catalog.skill_suggestions.iter().any(|skill| skill == name)
+        })
+    }
+
+    fn open_skill_directory(&mut self, cx: &mut Context<Self>) {
+        let key = self.draft_key();
+        let draft = self.drafts.entry(key).or_default();
+        draft.notice = None;
+        let end = draft.input.text.len();
+        self.replace_command(0..end, "/skills ");
+        self.composer_commands.dismissed = false;
+        if self.session.is_none() {
+            if self.can_create_session() {
+                self.create_session(super::SessionCreation::New, cx);
+            }
+        } else {
+            self.slash_catalog.result = None;
+            self.observe_slash_commands(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn send_slash_command(&mut self, cx: &mut Context<Self>) -> bool {
         let key = self.draft_key();
         let Some(draft) = self
@@ -149,10 +198,59 @@ impl Shell {
             self.submit_btw_draft(args.to_owned(), cx);
             return true;
         }
-        let Some(index) = self.session else {
+        let Some((name, args)) = split_command(&draft.input.text) else {
             return false;
         };
-        let Some((name, args)) = split_command(&draft.input.text) else {
+        if name == "skills" {
+            if args.is_empty() {
+                self.open_skill_directory(cx);
+                return true;
+            }
+            let invocation = skill_invocation(args);
+            let error = if self
+                .frame
+                .as_ref()
+                .and_then(|frame| frame.access.as_ref())
+                .is_some_and(|access| access.descriptor.identity.protocol != "rpi")
+            {
+                Some(self.tr(
+                    "当前会话不支持 rpi 技能。",
+                    "This conversation does not support rpi skills.",
+                ))
+            } else if invocation.is_none() {
+                Some(self.tr(
+                    "用法：/skills 技能名称 [补充指令]",
+                    "Usage: /skills name [instructions]",
+                ))
+            } else if self
+                .slash_catalog
+                .result
+                .as_ref()
+                .is_some_and(|catalog| catalog.skills_complete)
+                && invocation
+                    .as_ref()
+                    .is_some_and(|(skill, _)| !self.has_skill(skill))
+            {
+                Some(self.tr(
+                    "未找到该技能。输入 /skills 查看可用技能。",
+                    "Skill not found. Enter /skills to see available skills.",
+                ))
+            } else {
+                None
+            };
+            let end = draft.input.text.len();
+            if let Some(error) = error {
+                self.drafts.entry(key).or_default().notice = Some(error.into());
+                cx.notify();
+                return true;
+            }
+            if let Some((_, invocation)) = invocation {
+                self.replace_command(0..end, &invocation);
+            }
+            // Continue through normal prompt delivery, including message queuing.
+            return false;
+        }
+        let Some(index) = self.session else {
             return false;
         };
         let command = self
@@ -332,7 +430,8 @@ impl Shell {
         {
             return None;
         }
-        let name = name.to_ascii_lowercase();
+        let skill_filter = skill_query(name);
+        let name = skill_filter.unwrap_or(name).to_ascii_lowercase();
         let mut options = Vec::new();
         for (command, token, label, icon) in Command::OPTIONS {
             let enabled = match command {
@@ -340,9 +439,10 @@ impl Shell {
                 Command::Status => self.session.is_some(),
                 Command::Review => self.can_run_review(),
                 Command::Compact => self.supports_slash_rpc("compact"),
+                Command::Skills => self.node.is_some(),
                 _ => unreachable!(),
             };
-            if enabled && token[1..].starts_with(&name) {
+            if skill_filter.is_none() && enabled && token[1..].starts_with(&name) {
                 options.push((command, token.into(), label.into(), icon));
             }
         }
@@ -360,7 +460,7 @@ impl Shell {
                     .strip_prefix("skill:")
                     .is_some_and(|skill| skill.starts_with(&name));
             if !options.iter().any(|option| option.1 == token)
-                && (command_name.starts_with(&name) || skill_matches)
+                && (skill_matches || skill_filter.is_none() && command_name.starts_with(&name))
             {
                 let is_btw = entry.name == "btw" && entry.kind == SlashCommandKind::Extension;
                 let label = if is_btw {
@@ -387,8 +487,29 @@ impl Shell {
                 ));
             }
         }
+        if skill_filter.is_some()
+            && let Some(catalog) = &self.slash_catalog.result
+        {
+            options.extend(
+                catalog
+                    .skill_suggestions
+                    .iter()
+                    .filter(|skill| {
+                        is_slash_name(skill) && skill.to_ascii_lowercase().starts_with(&name)
+                    })
+                    .map(|skill| {
+                        (
+                            Command::SuggestedSkill(skill.clone()),
+                            format!("/skill:{skill}"),
+                            self.tr("节点目录", "Node catalog").into(),
+                            "blocks",
+                        )
+                    }),
+            );
+        }
         for prompt in self.desktop_plugins.prompts() {
-            if prompt.token[1..].starts_with(&name)
+            if skill_filter.is_none()
+                && prompt.token[1..].starts_with(&name)
                 && !options.iter().any(|option| option.1 == prompt.token)
             {
                 options.push((
@@ -428,6 +549,11 @@ impl Shell {
         if !options.iter().any(|option| option.0 == command) {
             return;
         }
+        if command == Command::Skills {
+            self.open_skill_directory(cx);
+            self.focus_composer(window);
+            return;
+        }
         let replacement = match &command {
             Command::Template(token) => {
                 let Some(prompt) = self
@@ -440,6 +566,10 @@ impl Shell {
                 prompt.text.clone()
             }
             Command::Compact => "/compact ".to_owned(),
+            Command::SuggestedSkill(name) => {
+                range.start = 0;
+                format!("/skill:{name} ")
+            }
             Command::Native(index) => {
                 let Some(entry) = self
                     .slash_catalog
@@ -471,7 +601,11 @@ impl Shell {
             Command::New => self.open_new_conversation(window, cx),
             Command::Status => self.open_session_context(window, cx),
             Command::Review => self.run_review(cx),
-            Command::Template(_) | Command::Native(_) | Command::Compact => {
+            Command::Skills => unreachable!(),
+            Command::Template(_)
+            | Command::Native(_)
+            | Command::SuggestedSkill(_)
+            | Command::Compact => {
                 self.focus_composer(window);
             }
         }
@@ -512,6 +646,14 @@ impl Shell {
         let Some((_, options)) = self.command_options() else {
             return false;
         };
+        if key == "enter"
+            && self
+                .command_draft()
+                .and_then(|(_, _, _, name)| skill_query(name))
+                .is_some_and(|name| self.has_skill(name))
+        {
+            return false;
+        }
         let len = options.len();
         if len == 0 {
             match key {
@@ -583,7 +725,39 @@ impl Shell {
             );
         }
         let (_, options) = self.command_options()?;
-        let notice = if self.slash_catalog.read.is_some() {
+        let (_, _, _, query) = self.command_draft()?;
+        let listing_skills = skill_query(query).is_some();
+        let notice = if listing_skills {
+            if self.creating_session.is_some() || self.slash_catalog.read.is_some() {
+                Some(self.tr("正在读取技能…", "Loading skills…"))
+            } else if self.session.is_none() {
+                Some(self.tr(
+                    "打开会话后可查看技能。",
+                    "Open a conversation to view its skills.",
+                ))
+            } else if self
+                .slash_catalog
+                .result
+                .as_ref()
+                .is_none_or(|catalog| !catalog.skills_complete)
+            {
+                Some(if options.is_empty() {
+                    self.tr(
+                        "未找到技能，宿主未提供完整列表。",
+                        "No skills found. The host did not provide a complete list.",
+                    )
+                } else {
+                    self.tr(
+                        "宿主未提供完整的会话技能列表。",
+                        "The host did not provide a complete list of session skills.",
+                    )
+                })
+            } else if options.is_empty() {
+                Some(self.tr("没有匹配的技能。", "No matching skills."))
+            } else {
+                None
+            }
+        } else if self.slash_catalog.read.is_some() {
             Some(self.tr("正在读取会话命令…", "Loading session commands…"))
         } else if self
             .slash_catalog
@@ -644,7 +818,9 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{btw_args, command_query, split_command};
+    use super::{
+        btw_args, command_query, is_skills_list, skill_invocation, skill_query, split_command,
+    };
 
     #[test]
     fn btw_only_matches_the_standalone_slash_command() {
@@ -667,6 +843,30 @@ mod tests {
         assert_eq!(command_query("hello /stat", 11), None);
         assert_eq!(command_query("/status please", 7), None);
         assert_eq!(command_query("/tmp/main.rs", 12), None);
+    }
+
+    #[test]
+    fn skills_directory_filters_names_without_consuming_instructions() {
+        assert!(is_skills_list(" /skills  "));
+        assert!(!is_skills_list("/skills review"));
+        assert_eq!(command_query("/skills ", 8), Some((0..8, "skills ")));
+        assert_eq!(command_query("/skills re", 10), Some((0..10, "skills re")));
+        assert_eq!(skill_query("skills re"), Some("re"));
+        assert_eq!(command_query("/skills review now", 18), None);
+        assert_eq!(command_query("/skills-extra re", 16), None);
+    }
+
+    #[test]
+    fn skills_alias_uses_the_native_prefix_and_preserves_multiline_instructions() {
+        assert_eq!(
+            skill_invocation("review\n检查范围\n\n保留换行"),
+            Some(("review", "/skill:review 检查范围\n\n保留换行".to_owned()))
+        );
+        assert_eq!(
+            skill_invocation("review"),
+            Some(("review", "/skill:review ".to_owned()))
+        );
+        assert_eq!(skill_invocation("../review"), None);
     }
 
     #[test]

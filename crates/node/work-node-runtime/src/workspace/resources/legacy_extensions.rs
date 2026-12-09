@@ -16,6 +16,7 @@ struct InstalledPackage {
     name: String,
     #[serde(default)]
     artifacts: Vec<String>,
+    prebuilt: Option<Value>,
 }
 
 fn installed_packages(root: &Path) -> Option<Vec<InstalledPackage>> {
@@ -78,11 +79,21 @@ pub(super) fn add_uninstall_packages(items: &mut [Value]) {
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+        let single_library = package.artifacts.len() == 1
+            && package
+                .prebuilt
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|prebuilt| {
+                    prebuilt
+                        .get("assets")
+                        .is_none_or(|assets| assets.as_array().is_some_and(Vec::is_empty))
+                });
         for artifact in &package.artifacts {
             owners
                 .entry(artifact.as_str())
                 .and_modify(|owner| *owner = None)
-                .or_insert(valid_name.then_some(name));
+                .or_insert(valid_name.then_some((name, single_library)));
         }
     }
     // The catalog name is a library stem. Only an exact registered artifact gives us its crate name.
@@ -91,10 +102,14 @@ pub(super) fn add_uninstall_packages(items: &mut [Value]) {
         else {
             continue;
         };
-        let Some(Some(package)) = path.to_str().and_then(|name| owners.get(name)) else {
+        let Some(Some((package, single_library))) = path.to_str().and_then(|name| owners.get(name))
+        else {
             continue;
         };
         facts["uninstallPackage"] = json!(package);
+        if *single_library {
+            facts["copyPackage"] = json!(package);
+        }
     }
 }
 
@@ -122,19 +137,19 @@ fn is_versioned_library(resource: &NativeResource, package: &str) -> bool {
 }
 
 impl LocalWorkspace {
-    pub(super) fn legacy_uninstall_package<'a>(
-        &self,
-        project: &str,
-        catalog: &NativeCatalog,
+    pub(super) fn legacy_uninstall_targets<'a>(
+        catalog: &'a NativeCatalog,
         resource: &'a NativeResource,
-    ) -> Result<&'a str, WorkspaceError> {
+    ) -> Result<(&'a str, Vec<&'a NativeResource>), WorkspaceError> {
         let package = resource.facts["uninstallPackage"]
             .as_str()
             .filter(|_| resource.scope == NativeScope::Global)
             .ok_or_else(|| conflict("extension uninstall requires a registered global artifact"))?;
         let normalized_package = normalized(package);
+        let mut targets = vec![resource];
         for candidate in catalog.resources.iter().filter(|candidate| {
-            candidate.scope == NativeScope::Global
+            candidate.reference != resource.reference
+                && candidate.scope == NativeScope::Global
                 && candidate.kind == NativeKind::Extension
                 && (candidate.facts["uninstallPackage"] == package
                     || is_versioned_library(candidate, &normalized_package))
@@ -146,11 +161,9 @@ impl LocalWorkspace {
                     "a versioned library is owned by another installation",
                 ));
             }
-            if candidate.reference != resource.reference {
-                self.check_resource_references(project, candidate)?;
-            }
+            targets.push(candidate);
         }
-        Ok(package)
+        Ok((package, targets))
     }
 }
 

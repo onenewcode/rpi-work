@@ -41,11 +41,15 @@ enum RowAction {
 }
 
 impl RowAction {
-    fn appearance(self) -> (&'static str, &'static str) {
+    fn appearance(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Send => ("play", "立即发送 · 下一轮"),
-            Self::Edit => ("pencil", "撤回编辑"),
-            Self::Remove => ("x", "移除排队消息"),
+            Self::Send => (
+                "play",
+                "立即发送\n当前轮结束后优先发送",
+                "Send now\nSend first when the current turn ends",
+            ),
+            Self::Edit => ("pencil", "撤回编辑", "Withdraw and edit"),
+            Self::Remove => ("x", "移除排队消息", "Remove queued message"),
         }
     }
 }
@@ -252,6 +256,22 @@ struct DeferredPrompt {
     label: String,
     priority: bool,
     stage: DeferredStage,
+}
+
+impl DeferredPrompt {
+    fn send_feedback(&self, submitting: bool) -> Option<SendFeedback> {
+        match (&self.stage, self.priority, submitting) {
+            (DeferredStage::Waiting, true, _) => Some(SendFeedback::WaitingForTurn),
+            (DeferredStage::Sending, true, true) => Some(SendFeedback::Sending),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendFeedback {
+    WaitingForTurn,
+    Sending,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -611,6 +631,7 @@ impl Shell {
 
     pub(super) fn can_enqueue(&self, controls: &SessionControls) -> bool {
         self.queue_available(controls)
+            && self.pending_text_question().is_none()
             && self.queue_active()
             && !self.selecting_attachments.contains(&self.draft_key())
             && self.drafts.get(&self.draft_key()).is_some_and(|draft| {
@@ -1037,15 +1058,17 @@ impl Shell {
         entry: QueueEntry,
         action: RowAction,
         enabled: bool,
-        sending: bool,
+        feedback: Option<SendFeedback>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette;
-        let (shape, label) = action.appearance();
-        let label = if sending {
-            self.tr("正在发送", "Sending")
-        } else {
-            label
+        let (shape, chinese, english) = action.appearance();
+        let label = match feedback {
+            Some(SendFeedback::WaitingForTurn) => {
+                self.tr("等待下一轮发送", "Sending on the next turn")
+            }
+            Some(SendFeedback::Sending) => self.tr("正在发送", "Sending"),
+            None => self.tr(chinese, english),
         };
         let button = div()
             .id(shape)
@@ -1055,7 +1078,7 @@ impl Shell {
             .justify_center()
             .size(px(28.0))
             .rounded(px(6.0))
-            .when(sending, |button| {
+            .when(feedback.is_some(), |button| {
                 button.child(icon("spinner", 15.0, palette.muted).with_animation(
                     "queue-send-spinner",
                     Animation::new(Duration::from_millis(900)).repeat(),
@@ -1066,7 +1089,7 @@ impl Shell {
                     },
                 ))
             })
-            .when(!sending, |button| {
+            .when(feedback.is_none(), |button| {
                 button.child(icon(
                     shape,
                     15.0,
@@ -1186,12 +1209,11 @@ impl Shell {
             self.queue_image_button(index, target.clone(), entry.message.images().count(), cx);
         let show_attachment_icon = preview.is_none() && !entry.message.attachments.is_empty();
         let available = entry.stage != DeferredStage::Sending;
-        let sending = !available
-            && entry.priority
-            && self
-                .drafts
+        let feedback = entry.send_feedback(
+            self.drafts
                 .get(&DraftKey::Session(index))
-                .is_some_and(|draft| draft.pending().submitting);
+                .is_some_and(|draft| draft.pending().submitting),
+        );
         div()
             .id(("deferred-prompt", id))
             .flex()
@@ -1233,7 +1255,7 @@ impl Shell {
                         target.clone(),
                         RowAction::Send,
                         available,
-                        sending,
+                        feedback,
                         cx,
                     ))
                     .child(self.queue_row_button(
@@ -1241,7 +1263,7 @@ impl Shell {
                         target.clone(),
                         RowAction::Edit,
                         available,
-                        false,
+                        None,
                         cx,
                     ))
                     .child(self.queue_row_button(
@@ -1249,7 +1271,7 @@ impl Shell {
                         target,
                         RowAction::Remove,
                         available,
-                        false,
+                        None,
                         cx,
                     )),
             )
@@ -1431,8 +1453,10 @@ impl Shell {
                                     let available =
                                         self.queued_row_available(index, item, controls);
                                     let editable = available && can_take_node_item(item);
-                                    let sending =
-                                        self.queue.recalling_to_send(index, &item.entry_id);
+                                    let feedback = self
+                                        .queue
+                                        .recalling_to_send(index, &item.entry_id)
+                                        .then_some(SendFeedback::Sending);
                                     let text = node_item_preview(item).unwrap_or(non_text);
                                     let entry = QueueEntry::Node(item.entry_id.clone());
                                     div()
@@ -1481,7 +1505,7 @@ impl Shell {
                                                     entry.clone(),
                                                     RowAction::Send,
                                                     editable,
-                                                    sending,
+                                                    feedback,
                                                     cx,
                                                 ))
                                                 .child(self.queue_row_button(
@@ -1489,7 +1513,7 @@ impl Shell {
                                                     entry.clone(),
                                                     RowAction::Edit,
                                                     editable,
-                                                    false,
+                                                    None,
                                                     cx,
                                                 ))
                                                 .child(self.queue_row_button(
@@ -1497,7 +1521,7 @@ impl Shell {
                                                     entry,
                                                     RowAction::Remove,
                                                     available,
-                                                    false,
+                                                    None,
                                                     cx,
                                                 )),
                                         )
@@ -1718,8 +1742,19 @@ mod tests {
             [1, 3, 2]
         );
         panel.finish_deferred(0, true);
-        assert!(panel.deferred[&0][0].priority);
-        assert_eq!(panel.deferred[&0][0].stage, DeferredStage::Waiting);
+        let priority = &mut panel.deferred.get_mut(&0).unwrap()[0];
+        assert!(priority.priority);
+        assert_eq!(priority.stage, DeferredStage::Waiting);
+        assert_eq!(
+            priority.send_feedback(false),
+            Some(SendFeedback::WaitingForTurn)
+        );
+        priority.stage = DeferredStage::Sending;
+        assert_eq!(priority.send_feedback(true), Some(SendFeedback::Sending));
+        assert_eq!(priority.send_feedback(false), None);
+        panel.finish_deferred(0, false);
+        assert_eq!(panel.deferred[&0][0].send_feedback(false), None);
+        assert_eq!(panel.deferred[&0][1].send_feedback(false), None);
     }
 
     #[test]

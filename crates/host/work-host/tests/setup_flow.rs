@@ -73,7 +73,7 @@ fn child(mode: &str) {
         if mode == "app-tls" {
             let control = directory.path().join("easytier-control");
             std::fs::create_dir(&control).unwrap();
-            std::fs::write(control.join("relay"), "tcp://127.0.0.1:9").unwrap();
+            std::fs::write(control.join("protocol"), "workrpi-easytier-credentials-v1").unwrap();
             command.env("RPI_NODE_EASYTIER_CONTROL_DIR", control);
         }
     }
@@ -460,7 +460,10 @@ async fn check_staged_path(root: &Path, executable: std::path::PathBuf) {
 }
 
 async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
-    use work_host::http::{issue_mobile_authorization, issue_qr_authorization, sharing};
+    use work_host::http::{
+        issue_mobile_authorization, issue_mobile_authorization_with_relay, issue_qr_authorization,
+        sharing,
+    };
 
     const APP_URL: &str = "https://app.example/";
     const INITIAL_PASSWORD: &str = "setup-initial-passphrase";
@@ -496,17 +499,14 @@ async fn check_app_tls(executable: std::path::PathBuf, port_conflict: bool) {
         if let Some(control) = std::env::var_os("RPI_NODE_EASYTIER_CONTROL_DIR") {
             assert!(
                 std::path::PathBuf::from(control)
-                    .join("workrpi.json")
+                    .join("workrpi-secure.json")
                     .is_file()
             );
-            let profile = grant.easytier.as_ref().unwrap();
-            assert_eq!(profile.relay, "tcp://127.0.0.1:9");
-            assert_eq!(
-                profile.port.to_string(),
-                std::env::var("RPI_WORK_APP_TLS_PORT").unwrap()
-            );
-            assert!(profile.network.starts_with("work-"));
-            assert_eq!(profile.secret.len(), 64);
+            assert!(!grant.allow_relay);
+            let relay_grant = issue_mobile_authorization_with_relay(APP_URL, true).unwrap();
+            assert!(relay_grant.allow_relay);
+            let encoded = serde_json::to_value(&relay_grant).unwrap();
+            assert!(encoded.get("easyTier").is_none());
         }
         assert!(remote.redeem_qr_authorization(&grant.ticket).await.is_err());
         let port = std::env::var("RPI_WORK_APP_TLS_PORT").unwrap();

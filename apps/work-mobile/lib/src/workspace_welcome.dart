@@ -2,7 +2,6 @@
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
-import 'node/work_node.dart';
 import 'work_controls.dart';
 import 'work_language.dart';
 
@@ -15,8 +14,6 @@ class WorkspaceWelcome extends StatelessWidget {
     required this.busy,
     required this.onInput,
     required this.onSend,
-    this.project,
-    this.onChooseProject,
   });
 
   final TextEditingController draft;
@@ -25,8 +22,6 @@ class WorkspaceWelcome extends StatelessWidget {
   final bool busy;
   final VoidCallback onInput;
   final VoidCallback onSend;
-  final WorkProject? project;
-  final VoidCallback? onChooseProject;
 
   void _addSuggestion(String prompt) {
     final current = draft.text;
@@ -77,34 +72,6 @@ class WorkspaceWelcome extends StatelessWidget {
                 onPressed: busy ? null : () => _addSuggestion(prompt),
                 child: Text(label),
               ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _projectPath(BuildContext context, WorkProject project) {
-    final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurfaceVariant;
-    return Align(
-      alignment: AlignmentDirectional.centerStart,
-      child: TextButton(
-        onPressed: busy ? null : onChooseProject,
-        style: TextButton.styleFrom(foregroundColor: muted),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 8,
-          children: [
-            Icon(LucideIcons300.folder, size: 17, color: muted),
-            Flexible(
-              child: Text(
-                project.path,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(color: muted),
-              ),
-            ),
-            const Icon(LucideIcons300.chevronDown, size: 16),
           ],
         ),
       ),
@@ -217,8 +184,6 @@ class WorkspaceWelcome extends StatelessWidget {
                     const SizedBox(height: 6),
                     _shortcuts(context),
                     const SizedBox(height: 8),
-                    if (project case final selected?)
-                      _projectPath(context, selected),
                   ],
                   _composer(context, compact: compact),
                 ],

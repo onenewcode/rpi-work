@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::Value;
+use work_client::{ExtensionNotice, NoticePhase, extension_notice};
 use work_core::api::events::{assistant_failure, content_text, has_image_content};
 use work_core::{ConnectionState, MessageBlock, RunPhase, SettlementOutcome, ToolStatus};
 
@@ -32,6 +33,16 @@ pub enum Part {
         text: String,
         #[serde(skip)]
         attachments: Vec<ContentRef>,
+    },
+    Notice {
+        key: String,
+        #[serde(rename = "readingKey", skip_serializing_if = "Option::is_none")]
+        reading_key: Option<String>,
+        #[serde(skip)]
+        entry_id: Option<String>,
+        source: &'static str,
+        phase: NoticePhase,
+        text: String,
     },
     Failure {
         key: String,
@@ -341,7 +352,24 @@ struct Builder<'a> {
     attachment: Option<AttachmentFilter>,
     defer_tool_arguments: bool,
 }
+
 impl Builder<'_> {
+    fn notice(&mut self, notice: ExtensionNotice, entry_id: Option<&str>, key: u64) {
+        if !notice.phase.starts_turn() && notice.text.trim().is_empty() {
+            return;
+        }
+        self.flush();
+        let namespace = notice.namespace;
+        self.parts.push(Part::Notice {
+            key: format!("{namespace}/row/{key}"),
+            reading_key: entry_id.map(|id| format!("{namespace}/{id}")),
+            entry_id: entry_id.map(str::to_owned),
+            source: notice.source,
+            phase: notice.phase,
+            text: notice.text,
+        });
+    }
+
     fn attachment_refs(&self, content: &Value, message: usize, role: &str) -> Vec<ContentRef> {
         let Some(claim) = self.attachment else {
             return Vec::new();
@@ -445,6 +473,10 @@ impl Builder<'_> {
         key: u64,
         results: &HashMap<&str, (usize, &Value)>,
     ) {
+        if let Some(notice) = extension_notice(message) {
+            self.notice(notice, work_client::canonical_entry_id(message), key);
+            return;
+        }
         let role = match message.get("role").and_then(Value::as_str) {
             Some("user") => "user",
             Some("assistant") => "assistant",

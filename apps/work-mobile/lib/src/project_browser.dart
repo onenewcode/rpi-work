@@ -1,5 +1,3 @@
-import 'dart:convert';
-import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -8,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import 'node/work_node.dart';
+import 'work_code_view.dart';
 import 'work_language.dart';
 import 'work_controls.dart' show workNodeErrorLabel;
 
@@ -246,13 +245,13 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
             _ImagePreview(bytes: bytes, path: path, retry: retry),
       );
     }
-    return _ReadView<_CodeContent>(
-      load: () async => _CodeContent(
+    return _ReadView<WorkCodeContent>(
+      load: () async => WorkCodeContent(
         await _read(() => widget.node.projectFile(widget.projectId, path)),
       ),
       content: (code, _) => code.lines.isEmpty
           ? _BrowserNotice(context.tr('空文件。', 'This file is empty.'))
-          : _CodeView(code: code, targetLine: _line),
+          : WorkCodeView(code: code, targetLine: _line),
     );
   }
 
@@ -311,9 +310,9 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
                   ),
                 ),
               Expanded(
-                child: _ReadView<_CodeContent>(
+                child: _ReadView<WorkCodeContent>(
                   key: ValueKey(_staged),
-                  load: () async => _CodeContent(
+                  load: () async => WorkCodeContent(
                     await _read(
                       () => widget.node.projectDiff(
                         widget.projectId,
@@ -330,7 +329,7 @@ class _ProjectBrowserState extends State<_ProjectBrowser> {
                             'No diff for this selection.',
                           ),
                         )
-                      : _CodeView(code: code),
+                      : WorkCodeView(code: code),
                 ),
               ),
             ],
@@ -749,293 +748,4 @@ class _ImagePreview extends StatelessWidget {
       ),
     ),
   );
-}
-
-final _hunk = RegExp(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s|$)');
-
-enum _LineKind { plain, hunk, added, removed }
-
-typedef _DiffLine = ({int? oldLine, int? newLine, _LineKind kind});
-
-class _CodeContent {
-  _CodeContent(String text, {this.isDiff = false})
-    : lines = const LineSplitter().convert(text) {
-    if (isDiff) _numberDiff();
-    columns = lines.fold(0, (longest, line) {
-      var width = 0;
-      for (final rune in line.runes) {
-        width += rune == 9 ? 4 : (rune >= 0x2e80 ? 2 : 1);
-      }
-      return math.max(longest, width);
-    });
-  }
-
-  final List<String> lines;
-  final bool isDiff;
-  final _diff = <int, _DiffLine>{};
-  late final int columns;
-  int _lastLine = 0;
-
-  int get numberWidth => (isDiff ? _lastLine : lines.length).toString().length;
-
-  void _numberDiff() {
-    var oldLine = 0;
-    var newLine = 0;
-    var oldRemaining = 0;
-    var newRemaining = 0;
-    for (var index = 0; index < lines.length; index++) {
-      final line = lines[index];
-      if (line.startsWith('@@ ')) {
-        final match = _hunk.firstMatch(line);
-        oldLine = int.tryParse(match?.group(1) ?? '') ?? 0;
-        oldRemaining = int.tryParse(match?.group(2) ?? '1') ?? 0;
-        newLine = int.tryParse(match?.group(3) ?? '') ?? 0;
-        newRemaining = int.tryParse(match?.group(4) ?? '1') ?? 0;
-        if (match != null) {
-          _diff[index] = (oldLine: null, newLine: null, kind: _LineKind.hunk);
-        } else {
-          oldRemaining = newRemaining = 0;
-        }
-        continue;
-      }
-      if (oldRemaining == 0 && newRemaining == 0) continue;
-      final first = line.isEmpty ? '' : line[0];
-      final row = switch (first) {
-        '+' when newRemaining > 0 => (
-          oldLine: null,
-          newLine: newLine++,
-          kind: _LineKind.added,
-        ),
-        '-' when oldRemaining > 0 => (
-          oldLine: oldLine++,
-          newLine: null,
-          kind: _LineKind.removed,
-        ),
-        ' ' when oldRemaining > 0 && newRemaining > 0 => (
-          oldLine: oldLine++,
-          newLine: newLine++,
-          kind: _LineKind.plain,
-        ),
-        _ => null,
-      };
-      if (row != null) {
-        if (row.oldLine != null) oldRemaining--;
-        if (row.newLine != null) newRemaining--;
-        _lastLine = math.max(
-          _lastLine,
-          math.max(row.oldLine ?? 0, row.newLine ?? 0),
-        );
-        _diff[index] = row;
-      } else if (first != '\\') {
-        oldRemaining = newRemaining = 0;
-      }
-    }
-  }
-}
-
-class _CodeView extends StatelessWidget {
-  const _CodeView({required this.code, this.targetLine});
-
-  final _CodeContent code;
-  final int? targetLine;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final style = theme.textTheme.bodySmall!.copyWith(
-      fontFamily: 'monospace',
-      height: 1.5,
-    );
-    final scaler = MediaQuery.textScalerOf(context);
-    final rowHeight = scaler.scale(style.fontSize!) * 1.6 + 2;
-    final measure = TextPainter(
-      text: TextSpan(text: '0', style: style),
-      textDirection: TextDirection.ltr,
-      textScaler: scaler,
-    )..layout();
-    final charWidth = measure.width;
-    measure.dispose();
-    final gutter = (code.numberWidth + 1) * charWidth + 8;
-    final contentWidth =
-        24 + gutter * (code.isDiff ? 2 : 1) + charWidth * code.columns;
-    final target = targetLine;
-    final highlight =
-        target != null && target > 0 && target <= code.lines.length
-        ? target
-        : null;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final initialOffset = math.min(
-          ((highlight ?? 1) - 1) * rowHeight,
-          math.max(0.0, code.lines.length * rowHeight - constraints.maxHeight),
-        );
-        return SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: SizedBox(
-            height: constraints.maxHeight,
-            width: math.max(constraints.maxWidth, contentWidth),
-            child: _CodeRows(
-              initialOffset: initialOffset,
-              rowHeight: rowHeight,
-              code: code,
-              style: style,
-              gutter: gutter,
-              highlight: highlight,
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _CodeRows extends StatefulWidget {
-  const _CodeRows({
-    required this.initialOffset,
-    required this.rowHeight,
-    required this.code,
-    required this.style,
-    required this.gutter,
-    this.highlight,
-  });
-
-  final double initialOffset;
-  final double rowHeight;
-  final _CodeContent code;
-  final TextStyle style;
-  final double gutter;
-  final int? highlight;
-
-  @override
-  State<_CodeRows> createState() => _CodeRowsState();
-}
-
-class _CodeRowsState extends State<_CodeRows> {
-  late final _scroll = ScrollController(
-    initialScrollOffset: widget.initialOffset,
-  );
-
-  @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final dark = colors.brightness == Brightness.dark;
-    final gutterStyle = widget.style.copyWith(color: colors.onSurfaceVariant);
-    final code = widget.code;
-    Widget number(int? number, TextStyle style) => SizedBox(
-      width: widget.gutter,
-      child: Padding(
-        padding: const EdgeInsets.only(right: 8),
-        child: Text(
-          number?.toString() ?? '',
-          textAlign: TextAlign.right,
-          style: style,
-        ),
-      ),
-    );
-
-    return ListView.builder(
-      controller: _scroll,
-      itemExtent: widget.rowHeight,
-      itemCount: code.lines.length,
-      itemBuilder: (_, index) {
-        final row = code._diff[index];
-        final line = code.lines[index];
-        final selected = widget.highlight == index + 1;
-        final (background, gutter, ink) = switch ((row?.kind, dark)) {
-          (_LineKind.added, false) => (
-            const Color(0xffdafbe1),
-            const Color(0xffaceebb),
-            const Color(0xff116329),
-          ),
-          (_LineKind.added, true) => (
-            const Color(0xff122a20),
-            const Color(0xff1a4130),
-            const Color(0xffaff5b4),
-          ),
-          (_LineKind.removed, false) => (
-            const Color(0xffffebe9),
-            const Color(0xffffcecb),
-            const Color(0xff82071e),
-          ),
-          (_LineKind.removed, true) => (
-            const Color(0xff341e22),
-            const Color(0xff54272d),
-            const Color(0xffffdcd7),
-          ),
-          (_LineKind.hunk, false) => (
-            const Color(0xffddf4ff),
-            const Color(0xffb6e3ff),
-            const Color(0xff0550ae),
-          ),
-          (_LineKind.hunk, true) => (
-            const Color(0xff192b42),
-            const Color(0xff243d5b),
-            const Color(0xffa5d6ff),
-          ),
-          _ => (
-            selected ? colors.secondaryContainer : colors.surface,
-            null,
-            null,
-          ),
-        };
-        final fileHeader =
-            code.isDiff && row == null && line.startsWith('diff --git ');
-        final lineStyle = widget.style.copyWith(
-          color:
-              ink ??
-              (code.isDiff && row == null && !fileHeader
-                  ? colors.onSurfaceVariant
-                  : colors.onSurface),
-          fontWeight: fileHeader ? FontWeight.w600 : null,
-        );
-        final numberStyle = ink == null
-            ? gutterStyle
-            : gutterStyle.copyWith(color: ink);
-        return Semantics(
-          selected: selected ? true : null,
-          child: ColoredBox(
-            color: background,
-            child: Row(
-              textDirection: TextDirection.ltr,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ColoredBox(
-                  color: gutter ?? background,
-                  child: Row(
-                    textDirection: TextDirection.ltr,
-                    children: [
-                      if (code.isDiff) number(row?.oldLine, numberStyle),
-                      number(
-                        code.isDiff ? row?.newLine : index + 1,
-                        numberStyle,
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      line.replaceAll('\t', '    '),
-                      style: lineStyle,
-                      textDirection: TextDirection.ltr,
-                      softWrap: false,
-                      maxLines: 1,
-                      overflow: TextOverflow.visible,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
 }

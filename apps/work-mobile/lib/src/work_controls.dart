@@ -9,6 +9,51 @@ import 'node/work_node.dart';
 import 'work_language.dart';
 import 'work_theme.dart';
 
+enum WorkNodeConnectionStatus { connected, disconnected, connecting }
+
+class WorkNodeConnectionIndicator extends StatelessWidget {
+  const WorkNodeConnectionIndicator(this.status, {super.key});
+
+  final WorkNodeConnectionStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final (label, child) = switch (status) {
+      WorkNodeConnectionStatus.connected => (
+        context.tr('节点已连接', 'Node connected'),
+        Icon(
+          Icons.circle,
+          size: 9,
+          color: theme.brightness == Brightness.dark
+              ? const Color(0xff6be59e)
+              : const Color(0xff086939),
+        ),
+      ),
+      WorkNodeConnectionStatus.disconnected => (
+        context.tr('节点未连接', 'Node disconnected'),
+        Icon(LucideIcons300.x, size: 16, color: theme.colorScheme.error),
+      ),
+      WorkNodeConnectionStatus.connecting => (
+        context.tr('正在连接节点', 'Connecting to node'),
+        SizedBox.square(
+          dimension: 14,
+          child: ExcludeSemantics(
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              value: MediaQuery.disableAnimationsOf(context) ? 0.75 : null,
+            ),
+          ),
+        ),
+      ),
+    };
+    return Tooltip(
+      message: label,
+      child: SizedBox.square(dimension: 20, child: Center(child: child)),
+    );
+  }
+}
+
 class WorkRunningDot extends StatefulWidget {
   const WorkRunningDot({super.key});
 
@@ -523,6 +568,7 @@ String workNodeErrorLabel(BuildContext context, NodeException error) {
       '授权码与已开启「工作协同」的节点不匹配。',
       message,
     ),
+    'The address belongs to a different node.' => ('此地址对应的节点已变更。', message),
     'The node did not confirm authorization.' => ('节点未确认授权。', message),
     'Node authorization has ended.' => ('节点授权已结束。', message),
     'Node authorization was denied or has ended.' => ('节点授权被拒绝或已结束。', message),

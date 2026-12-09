@@ -34,7 +34,7 @@ impl Shell {
             .rows
             .iter()
             .rev()
-            .take_while(|row| !matches!(row, Row::User { .. }))
+            .take_while(|row| !row.starts_turn())
             .find_map(|row| match row {
                 Row::Failure { detail, .. } if !detail.trim().is_empty() => Some(detail.as_str()),
                 _ => None,

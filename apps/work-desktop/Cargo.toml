@@ -4,7 +4,7 @@ members = ["agent-extension"]
 
 [package]
 name = "work-desktop"
-version = "0.1.47"
+version = "0.1.50"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"

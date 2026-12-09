@@ -307,7 +307,7 @@ impl Shell {
             }
         } else if self.editing_sharing_password() {
             if select {
-                self.save_sharing_settings(cx);
+                self.save_sharing_settings(window, cx);
             }
         } else if self.editing_web_port() {
             if select {

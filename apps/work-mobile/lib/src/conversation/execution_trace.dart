@@ -7,6 +7,12 @@ import '../work_language.dart';
 import 'tool_icons.dart';
 import 'transcript.dart';
 
+extension CompactToolTime on Duration {
+  String get compactToolTime => inSeconds < 60
+      ? '${(inMilliseconds / 1000).toStringAsFixed(1)}s'
+      : '$inMinutes:${(inSeconds % 60).toString().padLeft(2, '0')}';
+}
+
 enum ExecutionDurationSource { recorded, localObservation }
 
 class ExecutionDuration {

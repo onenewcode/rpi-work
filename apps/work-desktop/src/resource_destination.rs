@@ -16,6 +16,12 @@ pub(super) struct Destination {
     choosing: Option<Field>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct CatalogTarget {
+    node: String,
+    project: Option<String>,
+}
+
 struct NodeChoice {
     key: String,
     label: String,
@@ -56,6 +62,17 @@ pub(super) struct PortalTarget<'a> {
 }
 
 impl Destination {
+    fn catalog_target(&self) -> Option<CatalogTarget> {
+        let project = match self.scope {
+            NativeScope::Project => Some(self.selected_project()?.id.clone()),
+            NativeScope::Global => None,
+        };
+        Some(CatalogTarget {
+            node: self.nodes[self.node].key.clone(),
+            project,
+        })
+    }
+
     pub(super) fn portal_target(&self, scope: NativeScope) -> Option<PortalTarget<'_>> {
         if self.scope != scope {
             return None;
@@ -123,11 +140,30 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_resource_destination(scope, false, window, cx);
+    }
+
+    pub(super) fn begin_resource_copy_destination(
+        &mut self,
+        scope: NativeScope,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_resource_destination(scope, true, window, cx);
+    }
+
+    fn open_resource_destination(
+        &mut self,
+        scope: NativeScope,
+        same_node: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(current) = node_choice(self) else {
             return;
         };
         let mut nodes = vec![current];
-        for handle in cx.windows() {
+        for handle in cx.windows().into_iter().filter(|_| !same_node) {
             if handle == window.window_handle() {
                 continue;
             }
@@ -143,7 +179,8 @@ impl Shell {
                 nodes.push(choice);
             }
         }
-        if !nodes.iter().any(|node| node.key == "local")
+        if !same_node
+            && !nodes.iter().any(|node| node.key == "local")
             && let Some(client) = work_host::client()
         {
             nodes.push(NodeChoice {
@@ -220,32 +257,70 @@ impl Shell {
         cx.notify();
     }
 
-    fn read_destination_catalog(&mut self, cx: &mut Context<Self>) {
-        let (Some(runtime), Some(destination)) =
-            (&self.node, &mut self.resource_settings.destination)
+    pub(super) fn read_destination_catalog(&mut self, cx: &mut Context<Self>) {
+        let (Some(runtime), Some(destination)) = (&self.node, &self.resource_settings.destination)
         else {
             return;
         };
-        let node = &destination.nodes[destination.node];
-        let read = match destination.scope {
-            NativeScope::Project => {
-                let Some(project) = destination.selected_project() else {
-                    return;
-                };
-                runtime.read_install_catalog(node.client.clone(), project.id.clone())
-            }
-            NativeScope::Global => runtime.read_global_install_catalog(node.client.clone()),
+        let Some(target) = destination.catalog_target() else {
+            return;
         };
-        destination.catalog = None;
+        let client = destination.nodes[destination.node].client.clone();
+        let cached = self
+            .resource_install_pending_on(&target.node)
+            .then(|| {
+                self.resource_settings
+                    .destination_catalogs
+                    .get(&target)
+                    .or_else(|| {
+                        let current = self.resource_project_target()?;
+                        if current.node != target.node
+                            || target
+                                .project
+                                .as_ref()
+                                .is_some_and(|project| project != &current.project)
+                        {
+                            return None;
+                        }
+                        self.resource_settings.catalog.as_ref()?.as_ref().ok()
+                    })
+                    .cloned()
+            })
+            .flatten();
+        let read = if let Some(project) = &target.project {
+            runtime.read_install_catalog(client, project.clone())
+        } else {
+            runtime.read_global_install_catalog(client)
+        };
+        let destination = self.resource_settings.destination.as_mut().unwrap();
+        // A node may hold the catalog read behind an active install. The last read
+        // of this exact destination is enough to show the form while it waits.
+        destination.catalog = cached.map(Ok);
+        let cancel = crate::data::AbortRead(read.abort_handle());
         destination.pending = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
             let result = read.await.ok().and_then(Result::ok).ok_or(());
             let _ = this.update(cx, |shell, cx| {
-                let Some(destination) = &mut shell.resource_settings.destination else {
+                let panel = &mut shell.resource_settings;
+                let Some(destination) = &mut panel.destination else {
                     return;
                 };
+                if destination.catalog_target().as_ref() != Some(&target) {
+                    return;
+                }
                 destination.pending = None;
-                destination.catalog = Some(result);
-                shell.reconcile_destination_catalog();
+                if let Ok(catalog) = &result {
+                    if panel.destination_catalogs.len() >= 16
+                        && !panel.destination_catalogs.contains_key(&target)
+                    {
+                        panel.destination_catalogs.clear();
+                    }
+                    panel.destination_catalogs.insert(target, catalog.clone());
+                    destination.catalog = Some(result);
+                    shell.reconcile_destination_catalog();
+                } else if destination.catalog.is_none() {
+                    destination.catalog = Some(result);
+                }
                 cx.notify();
             });
         }));
@@ -470,6 +545,7 @@ mod tests {
             project: None,
             catalog: Some(Ok(NativeCatalog {
                 protects_saved_references: true,
+                manages_global_resources: false,
                 profile: serde_json::Value::Null,
                 resources: vec![],
                 diagnostics: vec![],

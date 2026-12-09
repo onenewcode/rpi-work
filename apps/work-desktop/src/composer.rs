@@ -952,7 +952,7 @@ impl Shell {
                 && self.question.is_none()
             {
                 if !event.is_held {
-                    self.send(cx);
+                    self.send(window, cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
