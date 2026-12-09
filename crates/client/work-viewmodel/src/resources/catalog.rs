@@ -244,6 +244,7 @@ mod tests {
     fn scope_counts_share_the_version_preserving_list_and_ignore_unknown_installation() {
         let catalog = NativeCatalog {
             protects_saved_references: false,
+            manages_global_resources: false,
             profile: json!({}),
             diagnostics: vec![],
             resources: vec![

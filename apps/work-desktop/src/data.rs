@@ -811,9 +811,13 @@ impl Node {
 
     pub(super) fn read_native_catalog(
         &self,
-        project: String,
+        project: Option<String>,
     ) -> JoinHandle<Result<work_core::api::NativeCatalog, ClientError>> {
-        self.read_install_catalog(self.resource_client(), project)
+        let client = self.resource_client();
+        match project {
+            Some(project) => self.read_install_catalog(client, project),
+            None => self.read_global_install_catalog(client),
+        }
     }
 
     pub(super) fn read_install_catalog(
@@ -933,15 +937,21 @@ impl Node {
 
     pub(super) fn read_native_resource_references(
         &self,
-        project: String,
+        project: Option<String>,
         reference: String,
     ) -> JoinHandle<Result<work_core::api::NativeResourceReferences, ClientError>> {
         let client = self.resource_client();
         self.runtime.spawn(async move {
-            work_viewmodel::config_requests::bounded(
-                "检查资源引用",
-                client.native_resource_references(&project, &reference),
-            )
+            work_viewmodel::config_requests::bounded("检查资源引用", async {
+                match project {
+                    Some(project) => {
+                        client
+                            .native_resource_references(&project, &reference)
+                            .await
+                    }
+                    None => client.native_global_resource_references(&reference).await,
+                }
+            })
             .await
         })
     }
@@ -949,16 +959,16 @@ impl Node {
     pub(super) fn manage_native_resource(
         &self,
         client: WorkspaceClient,
-        project: String,
+        project: Option<String>,
         request: work_core::api::NativeManagement,
         checking: oneshot::Sender<()>,
     ) -> JoinHandle<ResourceManagement> {
         use work_viewmodel::config_requests::bounded;
         self.runtime.spawn(async move {
             // Resource writes can wait behind another mutation on the node.
-            let receipt = client.native_manage(&project, request).await;
+            let receipt = client.native_manage_at(project.as_deref(), request).await;
             let _ = checking.send(());
-            let observed = bounded("回读资源目录", client.native_catalog(&project))
+            let observed = bounded("回读资源目录", client.native_catalog_at(project.as_deref()))
                 .await
                 .ok();
             ResourceManagement { receipt, observed }
@@ -1077,7 +1087,7 @@ impl Node {
 
     pub(super) fn inspect_native_resource(
         &self,
-        project: String,
+        project: Option<String>,
         reference: String,
     ) -> JoinHandle<Result<work_core::api::NativeReceipt, ClientError>> {
         let client = self.client.clone();
@@ -1085,7 +1095,7 @@ impl Node {
             let request = work_core::api::NativeManagement::Inspect { reference };
             work_viewmodel::config_requests::bounded(
                 "检查已安装资源",
-                client.native_manage(&project, request),
+                client.native_manage_at(project.as_deref(), request),
             )
             .await
         })

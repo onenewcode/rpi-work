@@ -165,6 +165,9 @@ pub struct NativeCatalog {
     /// The node checks persisted project and session selections before replacing or removing resources.
     #[serde(default)]
     pub protects_saved_references: bool,
+    /// Global resources can be inspected and removed without a project.
+    #[serde(default)]
+    pub manages_global_resources: bool,
     pub profile: Value,
     pub resources: Vec<NativeResource>,
     pub diagnostics: Vec<String>,

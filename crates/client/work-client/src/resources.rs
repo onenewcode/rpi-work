@@ -161,6 +161,54 @@ impl WorkspaceClient {
         }
     }
 
+    pub async fn native_catalog_at(
+        &self,
+        project: Option<&str>,
+    ) -> Result<work_core::api::NativeCatalog, ClientError> {
+        match project {
+            Some(project) => self.native_catalog(project).await,
+            None => self.native_global_catalog().await,
+        }
+    }
+
+    pub async fn native_global_resource_references(
+        &self,
+        reference: &str,
+    ) -> Result<work_core::api::NativeResourceReferences, ClientError> {
+        match self {
+            Self::Remote(client) => {
+                client
+                    .get(&format!("api/v1/native-resources/{reference}/references"))
+                    .await
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_global_resource_references(reference)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
+    pub async fn native_manage_at(
+        &self,
+        project: Option<&str>,
+        request: work_core::api::NativeManagement,
+    ) -> Result<work_core::api::NativeReceipt, ClientError> {
+        if let Some(project) = project {
+            return self.native_manage(project, request).await;
+        }
+        match self {
+            Self::Remote(client) => client.post("api/v1/native-resources", json!(request)).await,
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+            Self::Local(client) => client
+                .node_owner()
+                .native_manage_global(request)
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     pub async fn native_session_resources(
         &self,
         session: &str,

@@ -155,6 +155,7 @@ mod tests {
     fn goal_matches_native_library_names_but_preserves_unknown_installation() {
         let mut catalog = NativeCatalog {
             protects_saved_references: true,
+            manages_global_resources: false,
             profile: Value::Null,
             diagnostics: Vec::new(),
             resources: vec![NativeResource {

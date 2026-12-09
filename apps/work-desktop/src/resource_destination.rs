@@ -545,6 +545,7 @@ mod tests {
             project: None,
             catalog: Some(Ok(NativeCatalog {
                 protects_saved_references: true,
+                manages_global_resources: false,
                 profile: serde_json::Value::Null,
                 resources: vec![],
                 diagnostics: vec![],

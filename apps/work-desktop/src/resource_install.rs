@@ -8,7 +8,7 @@ use work_core::api::{
     NativeResourceReferences, NativeResourceUsage, NativeScope,
 };
 
-use super::{ResourceTab, Shell};
+use super::{ManagementTarget, ResourceTab, Shell};
 use crate::shell::InstallFeedback;
 
 const MAX_RESOURCE_OPERATIONS: usize = 16;
@@ -29,7 +29,7 @@ struct PendingInstall {
 }
 
 impl Activity {
-    fn reconcile(&mut self, project: &Project, catalog: &NativeCatalog) {
+    fn reconcile(&mut self, project: &ManagementTarget, catalog: &NativeCatalog) {
         let visible = |target: &Target| target.visible_from(project) && target.changed_in(catalog);
         self.uncertain.retain(|target| !visible(target));
         for (_, target, outcome) in &mut self.notices {
@@ -40,15 +40,9 @@ impl Activity {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Project {
-    node: String,
-    id: String,
-}
-
 #[derive(Clone)]
 struct Target {
-    project: Project,
+    project: ManagementTarget,
     scope: NativeScope,
     kind: NativeKind,
     name: String,
@@ -112,9 +106,9 @@ impl Action {
 }
 
 impl Target {
-    fn visible_from(&self, project: &Project) -> bool {
+    fn visible_from(&self, project: &ManagementTarget) -> bool {
         self.project.node == project.node
-            && (self.scope == NativeScope::Global || self.project.id == project.id)
+            && (self.scope == NativeScope::Global || self.project.project == project.project)
     }
 
     fn same_slot(&self, other: &Self) -> bool {
@@ -264,7 +258,7 @@ enum ReferenceCheck {
 }
 
 pub(super) struct Form {
-    project: Option<Project>,
+    project: Option<ManagementTarget>,
     kind: NativeKind,
     scope: NativeScope,
     action: Action,
@@ -285,16 +279,8 @@ impl Form {
 }
 
 impl Shell {
-    fn resource_project(&self) -> Option<Project> {
-        let target = self.resource_project_target()?;
-        Some(Project {
-            node: target.node,
-            id: target.project,
-        })
-    }
-
     pub(super) fn accept_resource_catalog(&mut self, result: Result<NativeCatalog, ()>) {
-        if let (Ok(catalog), Some(project)) = (&result, self.resource_project()) {
+        if let (Ok(catalog), Some(project)) = (&result, self.resource_management_target()) {
             self.resource_settings.install.reconcile(&project, catalog);
         }
         self.resource_settings.catalog = Some(result);
@@ -307,9 +293,9 @@ impl Shell {
             .as_ref()
             .and_then(|form| form.selected())
         {
-            let project = Project {
+            let project = ManagementTarget {
                 node: target.node.into(),
-                id: target.project.into(),
+                project: Some(target.project.into()),
             };
             self.resource_settings
                 .install
@@ -396,7 +382,7 @@ impl Shell {
             return;
         }
         let project = if fixed_project {
-            let Some(project) = self.resource_project() else {
+            let Some(project) = self.resource_management_target() else {
                 return;
             };
             Some(project)
@@ -437,7 +423,7 @@ impl Shell {
         {
             return;
         }
-        let Some(project) = self.resource_project() else {
+        let Some(project) = self.resource_management_target() else {
             return;
         };
         let (scope, name) = if action == Action::Copy {
@@ -488,7 +474,7 @@ impl Shell {
 
     fn refresh_uninstall_references(&mut self, cx: &mut Context<Self>) {
         let Some(node) = &self.node else { return };
-        let node_id = self.navigation_node_key();
+        let active_target = self.resource_management_target();
         let Some(form) = self.resource_settings.install_form.as_mut().filter(|form| {
             form.action == Action::Remove
                 && form.submitted.is_none()
@@ -499,11 +485,12 @@ impl Shell {
         let (Some(project), Some(resource)) = (&form.project, &form.previous) else {
             return;
         };
-        if project.node != node_id {
+        if Some(project) != active_target.as_ref() {
             return;
         }
+        let target = project.clone();
         let reference = resource.reference.clone();
-        let read = node.read_native_resource_references(project.id.clone(), reference.clone());
+        let read = node.read_native_resource_references(target.project.clone(), reference.clone());
         form.references = Some(ReferenceCheck::Pending {
             _task: cx.spawn(async move |this, cx| {
                 let result = match read.await {
@@ -512,7 +499,7 @@ impl Shell {
                     Err(error) => ReferenceCheck::Failed(error.to_string()),
                 };
                 let _ = this.update(cx, |shell, cx| {
-                    if shell.navigation_node_key() == node_id
+                    if shell.resource_management_target().as_ref() == Some(&target)
                         && let Some(form) = shell.resource_settings.install_form.as_mut()
                         && form
                             .previous
@@ -531,7 +518,7 @@ impl Shell {
 
     pub(super) fn resume_resource_uninstall(&mut self, cx: &mut Context<Self>) {
         if let Some(mut form) = self.resource_settings.uninstall_return.take()
-            && form.project == self.resource_project()
+            && form.project == self.resource_management_target()
         {
             form.references = None;
             self.resource_settings.install_form = Some(form);
@@ -541,10 +528,11 @@ impl Shell {
     }
 
     fn can_change_resource(&self, resource: &NativeResource, action: Action) -> bool {
-        self.resource_tab.and_then(ResourceTab::kind) == Some(resource.kind)
+        self.resource_tab
+            .is_some_and(|tab| tab.includes_installed(resource))
             && self.resource_settings.install_form.is_none()
             && self.resource_install_capacity()
-            && !self.resource_project().is_some_and(|project| {
+            && !self.resource_management_target().is_some_and(|project| {
                 self.resource_settings.install.pending.iter().any(|job| {
                     job.target.visible_from(&project)
                         && job.target.scope == resource.scope
@@ -552,6 +540,10 @@ impl Shell {
                         && job.target.name.eq_ignore_ascii_case(&resource.name)
                 })
             })
+            && (self.resource_project_target().is_some()
+                || (action == Action::Remove
+                    && resource.scope == NativeScope::Global
+                    && matches!(&self.resource_settings.catalog, Some(Ok(catalog)) if catalog.manages_global_resources)))
             && resource.facts["installed"] == true
             && match action {
                 Action::Copy => {
@@ -668,7 +660,7 @@ impl Shell {
         if !self.resource_install_capacity() || !self.resource_search.buffer.is_committed() {
             return;
         }
-        let current = self.resource_project();
+        let current = self.resource_management_target();
         let (Some(node), panel) = (&self.node, &mut self.resource_settings) else {
             return;
         };
@@ -693,9 +685,12 @@ impl Shell {
                 return;
             }
             (
-                Project {
+                ManagementTarget {
                     node: origin.node.clone(),
-                    id: target.project.unwrap_or(&origin.id).to_owned(),
+                    project: target
+                        .project
+                        .map(str::to_owned)
+                        .or_else(|| origin.project.clone()),
                 },
                 target.client.clone(),
                 target.catalog,
@@ -706,9 +701,9 @@ impl Shell {
                 return;
             };
             (
-                Project {
+                ManagementTarget {
                     node: target.node.into(),
-                    id: target.project.into(),
+                    project: Some(target.project.into()),
                 },
                 target.client.clone(),
                 target.catalog,
@@ -808,7 +803,7 @@ impl Shell {
                 };
                 NativeManagement::Copy {
                     source: NativeCopySource {
-                        project: Some(origin.id.clone()),
+                        project: origin.project.clone(),
                         reference: previous.reference.clone(),
                     },
                     scope: target.scope,
@@ -832,7 +827,7 @@ impl Shell {
         let operation = panel.install.next_operation;
         panel.install.next_operation += 1;
         let (checking, phase) = tokio::sync::oneshot::channel();
-        let write = node.manage_native_resource(client, project.id, request, checking);
+        let write = node.manage_native_resource(client, project.project, request, checking);
         if matches!(form.action, Action::Install | Action::Copy | Action::Remove) {
             let back = cx.focus_handle();
             back.focus(window);
@@ -910,7 +905,7 @@ impl Shell {
             Some(Err(error)) if resource_install_rejected(error) => Outcome::Rejected,
             _ => Outcome::Unconfirmed,
         };
-        let current = self.resource_project();
+        let current = self.resource_management_target();
         let rebind = current
             .as_ref()
             .is_some_and(|project| project.node == target.project.node)
@@ -977,9 +972,14 @@ impl Shell {
     }
 
     pub(super) fn resource_install_notice(&self, kind: Option<NativeKind>) -> Option<Div> {
-        let project = self.resource_project();
+        let project = self.resource_management_target();
         self.resource_install_notices(|_, target| {
-            Some(target.kind) == kind
+            (Some(target.kind) == kind
+                || (kind == Some(NativeKind::Skill)
+                    && target
+                        .previous
+                        .as_ref()
+                        .is_some_and(super::portal::is_skill_bundle)))
                 && (target.destination.is_some()
                     || project
                         .as_ref()
@@ -1154,6 +1154,19 @@ impl Shell {
                         ))
                     })
                     .when(
+                        form.action == Action::Remove && super::portal::is_skill_bundle(resource),
+                        |body| {
+                            body.child(self.text(
+                                self.tr(
+                                    "卸载将移除此技能包及其中的所有技能。",
+                                    "Uninstalling removes this bundle and all its skills.",
+                                ),
+                                13.0,
+                                palette.muted,
+                            ))
+                        },
+                    )
+                    .when(
                         form.action == Action::Remove && resource.kind == NativeKind::Extension,
                         |body| {
                             body.child(self.text(
@@ -1165,7 +1178,12 @@ impl Shell {
                     )
             })
             .when(form.action == Action::Remove, |body| {
-                body.child(self.uninstall_references(form, cx))
+                body.children(
+                    form.previous
+                        .as_ref()
+                        .and_then(|resource| self.plugin_uninstall_impact(resource)),
+                )
+                .child(self.uninstall_references(form, cx))
             })
             .when_some(form.error, |body, error| {
                 body.child(self.text(error, 13.0, palette.danger))
@@ -1265,6 +1283,40 @@ impl Shell {
                     }),
                 );
         (body, actions)
+    }
+
+    fn plugin_uninstall_impact(&self, resource: &NativeResource) -> Option<Div> {
+        if resource.scope != NativeScope::Global
+            || !self.node.as_ref().is_some_and(crate::data::Node::is_local)
+        {
+            return None;
+        }
+        let related = |entry: &NativeResource| {
+            entry.reference == resource.reference
+                || uninstall_package(resource)
+                    .is_some_and(|package| uninstall_package(entry) == Some(package))
+        };
+        let catalog = self.resource_settings.catalog.as_ref()?.as_ref().ok()?;
+        let names: Vec<_> = self
+            .desktop_plugins
+            .archives
+            .records()
+            .iter()
+            .filter(|record| {
+                catalog.resources.iter().any(|entry| {
+                    related(entry) && plugin_declares_resource(&record.manifest, entry)
+                })
+            })
+            .map(|record| record.manifest.name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| {
+            div().flex().flex_col().gap_1()
+                .child(self.text(self.tr(
+                    "以下本机插件声明了此资源，卸载后可能影响这些插件。",
+                    "These local plugins declare this resource. Uninstalling it may affect them.",
+                ), 13.0, self.palette.muted))
+                .children(names.into_iter().map(|name| self.text(name.to_owned(), 13.0, self.palette.text)))
+        })
     }
 
     fn uninstall_references(&self, form: &Form, cx: &mut Context<Self>) -> Div {
@@ -1568,6 +1620,21 @@ fn install_label(kind: NativeKind) -> &'static str {
     }
 }
 
+fn plugin_declares_resource(
+    manifest: &work_plugin_api::Manifest,
+    resource: &NativeResource,
+) -> bool {
+    resource.scope == NativeScope::Global
+        && (manifest
+            .external_dependencies()
+            .any(|dependency| dependency.kind == resource.kind && dependency.name == resource.name)
+            || manifest.resources.iter().any(|declared| {
+                declared.kind == resource.kind
+                    && declared.name == resource.name
+                    && resource.facts["version"] == declared.version
+            }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,11 +1642,38 @@ mod tests {
     use work_core::api::NativeResource;
 
     #[test]
+    fn plugin_impact_matches_declared_global_resources() {
+        let manifest = serde_json::from_value(json!({
+            "schemaVersion": 2, "id": "example", "name": "Example", "version": "1.0.0",
+            "engines": {"work": "*"},
+            "dependencies": [{"kind": "extension", "name": "review", "version": "^1"}],
+            "resources": [{"kind": "skill", "name": "review", "version": "1.0.0",
+                "source": {"type": "bundled", "path": "skills/review"}}]
+        }))
+        .unwrap();
+        let mut resource = NativeResource {
+            reference: "example".into(),
+            scope: NativeScope::Global,
+            kind: NativeKind::Extension,
+            name: "review".into(),
+            facts: json!({"version": "1.0.0"}),
+        };
+        assert!(plugin_declares_resource(&manifest, &resource));
+        resource.kind = NativeKind::Skill;
+        assert!(plugin_declares_resource(&manifest, &resource));
+        resource.facts["version"] = json!("2.0.0");
+        assert!(!plugin_declares_resource(&manifest, &resource));
+        resource.kind = NativeKind::Extension;
+        resource.scope = NativeScope::Project;
+        assert!(!plugin_declares_resource(&manifest, &resource));
+    }
+
+    #[test]
     fn an_unconfirmed_global_install_tracks_the_same_slot_from_another_project() {
         let mut first = Target {
-            project: Project {
+            project: ManagementTarget {
                 node: "node".into(),
-                id: "alpha".into(),
+                project: Some("alpha".into()),
             },
             scope: NativeScope::Global,
             kind: NativeKind::Skill,
@@ -1589,7 +1683,7 @@ mod tests {
             destination: None,
         };
         let mut second = first.clone();
-        second.project.id = "beta".into();
+        second.project.project = Some("beta".into());
         second.name = "example".into();
         assert!(first.same_slot(&second));
         second.project.node = "other".into();
@@ -1610,9 +1704,9 @@ mod tests {
             facts: json!({"recordedDigest":"original","version":"1.0.0","installed":true}),
         };
         let mut target = Target {
-            project: Project {
+            project: ManagementTarget {
                 node: "node".into(),
-                id: "alpha".into(),
+                project: Some("alpha".into()),
             },
             scope: resource.scope,
             kind: resource.kind,
@@ -1623,6 +1717,7 @@ mod tests {
         };
         let mut catalog = NativeCatalog {
             protects_saved_references: true,
+            manages_global_resources: false,
             profile: serde_json::Value::Null,
             resources: vec![resource],
             diagnostics: Vec::new(),
@@ -1657,9 +1752,9 @@ mod tests {
         let second = artifact("libcompanion", "example");
         let other = artifact("libother", "other");
         let target = |resource: NativeResource| Target {
-            project: Project {
+            project: ManagementTarget {
                 node: "node".into(),
-                id: "alpha".into(),
+                project: Some("alpha".into()),
             },
             scope: resource.scope,
             kind: resource.kind,
@@ -1673,6 +1768,7 @@ mod tests {
         assert!(!first.same_slot(&target(other.clone())));
         let mut catalog = NativeCatalog {
             protects_saved_references: true,
+            manages_global_resources: false,
             profile: serde_json::Value::Null,
             resources: vec![other, second],
             diagnostics: Vec::new(),
@@ -1685,9 +1781,9 @@ mod tests {
     #[test]
     fn a_success_receipt_requires_matching_observed_content_and_source() {
         let target = Target {
-            project: Project {
+            project: ManagementTarget {
                 node: "node".into(),
-                id: "alpha".into(),
+                project: Some("alpha".into()),
             },
             scope: NativeScope::Project,
             kind: NativeKind::Skill,
@@ -1708,6 +1804,7 @@ mod tests {
         };
         let mut catalog = NativeCatalog {
             protects_saved_references: false,
+            manages_global_resources: false,
             profile: serde_json::Value::Null,
             resources: vec![NativeResource {
                 reference: "installed".into(),

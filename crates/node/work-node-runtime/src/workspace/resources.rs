@@ -367,6 +367,7 @@ impl LocalWorkspace {
         }
         Ok(NativeCatalog {
             protects_saved_references: true,
+            manages_global_resources: true,
             profile,
             resources,
             diagnostics,
@@ -403,15 +404,37 @@ impl LocalWorkspace {
         project: &str,
         reference: &str,
     ) -> Result<NativeResourceReferences, WorkspaceError> {
-        const DISPLAY_LIMIT: usize = 128;
         let _lease = self.inner.lifecycle.read().await;
         let service = self.project_service(project)?;
         let catalog = self.catalog_for(&service).await?;
-        let resource = Self::resolve(&catalog, reference, None)?;
+        self.resource_reference_report(project, &catalog, reference)
+    }
+
+    pub async fn native_global_resource_references(
+        &self,
+        reference: &str,
+    ) -> Result<NativeResourceReferences, WorkspaceError> {
+        let _lease = self.inner.lifecycle.read().await;
+        let service = self.service_for_root(&self.inner.control_root)?;
+        let project = workspace::Project::new(&service.config.project).map_err(LocalError::from)?;
+        let catalog = self
+            .catalog_for_scopes(&service, &[NativeScope::Global])
+            .await?;
+        self.resource_reference_report(&project.id, &catalog, reference)
+    }
+
+    fn resource_reference_report(
+        &self,
+        project: &str,
+        catalog: &NativeCatalog,
+        reference: &str,
+    ) -> Result<NativeResourceReferences, WorkspaceError> {
+        const DISPLAY_LIMIT: usize = 128;
+        let resource = Self::resolve(catalog, reference, None)?;
         let targets = if resource.kind == NativeKind::Extension
             && resource.facts["ownership"] == "legacy-native"
         {
-            Self::legacy_uninstall_targets(&catalog, resource)?.1
+            Self::legacy_uninstall_targets(catalog, resource)?.1
         } else {
             vec![resource]
         };
@@ -471,6 +494,21 @@ impl LocalWorkspace {
         request: NativeManagement,
     ) -> Result<NativeReceipt, WorkspaceError> {
         self.manage_resource_request(project, request, false).await
+    }
+
+    pub async fn native_manage_global(
+        &self,
+        request: NativeManagement,
+    ) -> Result<NativeReceipt, WorkspaceError> {
+        if !matches!(
+            request,
+            NativeManagement::Inspect { .. } | NativeManagement::Remove { .. }
+        ) {
+            return Err(invalid(
+                "global resource management supports inspection and removal",
+            ));
+        }
+        self.manage_resource_at(None, request, false, None).await
     }
 
     pub(super) async fn global_extension_exists(
@@ -585,10 +623,13 @@ impl LocalWorkspace {
                 } | NativeManagement::Copy {
                     scope: NativeScope::Global,
                     ..
-                }
+                } | NativeManagement::Inspect { .. }
+                    | NativeManagement::Remove { .. }
             )
         {
-            return Err(invalid("node-only installation requires global scope"));
+            return Err(invalid(
+                "node-only resource management requires global scope",
+            ));
         }
         if matches!(request, NativeManagement::Inspect { .. }) {
             let _lease = self.inner.lifecycle.read().await;

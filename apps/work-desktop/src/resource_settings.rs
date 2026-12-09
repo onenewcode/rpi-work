@@ -6,7 +6,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, PathBuilder, ScrollHandle, Task,
     Window, div, point, prelude::*, px,
 };
-use work_core::api::{NativeCatalog, NativeKind, NativeResource, PortalPackage};
+use work_core::api::{NativeCatalog, NativeKind, NativeResource, NativeScope, PortalPackage};
 use work_viewmodel::resources::catalog::{display_name, installation_origin, installed_resources};
 
 use super::{
@@ -43,6 +43,11 @@ impl ResourceTab {
             Self::Plugins => None,
         }
     }
+
+    pub(super) fn includes_installed(self, resource: &NativeResource) -> bool {
+        self.kind() == Some(resource.kind)
+            || (self == Self::Skills && portal::is_skill_bundle(resource))
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +79,12 @@ pub(super) struct Panel {
 struct ProjectTarget {
     node: String,
     project: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ManagementTarget {
+    pub(super) node: String,
+    pub(super) project: Option<String>,
 }
 
 struct Detail {
@@ -124,6 +135,14 @@ impl Shell {
         Some(ProjectTarget {
             node: self.navigation_node_key(),
             project: project.clone(),
+        })
+    }
+
+    pub(super) fn resource_management_target(&self) -> Option<ManagementTarget> {
+        self.node.as_ref()?;
+        Some(ManagementTarget {
+            node: self.navigation_node_key(),
+            project: self.resource_project_target().map(|target| target.project),
         })
     }
 
@@ -210,7 +229,7 @@ impl Shell {
         if self.resource_settings.pending.is_some() {
             return;
         }
-        let (Some(node), Some(target)) = (&self.node, self.resource_project_target()) else {
+        let (Some(node), Some(target)) = (&self.node, self.resource_management_target()) else {
             return;
         };
         let read = node.read_native_catalog(target.project.clone());
@@ -222,7 +241,7 @@ impl Shell {
             let result = read.await.ok().and_then(Result::ok).ok_or(());
             let _ = this.update(cx, |shell, cx| {
                 shell.resource_settings.pending = None;
-                if shell.resource_project_target().as_ref() == Some(&target) {
+                if shell.resource_management_target().as_ref() == Some(&target) {
                     shell.accept_resource_catalog(result);
                     shell.read_resource_offers(cx);
                 }
@@ -269,23 +288,24 @@ impl Shell {
 
     fn inspect_resource(&mut self, reference: String, cx: &mut Context<Self>) {
         self.select_resource(reference);
-        let (Some(node), Some(project), Some(detail)) =
-            (&self.node, self.project, &mut self.resource_settings.detail)
+        let target = self.resource_management_target();
+        let (Some(node), Some(target), Some(detail)) =
+            (&self.node, target, &mut self.resource_settings.detail)
         else {
             return;
         };
         if matches!(detail.inspection, Inspection::Pending { .. }) {
             return;
         }
-        let read = node.inspect_native_resource(
-            self.snapshot.projects[project].id.clone(),
-            detail.reference.clone(),
-        );
+        let read = node.inspect_native_resource(target.project.clone(), reference.clone());
         detail.inspection = Inspection::Pending {
             _task: cx.spawn(async move |this, cx| {
                 let checked = matches!(read.await, Ok(Ok(receipt)) if receipt.success);
                 let _ = this.update(cx, |shell, cx| {
-                    if let Some(detail) = &mut shell.resource_settings.detail {
+                    if shell.resource_management_target().as_ref() == Some(&target)
+                        && let Some(detail) = &mut shell.resource_settings.detail
+                        && detail.reference == reference
+                    {
                         detail.inspection = Inspection::Finished(checked);
                         cx.notify();
                     }
@@ -659,7 +679,7 @@ impl Shell {
             .child(if self.portal_open() {
                 self.portal_catalog(width, cx)
             } else {
-                self.resource_page_content(kind, width < 640.0, cx)
+                self.resource_page_content(tab, width < 640.0, cx)
             })
             .when(self.node.is_some() && !self.portal_open(), |body| {
                 body.child(self.resource_more_actions(kind, cx))
@@ -893,12 +913,11 @@ impl Shell {
 
     fn resource_page_content(
         &self,
-        kind: NativeKind,
+        tab: ResourceTab,
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let message = match &self.resource_settings.catalog {
-            _ if self.project.is_none() => "请先在工作台选择项目。",
             _ if self.node.is_none() => "连接节点后可查看资源。",
             None => "正在读取节点资源目录…",
             Some(Err(())) => {
@@ -909,7 +928,34 @@ impl Shell {
                 ));
             }
             Some(Ok(catalog)) => {
-                return self.resource_page_catalog(kind, catalog, stacked, cx);
+                return div()
+                    .when(!catalog.protects_saved_references, |body| {
+                        body.child(
+                            self.text(
+                                self.tr(
+                                    "当前节点不支持卸载前的引用检查。请更新节点后刷新资源目录。",
+                                    "This node cannot check resource references before uninstalling. Update the node and refresh the catalog.",
+                                ),
+                                13.0,
+                                self.palette.muted,
+                            )
+                            .mb_2(),
+                        )
+                    })
+                    .when(catalog.protects_saved_references && self.resource_project_target().is_none() && !catalog.manages_global_resources, |body| {
+                        body.child(
+                            self.text(
+                                self.tr(
+                                    "此节点版本需要先选择项目，才能检查或卸载全局资源。",
+                                    "This node version requires a project to inspect or uninstall global resources.",
+                                ),
+                                13.0,
+                                self.palette.muted,
+                            )
+                            .mb_2(),
+                        )
+                    })
+                    .child(self.resource_page_catalog(tab, catalog, stacked, cx));
             }
         };
         div().child(self.text(message, 14.0, self.palette.muted))
@@ -917,22 +963,17 @@ impl Shell {
 
     fn resource_page_catalog(
         &self,
-        kind: NativeKind,
+        tab: ResourceTab,
         catalog: &NativeCatalog,
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
         let query = self.resource_search.buffer.text.trim().to_lowercase();
-        let resources = installed_resources(catalog, false);
+        let resources = installed_catalog_rows(catalog, tab);
         const PAGE_SIZE: usize = 10;
-        let matching = resources.iter().filter(|resource| {
-            resource.kind == kind
-                && (query.is_empty()
-                    || resource.name.to_lowercase().contains(&query)
-                    || self
-                        .resource_description(resource)
-                        .is_some_and(|description| description.to_lowercase().contains(&query)))
+        let matching = resources.into_iter().filter(|resource| {
+            matches_installed_search(resource, self.resource_description(resource), &query)
         });
         let pages = matching.clone().count().div_ceil(PAGE_SIZE);
         let (page_query, requested) = &self.resource_settings.installed_page;
@@ -977,7 +1018,6 @@ impl Shell {
                     .children(visible.map(|resource| {
                         self.resource_page_row(
                             resource,
-                            catalog,
                             resource.reference == selected.reference,
                             cx,
                         )
@@ -1004,7 +1044,7 @@ impl Shell {
                                             .font_weight(FontWeight::SEMIBOLD),
                                     )
                                     .child(self.text(
-                                        resource_caption(selected, catalog),
+                                        installed_scope_caption(selected),
                                         12.0,
                                         palette.muted,
                                     )),
@@ -1063,7 +1103,6 @@ impl Shell {
     fn resource_page_row(
         &self,
         resource: &NativeResource,
-        catalog: &NativeCatalog,
         selected: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -1104,7 +1143,7 @@ impl Shell {
                                     .truncate(),
                             )
                             .child(
-                                self.text(resource_caption(resource, catalog), 12.0, palette.muted)
+                                self.text(installed_scope_caption(resource), 12.0, palette.muted)
                                     .truncate(),
                             ),
                     )
@@ -1333,21 +1372,35 @@ impl Shell {
             .when_some(self.resource_description(resource), |body, description| {
                 body.child(self.text(description.to_owned(), 13.0, palette.text))
             })
-            .child(
-                self.button("inspect-native-resource", "从节点检查")
-                    .h(px(44.0))
-                    .when(self.resource_tab.is_some(), |button| {
-                        button.track_focus(&self.resource_inspect_focus)
-                    })
-                    .bg(palette.bg)
-                    .border_1()
-                    .border_color(palette.line)
-                    .tab_index(0)
-                    .focus(|button| button.border_color(palette.text))
-                    .when(pending, |button| button.opacity(0.6))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.inspect_resource(reference.clone(), cx);
-                    })),
+            .when(
+                self.resource_project_target().is_some()
+                    || self
+                        .resource_settings
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|catalog| {
+                            catalog
+                                .as_ref()
+                                .is_ok_and(|catalog| catalog.manages_global_resources)
+                        }),
+                |body| {
+                    body.child(
+                        self.button("inspect-native-resource", "从节点检查")
+                            .h(px(44.0))
+                            .when(self.resource_tab.is_some(), |button| {
+                                button.track_focus(&self.resource_inspect_focus)
+                            })
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.line)
+                            .tab_index(0)
+                            .focus(|button| button.border_color(palette.text))
+                            .when(pending, |button| button.opacity(0.6))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.inspect_resource(reference.clone(), cx);
+                            })),
+                    )
+                },
             )
             .children(self.resource_update_button(resource, cx))
             .children(self.resource_change_buttons(resource, show_remove, cx))
@@ -1366,8 +1419,60 @@ impl Shell {
     }
 }
 
+fn installed_catalog_rows(catalog: &NativeCatalog, tab: ResourceTab) -> Vec<&NativeResource> {
+    let mut rows: Vec<_> = catalog
+        .resources
+        .iter()
+        .filter(|resource| resource.facts["installed"] == true && tab.includes_installed(resource))
+        .collect();
+    rows.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| {
+                (a.scope == work_core::api::NativeScope::Global)
+                    .cmp(&(b.scope == work_core::api::NativeScope::Global))
+            })
+            .then_with(|| a.reference.cmp(&b.reference))
+    });
+    rows
+}
+
+fn matches_installed_search(
+    resource: &NativeResource,
+    description: Option<&str>,
+    query: &str,
+) -> bool {
+    query.is_empty()
+        || resource.name.to_lowercase().contains(query)
+        || description.is_some_and(|description| description.to_lowercase().contains(query))
+        || (resource.kind == NativeKind::Extension && {
+            let query = query.replace('_', "-");
+            display_name(&resource.name)
+                .replace('_', "-")
+                .to_ascii_lowercase()
+                .contains(&query)
+                || resource.facts["uninstallPackage"]
+                    .as_str()
+                    .is_some_and(|name| {
+                        name.replace('_', "-").to_ascii_lowercase().contains(&query)
+                    })
+                || feature_entries::matches_extension_name(resource, &query)
+        })
+}
+
+fn installed_scope_caption(resource: &NativeResource) -> String {
+    let origin = match resource.scope {
+        work_core::api::NativeScope::Project => "项目安装",
+        work_core::api::NativeScope::Global => "节点全局",
+    };
+    caption_with_version(resource, origin)
+}
+
 fn resource_caption(resource: &NativeResource, catalog: &NativeCatalog) -> String {
-    let origin = installation_origin(resource, catalog);
+    caption_with_version(resource, installation_origin(resource, catalog))
+}
+
+fn caption_with_version(resource: &NativeResource, origin: &str) -> String {
     resource.facts["version"]
         .as_str()
         .filter(|version| !version.is_empty())
@@ -1375,4 +1480,58 @@ fn resource_caption(resource: &NativeResource, catalog: &NativeCatalog) -> Strin
             || origin.to_owned(),
             |version| format!("{origin} · {version}"),
         )
+}
+
+#[cfg(test)]
+mod installed_catalog_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn management_keeps_identical_installations_in_both_scopes() {
+        let project = NativeResource {
+            reference: "project".into(),
+            scope: NativeScope::Project,
+            kind: NativeKind::Package,
+            name: "skills-bundle".into(),
+            facts: json!({"installed": true, "recordedDigest": "same", "version": "1.0.0",
+                "portal": {"kind": "skill", "repository": "https://github.com/example/skills"}}),
+        };
+        let global = NativeResource {
+            reference: "global".into(),
+            scope: NativeScope::Global,
+            ..project.clone()
+        };
+        let catalog = NativeCatalog {
+            protects_saved_references: true,
+            manages_global_resources: true,
+            profile: json!({}),
+            diagnostics: vec![],
+            resources: vec![global, project],
+        };
+        let rows = installed_catalog_rows(&catalog, ResourceTab::Skills);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.reference.as_str())
+                .collect::<Vec<_>>(),
+            ["project", "global"]
+        );
+    }
+
+    #[test]
+    fn searches_for_registered_extension_names_and_aliases() {
+        let mut resource = NativeResource {
+            reference: "web".into(),
+            scope: NativeScope::Global,
+            kind: NativeKind::Extension,
+            name: "librpi_web_extension-v0.1.114-753d494ce6514139983395f0a4d6f8f4".into(),
+            facts: json!({"uninstallPackage": "rpi-web"}),
+        };
+        assert!(matches_installed_search(&resource, None, "rpi-web"));
+        assert!(matches_installed_search(&resource, None, "rpi_web"));
+        assert!(matches_installed_search(&resource, None, "web-ext"));
+        assert!(!matches_installed_search(&resource, None, "rpi-host"));
+        resource.facts = json!({});
+        assert!(matches_installed_search(&resource, None, "rpi-web"));
+    }
 }

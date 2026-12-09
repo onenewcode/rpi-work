@@ -163,6 +163,11 @@ impl Shell {
         let Some(node) = &self.node else { return };
         let kinds = match (self.resource_tab, panel.catalog.as_ref()) {
             (Some(ResourceTab::Extensions), _) => vec!["extension"],
+            (Some(ResourceTab::Skills), Some(Ok(catalog)))
+                if catalog.resources.iter().any(is_skill_bundle) =>
+            {
+                vec!["skill"]
+            }
             (Some(ResourceTab::Packages), Some(Ok(catalog))) => {
                 let mut kinds = Vec::new();
                 for resource in &catalog.resources {
@@ -379,6 +384,7 @@ impl Shell {
     ) -> Option<gpui::Stateful<Div>> {
         let entry = self.resource_update_offer(resource)?.clone();
         let enabled = self.portal_install_ready()
+            && self.resource_project_target().is_some()
             && self
                 .resource_settings
                 .portal_install
@@ -457,18 +463,19 @@ impl Shell {
         let available = entry.build_mode == "prebuilt"
             && self.resource_tab.and_then(ResourceTab::portal_kind) == Some(entry.kind.as_str());
         let can_install = self.portal_install_ready();
-        let update = self
-            .resource_settings
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.as_ref().ok())
-            .and_then(|catalog| {
-                catalog
-                    .resources
-                    .iter()
-                    .filter(|resource| can_update(resource, entry))
-                    .max_by_key(|resource| resource.scope == NativeScope::Project)
-            });
+        let update = self.resource_project_target().and_then(|_| {
+            self.resource_settings
+                .catalog
+                .as_ref()
+                .and_then(|catalog| catalog.as_ref().ok())
+                .and_then(|catalog| {
+                    catalog
+                        .resources
+                        .iter()
+                        .filter(|resource| can_update(resource, entry))
+                        .max_by_key(|resource| resource.scope == NativeScope::Project)
+                })
+        });
         let install = &self.resource_settings.portal_install;
         let active = install.active(entry);
         let feedback = if active.is_some() {
@@ -751,8 +758,8 @@ impl Shell {
                 } else { match form_kind {
                     NativeKind::Extension => "确认信任此来源后，节点将下载并安装该版本。安装可能重新连接空闲会话，旧版运行时未保存的模型和思考等级可能恢复为默认值。",
                     NativeKind::Skill => self.tr(
-                        "节点将下载并安装此技能包。安装后可在「Packages → 已安装」查看。",
-                        "The node will download and install this skill bundle. Find it under Packages → Installed.",
+                        "节点将下载并安装此技能包。安装后可在「技能 → 已安装」管理。",
+                        "The node will download and install this skill bundle. Manage it under Skills → Installed.",
                     ),
                     NativeKind::Package => "确认信任此来源后，节点将下载并安装该版本。",
                 }};
@@ -1253,6 +1260,11 @@ fn portal_origin(resource: &NativeResource) -> Option<PortalOrigin> {
     serde_json::from_value(resource.facts.get("portal")?.clone()).ok()
 }
 
+pub(super) fn is_skill_bundle(resource: &NativeResource) -> bool {
+    resource.kind == NativeKind::Package
+        && portal_origin(resource).is_some_and(|origin| origin.kind == NativeKind::Skill)
+}
+
 fn can_update(resource: &NativeResource, entry: &PortalPackage) -> bool {
     resource.facts["installed"] == true
         && entry.build_mode == "prebuilt"
@@ -1274,6 +1286,17 @@ fn resource_description<'a>(
         .as_str()
         .map(str::trim)
         .filter(|description| !description.is_empty())
+        .or_else(|| {
+            let origin = portal_origin(resource)?;
+            entries
+                .iter()
+                .find(|entry| {
+                    entry.name == resource.name
+                        && entry.kind == origin.catalog_kind()
+                        && entry.repository == origin.repository
+                })
+                .and_then(|entry| portal_description(entry, chinese))
+        })
         .or_else(|| {
             if resource.kind != NativeKind::Extension {
                 return None;
@@ -1405,6 +1428,29 @@ mod tests {
     }
 
     #[test]
+    fn installed_skill_tab_includes_portal_bundles_and_standalone_skills() {
+        let mut resource = NativeResource {
+            reference: "global-bundle".into(),
+            scope: NativeScope::Global,
+            kind: NativeKind::Package,
+            name: "rpi-skills-rust".into(),
+            facts: json!({"installed": true, "ownership": "resource"}),
+        };
+        assert!(!ResourceTab::Skills.includes_installed(&resource));
+        resource.facts["portal"] = json!({
+            "kind": "skill", "repository": "https://github.com/pi-rust/rpi-skills"
+        });
+        assert!(ResourceTab::Skills.includes_installed(&resource));
+        assert!(ResourceTab::Packages.includes_installed(&resource));
+        assert!(!ResourceTab::Extensions.includes_installed(&resource));
+
+        resource.kind = NativeKind::Skill;
+        resource.facts.as_object_mut().unwrap().remove("portal");
+        assert!(ResourceTab::Skills.includes_installed(&resource));
+        assert!(!ResourceTab::Packages.includes_installed(&resource));
+    }
+
+    #[test]
     fn skill_offer_matches_an_installed_bundle_in_the_selected_scope() {
         let entry: PortalPackage = serde_json::from_value(json!({
             "name": "rpi-skills-rust",
@@ -1415,6 +1461,7 @@ mod tests {
         .unwrap();
         let mut catalog = NativeCatalog {
             protects_saved_references: true,
+            manages_global_resources: false,
             profile: json!({}),
             diagnostics: vec![],
             resources: vec![NativeResource {

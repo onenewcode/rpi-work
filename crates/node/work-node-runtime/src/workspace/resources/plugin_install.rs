@@ -453,6 +453,7 @@ mod tests {
         };
         let mut catalog = NativeCatalog {
             protects_saved_references: true,
+            manages_global_resources: false,
             profile: json!({}),
             diagnostics: Vec::new(),
             resources: vec![
