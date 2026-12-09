@@ -1341,6 +1341,10 @@ impl LocalWorkspace {
             .await,
         )
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep command validation, admission and dispatch lease ordering together"
+    )]
     pub async fn command<T: for<'de> Deserialize<'de>>(
         &self,
         session_id: &str,

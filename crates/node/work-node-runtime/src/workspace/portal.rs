@@ -680,6 +680,10 @@ impl LocalWorkspace {
         self.inner.portal_downloads.cancel(id, owner)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep authorization, cancellation and the native install commit in one flow"
+    )]
     async fn portal_install_at(
         &self,
         project: Option<&str>,
