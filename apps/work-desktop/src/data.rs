@@ -13,8 +13,8 @@ use work_client::{
 };
 use work_core::api::realtime::{OperationRef, OperationStatus};
 use work_core::api::{
-    HostResponse, PendingDialog, ProviderCatalog, ProviderMutation, ProviderReceipt,
-    SessionActivity, SessionSlashCommands, SessionSummary,
+    HostResponse, NativeCatalog, PendingDialog, PortalInstallReceipt, ProviderCatalog,
+    ProviderMutation, ProviderReceipt, SessionActivity, SessionSlashCommands, SessionSummary,
 };
 use work_core::{ApplyResult, MessageBlock, RunProjection, ToolStatus};
 use work_viewmodel::observability::metrics::{Context, MessageUsage, Metrics};
@@ -22,6 +22,11 @@ use work_viewmodel::observability::metrics::{Context, MessageUsage, Metrics};
 #[path = "resource_skill_files.rs"]
 mod resource_skill_files;
 use resource_skill_files::read_skill_import;
+
+type PortalInstallResult = (
+    Result<Option<PortalInstallReceipt>, ClientError>,
+    Option<NativeCatalog>,
+);
 
 // Dropping a Tokio JoinHandle alone detaches the read.
 pub(super) struct AbortRead(pub(super) AbortHandle);
@@ -897,10 +902,7 @@ impl Node {
         request: work_core::api::PortalInstall,
         download: String,
         checking: oneshot::Sender<()>,
-    ) -> JoinHandle<(
-        Result<Option<work_core::api::PortalInstallReceipt>, ClientError>,
-        Option<work_core::api::NativeCatalog>,
-    )> {
+    ) -> JoinHandle<PortalInstallResult> {
         self.runtime.spawn(async move {
             let receipt = client
                 .portal_install_cancellable(project.as_deref(), request, &download)

@@ -6,7 +6,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, PathBuilder, ScrollHandle, Task,
     Window, div, point, prelude::*, px,
 };
-use work_core::api::{NativeCatalog, NativeKind, NativeResource, NativeScope, PortalPackage};
+use work_core::api::{NativeCatalog, NativeKind, NativeResource, PortalPackage};
 use work_viewmodel::resources::catalog::{display_name, installation_origin, installed_resources};
 
 use super::{
@@ -1487,6 +1487,7 @@ fn caption_with_version(resource: &NativeResource, origin: &str) -> String {
 mod installed_catalog_tests {
     use super::*;
     use serde_json::json;
+    use work_core::api::NativeScope;
 
     #[test]
     fn management_keeps_identical_installations_in_both_scopes() {

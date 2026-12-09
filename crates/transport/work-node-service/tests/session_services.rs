@@ -46,7 +46,7 @@ async fn session_access_and_typed_dialogs_share_owner_and_security() {
         let response = client.get(&slash_url).send().await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()[reqwest::header::CACHE_CONTROL], "no-store");
-        assert_eq!(response.json::<Value>().await.unwrap(), json!({"commands":[],"incomplete":false}));
+        assert_eq!(response.json::<Value>().await.unwrap(), json!({"commands":[],"incomplete":false,"skillsComplete":false}));
         let response = client.get(&access_url).send().await.unwrap();
         assert_eq!(response.headers()[reqwest::header::CACHE_CONTROL], "no-store");
         assert_eq!(response.json::<Value>().await.unwrap(), serde_json::to_value(access).unwrap());
