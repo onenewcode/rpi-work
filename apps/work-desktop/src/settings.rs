@@ -2712,7 +2712,16 @@ impl Shell {
     fn update_setting(&self, stacked: bool, cx: &mut Context<Self>) -> SettingsRow {
         let palette = self.palette;
         let update = cx.global::<Updates>();
+        let translocated = update.install_support
+            == work_update::native::gpui::InstallSupport::MacAppTranslocation;
         let (message, feedback) = match &update.status {
+            _ if translocated => (
+                self.tr(
+                    "请退出 WorkrPi，将 WorkrPi.app 移到「应用程序」，再从那里打开并更新。",
+                    "Quit WorkrPi, move WorkrPi.app to Applications, then reopen it there to update.",
+                ).into(),
+                None,
+            ),
             UpdateStatus::Idle if !update.enabled => (
                 self.tr(
                     "请通过发布页更新此构建。",
@@ -2787,6 +2796,18 @@ impl Shell {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
+                .when(translocated, |actions| {
+                    actions.child(
+                        self.setting_choice(
+                            "settings-open-releases",
+                            self.tr("打开下载页", "Open Downloads"),
+                            false,
+                        )
+                        .on_click(|_, _, cx| {
+                            cx.open_url("https://github.com/pi-rust/rpi-work/releases/latest");
+                        }),
+                    )
+                })
                 .when(update.enabled, |actions| {
                     actions.child(
                         self.setting_choice(

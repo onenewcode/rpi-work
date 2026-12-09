@@ -232,11 +232,43 @@ pub async fn download(
     Ok(Prepared { download, release })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallSupport {
+    Available,
+    UnsupportedBuild,
+    MacAppTranslocation,
+}
+
 pub fn supports_install() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| destination(&path).ok())
-        .is_some()
+    install_support() == InstallSupport::Available
+}
+
+pub fn install_support() -> InstallSupport {
+    std::env::current_exe().map_or(InstallSupport::UnsupportedBuild, |path| {
+        support_for_executable(&path)
+    })
+}
+
+fn support_for_executable(executable: &Path) -> InstallSupport {
+    match destination(executable) {
+        Ok(bundle) if cfg!(target_os = "macos") && is_translocated_bundle(&bundle) => {
+            InstallSupport::MacAppTranslocation
+        }
+        Ok(_) => InstallSupport::Available,
+        Err(_) => InstallSupport::UnsupportedBuild,
+    }
+}
+
+fn is_translocated_bundle(bundle: &Path) -> bool {
+    let Some(parent) = bundle.parent() else {
+        return false;
+    };
+    parent.file_name() == Some(OsStr::new("d"))
+        && parent
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(OsStr::new("AppTranslocation"))
 }
 
 fn update_cache() -> Result<PathBuf, String> {
@@ -279,6 +311,9 @@ pub fn start_install(prepared: &Prepared, arguments: Vec<String>) -> Result<(), 
     let root = update_cache()?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let destination = destination(&executable)?;
+    if cfg!(target_os = "macos") && is_translocated_bundle(&destination) {
+        return Err("请退出 WorkrPi，将 WorkrPi.app 移到「应用程序」，再从那里打开并更新。".into());
+    }
     let parent = destination.parent().ok_or("找不到安装目录")?;
     let stage = tempfile::Builder::new()
         .prefix(STAGE_PREFIX)
@@ -646,6 +681,25 @@ mod tests {
             assert_eq!(
                 destination(&bundle.join(BRANDED_MAC_BINARY)).unwrap(),
                 bundle
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn identifies_translocated_bundles_for_both_executable_names() {
+        let translocated = Path::new(
+            "/private/var/folders/example/T/AppTranslocation/01234567-89AB-CDEF-0123-456789ABCDEF/d/WorkrPi.app",
+        );
+        let regular = Path::new("/Users/example/AppTranslocation/WorkrPi.app");
+        for name in [MAC_BINARY, BRANDED_MAC_BINARY] {
+            assert_eq!(
+                support_for_executable(&translocated.join(name)),
+                InstallSupport::MacAppTranslocation
+            );
+            assert_eq!(
+                support_for_executable(&regular.join(name)),
+                InstallSupport::Available
             );
         }
     }
