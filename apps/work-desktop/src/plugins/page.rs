@@ -2,21 +2,27 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
-    Context, Div, PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, Stateful, Task,
-    Window, div, point, prelude::*, px,
+    ClipboardItem, Context, Div, FontWeight, PathPromptOptions, Pixels, Point, PromptButton,
+    PromptLevel, Stateful, Task, Window, div, point, prelude::*, px,
 };
 use work_core::api::newer_resource_version;
 use work_host::plugins::{ExportError, Preferences, Record, catalog};
-use work_plugin_api::{Archive, Contribution, Manifest, NativeKind, Source, UiSlot, kind_name};
+use work_plugin_api::{
+    Archive, Contribution, Manifest, NativeKind, Source, UiSlot, canonical_plugin_id, kind_name,
+};
 
 use super::Shell;
 use crate::{
     data::Node,
+    icons::icon,
     shell::{
         InstallFeedback,
         desktop_plugins::{DevicePreferences, HOST_VERSION, Store},
     },
 };
+
+const MAX_PLUGIN_INSTALLATIONS: usize = 4;
+static PLUGIN_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
 pub(super) struct Page {
@@ -25,16 +31,83 @@ pub(super) struct Page {
     index_read: Option<Task<()>>,
     development_status: Option<Result<(), String>>,
     pending: Option<Task<()>>,
+    download: Option<PluginDownload>,
     preview: Option<Arc<Preview>>,
-    official_list_offset: Point<Pixels>,
-    installation: Option<Installation>,
+    list_offset: Point<Pixels>,
+    details_open: bool,
+    installations: Vec<Installation>,
     notice: Option<Result<Vec<String>, String>>,
+}
+
+struct PluginDownload {
+    sha256: String,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 struct Installation {
     preview: Arc<Preview>,
-    registering: bool,
-    result: Option<Result<Vec<String>, String>>,
+    stage: InstallationStage,
+    task: Option<Task<()>>,
+}
+
+enum InstallationStage {
+    Queued,
+    Installing,
+    Registering,
+    Finished(Result<Vec<String>, String>),
+}
+
+impl InstallationStage {
+    fn label(&self, shell: &Shell) -> &'static str {
+        match self {
+            Self::Queued => shell.tr("等待安装", "Waiting to install"),
+            Self::Installing => shell.tr("正在安装插件资源", "Installing plugin resources"),
+            Self::Registering => shell.tr("正在保存插件注册", "Registering the plugin"),
+            Self::Finished(Ok(_)) => shell.tr("插件已安装", "Plugin installed"),
+            Self::Finished(Err(_)) => shell.tr("安装失败", "Installation failed"),
+        }
+    }
+
+    fn feedback(&self) -> InstallFeedback {
+        match self {
+            Self::Queued | Self::Installing | Self::Registering => InstallFeedback::Working,
+            Self::Finished(Ok(_)) => InstallFeedback::Success,
+            Self::Finished(Err(_)) => InstallFeedback::Failed,
+        }
+    }
+}
+
+impl Page {
+    fn installation(&self, sha256: &str) -> Option<&Installation> {
+        self.installations
+            .iter()
+            .rev()
+            .find(|job| job.preview.archive.sha256() == sha256)
+    }
+
+    fn installing(&mut self, digest: Option<&str>) -> Option<&mut Installation> {
+        let digest = digest?;
+        self.installations
+            .iter_mut()
+            .find(|job| job.task.is_some() && job.preview.archive.sha256() == digest)
+    }
+
+    fn can_install(&self, archive: &Archive) -> bool {
+        let id = canonical_plugin_id(&archive.manifest().id);
+        self.pending.is_none()
+            && self
+                .installations
+                .iter()
+                .filter(|job| job.task.is_some())
+                .count()
+                < MAX_PLUGIN_INSTALLATIONS
+            && !self.installations.iter().any(|job| {
+                job.task.is_some() && canonical_plugin_id(&job.preview.archive.manifest().id) == id
+            })
+            && self
+                .installation(archive.sha256())
+                .is_none_or(|job| !matches!(job.stage, InstallationStage::Finished(Ok(_))))
+    }
 }
 
 struct OfficialIndex {
@@ -239,24 +312,78 @@ impl Shell {
         let page = &self.resource_settings.plugins;
         let busy = page.pending.is_some();
         let palette = self.palette;
-        div().flex().flex_col().gap_3()
-            .when(!page.official, |body| body.child(self.text(self.tr("插件界面在此设备的工作台可用。内带资源安装到本机 rpi 的全局目录。", "Plugin UI is available on this device. Bundled resources are installed globally in the local rpi node."), 13.0, palette.muted)))
-            .child(div().flex().items_center().gap_3()
-                .when(!page.official, |row| row.child(self.plugin_button("import-plugin-tar", self.tr("导入插件 TAR", "Import Plugin TAR"), !busy)
-                    .on_click(cx.listener(|shell, _, _, cx| shell.pick_plugin(cx)))))
-                .when(busy, |row| row.child(self.text(self.tr("正在处理…", "Working…"), 13.0, palette.muted))))
-            .when_some(page.preview.as_deref(), |body, preview| body.child(self.plugin_preview(&preview.archive, cx)))
-            .when(!page.official && page.preview.is_none(), |body| {
-                body.children(self.plugin_install_status(|installation| installation.preview.source.is_none(), false))
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(!page.official, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            self.plugin_button(
+                                "import-plugin-tar",
+                                self.tr("导入插件 TAR", "Import Plugin TAR"),
+                                !busy,
+                            )
+                            .on_click(cx.listener(|shell, _, _, cx| shell.pick_plugin(cx))),
+                        )
+                        .when(busy && page.download.is_none(), |row| {
+                            row.child(self.text(
+                                self.tr("正在处理…", "Working…"),
+                                13.0,
+                                palette.muted,
+                            ))
+                        }),
+                )
+                .children(
+                    page.installations
+                        .iter()
+                        .rev()
+                        .filter(|job| {
+                            job.preview.source.is_none()
+                                && !matches!(job.stage, InstallationStage::Finished(Ok(_)))
+                        })
+                        .map(|job| {
+                            let manifest = job.preview.archive.manifest();
+                            let preview = job.preview.clone();
+                            self.catalog_card(
+                                &manifest.name,
+                                &manifest.version,
+                                None,
+                                Some(
+                                    self.plugin_stage_button(
+                                        job,
+                                        cx.listener(move |shell, _, _, cx| {
+                                            shell.show_plugin_preview(
+                                                preview.clone(),
+                                                shell.resource_settings.scroll.offset(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                ),
+                            )
+                        }),
+                )
             })
             .when_some(page.notice.as_ref(), |body, notice| match notice {
-                Ok(lines) => body.children(lines.iter().map(|line| self.text(line.clone(), 13.0, palette.muted))),
+                Ok(lines) => body.children(
+                    lines
+                        .iter()
+                        .map(|line| self.text(line.clone(), 13.0, palette.muted)),
+                ),
                 Err(error) => body.child(self.text(error.clone(), 13.0, palette.danger)),
             })
-            .when(page.official && page.preview.is_none(), |body| {
+            .when(page.official, |body| {
                 body.child(self.official_plugin_list(cx))
             })
-            .when(!page.official, |body| body.child(self.installed_plugin_list(cx)))
+            .when(!page.official, |body| {
+                body.child(self.installed_plugin_list(cx))
+            })
     }
 
     fn installed_plugin_list(&self, cx: &mut Context<Self>) -> Div {
@@ -339,9 +466,24 @@ impl Shell {
                         }))
                     })
                 };
-                self.plugin_card(manifest, Some(uninstall))
+                self.plugin_card(manifest, uninstall)
                     .child(self.text(label, 13.0, palette.muted))
                     .when_some(update, |card, (position, entry)| {
+                        if let Some(job) = page
+                            .download
+                            .as_ref()
+                            .filter(|job| job.sha256 == entry.sha256)
+                        {
+                            return card.child(self.plugin_download_controls(job, cx));
+                        }
+                        if let Some(job) = page.installation(&entry.sha256) {
+                            return card.child(div().flex().child(self.plugin_stage_button(
+                                job,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.preview_official_plugin(position, cx);
+                                }),
+                            )));
+                        }
                         card.child(
                             div()
                                 .flex()
@@ -584,7 +726,13 @@ impl Shell {
         let palette = self.palette;
         let body = div().flex().flex_col().gap_3();
         let Some(result) = &page.index else {
-            return body;
+            return body.when(page.index_read.is_some(), |body| {
+                body.child(self.install_feedback(
+                    "official-plugins-loading",
+                    self.tr("正在读取官方插件…", "Loading official plugins…"),
+                    InstallFeedback::Working,
+                ))
+            });
         };
         let index = match result {
             Ok(index) => index,
@@ -612,26 +760,23 @@ impl Shell {
                         .find(|record| record.manifest.id == entry.id);
                     let exact = installed.is_some_and(|record| record.sha256 == entry.sha256);
                     let update = installed.is_some_and(|record| index.is_update(record, entry));
-                    let operation = page
-                        .installation
+                    let operation = page.installation(&entry.sha256);
+                    let progress =
+                        operation
+                            .filter(|job| !exact || job.task.is_some())
+                            .map(|job| {
+                                self.plugin_stage_button(
+                                    job,
+                                    cx.listener(move |shell, _, _, cx| {
+                                        shell.preview_official_plugin(position, cx);
+                                    }),
+                                )
+                            });
+                    let download = page
+                        .download
                         .as_ref()
-                        .filter(|operation| operation.preview.archive.sha256() == entry.sha256);
-                    let progress = operation.map(|operation| {
-                        let feedback = match &operation.result {
-                            None => InstallFeedback::Working,
-                            Some(Ok(_)) => InstallFeedback::Success,
-                            Some(Err(_)) => InstallFeedback::Failed,
-                        };
-                        self.catalog_progress_button(
-                            ("official-plugin-progress", position),
-                            feedback,
-                            operation.registering,
-                        )
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.preview_official_plugin(position, cx)
-                        }))
-                    });
-                    let action = (!exact && operation.is_none()).then(|| {
+                        .filter(|job| job.sha256 == entry.sha256);
+                    let action = (!exact && operation.is_none() && download.is_none()).then(|| {
                         let can_open = page.pending.is_none();
                         self.catalog_action_button(
                             ("preview-official-plugin", position),
@@ -655,6 +800,9 @@ impl Shell {
                         installed.map(|record| record.manifest.version.as_str()),
                         progress.or(action).map(IntoElement::into_any_element),
                     )
+                    .when_some(download, |card, job| {
+                        card.child(self.plugin_download_controls(job, cx))
+                    })
                 }),
         )
     }
@@ -667,20 +815,19 @@ impl Shell {
             return;
         };
         let offset = self.resource_settings.scroll.offset();
-        if let Some(operation) = &page.installation
-            && operation.preview.archive.sha256() == entry.sha256
-        {
-            page.preview = Some(operation.preview.clone());
-            page.official_list_offset = offset;
-            self.resource_settings
-                .scroll
-                .set_offset(point(px(0.0), px(0.0)));
-            cx.notify();
+        if let Some(operation) = page.installation(&entry.sha256) {
+            let preview = operation.preview.clone();
+            self.show_plugin_preview(preview, offset, cx);
             return;
         }
         if page.pending.is_some() {
             return;
         }
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        page.download = Some(PluginDownload {
+            sha256: entry.sha256.clone(),
+            cancel: Some(cancel),
+        });
         let index = index.clone();
         page.preview = None;
         page.notice = None;
@@ -693,41 +840,43 @@ impl Shell {
                         .build()
                         .map_err(|error| error.to_string())?;
                     runtime.block_on(async {
-                        let entry = index
-                            .catalog
-                            .plugins
-                            .get(position)
-                            .ok_or("Plugin entry is unavailable")?;
-                        let (archive, bytes) = index
-                            .catalog
-                            .desktop_archive(
-                                &catalog::http_with_network(&network)?,
-                                &index.url,
-                                entry,
-                                HOST_VERSION,
-                                &network,
-                            )
-                            .await?;
-                        Ok(Arc::new(Preview {
-                            archive,
-                            bytes,
-                            source: Some(index.url.to_string()),
-                        }))
+                        let acquire = async {
+                            let entry = index
+                                .catalog
+                                .plugins
+                                .get(position)
+                                .ok_or("Plugin entry is unavailable")?;
+                            let (archive, bytes) = index
+                                .catalog
+                                .desktop_archive(
+                                    &catalog::http_with_network(&network)?,
+                                    &index.url,
+                                    entry,
+                                    HOST_VERSION,
+                                    &network,
+                                )
+                                .await?;
+                            Ok(Some(Arc::new(Preview {
+                                archive,
+                                bytes,
+                                source: Some(index.url.to_string()),
+                            })))
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = cancelled => Ok(None),
+                            result = acquire => result,
+                        }
                     })
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 let page = &mut shell.resource_settings.plugins;
                 page.pending = None;
+                page.download = None;
                 match result {
-                    Ok(preview) => {
-                        page.preview = Some(preview);
-                        page.official_list_offset = offset;
-                        shell
-                            .resource_settings
-                            .scroll
-                            .set_offset(point(px(0.0), px(0.0)));
-                    }
+                    Ok(Some(preview)) => shell.show_plugin_preview(preview, offset, cx),
+                    Ok(None) => {}
                     Err(error) => page.notice = Some(Err(error)),
                 }
                 cx.notify();
@@ -823,7 +972,7 @@ impl Shell {
             .when(!enabled, |button| button.opacity(0.55))
     }
 
-    fn plugin_card(&self, manifest: &Manifest, uninstall: Option<Stateful<Div>>) -> Div {
+    fn plugin_card(&self, manifest: &Manifest, uninstall: Stateful<Div>) -> Div {
         let palette = self.palette;
         div()
             .flex()
@@ -849,7 +998,7 @@ impl Shell {
                                 palette.muted,
                             )),
                     )
-                    .children(uninstall),
+                    .child(uninstall),
             )
             .children(manifest.resources.iter().map(|resource| {
                 let origin = match &resource.source {
@@ -896,85 +1045,115 @@ impl Shell {
     pub(super) fn plugin_install_pending(&self) -> bool {
         self.resource_settings
             .plugins
-            .installation
-            .as_ref()
-            .is_some_and(|operation| operation.result.is_none())
+            .installations
+            .iter()
+            .any(|job| job.task.is_some())
+    }
+
+    pub(in crate::shell) fn plugin_review_open(&self) -> bool {
+        self.resource_tab == Some(super::ResourceTab::Plugins)
+            && self.resource_settings.plugins.preview.is_some()
+    }
+
+    fn show_plugin_preview(
+        &mut self,
+        preview: Arc<Preview>,
+        offset: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let page = &mut self.resource_settings.plugins;
+        page.preview = Some(preview);
+        page.details_open = false;
+        page.list_offset = offset;
+        self.resource_settings
+            .scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
     }
 
     pub(super) fn dismiss_plugin_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        let page = &mut self.resource_settings.plugins;
-        if self.resource_tab != Some(super::ResourceTab::Plugins) || page.preview.take().is_none() {
+        if !self.plugin_review_open() {
             return false;
         }
-        if page.official {
-            self.resource_settings
-                .scroll
-                .set_offset(page.official_list_offset);
-        }
+        let page = &mut self.resource_settings.plugins;
+        page.preview = None;
+        self.resource_settings.scroll.set_offset(page.list_offset);
         cx.notify();
         true
     }
 
-    fn plugin_install_status(
+    fn plugin_stage_button(
         &self,
-        matches: impl FnOnce(&Installation) -> bool,
-        detail: bool,
-    ) -> Option<Div> {
-        let operation = self.resource_settings.plugins.installation.as_ref()?;
-        if !matches(operation) {
-            return None;
-        }
-        let (message, feedback) = match &operation.result {
-            None if operation.registering => (
-                self.tr("正在保存插件注册", "Registering the plugin")
-                    .to_owned(),
-                InstallFeedback::Working,
-            ),
-            None => (
-                self.tr("正在安装插件资源", "Installing plugin resources")
-                    .to_owned(),
-                InstallFeedback::Working,
-            ),
-            Some(Ok(_)) => (
-                self.tr("插件已安装", "Plugin installed").to_owned(),
-                InstallFeedback::Success,
-            ),
-            Some(Err(error)) => (
-                format!("{} · {error}", self.tr("安装失败", "Installation failed")),
-                InstallFeedback::Failed,
-            ),
+        job: &Installation,
+        click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Stateful<Div> {
+        let icon = match job.stage.feedback() {
+            InstallFeedback::Success => "check",
+            InstallFeedback::Failed => "circle-alert",
+            _ => "chevron-right",
         };
-        Some(
-            self.resource_install_progress(
-                "plugin-install-status",
-                message,
-                feedback,
-                operation.registering,
-            )
-            .when(detail, |body| {
-                body.children(
-                    operation
-                        .result
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .into_iter()
-                        .flatten()
-                        .map(|line| self.text(line.clone(), 13.0, self.palette.muted)),
-                )
-            }),
+        self.catalog_action_button(
+            gpui::SharedString::from(format!("plugin-stage-{}", job.preview.archive.sha256())),
+            job.stage.label(self),
+            icon,
+            true,
         )
+        .on_click(click)
     }
 
-    fn plugin_preview(&self, archive: &Archive, cx: &mut Context<Self>) -> Div {
-        let manifest = archive.manifest();
+    fn plugin_download_controls(&self, job: &PluginDownload, cx: &mut Context<Self>) -> Div {
+        let cancelling = job.cancel.is_none();
+        let digest = job.sha256.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(self.install_feedback(
+                "plugin-download-stage",
+                if cancelling {
+                    self.tr("正在取消下载…", "Cancelling download…")
+                } else {
+                    self.tr("正在下载插件…", "Downloading plugin…")
+                },
+                InstallFeedback::Working,
+            ))
+            .when(!cancelling, |row| {
+                row.child(
+                    self.plugin_button(
+                        "cancel-plugin-download",
+                        self.tr("取消下载", "Cancel Download"),
+                        true,
+                    )
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(cancel) = shell
+                            .resource_settings
+                            .plugins
+                            .download
+                            .as_mut()
+                            .filter(|job| job.sha256 == digest)
+                            .and_then(|job| job.cancel.take())
+                        {
+                            let _ = cancel.send(());
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+    }
+
+    pub(in crate::shell) fn plugin_review(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let page = &self.resource_settings.plugins;
-        let installed = page.installation.as_ref().is_some_and(|operation| {
-            operation.preview.archive.sha256() == archive.sha256()
-                && operation.result.as_ref().is_some_and(Result::is_ok)
-        });
-        let can_install =
-            page.pending.is_none() && !installed && !self.resource_install_in_progress();
+        let preview = page.preview.as_ref().expect("open plugin review");
+        let archive = &preview.archive;
+        let manifest = archive.manifest();
+        let palette = self.palette;
+        let stage = page.installation(archive.sha256()).map(|job| &job.stage);
+        let installed = matches!(stage, Some(InstallationStage::Finished(Ok(_))));
+        let working = stage.is_some_and(|stage| stage.feedback() == InstallFeedback::Working);
         let available = !manifest.needs_local_resources() || work_host::client().is_some();
+        let can_install = page.can_install(archive) && available;
         let native_code = manifest
             .resources
             .iter()
@@ -983,59 +1162,314 @@ impl Shell {
                 .dependencies
                 .iter()
                 .any(|dependency| dependency.kind == NativeKind::Extension);
-        let update = self
+        let prior = self
             .desktop_plugins
             .archives
             .records()
             .iter()
-            .any(|record| {
+            .find(|record| {
                 record.manifest.id == manifest.id
                     && newer_resource_version(&manifest.version, &record.manifest.version)
             });
-        let grants = archive
-            .inspector_bundle()
-            .is_some_and(|panel| !panel.actions().is_empty());
-        let confirm = match (update, grants) {
+        let version = prior.filter(|_| !installed).map_or_else(
+            || format!("v{}", manifest.version),
+            |record| format!("v{} → v{}", record.manifest.version, manifest.version),
+        );
+        let panel = archive.inspector_bundle();
+        let grants = panel.is_some_and(|panel| !panel.actions().is_empty());
+        let confirm = match (prior.is_some(), grants) {
             (true, true) => self.tr("信任、授权并更新", "Trust, Grant and Update"),
             (true, false) => self.tr("信任并更新", "Trust and Update"),
             (false, true) => self.tr("信任、授权并安装", "Trust, Grant and Install"),
             (false, false) => self.tr("信任并安装", "Trust and Install"),
         };
-        let back = if self.resource_settings.plugins.official {
-            self.tr("返回官方", "Back to Official")
+        let back = if installed {
+            self.tr("完成", "Done")
+        } else if working || stage.is_some() || page.official {
+            self.tr("返回列表", "Back to list")
         } else {
             self.tr("取消", "Cancel")
         };
-        self.plugin_card(manifest, None)
-            .child(self.text(format!("SHA-256 {}", archive.sha256()), 12.0, self.palette.muted))
-            .when_some(archive.inspector_bundle(), |card, panel| {
-                if panel.actions().is_empty() {
-                    return card.child(self.text(self.tr("含只读富面板，使用桌面原生排版。", "Includes a read-only rich panel rendered by the desktop."), 13.0, self.palette.muted));
+        let metadata = format!("{version} · {}", self.tr("此电脑", "This computer"));
+        let header = div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(42.0))
+                    .rounded(px(9.0))
+                    .bg(palette.subtle)
+                    .child(icon("blocks", 21.0, palette.info)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        self.text(manifest.name.clone(), 23.0, palette.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(self.text(metadata, 13.0, palette.muted)),
+            );
+        let resources = manifest.resources.iter().map(|resource| {
+            let action = match resource.source {
+                Source::Global { .. } => self.tr("复用全局", "Reuse global"),
+                _ => self.tr("安装到全局", "Install globally"),
+            };
+            let label = format!(
+                "{} {} · {}",
+                kind_name(resource.kind),
+                resource.name,
+                resource.version
+            );
+            self.plugin_review_row(label, action)
+        });
+        let dependencies = manifest.dependencies.iter().map(|resource| {
+            let label = format!(
+                "{} {} · {}",
+                kind_name(resource.kind),
+                resource.name,
+                resource.version
+            );
+            self.plugin_review_row(label, self.tr("全局依赖", "Global dependency"))
+        });
+        let panel_permissions = panel.map(|panel| {
+            if panel.actions().is_empty() {
+                return self.text(self.tr("只读面板", "Read-only panel"), 13.0, palette.muted);
+            }
+            let explanation = self.tr(
+                "面板打开时可调用下列能力。节点能力使用面板当前的连接权限。",
+                "The open panel can use these capabilities with its current node connection permissions.",
+            );
+            div().flex().flex_col().gap_2()
+                .child(self.text(explanation, 13.0, palette.muted))
+                .children(panel.actions().iter().map(|(id, action)| {
+                    let label = format!("{id} → {}", action.capability);
+                    let scope = if action.local_only { self.tr("仅本机节点", "Local node only") } else { "" };
+                    self.plugin_review_row(label, scope)
+                }))
+        });
+        let entries = manifest.contributions.iter().map(|contribution| {
+            let label = match contribution {
+                Contribution::PromptTemplate { command, label, .. } => {
+                    format!("/{command} · {label}")
                 }
-                card.child(self.text(self.tr(
-                    "安装即授权此归档在打开面板时调用以下能力。节点能力使用当前面板所属节点的连接权限。",
-                    "Installing grants this archive access to the capabilities below while its panel is open. Node capabilities use the panel's current node connection.",
-                ), 13.0, self.palette.danger))
-                    .children(panel.actions().iter().map(|(id, action)| {
-                        let local = if action.local_only { self.tr(" · 仅本机节点", " · Local node only") } else { "" };
-                        self.text(format!("{id} → {}{local}", action.capability), 13.0, self.palette.text)
-                    }))
+                Contribution::SettingsPanel { title, .. } | Contribution::Ui { title, .. } => {
+                    title.clone()
+                }
+            };
+            self.text(label, 13.0, palette.text)
+        });
+        let error = match stage {
+            Some(InstallationStage::Finished(Err(error))) => Some(error),
+            _ => None,
+        };
+        let body = div()
+            .flex().flex_col().gap_4().min_w_0()
+            .child(header)
+            .when_some(error, |body, error| body.child(self.text(error.clone(), 13.0, palette.danger)))
+            .when(!available && !installed && !working, |body| {
+                let message = self.tr(
+                    "启动本机 rpi 节点后即可安装或核验全局资源。",
+                    "Start the local rpi node to install or verify global resources.",
+                );
+                body.child(self.text(message, 13.0, palette.danger))
             })
-            .when(native_code, |card| card.child(self.text(self.tr("此插件包含或依赖原生扩展。扩展在 rpi 加载时可使用 rpi 进程的权限。请确认来源可信。", "This plugin contains or depends on native extensions. When loaded, they run with the rpi process's privileges. Verify the source before trusting it."), 13.0, self.palette.danger)))
-            .when(!available, |card| card.child(self.text(self.tr("需要已启动的本机 rpi 节点才能安装或核验全局资源。", "Start the local rpi node to install or verify global resources."), 13.0, self.palette.danger)))
-            .children(self.plugin_install_status(|operation| operation.preview.archive.sha256() == archive.sha256(), true))
-            .child(self.resource_form_actions()
-                .child(self.dialog_button("cancel-plugin-preview", back, true, false)
-                    .h(px(44.0))
-                    .px_4()
-                    .text_sm()
-                    .tab_index(0)
-                    .on_click(cx.listener(|shell, _, _, cx| { shell.dismiss_plugin_preview(cx); })))
-                .child(self.resource_confirm_button("confirm-plugin-tar", confirm, can_install && available)
-                    .when(can_install && available, |button| button.on_click(cx.listener(|shell, _, _, cx| shell.install_plugin(cx))))))
+            .when(!manifest.resources.is_empty() || !manifest.dependencies.is_empty(), |body| {
+                body.child(self.plugin_review_section(self.tr("本机资源", "Local resources"))
+                    .children(resources).children(dependencies))
+            })
+            .when(native_code || panel_permissions.is_some(), |body| {
+                let warning = self.tr(
+                    "原生扩展加载后拥有 rpi 进程的权限。请确认来源可信。",
+                    "Native extensions run with the rpi process’s privileges when loaded. Verify the source before trusting it.",
+                );
+                body.child(self.plugin_review_section(self.tr("权限", "Permissions"))
+                    .when(native_code, |section| section.child(self.text(warning, 13.0, palette.danger)))
+                    .children(panel_permissions))
+            })
+            .when(!manifest.contributions.is_empty(), |body| {
+                body.child(self.plugin_review_section(self.tr("工作台入口", "Workbench entries")).children(entries))
+            })
+            .child(self.plugin_archive_details(preview, stage, cx));
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when_some(stage, |bar, stage| {
+                bar.child(self.install_feedback(
+                    "plugin-install-stage",
+                    stage.label(self),
+                    stage.feedback(),
+                ))
+            })
+            .child(
+                self.resource_form_actions()
+                    .ml_auto()
+                    .child(
+                        self.dialog_button("cancel-plugin-preview", back, true, installed)
+                            .h(px(44.0))
+                            .px_4()
+                            .text_sm()
+                            .tab_index(0)
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.dismiss_plugin_preview(cx);
+                            })),
+                    )
+                    .when(!working && !installed, |row| {
+                        row.child(
+                            self.resource_confirm_button(
+                                "confirm-plugin-tar",
+                                confirm,
+                                can_install,
+                            )
+                            .when(can_install, |button| {
+                                button.on_click(
+                                    cx.listener(|shell, _, _, cx| shell.install_plugin(cx)),
+                                )
+                            }),
+                        )
+                    }),
+            );
+        (body, actions)
+    }
+
+    fn plugin_review_section(&self, title: &str) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .border_t_1()
+            .border_color(self.palette.line)
+            .pt_3()
+            .child(
+                self.text(title.to_owned(), 14.0, self.palette.text)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+    }
+
+    fn plugin_review_row(&self, label: String, action: &str) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_between()
+            .items_baseline()
+            .gap_x_3()
+            .gap_y_1()
+            .min_w_0()
+            .child(self.text(label, 13.0, self.palette.text).min_w_0())
+            .when(!action.is_empty(), |row| {
+                row.child(self.text(action.to_owned(), 12.0, self.palette.muted))
+            })
+    }
+
+    fn plugin_archive_details(
+        &self,
+        preview: &Preview,
+        stage: Option<&InstallationStage>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = self.palette;
+        let open = self.resource_settings.plugins.details_open;
+        let archive = &preview.archive;
+        let manifest = archive.manifest();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(palette.line)
+            .pt_2()
+            .child(
+                div().flex().child(
+                    self.plugin_button(
+                        "plugin-archive-details",
+                        self.tr("归档详情", "Archive details"),
+                        true,
+                    )
+                    .child(icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        13.0,
+                        palette.muted,
+                    ))
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        let page = &mut shell.resource_settings.plugins;
+                        page.details_open = !page.details_open;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .when(open, |body| {
+                let digest = archive.sha256().to_owned();
+                body.child(self.text(manifest.id.clone(), 12.0, palette.muted))
+                    .child(
+                        self.text(
+                            preview
+                                .source
+                                .clone()
+                                .unwrap_or_else(|| self.tr("本地 TAR", "Local TAR").into()),
+                            12.0,
+                            palette.muted,
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                self.text(format!("SHA-256 {digest}"), 12.0, palette.muted)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                self.plugin_button(
+                                    "copy-plugin-checksum",
+                                    self.tr("复制校验值", "Copy checksum"),
+                                    true,
+                                )
+                                .flex_none()
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(digest.clone()))
+                                }),
+                            ),
+                    )
+                    .children(manifest.dependencies.iter().filter_map(|item| {
+                        let digest = item.sha256.as_deref()?;
+                        Some(self.text(
+                            format!("{} · SHA-256 {digest}", item.name),
+                            12.0,
+                            palette.muted,
+                        ))
+                    }))
+                    .when_some(stage, |body, stage| match stage {
+                        InstallationStage::Finished(Ok(lines)) => body.children(
+                            lines
+                                .iter()
+                                .map(|line| self.text(line.clone(), 12.0, palette.muted)),
+                        ),
+                        _ => body,
+                    })
+            })
     }
 
     fn pick_plugin(&mut self, cx: &mut Context<Self>) {
+        let offset = self.resource_settings.scroll.offset();
         let page = &mut self.resource_settings.plugins;
         if page.pending.is_some() {
             return;
@@ -1075,7 +1509,8 @@ impl Shell {
                 let page = &mut shell.resource_settings.plugins;
                 page.pending = None;
                 match result {
-                    Ok(archive) => page.preview = archive,
+                    Ok(Some(preview)) => shell.show_plugin_preview(preview, offset, cx),
+                    Ok(None) => {}
                     Err(error) => page.notice = Some(Err(error)),
                 }
                 cx.notify();
@@ -1138,7 +1573,11 @@ impl Shell {
 
     fn install_plugin(&mut self, cx: &mut Context<Self>) {
         let page = &self.resource_settings.plugins;
-        let Some(preview) = page.preview.clone().filter(|_| page.pending.is_none()) else {
+        let Some(preview) = page
+            .preview
+            .clone()
+            .filter(|preview| page.can_install(&preview.archive))
+        else {
             return;
         };
         let client = if preview.archive.manifest().needs_local_resources() {
@@ -1149,9 +1588,6 @@ impl Shell {
         } else {
             None
         };
-        if self.resource_install_in_progress() {
-            return;
-        }
         let installed_resource = self.tr("已安装", "Installed");
         let reused_resource = self.tr("已复用", "Reused");
         let (registering, phase) = tokio::sync::oneshot::channel();
@@ -1264,23 +1700,42 @@ impl Shell {
         let background = cx.background_executor().clone();
         let page = &mut self.resource_settings.plugins;
         page.notice = None;
-        let phase = installation.map(|(preview, phase)| {
-            page.installation = Some(Installation {
-                preview,
-                registering: false,
-                result: None,
+        let (preview, phase) = match installation {
+            Some((preview, phase)) => (Some(preview), Some(phase)),
+            None => (None, None),
+        };
+        let digest = preview
+            .as_ref()
+            .map(|preview| preview.archive.sha256().to_owned());
+        let task = cx.spawn(async move |this, cx| {
+            let (started, start) = tokio::sync::oneshot::channel();
+            let write = background.spawn(async move {
+                let _registry = PLUGIN_WRITES.lock().await;
+                let _ = started.send(());
+                action()
             });
-            phase
-        });
-        let install = phase.is_some();
-        page.pending = Some(cx.spawn(async move |this, cx| {
-            let write = background.spawn(async move { action() });
+            if start.await.is_ok() && digest.is_some() {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(job) = shell
+                        .resource_settings
+                        .plugins
+                        .installing(digest.as_deref())
+                    {
+                        job.stage = InstallationStage::Installing;
+                        cx.notify();
+                    }
+                });
+            }
             if let Some(phase) = phase
                 && phase.await.is_ok()
             {
                 let _ = this.update(cx, |shell, cx| {
-                    if let Some(operation) = &mut shell.resource_settings.plugins.installation {
-                        operation.registering = true;
+                    if let Some(job) = shell
+                        .resource_settings
+                        .plugins
+                        .installing(digest.as_deref())
+                    {
+                        job.stage = InstallationStage::Registering;
                         cx.notify();
                     }
                 });
@@ -1288,18 +1743,20 @@ impl Shell {
             let result = write.await;
             let _ = this.update(cx, |shell, cx| {
                 let page = &mut shell.resource_settings.plugins;
-                page.pending = None;
-                if install && let Some(operation) = &mut page.installation {
-                    operation.result = Some(
+                if let Some(job) = page.installing(digest.as_deref()) {
+                    job.stage = InstallationStage::Finished(
                         result
                             .as_ref()
                             .map(|(_, notice)| notice.clone())
                             .map_err(Clone::clone),
                     );
+                    job.task = None;
+                } else if digest.is_none() {
+                    page.pending = None;
                 }
                 match result {
                     Ok((store, notice)) => {
-                        if !install {
+                        if digest.is_none() {
                             page.notice = Some(Ok(notice));
                         }
                         if store.revision >= shell.desktop_plugins.archives.revision
@@ -1311,17 +1768,33 @@ impl Shell {
                             cx.set_global(store);
                         }
                     }
-                    Err(error) if !install => page.notice = Some(Err(error)),
+                    Err(error) if digest.is_none() => page.notice = Some(Err(error)),
                     Err(_) => {}
                 }
-                if install && shell.node.as_ref().is_some_and(Node::is_local) {
+                if digest.is_some() && shell.node.as_ref().is_some_and(Node::is_local) {
                     shell.resource_settings.pending = None;
                     shell.resource_settings.catalog = None;
                     shell.read_resource_catalog(cx);
                 }
                 cx.notify();
             });
-        }));
+        });
+        if let Some(preview) = preview {
+            page.installations
+                .retain(|job| job.preview.archive.sha256() != preview.archive.sha256());
+            if page.installations.len() >= MAX_PLUGIN_INSTALLATIONS
+                && let Some(old) = page.installations.iter().position(|job| job.task.is_none())
+            {
+                page.installations.remove(old);
+            }
+            page.installations.push(Installation {
+                preview,
+                stage: InstallationStage::Queued,
+                task: Some(task),
+            });
+        } else {
+            page.pending = Some(task);
+        }
         cx.notify();
     }
 }

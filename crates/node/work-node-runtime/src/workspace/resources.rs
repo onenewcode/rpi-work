@@ -16,8 +16,8 @@ use rpi_extcore::resources::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use work_node_api::api::{
-    NativeApply, NativeCatalog, NativeConfiguration, NativeCreate, NativeDesired, NativeKind,
-    NativeManagement, NativeOperation, NativeOperationStatus, NativeProjectResources,
+    NativeApply, NativeCatalog, NativeConfiguration, NativeCopySource, NativeCreate, NativeDesired,
+    NativeKind, NativeManagement, NativeOperation, NativeOperationStatus, NativeProjectResources,
     NativeReadiness, NativeReceipt, NativeReference, NativeReleaseBlock, NativeReleaseReport,
     NativeResource, NativeResourceReferences, NativeResourceUsage, NativeScope, NativeSelection,
     NativeSessionResources, NativeTools,
@@ -54,10 +54,10 @@ fn resource_reference(
         facts["recordedDigest"],
         facts["path"]
     ]);
-    let identity = if let Some(package) = facts["uninstallPackage"].as_str() {
+    let identity = if facts["ownership"] == "legacy-native" {
         json!([
             identity,
-            package,
+            facts["uninstallPackage"],
             facts["version"],
             facts["observed"]["sha256"]
         ])
@@ -69,7 +69,7 @@ fn resource_reference(
     ))
 }
 
-fn extension_scope_busy(result: &LocalResourceResult) -> bool {
+fn resource_scope_busy(result: &LocalResourceResult) -> bool {
     !result.success
         && (result.observation["data"]["outcome"] == "inUse"
             || result.observation["error"]
@@ -352,6 +352,10 @@ impl LocalWorkspace {
                 };
                 if let Some(facts) = resource.facts.as_object_mut() {
                     facts.remove("portal");
+                    facts.remove("copySupported");
+                }
+                if resource.copy_name().is_some() {
+                    resource.facts["copySupported"] = json!(true);
                 }
                 if let Some(origin) =
                     super::portal::installed_portal_origin(&self.inner.data, &resource)
@@ -542,20 +546,43 @@ impl LocalWorkspace {
             .await
     }
 
+    async fn copy_source(
+        &self,
+        source: &NativeCopySource,
+        target_project: Option<&str>,
+        target_catalog: &NativeCatalog,
+    ) -> Result<NativeResource, WorkspaceError> {
+        if source.project.as_deref() == target_project {
+            return Self::resolve(target_catalog, &source.reference, None).cloned();
+        }
+        let catalog = if let Some(project) = &source.project {
+            let service = self.project_service(project)?;
+            self.catalog_for(&service).await?
+        } else {
+            let service = self.service_for_root(&self.inner.control_root)?;
+            self.catalog_for_scopes(&service, &[NativeScope::Global])
+                .await?
+        };
+        Self::resolve(&catalog, &source.reference, None).cloned()
+    }
+
     pub(super) async fn manage_resource_at(
         &self,
         project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
-        portal_update: Option<work_node_api::api::PortalInstall>,
+        portal_request: Option<work_node_api::api::PortalInstall>,
     ) -> Result<NativeReceipt, WorkspaceError> {
         if project.is_none()
-            && !portal_update
+            && !portal_request
                 .as_ref()
                 .is_some_and(|update| update.scope == NativeScope::Global)
             && !matches!(
                 request,
                 NativeManagement::Install {
+                    scope: NativeScope::Global,
+                    ..
+                } | NativeManagement::Copy {
                     scope: NativeScope::Global,
                     ..
                 }
@@ -578,7 +605,7 @@ impl LocalWorkspace {
                     project.as_deref(),
                     request,
                     retry_after_idle_release,
-                    portal_update.as_ref(),
+                    portal_request.as_ref(),
                 )
                 .await
         })
@@ -594,8 +621,9 @@ impl LocalWorkspace {
         project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
-        portal_update: Option<&work_node_api::api::PortalInstall>,
+        portal_request: Option<&work_node_api::api::PortalInstall>,
     ) -> Result<NativeReceipt, WorkspaceError> {
+        let target_project = project;
         let (service, catalog, project) = if let Some(project) = project {
             let service = self.project_service(project)?;
             let catalog = self.catalog_for(&service).await?;
@@ -611,6 +639,8 @@ impl LocalWorkspace {
             (service, catalog, control)
         };
         let project = project.as_str();
+        let mut copy_origin = None;
+        let mut copy_extension = false;
         let (s, operation) = match request {
             NativeManagement::ImportSkill { files } => {
                 return self.import_skill(project, &service, &catalog, files).await;
@@ -673,6 +703,54 @@ impl LocalWorkspace {
                     },
                 )
             }
+            NativeManagement::Copy {
+                source,
+                scope: s,
+                trusted,
+            } => {
+                if !trusted {
+                    return Err(invalid(
+                        "explicit trusted-source authorization required for resource copy",
+                    ));
+                }
+                let resource = self.copy_source(&source, target_project, &catalog).await?;
+                let name = resource.copy_name().ok_or_else(|| {
+                    conflict("installed source is incomplete or has changed; refresh the resource catalog")
+                })?;
+                if portal_request
+                    .is_some_and(|request| !super::portal::matches_portal_copy(request, &resource))
+                {
+                    return Err(conflict(
+                        "installed source does not match the reviewed portal release",
+                    ));
+                }
+                if catalog.resources.iter().any(|item| {
+                    item.scope == s
+                        && item.kind == resource.kind
+                        && item.name.eq_ignore_ascii_case(name)
+                }) {
+                    return Err(conflict(
+                        "the destination already has a resource with this name",
+                    ));
+                }
+                // This path comes from the node's freshly resolved native catalog.
+                // Native installation validates and snapshots the full source tree.
+                let source = PathBuf::from(resource.facts["path"].as_str().unwrap_or_default());
+                if !source.is_absolute() {
+                    return Err(invalid("installed resource path must be absolute"));
+                }
+                copy_extension = resource.kind == NativeKind::Extension;
+                copy_origin = super::portal::installed_portal_origin(&self.inner.data, &resource);
+                (
+                    s,
+                    LocalResourceOperation::Install {
+                        kind: kind(resource.kind),
+                        name: name.to_owned(),
+                        source,
+                        version: resource.facts["version"].as_str().map(str::to_owned),
+                    },
+                )
+            }
             NativeManagement::Update {
                 ref reference,
                 ref source,
@@ -689,7 +767,7 @@ impl LocalWorkspace {
                     return Err(invalid("explicit trusted-source authorization required"));
                 }
                 let r = Self::resolve(&catalog, reference, None)?;
-                if portal_update
+                if portal_request
                     .is_some_and(|update| !super::portal::matches_portal_update(update, r))
                 {
                     return Err(conflict(
@@ -727,8 +805,13 @@ impl LocalWorkspace {
                 Some(&catalog.profile),
             )
         };
-        self.run_resource_mutation(project, s, retry_after_idle_release, run)
-            .await
+        let result = self
+            .run_resource_mutation(project, s, retry_after_idle_release || copy_extension, run)
+            .await?;
+        if let Some(origin) = copy_origin.filter(|_| result.success) {
+            super::portal::record_copy_origin(&self.inner.data, &result, &origin)?;
+        }
+        Ok(result)
     }
     async fn remove_installed_extension(
         &self,
@@ -778,7 +861,7 @@ impl LocalWorkspace {
         Fut: Future<Output = ResourceResult<LocalResourceResult>>,
     {
         let mut result = run().await.map_err(resource_error)?;
-        if retry_after_idle_release && extension_scope_busy(&result) {
+        if retry_after_idle_release && resource_scope_busy(&result) {
             // Retire idle Work hosts only after native management reports a lease conflict.
             let release = self.release_resource_hosts(project, scope).await?;
             if release.blocked.is_empty() && !release.released.is_empty() {
@@ -792,7 +875,7 @@ impl LocalWorkspace {
                 result.observation["releasedSessions"] = json!(release.released);
             }
         }
-        if retry_after_idle_release && extension_scope_busy(&result) {
+        if retry_after_idle_release && resource_scope_busy(&result) {
             result.observation["data"] = json!({"outcome": "inUse"});
         }
         Ok(NativeReceipt {

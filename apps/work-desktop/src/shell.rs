@@ -287,6 +287,7 @@ enum Row {
         durable_key: bool,
         entry_id: Option<String>,
         text: String,
+        view: Rc<markdown::MarkdownView>,
         attachments: Vec<ContentRef>,
     },
     Notice {
@@ -1383,7 +1384,14 @@ impl Shell {
                 .is_some_and(Draft::can_send)
     }
 
-    fn send(&mut self, cx: &mut Context<Self>) {
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if let Some(dialog) = self.pending_text_question().cloned() {
+            self.open_question(dialog, window, cx);
+            return;
+        }
         if self.send_slash_command(cx) {
             return;
         }
@@ -3340,6 +3348,7 @@ impl Shell {
                     key,
                     entry_id,
                     text,
+                    view,
                     attachments,
                     ..
                 } => div()
@@ -3350,9 +3359,10 @@ impl Shell {
                     .when(!text.trim().is_empty(), |row| {
                         row.child(
                             div()
+                                .min_w_0()
                                 .text_size(px(font_size))
                                 .text_color(palette.text)
-                                .child(self.user_message_text(key, text, keyboard))
+                                .child(self.user_message_text(key, view, keyboard))
                                 .line_height(px(self.preferences.line_height()))
                                 .when(!classic, |text| {
                                     text.max_w(px(prompt_width))
@@ -5027,7 +5037,15 @@ impl Shell {
         let has_content = draft.is_some_and(Draft::has_content);
         let btw_draft =
             draft.is_some_and(|draft| composer_commands::btw_args(&draft.input.text).is_some());
-        let can_send = if btw_draft {
+        let skills_list = draft.is_some_and(|draft| {
+            draft.input.is_committed() && composer_commands::is_skills_list(&draft.input.text)
+        });
+        let pending_text_question = self.pending_text_question().is_some();
+        let can_send = if pending_text_question {
+            controls.reply && self.action_available()
+        } else if skills_list {
+            self.session.is_some() || self.can_create_session()
+        } else if btw_draft {
             !self.btw_command_pending() && draft.is_some_and(|draft| draft.input.is_committed())
         } else {
             self.welcome_can_send()
@@ -5089,7 +5107,11 @@ impl Shell {
                         .as_ref()
                         .is_some_and(|frame| !frame.dialogs.is_empty())
                 {
-                    Some(self.tr("等待审批回复", "Waiting for approval"))
+                    Some(if pending_text_question {
+                        self.tr("等待你的回答", "Waiting for your answer")
+                    } else {
+                        self.tr("等待审批回复", "Waiting for approval")
+                    })
                 } else {
                     let queue_status_visible = controls.online
                         && self
@@ -5394,6 +5416,7 @@ impl Render for Shell {
             0.0
         };
         let remaining = width - rail - navigation;
+        self.show_pending_text_question(window, cx);
         self.sync_composer_commands(window);
         self.sync_file_references(window, cx);
         let default_inspector_width = (width * 0.38)
@@ -5839,9 +5862,12 @@ fn present_rows(
             )
         })
         .map(|block| format!("text/{}", block.id()));
-    let previous_replies: HashMap<_, _> = previous
+    let previous_markdown: HashMap<_, _> = previous
         .iter()
         .filter_map(|row| match row {
+            Row::User {
+                key, text, view, ..
+            } => Some((key.as_str(), (text, false, view))),
             Row::Assistant {
                 key,
                 source,
@@ -5864,13 +5890,25 @@ fn present_rows(
                 text,
                 attachments,
                 ..
-            } => rows.push(Row::User {
-                durable_key: reading_key.is_some(),
-                key: reading_key.unwrap_or(key),
-                entry_id: fork_entry_id,
-                text,
-                attachments,
-            }),
+            } => {
+                let durable_key = reading_key.is_some();
+                let key = reading_key.unwrap_or(key);
+                let view = previous_markdown
+                    .get(key.as_str())
+                    .filter(|(source, _, _)| *source == &text)
+                    .map_or_else(
+                        || Rc::new(markdown::present(&text)),
+                        |(_, _, view)| Rc::clone(view),
+                    );
+                rows.push(Row::User {
+                    key,
+                    durable_key,
+                    entry_id: fork_entry_id,
+                    text,
+                    view,
+                    attachments,
+                });
+            }
             Part::Notice {
                 key,
                 reading_key,
@@ -5897,7 +5935,7 @@ fn present_rows(
                 let durable_key = reading_key.is_some();
                 let key = reading_key.unwrap_or(key);
                 let streaming = streaming_key.as_deref() == Some(key.as_str());
-                let view = previous_replies
+                let view = previous_markdown
                     .get(key.as_str())
                     .filter(|(source, was_streaming, _)| {
                         *source == &text && *was_streaming == streaming
@@ -6188,6 +6226,60 @@ mod activity_tests {
                 Row::User { .. }
             ]
         ));
+    }
+
+    #[test]
+    fn sent_user_message_keeps_source_and_reuses_its_markdown_view() {
+        let source =
+            "First line\nSecond **bold** line\n\n- [Reference](https://example.test/)\n- `code`";
+        let history = [json!({"entryId":"person","role":"user","content":source})];
+        let mut order = TranscriptOrder::default();
+        let present = |order: &mut TranscriptOrder, previous: &[Row]| {
+            present_rows(
+                order,
+                "fixture",
+                &history,
+                &[],
+                None,
+                Default::default(),
+                previous,
+            )
+        };
+        let rows = present(&mut order, &[]);
+        let refreshed = present(&mut order, &rows);
+        let ([Row::User { text, view, .. }], [Row::User { view: next, .. }]) =
+            (rows.as_slice(), refreshed.as_slice())
+        else {
+            panic!("expected a user message");
+        };
+        let [
+            markdown::Node::Element {
+                tag: markdown::Element::P,
+                children,
+                ..
+            },
+            markdown::Node::Element {
+                tag: markdown::Element::Ul,
+                ..
+            },
+        ] = view.nodes.as_slice()
+        else {
+            panic!("expected a paragraph and list");
+        };
+        assert!(
+            children
+                .iter()
+                .any(|node| matches!(node, markdown::Node::Text { text } if text == "\n"))
+        );
+        assert!(children.iter().any(|node| matches!(
+            node,
+            markdown::Node::Element {
+                tag: markdown::Element::Strong,
+                ..
+            }
+        )));
+        assert_eq!(text, source);
+        assert!(Rc::ptr_eq(view, next));
     }
 
     #[test]

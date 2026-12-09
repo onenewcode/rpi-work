@@ -165,7 +165,15 @@ pub(crate) async fn update(
                 .await
             }
             Choice::Thinking(level) => {
-                bounded("配置思考等级", client.set_thinking_level(id, level)).await
+                bounded(
+                    "保存思考等级",
+                    client.command_data(
+                        id,
+                        "set_thinking_level",
+                        serde_json::json!({"level": level, "rememberDefault": true}),
+                    ),
+                )
+                .await
             }
         };
         match result {
@@ -354,7 +362,7 @@ impl Shell {
             return;
         }
         let choice = slot.take().expect("pending slot");
-        if choice.matches(&observed.runtime) {
+        if matches!(choice, Choice::Model { .. }) && choice.matches(&observed.runtime) {
             self.apply_pending_config(cx);
             return;
         }
@@ -492,11 +500,7 @@ impl Shell {
         }
         let panel = &mut self.composer_config;
         panel.close_menu();
-        let model_will_change = field == ConfigField::Thinking
-            && panel
-                .pending_choice(Some(index), ConfigField::Model)
-                .is_some();
-        let unchanged = !model_will_change
+        let unchanged = field == ConfigField::Model
             && panel
                 .observed
                 .as_ref()

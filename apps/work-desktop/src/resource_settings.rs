@@ -56,6 +56,7 @@ pub(super) struct Panel {
     install_form: Option<install::Form>,
     uninstall_return: Option<install::Form>,
     destination: Option<destination::Destination>,
+    destination_catalogs: HashMap<destination::CatalogTarget, NativeCatalog>,
     install: install::Activity,
     configuration: configuration::Activity,
     expanded_configuration_projects: HashSet<ProjectTarget>,
@@ -236,6 +237,7 @@ impl Shell {
         self.resource_settings = Panel {
             install: std::mem::take(&mut self.resource_settings.install),
             portal_install: std::mem::take(&mut self.resource_settings.portal_install),
+            destination_catalogs: std::mem::take(&mut self.resource_settings.destination_catalogs),
             plugins: std::mem::take(&mut self.resource_settings.plugins),
             configuration: std::mem::take(&mut self.resource_settings.configuration),
             expanded_configuration_projects: std::mem::take(
@@ -313,6 +315,7 @@ impl Shell {
             || self.resource_settings.uninstall_return.is_some()
             || self.resource_settings.configuration_form.is_some()
             || self.resource_settings.portal.form.is_some()
+            || self.plugin_review_open()
     }
 
     pub(super) fn project_resources_settings(
@@ -652,7 +655,7 @@ impl Shell {
             return body.child(self.plugin_page(cx));
         };
         body.children(self.resource_install_notice(Some(kind)))
-            .children(self.portal_install_notice())
+            .children(self.portal_install_notice(cx))
             .child(if self.portal_open() {
                 self.portal_catalog(width, cx)
             } else {

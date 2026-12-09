@@ -23,6 +23,8 @@ pub(super) struct Panel {
     pub(super) remote_online: bool,
     health_poll: Option<Task<()>>,
     discovery: Option<Task<()>>,
+    relay_pending: Option<Task<()>>,
+    relay_devices: Option<Result<Vec<String>, String>>,
     nearby: Option<Result<Vec<DiscoveredNode>, String>>,
     client_check: Option<Task<()>>,
     client_ready: bool,
@@ -38,6 +40,7 @@ pub(super) struct Panel {
     modal: Option<(Modal, FocusHandle)>,
     port_notice: Option<String>,
     sharing_settings_result: Option<Result<&'static str, String>>,
+    sharing_settings_notice: Option<&'static str>,
     web_domain_input: Option<Entity<InputState>>,
     device_name_input: Option<Entity<InputState>>,
     login_code_required: Option<bool>,
@@ -341,6 +344,11 @@ impl Shell {
         }
     }
 
+    pub(super) fn relay_available(&self) -> bool {
+        self.local_access()
+            .is_ok_and(|sharing| sharing.enabled && sharing.relay_available)
+    }
+
     pub(super) fn app_authorization_target(&self) -> Option<(String, &str)> {
         if !self.node.as_ref()?.is_local()
             || !self.local_collaboration_enabled()
@@ -631,7 +639,95 @@ impl Shell {
                 .when_some(self.local_access().ok().filter(|sharing| !sharing.warning.is_empty()), |group, sharing| {
                     group.child(self.text(sharing.warning.clone(), 12.0, palette.danger))
                 })
-                .child(self.node_sharing_entry(password, access, cx)))
+                .child(self.node_sharing_entry(password, access, cx))
+                .when_some(panel.sharing_settings_notice, |group, notice| {
+                    group.child(self.text(notice, 12.0, palette.muted))
+                }))
+            .when(self.relay_available(), |body| {
+                body.child(self.relay_device_settings(cx))
+            })
+    }
+
+    fn update_relay_devices(&mut self, revoke: Option<String>, cx: &mut Context<Self>) {
+        if self.collaboration.relay_pending.is_some() {
+            return;
+        }
+        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+            return;
+        };
+        let request = node.relay_credentials(revoke);
+        self.collaboration.relay_pending = Some(cx.spawn(async move |this, cx| {
+            let devices = request
+                .await
+                .unwrap_or_else(|_| Err("无法读取异地设备".into()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.collaboration.relay_pending = None;
+                shell.collaboration.relay_devices = Some(devices);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn relay_device_settings(&self, cx: &Context<Self>) -> Div {
+        let busy = self.collaboration.relay_pending.is_some();
+        let refresh = if busy {
+            self.tr("正在更新…", "Updating…")
+        } else {
+            self.tr("查看异地设备", "View Remote Devices")
+        };
+        let mut group = self.divided_group().child(
+            self.dialog_button("easytier-list-devices", refresh, !busy, false)
+                .when(!busy, |button| {
+                    button.on_click(
+                        cx.listener(|shell, _, _, cx| shell.update_relay_devices(None, cx)),
+                    )
+                }),
+        );
+        if let Some(result) = self.collaboration.relay_devices.as_ref() {
+            match result {
+                Ok(devices) if devices.is_empty() => {
+                    group = group.child(self.text(
+                        self.tr("还没有授权异地设备。", "No devices have remote access."),
+                        12.0,
+                        self.palette.muted,
+                    ));
+                }
+                Ok(devices) => {
+                    group = group.children(devices.iter().map(|id| {
+                        let credential_id = id.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(self.text(
+                                id.get(..8).unwrap_or(id).to_owned(),
+                                12.0,
+                                self.palette.text,
+                            ))
+                            .child(
+                                self.dialog_button(
+                                    "easytier-revoke-device",
+                                    self.tr("撤销异地访问", "Revoke Remote Access"),
+                                    !busy,
+                                    false,
+                                )
+                                .id(gpui::SharedString::from(format!("easytier-revoke-{id}")))
+                                .when(!busy, |button| {
+                                    button.on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.update_relay_devices(Some(credential_id.clone()), cx)
+                                    }))
+                                }),
+                            )
+                    }));
+                }
+                Err(error) => {
+                    group = group.child(self.text(error.clone(), 12.0, self.palette.danger));
+                }
+            }
+        }
+        group
     }
 
     fn divided_group(&self) -> Div {
@@ -758,6 +854,7 @@ impl Shell {
                 self.collaboration.device_name_input = Some(input);
             }
             Modal::SharingPassword => {
+                self.collaboration.sharing_settings_notice = None;
                 self.collaboration.login_code_required = self
                     .collaboration
                     .local
@@ -1059,16 +1156,17 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn save_sharing_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(node) = self.node.as_ref().filter(|node| node.is_local()) else {
+    pub(super) fn save_sharing_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(node), Some((Modal::SharingPassword, scope))) = (
+            self.node.as_ref().filter(|node| node.is_local()),
+            self.collaboration.modal.as_ref(),
+        ) else {
             return;
         };
-        if !self.editing_sharing_password()
-            || self.collaboration.local_pending.is_some()
-            || !self.search.buffer.is_committed()
-        {
+        if self.collaboration.local_pending.is_some() || !self.search.buffer.is_committed() {
             return;
         }
+        let scope = scope.clone();
         let password = &self.search.buffer.text;
         if !password.is_empty()
             && (password.trim().is_empty()
@@ -1137,41 +1235,82 @@ impl Shell {
         );
         self.search.clear();
         self.collaboration.sharing_settings_result = None;
-        self.collaboration.local_pending = Some(cx.spawn(async move |this, cx| {
+        self.collaboration.local_pending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
-            let _ = this.update(cx, |shell, cx| {
-                shell.collaboration.local_pending = None;
-                shell.collaboration.sharing_settings_result = Some(result.and_then(|sharing| {
-                    let status = sharing.web_public_url.as_ref();
-                    if let Some(expected) = web_public_url.as_deref()
-                        && status.is_none_or(|status| status.configured != expected)
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.collaboration.local_pending = None;
+                    let result = result.and_then(|sharing| {
+                        shell.confirm_sharing_settings(
+                            sharing,
+                            web_public_url.as_deref(),
+                            login_code_required,
+                            password_changed,
+                        )
+                    });
+                    if shell.collaboration.modal.as_ref() == Some(&(Modal::SharingPassword, scope))
                     {
-                        return Err(shell.tr("节点未能确认公网域名，请刷新后核对。", "The node could not confirm the public domain. Refresh to check it.").into());
+                        match result {
+                            Ok(notice) => {
+                                shell.collaboration.sharing_settings_notice = Some(notice);
+                                shell.close_collaboration_modal(window, cx);
+                            }
+                            Err(error) => {
+                                shell.collaboration.sharing_settings_result = Some(Err(error));
+                            }
+                        }
                     }
-                    let restart = web_public_url.is_some() && status.is_some_and(|status| status.restart_required);
-                    if login_code_required.is_some() && sharing.login_code_required != login_code_required {
-                        return Err(shell.tr("节点未能确认验证码设置。", "The node could not confirm the verification setting.").into());
-                    }
-                    shell.collaboration.local = Some(sharing);
-                    if login_code_required.is_some() {
-                        shell.collaboration.authenticator_setup = None;
-                        shell.collaboration.enrollment_code = None;
-                        shell.collaboration.enrollment_expiry = None;
-                    }
-                    if login_code_required.is_some() && web_public_url.is_none() && !password_changed {
-                        return Ok(shell.tr("验证码设置已保存。", "Verification setting saved."));
-                    }
-                    Ok(match (password_changed, restart) {
-                        (true, true) => shell.tr("新密码已生效。域名将在本机节点重启后生效。", "The new password is active. The domain takes effect after the local node restarts."),
-                        (true, false) => shell.tr("新密码已生效。", "The new password is active."),
-                        (false, true) => shell.tr("域名已保存，将在本机节点重启后生效。", "The domain was saved and takes effect after the local node restarts."),
-                        (false, false) => shell.tr("域名已保存。", "The domain was saved."),
-                    })
-                }));
-                cx.notify();
+                    cx.notify();
+                });
             });
         }));
         cx.notify();
+    }
+
+    fn confirm_sharing_settings(
+        &mut self,
+        sharing: work_host::http::Sharing,
+        web_public_url: Option<&str>,
+        login_code_required: Option<bool>,
+        password_changed: bool,
+    ) -> Result<&'static str, String> {
+        let status = sharing.web_public_url.as_ref();
+        if let Some(expected) = web_public_url
+            && status.is_none_or(|status| status.configured != expected)
+        {
+            return Err(self
+                .tr(
+                    "节点未能确认公网域名，请刷新后核对。",
+                    "The node could not confirm the public domain. Refresh to check it.",
+                )
+                .into());
+        }
+        if login_code_required.is_some() && sharing.login_code_required != login_code_required {
+            return Err(self
+                .tr(
+                    "节点未能确认验证码设置。",
+                    "The node could not confirm the verification setting.",
+                )
+                .into());
+        }
+        let restart =
+            web_public_url.is_some() && status.is_some_and(|status| status.restart_required);
+        self.collaboration.local = Some(sharing);
+        if login_code_required.is_some() && web_public_url.is_none() && !password_changed {
+            return Ok(self.tr("验证码设置已保存。", "Verification setting saved."));
+        }
+        Ok(match (password_changed, restart) {
+            (true, true) => self.tr(
+                "新密码已生效。域名将在本机节点重启后生效。",
+                "The new password is active. The domain takes effect after the local node restarts.",
+            ),
+            (true, false) => self.tr("新密码已生效。", "The new password is active."),
+            (false, true) => self.tr(
+                "域名已保存，将在本机节点重启后生效。",
+                "The domain was saved and takes effect after the local node restarts.",
+            ),
+            (false, false) => self.tr("域名已保存。", "The domain was saved."),
+        })
     }
 
     fn login_code_change(&self) -> Option<bool> {
@@ -1374,7 +1513,7 @@ impl Shell {
                     can_save,
                     true,
                 )
-                .when(can_save, |button| button.tab_index(0).on_click(cx.listener(|shell, _, _, cx| shell.save_sharing_settings(cx))))
+                .when(can_save, |button| button.tab_index(0).on_click(cx.listener(|shell, _, window, cx| shell.save_sharing_settings(window, cx))))
             ))
     }
 

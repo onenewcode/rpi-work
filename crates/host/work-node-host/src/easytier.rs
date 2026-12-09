@@ -1,15 +1,17 @@
-//! App pairing metadata for the `EasyTier` instance owned by the `rpi-node` extension.
-use sha2::{Digest as _, Sha256};
+//! Control channel for the private EasyTier instance owned by `rpi-node`.
+use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
-use work_http_component::EasyTierProfile;
-use work_node_service::random_secret;
+
+const PROTOCOL: &str = "workrpi-easytier-credentials-v1";
 
 pub(crate) struct Tunnel {
     directory: PathBuf,
-    profile: EasyTierProfile,
+    storage: PathBuf,
+    port: u16,
 }
 
 impl Tunnel {
@@ -21,93 +23,95 @@ impl Tunnel {
         if !directory.is_absolute() || !directory.is_dir() {
             return Err("rpi-node 的 EasyTier 控制目录无效".into());
         }
-        let relay_address =
-            std::fs::read_to_string(directory.join("relay")).map_err(|error| error.to_string())?;
-        let relay = url::Url::parse(&relay_address).map_err(|_| "EasyTier 中继地址无效")?;
-        if !matches!(relay.scheme(), "tcp" | "udp")
-            || relay.host_str().is_none_or(str::is_empty)
-            || relay.port().is_none_or(|port| port == 0)
-            || !relay.username().is_empty()
-            || relay.password().is_some()
-            || !relay.path().is_empty()
-            || relay.query().is_some()
-            || relay.fragment().is_some()
-            || relay.as_str().len() > 512
+        if std::fs::read_to_string(directory.join("protocol"))
+            .as_deref()
+            .ok()
+            != Some(PROTOCOL)
         {
-            return Err("EasyTier 中继地址须使用 tcp:// 或 udp:// 并指定端口".into());
+            return Err("异地连接需要支持设备凭据的 rpi-node 版本".into());
         }
-        let secret = persistent_key(data)?;
-        let identity = format!("{:x}", Sha256::digest(secret.as_bytes()));
+        let storage = data.join("mobile-easytier-v2");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .recursive(true)
+            .create(&storage)
+            .map_err(|error| error.to_string())?;
+        let storage = storage.canonicalize().map_err(|error| error.to_string())?;
+        // Windows canonical paths may use the extended-length prefix. A path
+        // beneath the configured data directory works with both runtimes.
         Ok(Some(Self {
             directory,
-            profile: EasyTierProfile {
-                relay: relay_address,
-                network: format!("work-{}", &identity[..32]),
-                secret,
-                port,
-            },
+            storage,
+            port,
         }))
     }
 
     pub(crate) fn start(&self) -> Result<(), String> {
-        let path = self.directory.join("workrpi.json");
+        let path = self.directory.join("workrpi-secure.json");
         if path.is_file() {
             return Ok(());
         }
         let mut file =
             tempfile::NamedTempFile::new_in(&self.directory).map_err(|error| error.to_string())?;
-        serde_json::to_writer(file.as_file_mut(), &self.profile)
-            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(
+            file.as_file_mut(),
+            &json!({"storage": self.storage, "port": self.port}),
+        )
+        .map_err(|error| error.to_string())?;
         file.persist_noclobber(path)
             .map_err(|error| error.to_string())?;
         Ok(())
     }
 
-    pub(crate) fn profile(&self) -> EasyTierProfile {
-        self.profile.clone()
+    pub(crate) fn request(&self, request: &Value) -> Result<Value, String> {
+        const FAILED: &str = "EasyTier 设备凭据操作未完成";
+        if !self.directory.join("workrpi-secure.json").is_file() {
+            return Err("请先开启工作协同".into());
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("request-")
+            .tempdir_in(&self.directory)
+            .map_err(|_| FAILED)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory.path()).map_err(|_| FAILED)?;
+        serde_json::to_writer(file.as_file_mut(), request).map_err(|_| FAILED)?;
+        file.persist(directory.path().join("request.json"))
+            .map_err(|_| FAILED)?;
+        let response = directory.path().join("response.json");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::File::open(&response) {
+                Ok(file) => {
+                    let mut value: Value =
+                        serde_json::from_reader(file.take(8192)).map_err(|_| FAILED)?;
+                    // Preserve explicit JSON null for a successful revoke.
+                    return value
+                        .as_object_mut()
+                        .and_then(|object| object.remove("result"))
+                        .ok_or_else(|| FAILED.into());
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return Err(FAILED.into()),
+            }
+        }
     }
 
     pub(crate) fn stop(&self) {
-        let _ = std::fs::remove_file(self.directory.join("workrpi.json"));
+        let _ = std::fs::remove_file(self.directory.join("workrpi-secure.json"));
     }
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-fn persistent_key(data: &Path) -> Result<String, String> {
-    let path = data.join("mobile-easytier.key");
-    match std::fs::File::open(&path) {
-        Ok(file) => {
-            let mut key = String::new();
-            file.take(65)
-                .read_to_string(&mut key)
-                .map_err(|error| error.to_string())?;
-            if key.len() != 64
-                || !key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
-                return Err("EasyTier 本机密钥无效".into());
-            }
-            Ok(key)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let key = random_secret()?;
-            let mut file =
-                tempfile::NamedTempFile::new_in(data).map_err(|error| error.to_string())?;
-            file.write_all(key.as_bytes())
-                .map_err(|error| error.to_string())?;
-            file.as_file()
-                .sync_all()
-                .map_err(|error| error.to_string())?;
-            file.persist_noclobber(path)
-                .map_err(|error| error.to_string())?;
-            Ok(key)
-        }
-        Err(error) => Err(error.to_string()),
     }
 }

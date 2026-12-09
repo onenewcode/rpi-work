@@ -379,6 +379,14 @@ void work_browser_mount(void *raw, void *parent, double x, double y, double widt
     [browser updateButtons];
 }
 
+void work_browser_navigate(void *raw, const char *url) {
+    WorkBrowser *browser = (__bridge WorkBrowser *)raw;
+    NSString *address = [NSString stringWithUTF8String:url];
+    if (!address) return;
+    browser.address.stringValue = address;
+    [browser navigate:nil];
+}
+
 void work_browser_restore_focus(void *raw) {
     [(__bridge WorkBrowser *)raw restoreFocus];
 }

@@ -28,6 +28,7 @@ struct Dialog {
 pub(super) struct Form {
     pub(super) open: bool,
     dialog: Option<Dialog>,
+    settings_focus: FocusHandle,
     pub(super) credential: SearchInput,
     pub(super) reveal_credential: bool,
     remember_credential: bool,
@@ -49,6 +50,7 @@ impl Form {
         Self {
             open: false,
             dialog: None,
+            settings_focus: cx.focus_handle(),
             credential: SearchInput::new(cx),
             reveal_credential: false,
             remember_credential: false,
@@ -108,8 +110,46 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_settings_form();
         self.start_node_connection(target, window, cx);
+        if !self.node_client_ready() {
+            self.node_connection.settings_focus.focus(window);
+        }
+    }
+
+    pub(super) fn settings_node_connection_focus(&self) -> Option<&FocusHandle> {
+        (self.node_connection.open && !self.node_connection_dialog_open())
+            .then_some(&self.node_connection.settings_focus)
+    }
+
+    pub(super) fn settings_node_connection_modal(
+        &self,
+        viewport: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let scope = self.settings_node_connection_focus()?;
+        Some(self.settings_modal(
+            (
+                "settings-node-connection",
+                self.tr("连接节点", "Connect to Node"),
+            ),
+            scope,
+            viewport,
+            self.node_connection_form(cx),
+            Self::close_settings_node_connection,
+            cx,
+        ))
+    }
+
+    pub(super) fn close_settings_node_connection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_node_connection_focus().is_none() {
+            return false;
+        }
+        self.cancel_node_connection(window, cx);
+        true
     }
 
     pub(super) fn open_add_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -193,6 +233,7 @@ impl Shell {
         }
         self.show_node_connection(None, window, cx);
         self.node_connection.scanning = true;
+        self.node_connection.settings_focus.focus(window);
         let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -225,7 +266,7 @@ impl Shell {
                         Ok(Some(super::node_share::NodeCode::Authorization(address, code))) => {
                             shell.node_connection.target = Some((address, None));
                             shell.node_connection.authorization = Some(code);
-                            shell.focus_settings_title(window);
+                            shell.node_connection.settings_focus.focus(window);
                             cx.notify();
                             return;
                         }
@@ -431,9 +472,11 @@ impl Shell {
         let credential = (authorization.is_none() && !credential.is_empty()).then_some(credential);
         window.prevent_default();
         self.node_connection.notice = None;
-        if let Some(dialog) = &self.node_connection.dialog {
-            dialog.focus.focus(window);
-        }
+        self.node_connection
+            .dialog
+            .as_ref()
+            .map_or(&self.node_connection.settings_focus, |dialog| &dialog.focus)
+            .focus(window);
         let authenticating = credential.is_some();
         let using_authorization = authorization.is_some();
         let using_pinned_authorization = authorization

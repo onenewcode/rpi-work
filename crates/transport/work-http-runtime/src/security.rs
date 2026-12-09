@@ -481,13 +481,28 @@ fn issue_session(
     Ok(())
 }
 fn session_response(security: &Security, token: &str) -> Response {
+    session_response_with_relay(security, token, None)
+}
+
+fn session_response_with_relay(
+    security: &Security,
+    token: &str,
+    relay: Option<serde_json::Value>,
+) -> Response {
     let value = format!(
         "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}",
         security.cookie_name
     );
+    let mut body = json!({"required":true,"authenticated":true});
+    if let Some(relay) = relay {
+        body["easyTier"] = relay;
+    }
     (
-        [(header::SET_COOKIE, value)],
-        Json(json!({"required":true,"authenticated":true})),
+        [
+            (header::SET_COOKIE, value),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+        Json(body),
     )
         .into_response()
 }
@@ -511,22 +526,28 @@ pub async fn redeem_qr(
     axum::extract::Extension(access): axum::extract::Extension<Access>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let Some(ticket) = body
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get("ticket"))
-        .and_then(serde_json::Value::as_str)
-    else {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Redeem {
+        ticket: String,
+        #[serde(default)]
+        easy_tier: bool,
+    }
+    let Ok(body) = serde_json::from_value::<Redeem>(body) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
     let Ok(token) = crate::random_secret() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let mut sessions = state.security.sessions.lock().await;
-    match state.pairing.redeem(&state.sharing, access, ticket, || {
-        issue_session(&mut sessions, &token, access, Instant::now())
-    }) {
-        Ok(()) => session_response(&state.security, &token),
+    match state.pairing.redeem_with_relay(
+        &state.sharing,
+        access,
+        &body.ticket,
+        body.easy_tier,
+        || issue_session(&mut sessions, &token, access, Instant::now()),
+    ) {
+        Ok(((), relay)) => session_response_with_relay(&state.security, &token, relay),
         Err(StatusCode::FORBIDDEN) => sharing_disabled(),
         Err(status) => status.into_response(),
     }

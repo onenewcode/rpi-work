@@ -56,6 +56,36 @@ fn raw(s: &Store, name: &str) -> Value {
     document(read(s.root().unwrap(), name).unwrap().as_deref()).unwrap()
 }
 #[test]
+fn remembers_default_thinking_in_native_settings() {
+    let temp = tempdir();
+    let store = store(temp.path());
+    store.save_default_thinking("medium").unwrap();
+    assert_eq!(
+        raw(&store, "settings.json")["defaultThinkingLevel"],
+        "medium"
+    );
+
+    let path = store.root().unwrap().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{
+        // Native settings permit line comments.
+        "defaultThinkingLevel": "medium", "futureSetting": [true, "https://example.invalid"]
+    }"#,
+    )
+    .unwrap();
+    store.save_default_thinking("high").unwrap();
+    assert_eq!(
+        raw(&store, "settings.json"),
+        json!({"defaultThinkingLevel": "high", "futureSetting": [true, "https://example.invalid"]})
+    );
+
+    std::fs::write(&path, "{ malformed").unwrap();
+    assert!(store.save_default_thinking("low").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "{ malformed");
+}
+
+#[test]
 fn read_is_lazy_and_crud_is_native_single_file_cas() {
     let temp = tempdir();
     let s = store(temp.path());

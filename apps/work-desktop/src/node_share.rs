@@ -23,6 +23,7 @@ pub(super) struct Share {
     #[cfg(target_os = "macos")]
     background: Option<BackgroundEntry>,
     pending: Option<Task<()>>,
+    allow_relay: bool,
     ready: Option<(String, Qr)>,
     expiry: Option<Task<()>>,
     error: Option<String>,
@@ -43,6 +44,7 @@ impl Share {
             #[cfg(target_os = "macos")]
             background: None,
             pending: None,
+            allow_relay: false,
             ready: None,
             expiry: None,
             error: None,
@@ -154,7 +156,7 @@ fn parse_node_code(raw: &str, now: u64) -> Result<NodeCode, String> {
         (Some(1), Some("rpi-work-node-address"), Some(3)) => Ok(NodeCode::Address(address)),
         (Some(1), Some("rpi-work-node-auth"), Some(6))
         | (Some(2), Some("rpi-work-node-auth"), Some(7))
-        | (Some(3), Some("rpi-work-node-auth"), Some(8)) => {
+        | (Some(3 | 4), Some("rpi-work-node-auth"), Some(8)) => {
             let certificate_pin = if version != Some(1) {
                 if !address.starts_with("https://") {
                     return Err("授权二维码需要 HTTPS 节点地址。".into());
@@ -212,15 +214,22 @@ impl Qr {
         canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window, _| {
-                let max_side = bounds.size.width.min(bounds.size.height);
+                let scale = window.scale_factor();
                 let modules = code.0.size();
-                let module = (max_side / (modules + 8) as f32).floor();
-                let side = module * (modules + 8) as f32;
-                let origin = bounds.origin
-                    + point(
-                        (bounds.size.width - side) / 2.0,
-                        (bounds.size.height - side) / 2.0,
-                    );
+                let grid = (modules + 8) as f32;
+                let max_side = f32::from(bounds.size.width.min(bounds.size.height));
+                let module_pixels = (max_side * scale / grid).floor();
+                if module_pixels < 1.0 {
+                    return;
+                }
+                // Snap the grid to physical pixels, including at fractional display scales.
+                let module = px(module_pixels / scale);
+                let side = module * grid;
+                let snap = |position: Pixels| px((f32::from(position) * scale).round() / scale);
+                let origin = point(
+                    snap(bounds.origin.x + (bounds.size.width - side) / 2.0),
+                    snap(bounds.origin.y + (bounds.size.height - side) / 2.0),
+                );
                 window.paint_quad(fill(Bounds::new(origin, size(side, side)), gpui::white()));
                 for row in 0..modules {
                     for column in (0..modules).filter(|&column| code.0.get_module(column, row)) {
@@ -269,10 +278,9 @@ fn authorization_payload(
         "nodeId": grant.node_id,
         "certSha256": grant.cert_sha256,
     });
-    if let Some(easytier) = grant.easytier {
-        authorization["v"] = serde_json::json!(3);
-        authorization["easyTier"] =
-            serde_json::to_value(easytier).map_err(|error| error.to_string())?;
+    if grant.allow_relay {
+        authorization["v"] = serde_json::json!(4);
+        authorization["allowRelay"] = serde_json::json!(true);
     }
     Ok(work_viewmodel::qr::seal(&authorization.to_string()))
 }
@@ -366,6 +374,7 @@ impl Shell {
             share.background = None;
         }
         share.pending = None;
+        share.allow_relay = false;
         share.ready = None;
         share.expiry = None;
         share.error = None;
@@ -409,7 +418,8 @@ impl Shell {
             return;
         };
         let expected = expected.to_owned();
-        let issuance = node.issue_mobile_authorization(address.clone());
+        let issuance =
+            node.issue_mobile_authorization(address.clone(), self.node_share.allow_relay);
         self.node_share.error = None;
         self.node_share.pending = Some(cx.spawn(async move |this, cx| {
             let result = issuance
@@ -517,6 +527,16 @@ impl Shell {
                     13.0,
                     palette.muted,
                 )),
+            })
+            .when(!ready && !background && self.relay_available(), |dialog| {
+                dialog.child(self.setting_choice(
+                    "authorize-easytier-device",
+                    self.tr("允许被该设备发现", "Allow This Device to Discover This Computer"),
+                    share.allow_relay,
+                ).when(!busy, |choice| choice.on_click(cx.listener(|shell, _, _, cx| {
+                    shell.node_share.allow_relay = !shell.node_share.allow_relay;
+                    cx.notify();
+                }))))
             })
             .when_some(share.error.as_ref(), |dialog, error| {
                 dialog.child(self.text(error.clone(), 13.0, palette.danger))
@@ -849,7 +869,7 @@ mod tests {
             expires_at,
             node_id: node.into(),
             cert_sha256: "b".repeat(64),
-            easytier: None,
+            allow_relay: false,
         };
         let address = "https://work.example.invalid:13032";
         let payload = authorization_payload(address, "node-a", grant("node-a", 120), 60).unwrap();

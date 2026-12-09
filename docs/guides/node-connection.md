@@ -29,13 +29,8 @@ Work 节点保存项目、会话和历史。桌面端可以打开本机工作区
 
 ## 跨网连接
 
-如果部署版已配置 EasyTier 中继，Android App 使用同一个扫码授权在局域网和异地连接节点。新连接优先尝试节点的局域网地址。直连不可达时，App 启动内置 EasyTier 转发，仍校验原节点的 TLS 证书指纹，并沿用同一个登录和最近连接记录。
+Android 初次扫码时需要能直接访问节点的 App HTTPS 地址，通常在同一局域网完成。节点核验一次性票据后建立会话。如果部署版已启用 EasyTier，签发二维码时可勾选「允许被该设备发现」。扫码成功后，App 将独立的 EasyTier 凭据和登录记录一起保存在系统安全存储中，以便离开局域网后找到并连接这台电脑。以后打开「最近连接」会优先直连。直连不可达时，App 尝试通过 EasyTier 访问同一节点，并继续校验原节点的 TLS 证书指纹。
 
-中继由部署方配置。WorkrPi 桌面启动本机协同节点时默认启用 EasyTier 增强，可设置 `RPI_NODE_EASYTIER=0` 关闭。独立 `rpi-node` 默认关闭该增强，可用 `--node=service --node-easytier` 显式开启。启用 EasyTier SDK 的 `rpi-node` 原生扩展可设置 `RPI_NODE_EASYTIER_RELAY` 指向部署的 `tcp://主机:端口` 或 `udp://主机:端口`。Work 节点在允许 WorkrPi 连接时把 App TLS 转发配置交给扩展，由扩展通过 EasyTier 官方 FFI 动态库在进程内管理实例。Android 使用 App 内的用户态转发。
+每个 WorkrPi 节点使用独立的 EasyTier 私网，管理密钥由 `rpi-node` 保管。桌面「设置 → 工作协同 → 查看异地设备」可撤销单个凭据。凭据有效期为 30 天。升级后，旧版二维码和最近记录仍可用于局域网直连。恢复异地连接时，重新签发带异地授权的二维码并扫码。局域网附近发现和密码连接继续使用原有流程。
 
-## 复验
-
-- 使用 [Rust 工作区测试](../../tests/README.md) 验证 HTTP 共享、认证和实时协议。
-- 使用 [Flutter 移动端的真实节点协议验证](../../apps/work-mobile/README.md#真实节点协议验证) 检查二维码授权和会话连接。相机权限、局域网发现和系统安装行为需要对应平台实机。
-
-早期 Web／WebView 连接流程保留在 [历史连接指南](https://github.com/pi-rust/rpi-work/blob/2246984681e9185f04d7ac342f195f4b878b78c2/docs/guides/node-connection.md)。
+部署方需在 EasyTier 中继上显式启用 `--secure-mode true`，并安装支持设备凭据的 `rpi-node` 扩展。WorkrPi 桌面启动本机协同节点时默认启用 EasyTier，可设置 `RPI_NODE_EASYTIER=0` 关闭。独立 `rpi-node` 可用 `--node=service --node-easytier` 显式启用。`RPI_NODE_EASYTIER_RELAY` 指向部署的 `tcp://主机:端口` 或 `udp://主机:端口`。扩展通过 EasyTier FFI 管理私网及设备凭据，Android 使用 App 内的用户态转发。

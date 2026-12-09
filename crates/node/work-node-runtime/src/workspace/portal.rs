@@ -1,7 +1,7 @@
 //! Online discovery/acquisition only. The configured native executable verifies
 //! the prebuilt protocol in an isolated store; native management still owns install,
 //! in-use fences and receipts. No catalog-provided command is parsed or executed.
-use super::resources::{conflict, invalid, plain_directory};
+use super::resources::{conflict, digest, immutable, invalid, plain_directory};
 use super::{LocalError, LocalWorkspace, Path, PathBuf, WorkspaceError};
 use futures_util::StreamExt;
 mod download;
@@ -15,9 +15,10 @@ use work_downloads::{
     NetworkSettings, Url, append_path, official_cdn_asset, optional_url, required_url,
 };
 use work_node_api::api::{
-    NativeKind, NativeManagement, NativeResource, NativeScope, PortalApi, PortalCatalog,
-    PortalDownloadCancel, PortalInstall, PortalInstallReceipt, PortalOrigin, PortalPackage,
-    PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus, newer_resource_version,
+    NativeKind, NativeManagement, NativeReceipt, NativeResource, NativeScope, PortalApi,
+    PortalCatalog, PortalDownloadCancel, PortalInstall, PortalInstallReceipt, PortalOrigin,
+    PortalPackage, PortalQuery, ProviderExtensionInstall, ProviderExtensionStatus,
+    newer_resource_version,
 };
 
 const PROVIDER: &str = "rpi-provider";
@@ -69,6 +70,9 @@ fn validate_request(request: &PortalInstall) -> Result<(), WorkspaceError> {
         return Err(invalid(
             "expected exact package name, semantic version and HTTPS GitHub owner/repository",
         ));
+    }
+    if request.copy.is_some() && request.update.is_some() {
+        return Err(invalid("a portal copy requires an empty destination"));
     }
     if let Some(update) = &request.update
         && (update.reference.len() != 64
@@ -186,12 +190,66 @@ async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<
     serde_json::from_slice(&bytes).map_err(|_| unavailable("portal returned invalid metadata"))
 }
 
+fn copy_origin_path(data: &Path, facts: &Value) -> Option<PathBuf> {
+    for field in [
+        "path",
+        "source",
+        "recordedDigest",
+        "kind",
+        "name",
+        "scope",
+        "version",
+    ] {
+        facts[field].as_str()?;
+    }
+    let identity = serde_json::to_vec(
+        &[
+            "path",
+            "source",
+            "recordedDigest",
+            "kind",
+            "name",
+            "scope",
+            "version",
+        ]
+        .map(|field| &facts[field]),
+    )
+    .ok()?;
+    Some(
+        data.join("artifacts/portal-copies")
+            .join(format!("{}.json", digest(&identity))),
+    )
+}
+
+pub(super) fn record_copy_origin(
+    data: &Path,
+    receipt: &NativeReceipt,
+    origin: &PortalOrigin,
+) -> Result<(), WorkspaceError> {
+    let facts = &receipt.observation["data"]["resource"];
+    let path = copy_origin_path(data, facts)
+        .ok_or_else(|| conflict("copied resource receipt is missing its provenance identity"))?;
+    let bytes = serde_json::to_vec(origin).map_err(LocalError::from)?;
+    immutable(&path, &bytes)
+}
+
 pub(super) fn installed_portal_origin(
     data: &Path,
     resource: &NativeResource,
 ) -> Option<PortalOrigin> {
     if resource.facts["ownership"] != "resource" || resource.facts["installed"] != true {
         return None;
+    }
+    if let Some(path) = copy_origin_path(data, &resource.facts)
+        && path
+            .parent()
+            .is_some_and(|parent| plain_directory(parent, false).is_ok())
+        && let Ok(value) = read_json(&path)
+        && let Ok(origin) = serde_json::from_value::<PortalOrigin>(value)
+        && origin.installed_kind() == resource.kind
+        && repository(&origin.repository).is_some()
+    {
+        return Some(origin);
     }
     let root = data.join("artifacts/portal");
     let source = Path::new(resource.facts["source"].as_str()?)
@@ -234,6 +292,17 @@ pub(super) fn matches_portal_update(request: &PortalInstall, resource: &NativeRe
             && resource.facts["version"] == update.version
             && resource.facts["portal"] == serde_json::json!(origin)
     })
+}
+
+pub(super) fn matches_portal_copy(request: &PortalInstall, resource: &NativeResource) -> bool {
+    let origin = PortalOrigin {
+        kind: request.kind.unwrap_or(NativeKind::Extension),
+        repository: request.repository.clone(),
+    };
+    resource.kind == origin.installed_kind()
+        && resource.copy_name() == Some(request.name.as_str())
+        && resource.facts["version"] == request.version
+        && resource.facts["portal"] == serde_json::json!(origin)
 }
 
 /// Fixed argv, same binary as the node host, no shell/build/force flags. HOME and
@@ -628,6 +697,26 @@ impl LocalWorkspace {
             }
             None => return Err(invalid("node-only installation requires global scope")),
         }
+        if let Some(source) = request.copy.clone() {
+            let _serial = tokio::select! {
+                biased;
+                () = cancelled(download) => return Ok(None),
+                lock = self.inner.portal_install.lock() => lock,
+            };
+            if download.is_some_and(|download| !download.begin_install()) {
+                return Ok(None);
+            }
+            let provenance = serde_json::json!({"copiedFrom": source});
+            let operation = NativeManagement::Copy {
+                source,
+                scope: request.scope,
+                trusted: true,
+            };
+            let native = self
+                .manage_resource_at(project, operation, true, Some(request))
+                .await?;
+            return Ok(Some(PortalInstallReceipt { native, provenance }));
+        }
         let kind = request.kind.unwrap_or(NativeKind::Extension);
         let catalog = match kind {
             NativeKind::Package => "package",
@@ -720,11 +809,12 @@ impl LocalWorkspace {
                 trusted: true,
             },
         };
+        // The native scope lease is shared by packages, skills and extensions.
         let native = self
             .manage_resource_at(
                 project,
                 operation,
-                installed_kind == NativeKind::Extension,
+                true,
                 request.update.is_some().then_some(request),
             )
             .await?;
@@ -784,6 +874,7 @@ impl LocalWorkspace {
             kind: Some(NativeKind::Extension),
             trusted: true,
             update: None,
+            copy: None,
         };
         validate_request(&request)?;
         let (stage, source, provenance) = self
@@ -959,6 +1050,7 @@ mod tests {
             kind: None,
             trusted: true,
             update: None,
+            copy: None,
         }
     }
     #[test]

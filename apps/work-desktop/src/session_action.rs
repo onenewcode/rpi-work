@@ -443,7 +443,7 @@ impl Shell {
                             shell.start_control(session, Action::Abort, cx);
                         } else if shell.session == session {
                             shell.focus_composer(window);
-                            shell.send(cx);
+                            shell.send(window, cx);
                         }
                     }))
             });
@@ -451,6 +451,8 @@ impl Shell {
             self.tr("正在停止…", "Stopping…")
         } else if stop {
             self.tr("停止运行（Esc）", "Stop Run (Esc)")
+        } else if self.pending_text_question().is_some() {
+            self.tr("回答问题", "Answer Question")
         } else {
             self.tr("发送", "Send")
         };

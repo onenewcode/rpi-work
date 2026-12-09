@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 pub struct SessionSlashCommands {
     pub commands: Vec<SlashCommand>,
     pub incomplete: bool,
+    /// The skills were read from the live session instead of a node catalog.
+    #[serde(default)]
+    pub skills_complete: bool,
+    /// Project and global skill names that the session has not reported as loaded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_suggestions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

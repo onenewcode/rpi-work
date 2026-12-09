@@ -693,6 +693,36 @@ impl Node {
         })
     }
 
+    pub(super) fn relay_credentials(
+        &self,
+        revoke: Option<String>,
+    ) -> JoinHandle<Result<Vec<String>, String>> {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            let result = work_viewmodel::config_requests::bounded(
+                "管理 EasyTier 异地设备",
+                client.component_capability(
+                    "node.easytier.credentials",
+                    serde_json::json!({"revoke": revoke}),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let devices = result
+                .as_array()
+                .ok_or("本机节点返回了无效的 EasyTier 设备列表")?;
+            devices
+                .iter()
+                .map(|device| {
+                    device["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "本机节点返回了无效的 EasyTier 设备标识".into())
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn discover_nearby() -> Result<Vec<work_host::node_client::DiscoveredNode>, String> {
         Self::runtime()?.block_on(work_host::node_client::discover())
     }
@@ -700,6 +730,7 @@ impl Node {
     pub(super) fn issue_mobile_authorization(
         &self,
         address: String,
+        allow_relay: bool,
     ) -> JoinHandle<Result<work_host::http::MobileAuthorization, String>> {
         let client = self.client.clone();
         self.runtime.spawn(async move {
@@ -710,7 +741,11 @@ impl Node {
                 "签发本机 App 授权",
                 client.component_capability(
                     "node.sharing.authorize-app",
-                    serde_json::json!({ "address": address }),
+                    if allow_relay {
+                        serde_json::json!({ "address": address, "allowRelay": true })
+                    } else {
+                        serde_json::json!({ "address": address })
+                    },
                 ),
             )
             .await
@@ -856,16 +891,19 @@ impl Node {
         client: WorkspaceClient,
         project: Option<String>,
         request: work_core::api::PortalInstall,
+        download: String,
         checking: oneshot::Sender<()>,
     ) -> JoinHandle<(
-        Result<work_core::api::PortalInstallReceipt, ClientError>,
+        Result<Option<work_core::api::PortalInstallReceipt>, ClientError>,
         Option<work_core::api::NativeCatalog>,
     )> {
         self.runtime.spawn(async move {
-            let receipt = match project.as_deref() {
-                Some(project) => client.portal_install(project, request).await,
-                None => client.portal_install_global(request).await,
-            };
+            let receipt = client
+                .portal_install_cancellable(project.as_deref(), request, &download)
+                .await;
+            if matches!(receipt, Ok(None)) {
+                return (receipt, None);
+            }
             let _ = checking.send(());
             let observed = work_viewmodel::config_requests::bounded("回读资源目录", async {
                 match project.as_deref() {
@@ -876,6 +914,20 @@ impl Node {
             .await
             .ok();
             (receipt, observed)
+        })
+    }
+
+    pub(super) fn cancel_portal_download(
+        &self,
+        client: WorkspaceClient,
+        download: String,
+    ) -> JoinHandle<Result<work_core::api::PortalDownloadCancel, ClientError>> {
+        self.runtime.spawn(async move {
+            work_viewmodel::config_requests::bounded(
+                "取消资源下载",
+                client.cancel_portal_download(&download),
+            )
+            .await
         })
     }
 
@@ -903,7 +955,8 @@ impl Node {
     ) -> JoinHandle<ResourceManagement> {
         use work_viewmodel::config_requests::bounded;
         self.runtime.spawn(async move {
-            let receipt = bounded("提交资源操作", client.native_manage(&project, request)).await;
+            // Resource writes can wait behind another mutation on the node.
+            let receipt = client.native_manage(&project, request).await;
             let _ = checking.send(());
             let observed = bounded("回读资源目录", client.native_catalog(&project))
                 .await

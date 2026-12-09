@@ -172,6 +172,7 @@ struct Inner {
     portal_install: tokio::sync::Mutex<()>,
     portal_downloads: portal::Downloads,
     providers: providers::Store,
+    thinking_preference: tokio::sync::Mutex<()>,
     remote_operations: operations::RemoteOperations,
     components: work_component_api::host::Host,
 }
@@ -367,6 +368,7 @@ impl LocalWorkspace {
                     portal_install: tokio::sync::Mutex::new(()),
                     portal_downloads: portal::Downloads::default(),
                     providers: providers::Store::new()?,
+                    thinking_preference: tokio::sync::Mutex::new(()),
                     remote_operations: operations::RemoteOperations::new().map_err(|_| {
                         LocalError::Initialization("remote operation entropy unavailable".into())
                     })?,
@@ -1381,8 +1383,10 @@ impl LocalWorkspace {
                 "images alias is unsupported; use contentBlocks".into(),
             )));
         }
-        let command: rpi_extcore::protocol::ApiCommand =
+        let mut command: rpi_extcore::protocol::ApiCommand =
             local(serde_json::from_value(payload.clone()).map_err(LocalError::from))?;
+        let remember_thinking = command.kind == "set_thinking_level"
+            && command.payload.remove("rememberDefault") == Some(Value::Bool(true));
         if !command_allowlist::allowed_commands().any(|allowed| allowed == command.kind) {
             return Err(WorkspaceError::Local(LocalError::Unsupported(command.kind)));
         }
@@ -1448,7 +1452,35 @@ impl LocalWorkspace {
             })?;
             return local(serde_json::from_value(response).map_err(LocalError::from));
         }
-        decode(service::command(&service, session_id.into(), command).await)
+        if !remember_thinking {
+            return decode(service::command(&service, session_id.into(), command).await);
+        }
+        let _preference = self.inner.thinking_preference.lock().await;
+        let level = command
+            .payload
+            .get("level")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (kind, mut response) = service::command(&service, session_id.into(), command).await;
+        if kind == ReplyKind::Success && response["success"] == true {
+            let confirmed = response["data"]["thinkingLevel"].as_str();
+            let error = match confirmed.zip(level.as_deref()) {
+                Some((actual, requested)) if actual == requested => self
+                    .inner
+                    .providers
+                    .save_default_thinking(actual)
+                    .err()
+                    .map(|error| error.to_string()),
+                _ => Some("native response did not confirm the requested level".into()),
+            };
+            if let Some(error) = error {
+                response["success"] = json!(false);
+                response["error"] = json!(format!(
+                    "Could not save the default thinking level: {error}"
+                ));
+            }
+        }
+        decode((kind, response))
     }
     pub async fn command_data<T: for<'de> Deserialize<'de>>(
         &self,

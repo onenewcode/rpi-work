@@ -4,30 +4,38 @@ use gpui::{Context, Div, FontWeight, Stateful, Window, div, point, prelude::*, p
 use rpi_extcore::reply::ReplyKind;
 use work_client::{ClientError, LocalError};
 use work_core::api::{
-    NativeCatalog, NativeKind, NativeManagement, NativeReceipt, NativeResource,
+    NativeCatalog, NativeCopySource, NativeKind, NativeManagement, NativeReceipt, NativeResource,
     NativeResourceReferences, NativeResourceUsage, NativeScope,
 };
 
 use super::{ResourceTab, Shell};
 use crate::shell::InstallFeedback;
 
+const MAX_RESOURCE_OPERATIONS: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Activity {
-    pending: Option<(Target, gpui::Task<()>)>,
-    checking: bool,
-    notice: Option<(Target, Outcome)>,
+    next_operation: u64,
+    pending: Vec<PendingInstall>,
+    notices: Vec<(u64, Target, Outcome)>,
     uncertain: Vec<Target>,
+}
+
+struct PendingInstall {
+    id: u64,
+    target: Target,
+    checking: bool,
+    _task: gpui::Task<()>,
 }
 
 impl Activity {
     fn reconcile(&mut self, project: &Project, catalog: &NativeCatalog) {
         let visible = |target: &Target| target.visible_from(project) && target.changed_in(catalog);
         self.uncertain.retain(|target| !visible(target));
-        if let Some((target, outcome)) = &mut self.notice
-            && *outcome == Outcome::Unconfirmed
-            && visible(target)
-        {
-            *outcome = Outcome::Visible;
+        for (_, target, outcome) in &mut self.notices {
+            if *outcome == Outcome::Unconfirmed && visible(target) {
+                *outcome = Outcome::Visible;
+            }
         }
     }
 }
@@ -52,6 +60,7 @@ struct Target {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Install,
+    Copy,
     Update,
     Reinstall,
     Remove,
@@ -61,6 +70,7 @@ impl Action {
     fn label(self, kind: NativeKind) -> &'static str {
         match self {
             Self::Install => install_label(kind),
+            Self::Copy => "复制到",
             Self::Update => "更新",
             Self::Reinstall => "重装",
             Self::Remove => "卸载",
@@ -70,6 +80,7 @@ impl Action {
     fn verb(self) -> &'static str {
         match self {
             Self::Install => "安装",
+            Self::Copy => "复制",
             Self::Update => "更新",
             Self::Reinstall => "重装",
             Self::Remove => "卸载",
@@ -79,6 +90,7 @@ impl Action {
     fn confirm(self) -> &'static str {
         match self {
             Self::Install => "信任并安装",
+            Self::Copy => "确认复制",
             Self::Update => "信任并更新",
             Self::Reinstall => "信任并重装",
             Self::Remove => "确认卸载",
@@ -87,11 +99,15 @@ impl Action {
 
     fn receipt_name(self) -> &'static str {
         match self {
-            Self::Install => "install",
+            Self::Install | Self::Copy => "install",
             Self::Update => "update",
             Self::Reinstall => "reinstall",
             Self::Remove => "remove",
         }
+    }
+
+    fn edits_source(self) -> bool {
+        matches!(self, Self::Install | Self::Update | Self::Reinstall)
     }
 }
 
@@ -158,7 +174,7 @@ impl Target {
         let outcome = data["outcome"].as_str();
         match self.action {
             Action::Remove => return outcome == Some("removed") && self.changed_in(catalog),
-            Action::Install if outcome != Some("installed") => return false,
+            Action::Install | Action::Copy if outcome != Some("installed") => return false,
             Action::Update | Action::Reinstall
                 if !matches!(outcome, Some("replaced" | "unchanged")) =>
             {
@@ -257,7 +273,7 @@ pub(super) struct Form {
     field: Field,
     query: String,
     error: Option<&'static str>,
-    submitted: Option<gpui::FocusHandle>,
+    submitted: Option<(gpui::FocusHandle, u64)>,
     references: Option<ReferenceCheck>,
 }
 
@@ -311,7 +327,7 @@ impl Shell {
         self.resource_settings
             .install_form
             .as_ref()
-            .filter(|form| form.submitted.is_none())
+            .filter(|form| form.submitted.is_none() && form.action.edits_source())
             .map(|form| form.field.label())
     }
 
@@ -323,7 +339,7 @@ impl Shell {
         let Some(form) = self.resource_settings.install_form.as_ref() else {
             return;
         };
-        if form.action == Action::Remove || form.submitted.is_some() {
+        if !form.action.edits_source() || form.submitted.is_some() {
             return;
         }
         match form.field {
@@ -424,6 +440,19 @@ impl Shell {
         let Some(project) = self.resource_project() else {
             return;
         };
+        let (scope, name) = if action == Action::Copy {
+            let Some(name) = resource.copy_name() else {
+                return;
+            };
+            let scope = match resource.scope {
+                NativeScope::Project => NativeScope::Global,
+                NativeScope::Global => NativeScope::Project,
+            };
+            self.begin_resource_copy_destination(scope, window, cx);
+            (scope, name.to_owned())
+        } else {
+            (resource.scope, resource.name.clone())
+        };
         let fields = ["source", "version"].map(|field| {
             resource.facts[field]
                 .as_str()
@@ -433,14 +462,16 @@ impl Shell {
         self.resource_search.focus.focus(window);
         let query = self.resource_search.buffer.text.clone();
         self.resource_search.clear();
-        self.resource_search.buffer.replace(None, &fields[0]);
-        self.resource_search.buffer.select_all();
+        if action.edits_source() {
+            self.resource_search.buffer.replace(None, &fields[0]);
+            self.resource_search.buffer.select_all();
+        }
         self.resource_settings.install_form = Some(Form {
             project: Some(project),
             kind: resource.kind,
-            scope: resource.scope,
+            scope,
             action,
-            values: [resource.name.clone(), fields[0].clone(), fields[1].clone()],
+            values: [name, fields[0].clone(), fields[1].clone()],
             previous: Some(resource),
             field: Field::Source,
             query,
@@ -512,10 +543,26 @@ impl Shell {
     fn can_change_resource(&self, resource: &NativeResource, action: Action) -> bool {
         self.resource_tab.and_then(ResourceTab::kind) == Some(resource.kind)
             && self.resource_settings.install_form.is_none()
-            && !self.resource_install_in_progress()
+            && self.resource_install_capacity()
+            && !self.resource_project().is_some_and(|project| {
+                self.resource_settings.install.pending.iter().any(|job| {
+                    job.target.visible_from(&project)
+                        && job.target.scope == resource.scope
+                        && job.target.kind == resource.kind
+                        && job.target.name.eq_ignore_ascii_case(&resource.name)
+                })
+            })
             && resource.facts["installed"] == true
-            && (resource.facts["ownership"] == "resource"
-                || (action == Action::Remove && uninstall_package(resource).is_some()))
+            && match action {
+                Action::Copy => {
+                    resource.facts["copySupported"] == true && resource.copy_name().is_some()
+                }
+                Action::Remove => {
+                    resource.facts["ownership"] == "resource"
+                        || uninstall_package(resource).is_some()
+                }
+                _ => resource.facts["ownership"] == "resource",
+            }
             && matches!(&self.resource_settings.catalog, Some(Ok(catalog)) if catalog.protects_saved_references)
     }
 
@@ -541,13 +588,18 @@ impl Shell {
         show_remove: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let actions = [Action::Update, Action::Reinstall, Action::Remove]
-            .into_iter()
-            .filter(|&action| show_remove || action != Action::Remove)
-            .filter(|&action| self.can_change_resource(resource, action))
-            .filter(|&action| {
-                action != Action::Update || self.resource_update_offer(resource).is_none()
-            });
+        let actions = [
+            Action::Copy,
+            Action::Update,
+            Action::Reinstall,
+            Action::Remove,
+        ]
+        .into_iter()
+        .filter(|&action| show_remove || action != Action::Remove)
+        .filter(|&action| self.can_change_resource(resource, action))
+        .filter(|&action| {
+            action != Action::Update || self.resource_update_offer(resource).is_none()
+        });
         (actions.clone().next().is_some()).then(|| {
             div()
                 .flex()
@@ -588,20 +640,32 @@ impl Shell {
     }
 
     pub(super) fn resource_install_in_progress(&self) -> bool {
-        self.resource_settings.install.pending.is_some()
-            || self.portal_install_pending()
-            || self.plugin_install_pending()
+        !self.resource_settings.install.pending.is_empty() || self.plugin_install_pending()
+    }
+
+    pub(super) fn resource_install_pending_on(&self, node: &str) -> bool {
+        self.resource_settings
+            .install
+            .pending
+            .iter()
+            .any(|job| job.target.project.node == node)
+            || self.portal_install_pending_on(node)
+            || (node == "local" && self.plugin_install_pending())
+    }
+
+    fn resource_install_capacity(&self) -> bool {
+        self.resource_settings.install.pending.len() < MAX_RESOURCE_OPERATIONS
     }
 
     fn can_install_resource(&self) -> bool {
         self.node.is_some()
             && (self.resource_settings.configuration_form.is_none()
                 || matches!(self.resource_settings.catalog, Some(Ok(_))))
-            && !self.resource_install_in_progress()
+            && self.resource_install_capacity()
     }
 
     fn submit_resource_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.resource_install_in_progress() || !self.resource_search.buffer.is_committed() {
+        if !self.resource_install_capacity() || !self.resource_search.buffer.is_committed() {
             return;
         }
         let current = self.resource_project();
@@ -614,7 +678,30 @@ impl Shell {
         if form.submitted.is_some() || !form.has_uninstall_clearance() {
             return;
         }
-        let (project, client, catalog, destination) = if let Some(picker) = &panel.destination {
+        let copying = form.action == Action::Copy;
+        let (project, client, catalog, destination) = if copying {
+            let (Some(origin), Some(target)) = (
+                form.project.as_ref(),
+                panel
+                    .destination
+                    .as_ref()
+                    .and_then(|picker| picker.portal_target(form.scope)),
+            ) else {
+                return;
+            };
+            if target.node != origin.node {
+                return;
+            }
+            (
+                Project {
+                    node: origin.node.clone(),
+                    id: target.project.unwrap_or(&origin.id).to_owned(),
+                },
+                target.client.clone(),
+                target.catalog,
+                Some(target.label),
+            )
+        } else if let Some(picker) = &panel.destination {
             let Some(target) = picker.selected() else {
                 return;
             };
@@ -636,7 +723,9 @@ impl Shell {
             }
             (project, node.resource_client(), catalog, None)
         };
-        form.values[form.field.index()] = self.resource_search.buffer.text.clone();
+        if form.action.edits_source() {
+            form.values[form.field.index()] = self.resource_search.buffer.text.clone();
+        }
         let [name, source, version] = form.values.each_ref().map(|value| value.trim());
         let target = Target {
             project: project.clone(),
@@ -644,11 +733,24 @@ impl Shell {
             kind: form.kind,
             name: name.to_owned(),
             action: form.action,
-            previous: form.previous.clone(),
+            previous: if copying { None } else { form.previous.clone() },
             destination,
         };
-        form.error = if form.action == Action::Install && target.catalog_entry(catalog).is_some() {
-            Some("该范围已有同名资源，请更换名称或范围。")
+        form.error = if panel
+            .install
+            .pending
+            .iter()
+            .any(|job| job.target.same_slot(&target))
+        {
+            Some("这项资源已有正在进行的操作。")
+        } else if matches!(form.action, Action::Install | Action::Copy)
+            && target.catalog_entry(catalog).is_some()
+        {
+            Some(if copying {
+                "目标位置已有同名资源，请选择其他位置。"
+            } else {
+                "该范围已有同名资源，请更换名称或范围。"
+            })
         } else if panel
             .install
             .uncertain
@@ -656,7 +758,7 @@ impl Shell {
             .any(|prior| prior.same_slot(&target))
         {
             Some("此资源的上次操作仍待节点确认，请返回目录刷新。")
-        } else if form.previous.as_ref().is_some_and(|previous| {
+        } else if target.previous.as_ref().is_some_and(|previous| {
             !catalog.protects_saved_references
                 || !catalog.resources.iter().any(|entry| {
                     entry.reference == previous.reference
@@ -668,7 +770,7 @@ impl Shell {
             Some("节点目录已更新，请返回目录重新打开资源。")
         } else if form.action == Action::Install && !valid_install_name(name) {
             Some("名称须以 ASCII 字母或数字开头，可使用点、下划线和连字符，最多 96 字符。")
-        } else if form.action != Action::Remove
+        } else if form.action.edits_source()
             && (source.is_empty()
                 || source.chars().any(char::is_control)
                 || version.chars().any(char::is_control))
@@ -700,6 +802,19 @@ impl Shell {
                 version,
                 trusted: true,
             },
+            Action::Copy => {
+                let (Some(previous), Some(origin)) = (&form.previous, &form.project) else {
+                    return;
+                };
+                NativeManagement::Copy {
+                    source: NativeCopySource {
+                        project: Some(origin.id.clone()),
+                        reference: previous.reference.clone(),
+                    },
+                    scope: target.scope,
+                    trusted: true,
+                }
+            }
             Action::Update => NativeManagement::Update {
                 reference,
                 source,
@@ -714,38 +829,56 @@ impl Shell {
             },
             Action::Remove => NativeManagement::Remove { reference },
         };
+        let operation = panel.install.next_operation;
+        panel.install.next_operation += 1;
         let (checking, phase) = tokio::sync::oneshot::channel();
         let write = node.manage_native_resource(client, project.id, request, checking);
-        if matches!(form.action, Action::Install | Action::Remove) {
+        if matches!(form.action, Action::Install | Action::Copy | Action::Remove) {
             let back = cx.focus_handle();
             back.focus(window);
-            form.submitted = Some(back);
+            form.submitted = Some((back, operation));
             panel.destination = None;
             panel.scroll.set_offset(point(px(0.0), px(0.0)));
         } else {
             self.cancel_resource_install(window, cx);
         }
-        self.resource_settings.install.notice = None;
-        self.resource_settings.install.checking = false;
+        self.resource_settings
+            .install
+            .notices
+            .retain(|(_, prior, _)| !prior.same_slot(&target));
         let pending_target = target.clone();
         let task = cx.spawn(async move |this, cx| {
             if phase.await.is_ok() {
                 let _ = this.update(cx, |shell, cx| {
-                    shell.resource_settings.install.checking = true;
-                    cx.notify();
+                    if let Some(job) = shell
+                        .resource_settings
+                        .install
+                        .pending
+                        .iter_mut()
+                        .find(|job| job.id == operation)
+                    {
+                        job.checking = true;
+                        cx.notify();
+                    }
                 });
             }
             let result = write.await.ok();
             let _ = this.update(cx, |shell, cx| {
-                shell.finish_resource_install(target, result, cx)
+                shell.finish_resource_install(operation, target, result, cx)
             });
         });
-        self.resource_settings.install.pending = Some((pending_target, task));
+        self.resource_settings.install.pending.push(PendingInstall {
+            id: operation,
+            target: pending_target,
+            checking: false,
+            _task: task,
+        });
         cx.notify();
     }
 
     fn finish_resource_install(
         &mut self,
+        operation: u64,
         target: Target,
         result: Option<crate::data::ResourceManagement>,
         cx: &mut Context<Self>,
@@ -784,51 +917,36 @@ impl Shell {
             && receipt
                 .and_then(|receipt| receipt.as_ref().ok())
                 .is_some_and(|receipt| self.resource_receipt_released_session(receipt));
-        let same_project = current.as_ref() == Some(&target.project);
         let visible = current
             .as_ref()
             .is_some_and(|project| target.visible_from(project));
-        self.resource_settings.install.pending = None;
-        // A concurrent refresh might have captured the catalog before the write.
-        if same_project {
-            self.resource_settings.pending = None;
-            self.resource_settings.detail = None;
-            self.accept_resource_catalog(result.and_then(|result| result.observed).ok_or(()));
-        } else if visible
-            && (self.resource_settings.catalog.is_some()
-                || self.resource_settings.pending.is_some())
-        {
-            self.resource_settings.pending = None;
-            self.read_resource_catalog(cx);
-        }
-        // A missing receipt remains unconfirmed until the next explicit catalog read.
         let activity = &mut self.resource_settings.install;
+        activity.pending.retain(|job| job.id != operation);
         if outcome == Outcome::Unconfirmed {
             activity.uncertain.push(target.clone());
         }
-        let retry_uninstall = outcome == Outcome::Referenced
-            && target.action == Action::Remove
-            && self
-                .resource_settings
-                .install_form
-                .as_ref()
-                .is_some_and(|form| {
-                    form.action == Action::Remove
-                        && form.submitted.is_some()
-                        && form.project.as_ref() == Some(&target.project)
-                        && form
-                            .previous
-                            .as_ref()
-                            .zip(target.previous.as_ref())
-                            .is_some_and(|(current, requested)| {
-                                current.reference == requested.reference
-                            })
-                });
-        activity.notice = Some((target, outcome));
+        activity.notices.push((operation, target, outcome));
+        if activity.notices.len() > MAX_RESOURCE_OPERATIONS {
+            activity.notices.remove(0);
+        }
+        if visible
+            && (self.resource_tab.is_some() || self.resource_settings.configuration_form.is_some())
+        {
+            // The receipt snapshot can predate another finished write. Refresh the visible scope.
+            self.resource_settings.pending = None;
+            self.read_resource_catalog(cx);
+        }
         if rebind {
             self.rebind_session(cx);
         }
-        if retry_uninstall && let Some(form) = self.resource_settings.install_form.as_mut() {
+        if outcome == Outcome::Referenced
+            && let Some(form) = self.resource_settings.install_form.as_mut()
+            && form.action == Action::Remove
+            && form
+                .submitted
+                .as_ref()
+                .is_some_and(|(_, id)| *id == operation)
+        {
             form.submitted = None;
             form.error = Some("资源引用已变化，请重新核对后再卸载。");
             self.refresh_uninstall_references(cx);
@@ -860,58 +978,88 @@ impl Shell {
 
     pub(super) fn resource_install_notice(&self, kind: Option<NativeKind>) -> Option<Div> {
         let project = self.resource_project();
-        let visible = |target: &Target| {
-            target.destination.is_some()
-                || project
-                    .as_ref()
-                    .is_some_and(|project| target.visible_from(project))
-        };
+        self.resource_install_notices(|_, target| {
+            Some(target.kind) == kind
+                && (target.destination.is_some()
+                    || project
+                        .as_ref()
+                        .is_some_and(|project| target.visible_from(project)))
+        })
+    }
+
+    fn resource_install_notices(&self, matches: impl Fn(u64, &Target) -> bool) -> Option<Div> {
         let activity = &self.resource_settings.install;
-        let (target, message, feedback) = if let Some((target, _)) = &activity.pending
-            && visible(target)
-        {
-            let stage = if activity.checking {
-                "正在核对节点目录".to_owned()
-            } else {
-                format!("正在{}", target.action.verb())
-            };
-            (
-                target,
-                format!(
-                    "{stage} · {}",
-                    target.uninstall_package().unwrap_or(&target.name)
-                ),
-                InstallFeedback::Working,
-            )
-        } else {
-            let (target, outcome) = activity.notice.as_ref()?;
-            if !visible(target) || Some(target.kind) != kind {
-                return None;
-            }
-            (target, outcome.message(target), outcome.feedback())
-        };
-        let message = match &target.destination {
-            Some(destination) => format!("{message}\n{destination}"),
-            None => message,
-        };
+        let pending = activity
+            .pending
+            .iter()
+            .filter(|job| matches(job.id, &job.target));
+        let notice = activity
+            .notices
+            .iter()
+            .rev()
+            .find(|(id, target, _)| matches(*id, target));
+        if pending.clone().next().is_none() && notice.is_none() {
+            return None;
+        }
         Some(
-            if target.action == Action::Install {
-                self.resource_install_progress(
-                    "native-install-status",
-                    message,
-                    feedback,
-                    activity.checking,
-                )
-            } else {
-                self.install_feedback("native-install-status", message, feedback)
-            }
-            .mb_3(),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .mb_3()
+                .children(pending.map(|job| {
+                    let stage = if job.checking {
+                        "正在核对节点目录".to_owned()
+                    } else {
+                        format!("正在{}", job.target.action.verb())
+                    };
+                    self.resource_install_feedback(
+                        job.id,
+                        &job.target,
+                        format!(
+                            "{stage} · {}",
+                            job.target.uninstall_package().unwrap_or(&job.target.name)
+                        ),
+                        InstallFeedback::Working,
+                        job.checking,
+                    )
+                }))
+                .children(notice.map(|(id, target, outcome)| {
+                    self.resource_install_feedback(
+                        *id,
+                        target,
+                        outcome.message(target),
+                        outcome.feedback(),
+                        false,
+                    )
+                })),
         )
+    }
+
+    fn resource_install_feedback(
+        &self,
+        id: u64,
+        target: &Target,
+        message: String,
+        feedback: InstallFeedback,
+        checking: bool,
+    ) -> Stateful<Div> {
+        let message = if let Some(destination) = &target.destination {
+            format!("{message}\n{destination}")
+        } else {
+            message
+        };
+        let status = if target.action == Action::Install {
+            self.resource_install_progress("native-install-status", message, feedback, checking)
+        } else {
+            self.install_feedback("native-install-status", message, feedback)
+        };
+        div().id(("native-resource-operation", id)).child(status)
     }
 
     pub(super) fn resource_install_form(&self, form: &Form, cx: &mut Context<Self>) -> (Div, Div) {
         let palette = self.palette;
-        if let Some(back) = &form.submitted {
+        if let Some((back, operation)) = &form.submitted {
             let body = div()
                 .flex()
                 .flex_col()
@@ -921,7 +1069,7 @@ impl Shell {
                     self.text(form.action.label(form.kind), 22.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .children(self.resource_install_notice(Some(form.kind)));
+                .children(self.resource_install_notices(|id, _| id == *operation));
             let actions = self
                 .resource_form_actions()
                 .child(
@@ -946,12 +1094,18 @@ impl Shell {
                 ));
             return (body, actions);
         }
-        let can_confirm = !self.resource_install_in_progress()
+        let can_confirm = self.resource_install_capacity()
             && form.has_uninstall_clearance()
             && self.resource_search.buffer.is_committed()
             && self.resource_settings.destination.as_ref().map_or_else(
                 || matches!(&self.resource_settings.catalog, Some(Ok(_))),
-                |picker| picker.selected().is_some(),
+                |picker| {
+                    if form.action == Action::Copy {
+                        picker.portal_target(form.scope).is_some()
+                    } else {
+                        picker.selected().is_some()
+                    }
+                },
             );
         let body = div()
             .flex()
@@ -963,7 +1117,7 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .children(self.resource_destination(cx))
-            .when(form.action != Action::Remove, |body| {
+            .when(form.action.edits_source(), |body| {
                 body.child(self.text(
                     match form.kind {
                         NativeKind::Skill => {
@@ -986,7 +1140,11 @@ impl Shell {
                     NativeScope::Global => "节点全局",
                 };
                 let package = uninstall_package(resource);
-                let name = package.unwrap_or(&resource.name);
+                let name = if form.action == Action::Copy {
+                    resource.copy_name().unwrap_or(&resource.name)
+                } else {
+                    package.unwrap_or(&resource.name)
+                };
                 body.child(self.text(format!("{name} · {scope}"), 14.0, palette.text))
                     .when(form.action == Action::Remove && package.is_some(), |body| {
                         body.child(self.text(
@@ -1012,51 +1170,67 @@ impl Shell {
             .when_some(form.error, |body, error| {
                 body.child(self.text(error, 13.0, palette.danger))
             })
-            .when(form.action == Action::Install, |body| {
-                body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            self.text("安装范围", 13.0, palette.text)
+            .when(
+                matches!(form.action, Action::Install | Action::Copy),
+                |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                self.text(
+                                    if form.action == Action::Copy {
+                                        "复制范围"
+                                    } else {
+                                        "安装范围"
+                                    },
+                                    13.0,
+                                    palette.text,
+                                )
                                 .w(px(100.0))
                                 .flex_none(),
-                        )
-                        .children(
-                            [
-                                (
-                                    NativeScope::Project,
-                                    if form.project.is_some() {
-                                        "当前项目"
-                                    } else {
-                                        "所选项目"
-                                    },
-                                ),
-                                (NativeScope::Global, "节点全局"),
-                            ]
-                            .map(|(scope, label)| {
-                                self.resource_action_button(label, label)
-                                    .when(scope == form.scope, |button| {
-                                        button.bg(palette.subtle).border_color(palette.strong_line)
-                                    })
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        if let Some(form) =
-                                            shell.resource_settings.install_form.as_mut()
-                                        {
-                                            form.scope = scope;
-                                            form.error = None;
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        ),
-                )
-            })
+                            )
+                            .children(
+                                [
+                                    (
+                                        NativeScope::Project,
+                                        if form.project.is_some() && form.action != Action::Copy {
+                                            "当前项目"
+                                        } else {
+                                            "所选项目"
+                                        },
+                                    ),
+                                    (NativeScope::Global, "节点全局"),
+                                ]
+                                .map(|(scope, label)| {
+                                    self.resource_action_button(label, label)
+                                        .when(scope == form.scope, |button| {
+                                            button
+                                                .bg(palette.subtle)
+                                                .border_color(palette.strong_line)
+                                        })
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            if let Some(form) =
+                                                shell.resource_settings.install_form.as_mut()
+                                            {
+                                                form.scope = scope;
+                                                form.error = None;
+                                                if form.action == Action::Copy {
+                                                    shell.set_destination_scope(scope, cx);
+                                                }
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                            ),
+                    )
+                },
+            )
             .when(form.action == Action::Install, |body| {
                 body.child(self.resource_install_field(form, Field::Name, cx))
             })
-            .when(form.action != Action::Remove, |body| {
+            .when(form.action.edits_source(), |body| {
                 body.children(
                     [Field::Source, Field::Version]
                         .map(|field| self.resource_install_field(form, field, cx)),
@@ -1071,7 +1245,7 @@ impl Shell {
             self.resource_form_actions()
                 .child(
                     self.resource_action_button("cancel-resource-install", "取消")
-                        .when(form.action == Action::Remove, |button| {
+                        .when(!form.action.edits_source(), |button| {
                             button.track_focus(&self.resource_search.focus)
                         })
                         .on_click(cx.listener(|shell, _, window, cx| {
