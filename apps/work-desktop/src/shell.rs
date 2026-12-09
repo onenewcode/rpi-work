@@ -5027,7 +5027,12 @@ impl Shell {
         let has_content = draft.is_some_and(Draft::has_content);
         let btw_draft =
             draft.is_some_and(|draft| composer_commands::btw_args(&draft.input.text).is_some());
-        let can_send = if btw_draft {
+        let skills_list = draft.is_some_and(|draft| {
+            draft.input.is_committed() && composer_commands::is_skills_list(&draft.input.text)
+        });
+        let can_send = if skills_list {
+            self.session.is_some() || self.can_create_session()
+        } else if btw_draft {
             !self.btw_command_pending() && draft.is_some_and(|draft| draft.input.is_committed())
         } else {
             self.welcome_can_send()

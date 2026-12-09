@@ -1,10 +1,14 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use rpi_extcore::host::HostSession;
 use serde_json::{Value, json};
-use work_node_api::api::{SessionSlashCommands, SlashCommand, SlashCommandKind, is_slash_name};
+use work_node_api::api::{
+    NativeKind, SessionSlashCommands, SlashCommand, SlashCommandKind, is_slash_name,
+};
 
-use super::{LocalError, LocalWorkspace, SessionSummary, WorkspaceError, decode, service};
+use super::{LocalError, LocalWorkspace, Service, SessionSummary, WorkspaceError, decode, service};
+
+const GET_AVAILABLE_SKILLS: &str = "get_available_skills";
 
 impl LocalWorkspace {
     pub async fn session_slash_commands(
@@ -24,7 +28,9 @@ impl LocalWorkspace {
             .ok_or_else(|| LocalError::NotFound(format!("live session {id}")))?;
         drop(lease);
 
-        let (extensions, packages, skills) = tokio::join!(
+        let reports_live_skills = host.supports_command(GET_AVAILABLE_SKILLS)
+            || host.ready()["resourceState"]["enabled"] == true;
+        let (extensions, packages, mut skills) = tokio::join!(
             command_list(
                 &host,
                 "get_commands",
@@ -37,40 +43,73 @@ impl LocalWorkspace {
                 "invoke_package_command",
                 SlashCommandKind::Package
             ),
-            async {
-                if !host.supports_command("get_resource_state")
-                    || host.ready()["resourceState"]["enabled"] != true
-                {
-                    return Some(Vec::new());
-                }
-                let state = host.resource_state().await.ok()?;
-                Some(
-                    state.body["loadedSkills"]
-                        .as_array()?
-                        .iter()
-                        .filter_map(|skill| {
-                            let name = skill["name"].as_str().filter(|name| is_slash_name(name))?;
-                            Some(SlashCommand {
-                                name: format!("skill:{name}"),
-                                description: String::new(),
-                                kind: SlashCommandKind::Skill,
-                                required_args: Vec::new(),
-                            })
-                        })
-                        .collect(),
-                )
-            },
+            self.skill_names(&host, &service),
         );
-        let incomplete = extensions.is_none() || packages.is_none() || skills.is_none();
+        let skills_complete = reports_live_skills && skills.is_some();
+        let incomplete =
+            extensions.is_none() || packages.is_none() || reports_live_skills && !skills_complete;
+        let skill_suggestions = if reports_live_skills {
+            Vec::new()
+        } else {
+            skills.take().unwrap_or_default()
+        };
+        let skill_commands = skills.into_iter().flatten().map(|name| SlashCommand {
+            name: format!("skill:{name}"),
+            description: String::new(),
+            kind: SlashCommandKind::Skill,
+            required_args: Vec::new(),
+        });
         Ok(SessionSlashCommands {
             commands: extensions
                 .into_iter()
                 .flatten()
                 .chain(packages.into_iter().flatten())
-                .chain(skills.into_iter().flatten())
+                .chain(skill_commands)
                 .collect(),
             incomplete,
+            skills_complete,
+            skill_suggestions,
         })
+    }
+
+    async fn skill_names(&self, host: &HostSession, service: &Service) -> Option<Vec<String>> {
+        let mut names = BTreeSet::new();
+        if host.supports_command(GET_AVAILABLE_SKILLS) {
+            let state = host
+                .command(GET_AVAILABLE_SKILLS, json!({}), Duration::from_secs(3))
+                .await
+                .ok()?;
+            names.extend(
+                state["skills"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|skill| skill.as_str().map(str::to_owned)),
+            );
+        } else if host.ready()["resourceState"]["enabled"] == true {
+            let state = host.resource_state().await.ok()?;
+            names.extend(
+                state.body["loadedSkills"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|skill| skill["name"].as_str().map(str::to_owned)),
+            );
+        } else {
+            // Older ordinary hosts do not expose their live skill registry.
+            // Use candidates from the node's existing project and global inventory.
+            let catalog = self.catalog_for(service).await.ok()?;
+            names.extend(catalog.resources.into_iter().filter_map(|resource| {
+                let has_entry = resource.facts["observed"]["files"]
+                    .as_array()
+                    .is_some_and(|files| files.iter().any(|file| file["path"] == "SKILL.md"));
+                (resource.kind == NativeKind::Skill && has_entry).then_some(resource.name)
+            }));
+        }
+        Some(
+            names
+                .into_iter()
+                .filter(|name| is_slash_name(name))
+                .collect(),
+        )
     }
 }
 
