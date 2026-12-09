@@ -600,10 +600,13 @@ impl Store {
     }
 
     pub fn remove(previous: &Record) -> Result<(), String> {
+        Self::uninstall(previous).map(|_| ())
+    }
+
+    pub fn uninstall(previous: &Record) -> Result<Self, String> {
         Self::edit_record_at(&settings_directory()?, previous, |records, index| {
             records.remove(index);
         })
-        .map(|_| ())
     }
 
     pub fn set_source(previous: &Record, source: String) -> Result<(), String> {

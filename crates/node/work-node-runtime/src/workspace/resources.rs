@@ -16,10 +16,11 @@ use rpi_extcore::resources::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use work_node_api::api::{
-    NativeApply, NativeCatalog, NativeConfiguration, NativeCreate, NativeDesired, NativeKind,
-    NativeManagement, NativeOperation, NativeOperationStatus, NativeProjectResources,
+    NativeApply, NativeCatalog, NativeConfiguration, NativeCopySource, NativeCreate, NativeDesired,
+    NativeKind, NativeManagement, NativeOperation, NativeOperationStatus, NativeProjectResources,
     NativeReadiness, NativeReceipt, NativeReference, NativeReleaseBlock, NativeReleaseReport,
-    NativeResource, NativeScope, NativeSelection, NativeSessionResources, NativeTools,
+    NativeResource, NativeResourceReferences, NativeResourceUsage, NativeScope, NativeSelection,
+    NativeSessionResources, NativeTools,
 };
 
 mod legacy_extensions;
@@ -53,10 +54,10 @@ fn resource_reference(
         facts["recordedDigest"],
         facts["path"]
     ]);
-    let identity = if let Some(package) = facts["uninstallPackage"].as_str() {
+    let identity = if facts["ownership"] == "legacy-native" {
         json!([
             identity,
-            package,
+            facts["uninstallPackage"],
             facts["version"],
             facts["observed"]["sha256"]
         ])
@@ -68,7 +69,7 @@ fn resource_reference(
     ))
 }
 
-fn extension_scope_busy(result: &LocalResourceResult) -> bool {
+fn resource_scope_busy(result: &LocalResourceResult) -> bool {
     !result.success
         && (result.observation["data"]["outcome"] == "inUse"
             || result.observation["error"]
@@ -351,6 +352,10 @@ impl LocalWorkspace {
                 };
                 if let Some(facts) = resource.facts.as_object_mut() {
                     facts.remove("portal");
+                    facts.remove("copySupported");
+                }
+                if resource.copy_name().is_some() {
+                    resource.facts["copySupported"] = json!(true);
                 }
                 if let Some(origin) =
                     super::portal::installed_portal_origin(&self.inner.data, &resource)
@@ -391,6 +396,30 @@ impl LocalWorkspace {
         let service = self.service_for_root(&self.inner.control_root)?;
         self.catalog_for_scopes(&service, &[NativeScope::Global])
             .await
+    }
+
+    pub async fn native_resource_references(
+        &self,
+        project: &str,
+        reference: &str,
+    ) -> Result<NativeResourceReferences, WorkspaceError> {
+        const DISPLAY_LIMIT: usize = 128;
+        let _lease = self.inner.lifecycle.read().await;
+        let service = self.project_service(project)?;
+        let catalog = self.catalog_for(&service).await?;
+        let resource = Self::resolve(&catalog, reference, None)?;
+        let targets = if resource.kind == NativeKind::Extension
+            && resource.facts["ownership"] == "legacy-native"
+        {
+            Self::legacy_uninstall_targets(&catalog, resource)?.1
+        } else {
+            vec![resource]
+        };
+        let mut entries =
+            self.resource_references(project, resource.scope, &targets, DISPLAY_LIMIT + 1)?;
+        let more = entries.len() > DISPLAY_LIMIT;
+        entries.truncate(DISPLAY_LIMIT);
+        Ok(NativeResourceReferences { entries, more })
     }
 
     fn resolve<'a>(
@@ -517,20 +546,43 @@ impl LocalWorkspace {
             .await
     }
 
+    async fn copy_source(
+        &self,
+        source: &NativeCopySource,
+        target_project: Option<&str>,
+        target_catalog: &NativeCatalog,
+    ) -> Result<NativeResource, WorkspaceError> {
+        if source.project.as_deref() == target_project {
+            return Self::resolve(target_catalog, &source.reference, None).cloned();
+        }
+        let catalog = if let Some(project) = &source.project {
+            let service = self.project_service(project)?;
+            self.catalog_for(&service).await?
+        } else {
+            let service = self.service_for_root(&self.inner.control_root)?;
+            self.catalog_for_scopes(&service, &[NativeScope::Global])
+                .await?
+        };
+        Self::resolve(&catalog, &source.reference, None).cloned()
+    }
+
     pub(super) async fn manage_resource_at(
         &self,
         project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
-        portal_update: Option<work_node_api::api::PortalInstall>,
+        portal_request: Option<work_node_api::api::PortalInstall>,
     ) -> Result<NativeReceipt, WorkspaceError> {
         if project.is_none()
-            && !portal_update
+            && !portal_request
                 .as_ref()
                 .is_some_and(|update| update.scope == NativeScope::Global)
             && !matches!(
                 request,
                 NativeManagement::Install {
+                    scope: NativeScope::Global,
+                    ..
+                } | NativeManagement::Copy {
                     scope: NativeScope::Global,
                     ..
                 }
@@ -553,7 +605,7 @@ impl LocalWorkspace {
                     project.as_deref(),
                     request,
                     retry_after_idle_release,
-                    portal_update.as_ref(),
+                    portal_request.as_ref(),
                 )
                 .await
         })
@@ -569,8 +621,9 @@ impl LocalWorkspace {
         project: Option<&str>,
         request: NativeManagement,
         retry_after_idle_release: bool,
-        portal_update: Option<&work_node_api::api::PortalInstall>,
+        portal_request: Option<&work_node_api::api::PortalInstall>,
     ) -> Result<NativeReceipt, WorkspaceError> {
+        let target_project = project;
         let (service, catalog, project) = if let Some(project) = project {
             let service = self.project_service(project)?;
             let catalog = self.catalog_for(&service).await?;
@@ -586,6 +639,8 @@ impl LocalWorkspace {
             (service, catalog, control)
         };
         let project = project.as_str();
+        let mut copy_origin = None;
+        let mut copy_extension = false;
         let (s, operation) = match request {
             NativeManagement::ImportSkill { files } => {
                 return self.import_skill(project, &service, &catalog, files).await;
@@ -603,12 +658,12 @@ impl LocalWorkspace {
             }
             NativeManagement::Remove { ref reference } => {
                 let r = Self::resolve(&catalog, reference, None)?;
-                self.check_resource_references(project, r)?;
                 if r.kind == NativeKind::Extension && r.facts["installed"] == true {
                     return self
                         .remove_installed_extension(project, &service, &catalog, r)
                         .await;
                 }
+                self.check_resource_references(project, r)?;
                 (
                     r.scope,
                     LocalResourceOperation::Remove {
@@ -648,6 +703,54 @@ impl LocalWorkspace {
                     },
                 )
             }
+            NativeManagement::Copy {
+                source,
+                scope: s,
+                trusted,
+            } => {
+                if !trusted {
+                    return Err(invalid(
+                        "explicit trusted-source authorization required for resource copy",
+                    ));
+                }
+                let resource = self.copy_source(&source, target_project, &catalog).await?;
+                let name = resource.copy_name().ok_or_else(|| {
+                    conflict("installed source is incomplete or has changed; refresh the resource catalog")
+                })?;
+                if portal_request
+                    .is_some_and(|request| !super::portal::matches_portal_copy(request, &resource))
+                {
+                    return Err(conflict(
+                        "installed source does not match the reviewed portal release",
+                    ));
+                }
+                if catalog.resources.iter().any(|item| {
+                    item.scope == s
+                        && item.kind == resource.kind
+                        && item.name.eq_ignore_ascii_case(name)
+                }) {
+                    return Err(conflict(
+                        "the destination already has a resource with this name",
+                    ));
+                }
+                // This path comes from the node's freshly resolved native catalog.
+                // Native installation validates and snapshots the full source tree.
+                let source = PathBuf::from(resource.facts["path"].as_str().unwrap_or_default());
+                if !source.is_absolute() {
+                    return Err(invalid("installed resource path must be absolute"));
+                }
+                copy_extension = resource.kind == NativeKind::Extension;
+                copy_origin = super::portal::installed_portal_origin(&self.inner.data, &resource);
+                (
+                    s,
+                    LocalResourceOperation::Install {
+                        kind: kind(resource.kind),
+                        name: name.to_owned(),
+                        source,
+                        version: resource.facts["version"].as_str().map(str::to_owned),
+                    },
+                )
+            }
             NativeManagement::Update {
                 ref reference,
                 ref source,
@@ -664,7 +767,7 @@ impl LocalWorkspace {
                     return Err(invalid("explicit trusted-source authorization required"));
                 }
                 let r = Self::resolve(&catalog, reference, None)?;
-                if portal_update
+                if portal_request
                     .is_some_and(|update| !super::portal::matches_portal_update(update, r))
                 {
                     return Err(conflict(
@@ -702,8 +805,13 @@ impl LocalWorkspace {
                 Some(&catalog.profile),
             )
         };
-        self.run_resource_mutation(project, s, retry_after_idle_release, run)
-            .await
+        let result = self
+            .run_resource_mutation(project, s, retry_after_idle_release || copy_extension, run)
+            .await?;
+        if let Some(origin) = copy_origin.filter(|_| result.success) {
+            super::portal::record_copy_origin(&self.inner.data, &result, &origin)?;
+        }
+        Ok(result)
     }
     async fn remove_installed_extension(
         &self,
@@ -713,8 +821,11 @@ impl LocalWorkspace {
         resource: &NativeResource,
     ) -> Result<NativeReceipt, WorkspaceError> {
         let legacy_package = if resource.facts["ownership"] == "legacy-native" {
-            Some(self.legacy_uninstall_package(project, catalog, resource)?)
+            let (package, targets) = Self::legacy_uninstall_targets(catalog, resource)?;
+            self.ensure_resources_unreferenced(project, resource.scope, &targets)?;
+            Some(package)
         } else {
+            self.check_resource_references(project, resource)?;
             None
         };
         let run = || async {
@@ -750,7 +861,7 @@ impl LocalWorkspace {
         Fut: Future<Output = ResourceResult<LocalResourceResult>>,
     {
         let mut result = run().await.map_err(resource_error)?;
-        if retry_after_idle_release && extension_scope_busy(&result) {
+        if retry_after_idle_release && resource_scope_busy(&result) {
             // Retire idle Work hosts only after native management reports a lease conflict.
             let release = self.release_resource_hosts(project, scope).await?;
             if release.blocked.is_empty() && !release.released.is_empty() {
@@ -764,7 +875,7 @@ impl LocalWorkspace {
                 result.observation["releasedSessions"] = json!(release.released);
             }
         }
-        if retry_after_idle_release && extension_scope_busy(&result) {
+        if retry_after_idle_release && resource_scope_busy(&result) {
             result.observation["data"] = json!({"outcome": "inUse"});
         }
         Ok(NativeReceipt {
@@ -779,12 +890,43 @@ impl LocalWorkspace {
         project: &str,
         resource: &NativeResource,
     ) -> Result<(), WorkspaceError> {
-        if resource.scope == NativeScope::Project {
-            return self.check_project_resource_references(project, resource);
+        self.ensure_resources_unreferenced(project, resource.scope, &[resource])
+    }
+
+    fn ensure_resources_unreferenced(
+        &self,
+        project: &str,
+        scope: NativeScope,
+        resources: &[&NativeResource],
+    ) -> Result<(), WorkspaceError> {
+        match self
+            .resource_references(project, scope, resources, 1)?
+            .first()
+        {
+            Some(NativeResourceUsage::ProjectDefault { .. }) => Err(conflict(
+                "resource is referenced by a saved project configuration",
+            )),
+            Some(NativeResourceUsage::Session { .. }) => Err(conflict(
+                "resource is referenced by a saved session configuration",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn resource_references(
+        &self,
+        project: &str,
+        scope: NativeScope,
+        resources: &[&NativeResource],
+        limit: usize,
+    ) -> Result<Vec<NativeResourceUsage>, WorkspaceError> {
+        let mut entries = Vec::new();
+        if scope == NativeScope::Project {
+            self.collect_project_references(project, resources, limit, &mut entries)?;
+            return Ok(entries);
         }
 
-        // Each project with a saved configuration has a service registry directory.
-        // Include archived sessions and projects whose root is currently unavailable.
+        // Saved references survive archival and an unavailable project root.
         let projects = self.inner.data.join("rpc/projects");
         plain_directory(&projects, false)?;
         for entry in std::fs::read_dir(projects).map_err(LocalError::from)? {
@@ -793,55 +935,82 @@ impl LocalWorkspace {
             if entry_type.is_symlink() {
                 return Err(invalid("project registry directory symlink rejected"));
             }
-            if !entry_type.is_dir() {
-                continue;
+            if entry_type.is_dir() {
+                let name = entry.file_name();
+                let id = name
+                    .to_str()
+                    .ok_or_else(|| invalid("invalid project registry identity"))?;
+                self.collect_project_references(id, resources, limit, &mut entries)?;
+                if entries.len() == limit {
+                    break;
+                }
             }
-            let name = entry.file_name();
-            let id = name
-                .to_str()
-                .ok_or_else(|| invalid("invalid project registry identity"))?;
-            self.check_project_resource_references(id, resource)?;
         }
-        Ok(())
+        Ok(entries)
     }
 
-    fn check_project_resource_references(
+    fn collect_project_references(
         &self,
         project: &str,
-        resource: &NativeResource,
+        resources: &[&NativeResource],
+        limit: usize,
+        entries: &mut Vec<NativeResourceUsage>,
     ) -> Result<(), WorkspaceError> {
         if let Some(intent) = self.read_project_resource_intent(project)? {
-            let reference = resource_reference(
-                project,
-                resource.scope,
-                resource.kind,
-                &resource.name,
-                &resource.facts,
-            )?;
-            if intent.target.main_package == reference
-                || intent.target.skills.contains(&reference)
-                || intent.target.extensions.contains(&reference)
-            {
-                return Err(conflict(
-                    "resource is referenced by a saved project configuration",
-                ));
+            for resource in resources {
+                let reference = resource_reference(
+                    project,
+                    resource.scope,
+                    resource.kind,
+                    &resource.name,
+                    &resource.facts,
+                )?;
+                if intent.target.main_package == reference
+                    || intent.target.skills.contains(&reference)
+                    || intent.target.extensions.contains(&reference)
+                {
+                    entries.push(NativeResourceUsage::ProjectDefault {
+                        project_id: project.into(),
+                    });
+                    break;
+                }
             }
+        }
+        if entries.len() == limit {
+            return Ok(());
         }
         let registry =
             Registry::load(self.registry_path(project)).map_err(LocalError::Initialization)?;
+        let references = |selection: &ResourceSelection| {
+            resources
+                .iter()
+                .any(|resource| selection_references(selection, resource))
+        };
         for entry in registry.entries() {
-            if let Some(saved) = registry.resource_configuration(&entry.session_id) {
-                if (saved.revision != 0 && selection_references(&saved.selection, resource))
-                    || saved.operations.iter().any(|operation| {
-                        matches!(
-                            operation.status,
-                            ResourceOperationStatus::Pending | ResourceOperationStatus::Blocked
-                        ) && selection_references(&operation.request.target, resource)
-                    })
-                {
-                    return Err(conflict(
-                        "resource is referenced by a saved session configuration",
-                    ));
+            let Some(configuration) = registry.resource_configuration(&entry.session_id) else {
+                continue;
+            };
+            let saved = configuration.revision != 0 && references(&configuration.selection);
+            let pending = configuration.operations.iter().any(|operation| {
+                matches!(
+                    operation.status,
+                    ResourceOperationStatus::Pending | ResourceOperationStatus::Blocked
+                ) && references(&operation.request.target)
+            });
+            if saved || pending {
+                entries.push(NativeResourceUsage::Session {
+                    project_id: project.into(),
+                    session_id: entry.session_id.clone(),
+                    title: entry
+                        .title
+                        .as_ref()
+                        .map(|title| title.chars().take(160).collect()),
+                    archived: registry.preferences(&entry.session_id).archived,
+                    saved,
+                    pending,
+                });
+                if entries.len() == limit {
+                    break;
                 }
             }
         }

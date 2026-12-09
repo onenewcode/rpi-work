@@ -54,6 +54,7 @@ pub struct Sharing {
     /// A supported but unconfigured name is represented by an empty string.
     pub device_name: Option<String>,
     pub login_code_required: Option<bool>,
+    pub relay_available: bool,
     pub web_port: Option<WebPort>,
     pub web_public_url: Option<WebPublicUrl>,
 }
@@ -62,8 +63,9 @@ pub use work_http_component::MobileAuthorization;
 
 struct MobileIssuer {
     issue: QrIssuer,
+    issue_relay: Option<QrIssuer>,
     cert_sha256: String,
-    tunnel: Option<crate::easytier::Tunnel>,
+    tunnel: Option<Arc<crate::easytier::Tunnel>>,
 }
 
 struct PreparedSharing {
@@ -359,7 +361,14 @@ pub fn issue_qr_authorization() -> Result<work_node_service::QrAuthorization, St
 
 /// Issue a ticket for the configured App HTTPS origin from the in-process owner.
 pub fn issue_mobile_authorization(address: &str) -> Result<MobileAuthorization, String> {
-    let mut state = SHARING
+    issue_mobile_authorization_with_relay(address, false)
+}
+
+pub fn issue_mobile_authorization_with_relay(
+    address: &str,
+    allow_relay: bool,
+) -> Result<MobileAuthorization, String> {
+    let state = SHARING
         .get()
         .ok_or("App TLS 入口不可用：本机节点尚未准备好")?
         .lock()
@@ -374,22 +383,35 @@ pub fn issue_mobile_authorization(address: &str) -> Result<MobileAuthorization, 
     if !state.info.enabled {
         return Err("请先开启这台电脑的共享".into());
     }
-    let issuer = state
-        .mobile_issuer
-        .as_mut()
-        .map_err(|error| error.clone())?;
-    let easytier = issuer
-        .tunnel
-        .as_mut()
-        .and_then(|tunnel| tunnel.start().ok().map(|()| tunnel.profile()));
-    let grant = (issuer.issue)()?;
+    let issuer = state.mobile_issuer.as_ref().map_err(Clone::clone)?;
+    let issue = if allow_relay {
+        issuer
+            .issue_relay
+            .as_ref()
+            .ok_or("本机未启用 EasyTier 异地连接")?
+    } else {
+        &issuer.issue
+    };
+    let grant = issue()?;
     Ok(MobileAuthorization {
         ticket: grant.ticket,
         expires_at: grant.expires_at,
         node_id: grant.node_id,
         cert_sha256: issuer.cert_sha256.clone(),
-        easytier,
+        allow_relay,
     })
+}
+
+pub(crate) fn relay_credentials(revoke: Option<&str>) -> Result<serde_json::Value, String> {
+    let tunnel = SHARING
+        .get()
+        .and_then(|s| s.lock().ok())
+        .and_then(|state| state.mobile_issuer.as_ref().ok()?.tunnel.clone())
+        .ok_or("EasyTier 异地连接未启用")?;
+    if let Some(id) = revoke {
+        tunnel.request(&serde_json::json!({"op": "revoke", "id": id}))?;
+    }
+    tunnel.request(&serde_json::json!({"op": "list"}))
 }
 
 fn update_mobile_tunnel(issuer: &mut Result<MobileIssuer, String>, enabled: bool) {
@@ -462,6 +484,9 @@ pub(crate) fn start(
             configuration,
         }) => {
             update_mobile_tunnel(&mut mobile_issuer, info.enabled);
+            info.relay_available = mobile_issuer
+                .as_ref()
+                .is_ok_and(|issuer| issuer.tunnel.is_some());
             let control = sharing_control(servers.first(), info.listening);
             let web_control = sharing_control(servers.last(), info.web.listening);
             let discovery = if collaboration {
@@ -881,15 +906,7 @@ fn prepare_mobile(
     } else {
         None
     };
-    let mut origin = address::suggest_mobile_tls(public_url.as_deref(), config.bind, routed_ip)?;
-    if origin.is_none()
-        && let Some(tunnel) = tunnel.as_ref()
-    {
-        let network = tunnel.profile().network;
-        origin = Some(address::mobile_https_origin(&format!(
-            "https://{network}.invalid:{port}"
-        ))?);
-    }
+    let origin = address::suggest_mobile_tls(public_url.as_deref(), config.bind, routed_ip)?;
     let (url, allowed_hosts) = origin.map_or_else(
         || (String::new(), Vec::new()),
         |(url, authority)| (url, vec![authority]),
@@ -904,8 +921,18 @@ fn prepare_mobile(
         main.sharing_control(),
         identity,
     )?;
+    let tunnel = tunnel.map(Arc::new);
+    if let Some(tunnel) = &tunnel {
+        let tunnel = tunnel.clone();
+        server.set_relay_issuer(Arc::new(move || {
+            tunnel.request(&serde_json::json!({"op": "issue"})).ok()
+        }));
+    }
     let issuer = MobileIssuer {
         issue: server.qr_authorization_issuer(),
+        issue_relay: tunnel
+            .as_ref()
+            .map(|_| server.qr_authorization_issuer_with_relay(true)),
         cert_sha256,
         tunnel,
     };
@@ -1044,6 +1071,8 @@ pub(crate) fn mark_stopped() {
             state.web_control = None;
             state.issuer = None;
             state.info.app_url.clear();
+            state.info.relay_available = false;
+            update_mobile_tunnel(&mut state.mobile_issuer, false);
             state.info.address_hint = "App TLS 入口已停止".into();
             state.mobile_issuer = Err(state.info.address_hint.clone());
         }

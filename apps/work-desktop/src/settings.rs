@@ -1610,10 +1610,8 @@ impl Shell {
     ) -> impl IntoElement {
         let palette = self.palette;
         let section = self.settings.section;
-        let provider_modal = self.provider_settings.editing()
-            || self.collaboration_modal_focus().is_some()
-            || self.rpi_host_modal_focus().is_some();
-        let query = if provider_modal {
+        let modal_open = self.active_settings_modal_focus().is_some();
+        let query = if modal_open {
             ""
         } else {
             self.search.buffer.text.trim()
@@ -1758,18 +1756,18 @@ impl Shell {
                         cx.listener(|shell, _, window, _| shell.search.focus.focus(window)),
                     )
                     .child(icon("search", 15.0, palette.muted))
-                    .when(provider_modal, |field| {
+                    .when(modal_open, |field| {
                         field.child(self.text(
                             self.tr("搜索设置", "Search settings"),
                             13.0,
                             palette.muted,
                         ))
                     })
-                    .when(!provider_modal, |field| {
+                    .when(!modal_open, |field| {
                         field.child(self.search_input_element(cx))
                     })
                     .when(
-                        !provider_modal && !self.search.buffer.text.is_empty(),
+                        !modal_open && !self.search.buffer.text.is_empty(),
                         |field| {
                             field.child(
                                 self.navigation_tooltip(
@@ -1826,8 +1824,21 @@ impl Shell {
             )))
     }
 
+    fn active_settings_modal_focus(&self) -> Option<&FocusHandle> {
+        if self.node_share.open {
+            Some(&self.node_share.scope)
+        } else {
+            self.provider_settings
+                .modal_focus
+                .as_ref()
+                .or_else(|| self.settings_node_connection_focus())
+                .or_else(|| self.collaboration_modal_focus())
+                .or_else(|| self.rpi_host_modal_focus())
+        }
+    }
+
     fn settings_form_open(&self) -> bool {
-        self.settings.json_open || self.node_connection.open || self.chat_integrations.editing()
+        self.settings.json_open || self.chat_integrations.editing()
     }
 
     fn dismiss_settings_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1835,8 +1846,6 @@ impl Shell {
             self.close_settings_json();
             self.focus_settings_title(window);
             cx.notify();
-        } else if self.node_connection.open {
-            self.cancel_node_connection(window, cx);
         } else if self.chat_integrations.editing() {
             self.cancel_chat_edit(window, cx);
         }
@@ -1885,7 +1894,8 @@ impl Shell {
                     self.cancel_provider_edit(window, cx);
                 } else if self.clear_provider_model_search(window, cx) {
                     // Keep model search independent of the settings navigation search.
-                } else if self.close_collaboration_modal(window, cx)
+                } else if self.close_settings_node_connection(window, cx)
+                    || self.close_collaboration_modal(window, cx)
                     || self.close_rpi_host_modal(window, cx)
                 {
                     // Focus is restored by the modal close handler.
@@ -1910,16 +1920,7 @@ impl Shell {
                 }
             }
             "tab" if !key.modifiers.platform && !key.modifiers.control && !key.modifiers.alt => {
-                let modal_focus = if self.node_share.open {
-                    Some(&self.node_share.scope)
-                } else {
-                    self.provider_settings
-                        .modal_focus
-                        .as_ref()
-                        .or_else(|| self.collaboration_modal_focus())
-                        .or_else(|| self.rpi_host_modal_focus())
-                };
-                if let Some(scope) = modal_focus {
+                if let Some(scope) = self.active_settings_modal_focus() {
                     let initial = window.focused(cx);
                     loop {
                         if key.modifiers.shift {
@@ -1989,7 +1990,6 @@ impl Shell {
         let palette = self.palette;
         let compact = width <= super::COMPACT_NAVIGATION_WIDTH;
         let section = self.settings.section;
-        let connection_form = self.node_connection.open;
         let form_open = self.settings_form_open();
         if self.settings.form_open != form_open {
             self.settings.form_open = form_open;
@@ -1998,12 +1998,9 @@ impl Shell {
                 .set_offset(point(px(0.0), px(0.0)));
         }
         let stacked = compact || form_open;
-        let title = if connection_form {
-            self.tr("连接节点", "Connect to Node").to_owned()
-        } else {
-            self.plugin_settings_title()
-                .unwrap_or_else(|| section.label(self.preferences.locale).to_owned())
-        };
+        let title = self
+            .plugin_settings_title()
+            .unwrap_or_else(|| section.label(self.preferences.locale).to_owned());
         if self.settings.compact != compact {
             self.settings.compact = compact;
             if compact {
@@ -2014,7 +2011,10 @@ impl Shell {
                         .contains_focused(window, cx);
             } else if self.settings.browse_focus.is_focused(window) {
                 cx.on_next_frame(window, |shell, window, _| {
-                    if shell.settings.open && !shell.settings.compact {
+                    if shell.settings.open
+                        && !shell.settings.compact
+                        && shell.active_settings_modal_focus().is_none()
+                    {
                         shell.search.focus.focus(window);
                     }
                 });
@@ -2022,11 +2022,7 @@ impl Shell {
         }
         let browse = compact && self.settings.browse && !form_open;
         let title_in_header = stacked && !browse;
-        let query = if form_open
-            || self.provider_settings.editing()
-            || self.collaboration_modal_focus().is_some()
-            || self.rpi_host_modal_focus().is_some()
-        {
+        let query = if form_open || self.active_settings_modal_focus().is_some() {
             ""
         } else {
             self.search.buffer.text.trim()
@@ -2039,9 +2035,7 @@ impl Shell {
         self.settings
             .update_search(query, &self.preferences.entries, plugin_matches, cx);
         let titlebar_height = if cfg!(target_os = "macos") { 38.0 } else { 0.0 };
-        let content_width = if connection_form {
-            500.0
-        } else if section == Section::Collaboration {
+        let content_width = if section == Section::Collaboration {
             802.0
         } else if section == Section::Configuration {
             1080.0
@@ -2049,11 +2043,7 @@ impl Shell {
             720.0
         };
         let nav_width = (width * 0.205).clamp(218.0, 320.0);
-        let content_inset = if connection_form || compact {
-            18.0
-        } else {
-            28.0
-        };
+        let content_inset = if compact { 18.0 } else { 28.0 };
         let available_content = width - if stacked { 0.0 } else { nav_width } - content_inset * 2.0;
         let catalog_browse =
             section == Section::ResourceCatalog && !form_open && !self.resource_catalog_form_open();
@@ -2068,6 +2058,17 @@ impl Shell {
             palette.bg
         };
         let json_open = self.settings.json_open;
+        let plugin_review = section == Section::ResourceCatalog
+            && !json_open
+            && !browse
+            && !form_open
+            && self.plugin_review_open();
+        let (plugin_body, plugin_actions) = if plugin_review {
+            let (body, actions) = self.plugin_review(cx);
+            (Some(body), Some(actions))
+        } else {
+            (None, None)
+        };
         let rows = if json_open || browse {
             Vec::new()
         } else if !form_open && let Some(view) = self.plugin_settings_body(cx) {
@@ -2098,7 +2099,10 @@ impl Shell {
                 )],
                 Section::ResourceCatalog => vec![SettingsRow(
                     None,
-                    self.resource_catalog_settings(catalog_width, window, cx)
+                    plugin_body
+                        .unwrap_or_else(|| {
+                            self.resource_catalog_settings(catalog_width, window, cx)
+                        })
                         .into_any_element(),
                 )],
                 Section::ResourceConfiguration => vec![SettingsRow(
@@ -2206,7 +2210,7 @@ impl Shell {
                         .font_weight(FontWeight::SEMIBOLD)
                         .pl_2(),
                     )
-                    .when(form_open && !connection_form, |bar| {
+                    .when(form_open, |bar| {
                         bar.child(
                             self.button(
                                 "settings-form-back",
@@ -2265,7 +2269,7 @@ impl Shell {
             .w_full()
             .max_w(px(content_width))
             .flex_none()
-            .when(!title_in_header && section != Section::About, |heading| {
+            .when(!title_in_header && !plugin_review && section != Section::About, |heading| {
                 heading.mb(px(if catalog_browse { 12.0 } else { 24.0 })).child(
                     self.text(title, 28.0, palette.text)
                         .font_weight(FontWeight::SEMIBOLD),
@@ -2387,10 +2391,8 @@ impl Shell {
                                             |content| content.items_start(),
                                         )
                                         .px(px(content_inset))
-                                        .pb(px(if connection_form { 16.0 } else { 28.0 }))
-                                        .pt(px(if connection_form {
-                                            16.0
-                                        } else if stacked {
+                                        .pb(px(28.0))
+                                        .pt(px(if stacked {
                                             20.0
                                         } else if catalog_browse {
                                             titlebar_height + 16.0
@@ -2400,7 +2402,20 @@ impl Shell {
                                         .child(content_title)
                                         .children(rows),
                                 )
-                                .when(!form_open, |body| {
+                                .when_some(plugin_actions, |body, actions| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .justify_center()
+                                            .flex_none()
+                                            .border_t_1()
+                                            .border_color(palette.line)
+                                            .px(px(content_inset))
+                                            .py_2()
+                                            .child(actions.w_full().max_w(px(catalog_width))),
+                                    )
+                                })
+                                .when(!form_open && !plugin_review, |body| {
                                     body.children(self.settings_save_status(cx))
                                 }),
                         )
@@ -2457,7 +2472,8 @@ impl Shell {
                 |scrim| scrim.child(self.node_share_dialog(width, height, cx)),
             )
             .children(self.provider_modal(height, cx))
-            .children(self.collaboration_modal((width, height), cx))
+            .children(self.settings_node_connection_modal((width, height), cx))
+            .children(self.collaboration_modal((width, height), window, cx))
             .children(self.rpi_host_modal((width, height), cx))
     }
 
@@ -2529,13 +2545,15 @@ impl Shell {
                     .child(
                         div()
                             .id("settings-modal-content")
+                            .flex()
+                            .flex_col()
                             .flex_auto()
                             .min_h_0()
                             .min_w_0()
                             .overflow_y_scroll()
                             .px_4()
                             .pb_4()
-                            .child(content),
+                            .child(content.flex_none()),
                     ),
             )
     }
@@ -3049,12 +3067,6 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<SettingsRow> {
-        if self.node_connection.open {
-            return vec![SettingsRow(
-                None,
-                self.node_connection_form(cx).into_any_element(),
-            )];
-        }
         let mut rows = Vec::new();
         if let Some(details) = self.collaboration_node_details(window, cx) {
             rows.push(SettingsRow(None, details.mb_4().into_any_element()));
@@ -4036,11 +4048,7 @@ mod tests {
             ("高级编辑", Section::General, Some(Field::SettingsFile)),
             ("高级设置", Section::General, Some(Field::SettingsFile)),
             ("SETTINGS JSON", Section::General, Some(Field::SettingsFile)),
-            (
-                "settings.json",
-                Section::General,
-                Some(Field::SettingsFile),
-            ),
+            ("settings.json", Section::General, Some(Field::SettingsFile)),
             ("自动更新", Section::About, Some(Field::AppUpdate)),
             ("下载网络", Section::DownloadNetwork, None),
             ("gh-proxy", Section::DownloadNetwork, None),

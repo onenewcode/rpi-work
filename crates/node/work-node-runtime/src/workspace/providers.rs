@@ -48,6 +48,25 @@ impl Store {
             login: tokio::sync::Mutex::new(None),
         })
     }
+    pub(super) fn save_default_thinking(&self, level: &str) -> Result<(), WorkspaceError> {
+        let _lock = lock_provider_files(self)?;
+        let root = self.root()?;
+        let name = "settings.json";
+        let before = read(root, name)?;
+        let mut settings = document(before.as_deref())?;
+        if settings["defaultThinkingLevel"] == level {
+            return Ok(());
+        }
+        settings["defaultThinkingLevel"] = json!(level);
+        write_document(root, name, &settings, || {
+            if read(root, name)? == before {
+                Ok(())
+            } else {
+                Err(conflict("native settings changed while saving"))
+            }
+        })
+    }
+
     fn root(&self) -> Result<&Path, WorkspaceError> {
         self.root.as_deref().ok_or_else(|| {
             LocalError::Unsupported(
@@ -473,10 +492,26 @@ fn write_one(
     name: &str,
     value: &Value,
 ) -> Result<(), WorkspaceError> {
-    let root = store.root()?;
+    write_document(store.root()?, name, value, || {
+        // Recheck BOTH files immediately before publication, including external edits.
+        if snapshot(store)?.revision != before.revision {
+            return Err(conflict(
+                "provider files changed externally; refresh before retry",
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn write_document(
+    root: &Path,
+    name: &str,
+    value: &Value,
+    verify: impl FnOnce() -> Result<(), WorkspaceError>,
+) -> Result<(), WorkspaceError> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| storage())?;
     if bytes.len() as u64 > LIMIT {
-        return Err(invalid("provider document exceeds 2 MiB"));
+        return Err(invalid("configuration document exceeds 2 MiB"));
     }
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| storage())?;
@@ -489,12 +524,7 @@ fn write_one(
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|_| storage())?;
-        // Recheck BOTH files immediately before publication, including external edits.
-        if snapshot(store)?.revision != before.revision {
-            return Err(conflict(
-                "provider files changed externally; refresh before retry",
-            ));
-        }
+        verify()?;
         std::fs::rename(&stage, root.join(name)).map_err(|_| storage())?;
         #[cfg(unix)]
         File::open(root)

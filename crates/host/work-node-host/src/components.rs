@@ -24,6 +24,7 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             discovery_enabled: s.discovery_enabled,
             device_name: s.device_name,
             login_code_required: s.login_code_required,
+            relay_available: s.relay_available,
             web_port: s.web_port,
             web_public_url: s.web_public_url,
         }
@@ -54,11 +55,15 @@ impl work_http_component::RemoteAccessOwner for RemoteAccess {
             node_id: grant.node_id,
         })
     }
+    fn relay_credentials(&self, revoke: Option<&str>) -> Result<serde_json::Value, String> {
+        crate::http::relay_credentials(revoke)
+    }
     fn issue_app_authorization(
         &self,
         address: &str,
+        allow_relay: bool,
     ) -> Result<work_http_component::MobileAuthorization, String> {
-        crate::http::issue_mobile_authorization(address)
+        crate::http::issue_mobile_authorization_with_relay(address, allow_relay)
     }
 }
 pub(crate) fn register(client: &Arc<LocalWorkspace>) -> Result<(), String> {

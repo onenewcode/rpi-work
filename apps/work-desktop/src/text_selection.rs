@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, CursorStyle, DispatchPhase, Entity, FocusHandle,
-    Hsla, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce,
-    SharedString, StyledText, Task, TextLayout, TextRun, Window, canvas, div, prelude::*, px,
+    HitboxBehavior, Hsla, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    RenderOnce, SharedString, StyledText, Task, TextLayout, TextRun, Window, canvas, div,
+    prelude::*, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -21,6 +22,22 @@ pub(super) struct SelectionFragments {
     color: Hsla,
     state: Rc<OnceCell<Entity<Selection>>>,
     fragments: Rc<RefCell<Vec<Fragment>>>,
+    link_target: LinkTarget,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LinkTarget {
+    External,
+    Inspector,
+}
+
+impl LinkTarget {
+    fn open(self, url: &str, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::External => cx.open_url(url),
+            Self::Inspector => super::Shell::open_message_link(url, window, cx),
+        }
+    }
 }
 
 struct Fragment {
@@ -220,6 +237,7 @@ impl SelectableRegion {
             color,
             state: Rc::new(OnceCell::new()),
             fragments: Rc::new(RefCell::new(Vec::new())),
+            link_target: LinkTarget::External,
         };
         Self {
             contents: contents(fragments.clone()),
@@ -323,7 +341,10 @@ impl RenderOnce for SelectableRegion {
                                 && event.button == MouseButton::Left
                                 && state.read(cx).drag.is_some()
                             {
-                                state.update(cx, |selection, _| selection.drag = None);
+                                state.update(cx, |selection, cx| {
+                                    selection.drag = None;
+                                    cx.notify();
+                                });
                             }
                         });
                     },
@@ -383,7 +404,25 @@ fn byte_offset(layout: &TextLayout, source: &str, position: Point<Pixels>) -> us
         .unwrap_or(0)
 }
 
+fn link_at(
+    layout: &TextLayout,
+    links: &[(Range<usize>, String)],
+    position: Point<Pixels>,
+) -> Option<usize> {
+    let offset = layout.index_for_position(position).ok()?;
+    links.iter().position(|(range, _)| range.contains(&offset))
+}
+
 impl SelectionFragments {
+    pub(super) fn opens_links_in_inspector(&self) -> bool {
+        matches!(self.link_target, LinkTarget::Inspector)
+    }
+
+    pub(super) fn with_link_target(mut self, link_target: LinkTarget) -> Self {
+        self.link_target = link_target;
+        self
+    }
+
     pub(super) fn render_text(
         &self,
         window: &mut Window,
@@ -420,8 +459,14 @@ impl SelectionFragments {
         let layout = text.layout().clone();
         let click_layout = layout.clone();
         let link_layout = layout.clone();
+        let cursor_layout = layout.clone();
         let fragments = Rc::clone(&self.fragments);
         let click_state = state.clone();
+        let hover_state = state.clone();
+        let link_target = self.link_target;
+        let links = (!links.is_empty()).then(|| Rc::new(links));
+        let click_links = links.clone();
+        let has_links = links.is_some();
         div()
             .id(("selectable-text", index))
             .min_w_0()
@@ -463,8 +508,8 @@ impl SelectionFragments {
                 });
                 window.prevent_default();
             })
-            .when(!links.is_empty(), |text| {
-                text.on_click(move |event, _, cx| {
+            .when_some(click_links, |text, links| {
+                text.on_click(move |event, window, cx| {
                     let ClickEvent::Mouse(click) = event else {
                         return;
                     };
@@ -476,41 +521,67 @@ impl SelectionFragments {
                     {
                         return;
                     }
-                    let (Ok(down), Ok(up)) = (
-                        link_layout.index_for_position(click.down.position),
-                        link_layout.index_for_position(click.up.position),
-                    ) else {
+                    let Some(link) = link_at(&link_layout, &links, click.down.position) else {
                         return;
                     };
-                    if let Some((_, url)) = links
-                        .iter()
-                        .find(|(range, _)| range.contains(&down) && range.contains(&up))
-                    {
-                        if super::primary_modifier(click.down.modifiers) {
-                            cx.open_url(url);
-                            return;
-                        }
-                        // Give a second press time to select the link text instead.
-                        let url = url.clone();
-                        state.update(cx, |selection, cx| {
-                            let delay = cx.background_executor().timer(double_click_interval());
-                            selection.pending_link = Some(cx.spawn(async move |state, cx| {
+                    if link_at(&link_layout, &links, click.up.position) != Some(link) {
+                        return;
+                    }
+                    let (_, url) = &links[link];
+                    if super::primary_modifier(click.down.modifiers) {
+                        cx.open_url(url);
+                        return;
+                    }
+                    // Give a second press time to select the link text instead.
+                    let url = url.clone();
+                    state.update(cx, |selection, cx| {
+                        let delay = cx.background_executor().timer(double_click_interval());
+                        selection.pending_link =
+                            Some(cx.spawn_in(window, async move |state, cx| {
                                 delay.await;
-                                let _ = state.update(cx, |selection, cx| {
-                                    selection.pending_link = None;
-                                    cx.open_url(&url);
+                                let _ = cx.update(|window, cx| {
+                                    if state
+                                        .update(cx, |selection, _| selection.pending_link = None)
+                                        .is_ok()
+                                    {
+                                        link_target.open(&url, window, cx);
+                                    }
                                 });
                             }));
-                        });
-                    }
+                    });
                 })
             })
             .child(text)
             .child(
                 canvas(
-                    |_, _, _| {},
-                    move |_, _, _, _| {
-                        fragments.borrow_mut()[index].layout = Some(layout);
+                    move |_, window, _| {
+                        has_links.then(|| {
+                            window.insert_hitbox(cursor_layout.bounds(), HitboxBehavior::Normal)
+                        })
+                    },
+                    move |_, hitbox, window, cx| {
+                        fragments.borrow_mut()[index].layout = Some(layout.clone());
+                        let (Some(hitbox), Some(links)) = (hitbox, links) else {
+                            return;
+                        };
+                        let cursor_hitbox = hitbox.clone();
+                        let over_link = move |position, window: &Window, cx: &App| {
+                            cursor_hitbox.is_hovered(window)
+                                && hover_state.read(cx).drag.is_none()
+                                && link_at(&layout, &links, position).is_some()
+                        };
+                        let hovered = over_link(window.mouse_position(), window, cx);
+                        if hovered {
+                            window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                        }
+                        let view = window.current_view();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && over_link(event.position, window, cx) != hovered
+                            {
+                                cx.notify(view);
+                            }
+                        });
                     },
                 )
                 .absolute(),

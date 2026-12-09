@@ -1,10 +1,21 @@
 use std::{cell::OnceCell, ffi::c_void, time::Duration};
 
-use gpui::{App, AsyncApp, Window};
+use gpui::{App, AsyncApp, KeyBinding, Menu, MenuItem, Window, actions};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const DOCK_ICON: &[u8] = include_bytes!("../../../assets/branding/rpi-macos-256.png");
 const MENU_ICON: &[u8] = include_bytes!("../../../assets/branding/rpi-256.png");
+
+actions!(workbench, [Quit]);
+
+pub(crate) fn install_app_menu(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus(vec![Menu {
+        name: crate::PRODUCT_NAME.into(),
+        items: vec![MenuItem::action("退出 WorkrPi", Quit)],
+    }]);
+}
 
 thread_local! {
     static APP: OnceCell<AsyncApp> = const { OnceCell::new() };

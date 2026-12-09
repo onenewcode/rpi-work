@@ -3,7 +3,7 @@ use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
-use super::{NativeKind, NativeReceipt, NativeScope};
+use super::{NativeCopySource, NativeKind, NativeReceipt, NativeScope};
 
 /// Portal operations on the existing node owner. The caller supplies an
 /// authenticated principal for download operations. The owner scopes each
@@ -116,6 +116,8 @@ pub struct PortalInstall {
     pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<PortalUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<NativeCopySource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

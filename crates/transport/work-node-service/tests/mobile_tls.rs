@@ -210,8 +210,9 @@ async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
             StatusCode::PRECONDITION_REQUIRED
         );
     }
-    let ticket = mobile.issue_qr_authorization().unwrap();
-    let redeem = json!({"ticket": ticket.ticket});
+    mobile.set_relay_issuer(Arc::new(|| Some(json!({"id": "test-credential"}))));
+    let ticket = mobile.qr_authorization_issuer_with_relay(true)().unwrap();
+    let redeem = json!({"ticket": ticket.ticket, "easyTier": true});
     assert_eq!(
         post(&plaintext, &main_origin, REDEEM, redeem.clone())
             .await
@@ -219,7 +220,13 @@ async fn tls_auth_is_isolated_and_both_entrances_revoke_together() {
         StatusCode::UNAUTHORIZED
     );
     let mobile_login = post(&client, &mobile_origin, REDEEM, redeem.clone()).await;
-    let mobile_cookie = auth_cookie(&mobile_login, true);
+    let mobile_cookie = auth_cookie(&mobile_login, true).to_owned();
+    assert_eq!(mobile_login.headers()["cache-control"], "no-store");
+    assert_eq!(
+        mobile_login.json::<Value>().await.unwrap()["easyTier"]["id"],
+        "test-credential"
+    );
+    let mobile_cookie = mobile_cookie.as_str();
     assert_eq!(
         post(&client, &mobile_origin, REDEEM, redeem).await.status(),
         StatusCode::UNAUTHORIZED

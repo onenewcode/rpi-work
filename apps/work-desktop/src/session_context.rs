@@ -14,27 +14,57 @@ use work_viewmodel::observability::metrics::{
 };
 
 use super::Shell;
-use crate::data::AbortRead;
+use crate::data::{AbortRead, CompactionDetails, SessionFrame, UsagePrefix};
 
 #[derive(Default)]
 pub(super) struct RunTiming {
     start: Option<Instant>,
     elapsed: Option<Duration>,
+    joined_in_progress: bool,
 }
 
 impl RunTiming {
-    pub(super) fn observe(&mut self, event: &str, now: Instant) {
-        match event {
-            "operation_accepted" => self.elapsed = None,
-            "agent_start" => {
-                self.start.get_or_insert(now);
+    /// Start on the first active observation, even when the snapshot contains no start event.
+    pub(super) fn observe(&mut self, frame: &SessionFrame) -> bool {
+        let now = frame.observed_at;
+        if frame.projection.connection == ConnectionState::Offline {
+            *self = Self::default();
+            return false;
+        }
+        if frame.projection.connection != ConnectionState::Online {
+            // Resync temporarily replaces the projection with an empty one.
+            return false;
+        }
+        match frame.projection.phase {
+            RunPhase::Ready | RunPhase::Settled(_) => {
+                if frame.event == "agent_settled" {
+                    self.elapsed = self
+                        .start
+                        .take()
+                        .filter(|_| !self.joined_in_progress)
+                        .map(|start| now.saturating_duration_since(start));
+                } else {
+                    self.start = None;
+                }
+                self.joined_in_progress = false;
+                false
+            }
+            RunPhase::Accepted
+            | RunPhase::Preparing
+            | RunPhase::Text
+            | RunPhase::Tool
+            | RunPhase::AwaitingInput
+            | RunPhase::AwaitingSettlement
+            | RunPhase::Cancelling => {
+                if self.start.is_some() {
+                    return false;
+                }
+                self.start = Some(now);
                 self.elapsed = None;
+                self.joined_in_progress =
+                    !matches!(frame.event.as_str(), "operation_accepted" | "agent_start");
+                true
             }
-            "agent_settled" => self.elapsed = self.start.take().map(|start| now - start),
-            "connection_reconnecting" | "resync_required" | "connection_online" => {
-                *self = Self::default();
-            }
-            _ => {}
         }
     }
 
@@ -54,9 +84,9 @@ impl RunTiming {
 pub(super) fn format_run_duration(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match seconds {
-        0 => format!("{} ms", duration.as_millis().max(1)),
+        0 => format!("{} ms", duration.as_millis()),
         1..60 => format!("{:.1} s", duration.as_secs_f64()),
-        _ => format!("{} 分 {:02} 秒", seconds / 60, seconds % 60),
+        _ => format!("{}:{:02}", seconds / 60, seconds % 60),
     }
 }
 
@@ -68,16 +98,17 @@ fn session_age(created_at: u64, now: u64) -> Option<Duration> {
 
 pub(super) struct Panel {
     pub(super) open: bool,
-    clock: Option<Task<()>>,
     close: FocusHandle,
     scroll: ScrollHandle,
     read: Option<(Task<()>, AbortRead)>,
     prefix_read: Option<(Task<()>, AbortRead)>,
-    prefix: Option<(String, Option<MessageUsage>)>,
+    prefix: Option<(String, UsagePrefix)>,
     window_read: Option<(Task<()>, AbortRead)>,
     model_window: Option<(String, String, Option<u64>)>,
     runtime: Option<RuntimeState>,
     compaction_active: Option<bool>,
+    compaction_details: Option<CompactionDetails>,
+    compaction_read: Option<(Task<()>, AbortRead)>,
 }
 
 pub(super) enum UsageSource {
@@ -90,7 +121,6 @@ impl Panel {
     pub(super) fn new(cx: &Context<Shell>) -> Self {
         Self {
             open: false,
-            clock: None,
             close: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             read: None,
@@ -100,12 +130,15 @@ impl Panel {
             model_window: None,
             runtime: None,
             compaction_active: None,
+            compaction_details: None,
+            compaction_read: None,
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.open = false;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.compaction_details = None;
         self.clear_observation();
     }
 
@@ -117,6 +150,7 @@ impl Panel {
         self.model_window = None;
         self.runtime = None;
         self.compaction_active = None;
+        self.compaction_read = None;
     }
 
     pub(super) fn observe_compaction(
@@ -133,22 +167,54 @@ impl Panel {
     }
 }
 
+fn usage_anchor(frame: &SessionFrame) -> Option<&str> {
+    if !frame.message_page.has_more || frame.message_page.first_id.is_none() {
+        return None;
+    }
+    // A new tail snapshot can move its page boundary while the live history
+    // retains older messages. Page from the first retained native entry.
+    frame.history.first().and_then(canonical_entry_id)
+}
+
 impl Shell {
-    pub(super) fn start_session_clock(&mut self, cx: &mut Context<Self>) {
-        self.session_context.clock = self.session.map(|_| {
-            let executor = cx.background_executor().clone();
-            cx.spawn(async move |shell, cx| {
-                loop {
-                    executor.timer(Duration::from_secs(30)).await;
-                    if shell.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            })
-        });
+    pub(super) fn turn_duration_metric(&self) -> Option<(String, &'static str)> {
+        if let Some(running) = self.run_timing.running_duration() {
+            return Some((
+                format_run_duration(running),
+                if self.run_timing.joined_in_progress {
+                    self.tr(
+                        "本轮耗时（从桌面看到任务运行起）",
+                        "Current turn duration (since first seen running)",
+                    )
+                } else {
+                    self.tr(
+                        "本轮耗时（桌面观测）",
+                        "Current turn duration (observed by desktop)",
+                    )
+                },
+            ));
+        }
+        if let Some(recorded) = self.latest_recorded_turn_duration() {
+            return Some((
+                format_run_duration(recorded),
+                self.tr(
+                    "最近一轮耗时（节点记录）",
+                    "Latest turn duration (recorded by node)",
+                ),
+            ));
+        }
+        self.run_timing.elapsed().map(|elapsed| {
+            (
+                elapsed,
+                self.tr(
+                    "最近一轮耗时（桌面观测）",
+                    "Latest turn duration (observed by desktop)",
+                ),
+            )
+        })
     }
 
-    pub(super) fn session_total_time(&self) -> Option<String> {
+    fn session_total_time(&self) -> Option<String> {
         let created_at = self.snapshot.sessions.get(self.session?)?.created_at;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -217,6 +283,47 @@ impl Shell {
             })
     }
 
+    fn latest_compaction(&self) -> Option<CompactionDetails> {
+        self.session_context.compaction_details.clone().or_else(|| {
+            (self.session == self.transcript_session)
+                .then(|| CompactionDetails::latest(&self.transcript_history))
+                .flatten()
+        })
+    }
+
+    pub(super) fn has_compaction_details(&self) -> bool {
+        self.session_context.compaction_details.is_some()
+            || self.session_context.compaction_read.is_some()
+            || self.session == self.transcript_session
+                && CompactionDetails::latest_message(&self.transcript_history).is_some()
+            || self.frame.as_ref().is_some_and(|frame| {
+                frame.projection.phase == RunPhase::Settled(work_core::SettlementOutcome::Compacted)
+            })
+    }
+
+    pub(super) fn refresh_compaction_details(&mut self, cx: &mut Context<Self>) {
+        let Some((node, frame)) = self.node.as_ref().zip(self.frame.as_ref()) else {
+            return;
+        };
+        if frame.projection.connection != ConnectionState::Online {
+            return;
+        }
+        let previous = self.latest_compaction();
+        let read = node.read_latest_compaction(frame.session_id.clone(), previous);
+        let abort = AbortRead(read.abort_handle());
+        let task = cx.spawn(async move |this, cx| {
+            let result = read.await.ok().flatten();
+            let _ = this.update(cx, |shell, cx| {
+                shell.session_context.compaction_read = None;
+                if let Some(details) = result {
+                    shell.session_context.compaction_details = Some(details);
+                }
+                cx.notify();
+            });
+        });
+        self.session_context.compaction_read = Some((task, abort));
+    }
+
     pub(super) fn composer_usage(&self) -> (Usage, Metrics, UsageSource) {
         if self.node.is_none() && self.session.is_some() && self.session == self.transcript_session
         {
@@ -239,30 +346,34 @@ impl Shell {
         }
         let reported = Metrics::session(runtime.and_then(|state| state.stats.as_ref()));
         if let Some(frame) = self.frame.as_ref() {
+            let earlier_loaded = self
+                .transcript_history
+                .len()
+                .saturating_sub(frame.history.len());
             let prefix = self
                 .session_context
                 .prefix
                 .as_ref()
-                .filter(|(before, _)| {
-                    frame.message_page.has_more
-                        && frame.history.first().and_then(canonical_entry_id)
-                            == Some(before.as_str())
-                })
-                .and_then(|(_, usage)| usage.as_ref());
-            let mut messages = prefix.cloned().unwrap_or_default();
-            let source = if prefix.is_some() {
+                .filter(|(before, prefix)| {
+                    usage_anchor(frame) == Some(before.as_str())
+                        && (prefix.complete || prefix.entries > earlier_loaded)
+                });
+            let mut messages = MessageUsage::default();
+            let mut complete = !self.earlier_history.has_more(frame);
+            if let Some((_, prefix)) = prefix.filter(|_| !complete) {
+                messages = prefix.usage.clone();
                 messages.extend(&frame.history);
-                UsageSource::SessionMessages
+                complete = prefix.complete;
             } else {
                 messages.extend(&self.transcript_history);
-                if self.earlier_history.has_more(frame) {
-                    UsageSource::LoadedMessages
-                } else {
-                    UsageSource::SessionMessages
-                }
-            };
+            }
             let messages = messages.into_metrics();
-            if reported.undercounts(&messages) {
+            if (complete && messages.has_token_usage()) || reported.undercounts(&messages) {
+                let source = if complete {
+                    UsageSource::SessionMessages
+                } else {
+                    UsageSource::LoadedMessages
+                };
                 return (context, messages, source);
             }
         }
@@ -273,9 +384,7 @@ impl Shell {
         let Some((node, frame)) = self.node.as_ref().zip(self.frame.as_ref()) else {
             return;
         };
-        let Some(before) = frame.message_page.first_id.as_ref().filter(|before| {
-            frame.history.first().and_then(canonical_entry_id) == Some(before.as_str())
-        }) else {
+        let Some(before) = usage_anchor(frame) else {
             return;
         };
         if frame.projection.connection != ConnectionState::Online
@@ -288,29 +397,43 @@ impl Shell {
                 .session_context
                 .prefix
                 .as_ref()
-                .is_some_and(|(key, _)| key == before)
+                .is_some_and(|(key, prefix)| {
+                    key == before && (prefix.complete || self.session_context.prefix_read.is_some())
+                })
         {
             return;
         }
-        let reported = Metrics::session(
-            self.latest_runtime_state()
-                .and_then(|state| state.stats.as_ref()),
-        );
-        let mut loaded = MessageUsage::default();
-        loaded.extend(&self.transcript_history);
-        if reported.has_token_usage() && !reported.undercounts(&loaded.into_metrics()) {
-            return;
+        let before = before.to_owned();
+        let (mut progress, abort) =
+            node.read_usage_prefix(frame.session_id.clone(), before.clone());
+        if self
+            .session_context
+            .prefix
+            .as_ref()
+            .is_none_or(|(key, _)| key != &before)
+        {
+            self.session_context.prefix = Some((before.clone(), UsagePrefix::default()));
         }
-        let before = before.clone();
-        let read = node.read_usage_prefix(frame.session_id.clone(), before.clone());
-        let abort = AbortRead(read.abort_handle());
-        self.session_context.prefix = Some((before.clone(), None));
         let display = cx.spawn(async move |this, cx| {
-            let usage = read.await.ok().and_then(Result::ok);
-            let _ = this.update(cx, |shell, cx| {
+            while progress.changed().await.is_ok() {
+                let update = progress.borrow_and_update().clone();
+                if this
+                    .update(cx, |shell, cx| {
+                        if let Some((key, prefix)) = shell.session_context.prefix.as_mut()
+                            && key == &before
+                            && (update.complete || update.entries > prefix.entries)
+                        {
+                            *prefix = update;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |shell, _| {
                 shell.session_context.prefix_read = None;
-                shell.session_context.prefix = usage.map(|usage| (before, usage));
-                cx.notify();
             });
         });
         self.session_context.prefix_read = Some((display, abort));
@@ -368,15 +491,13 @@ impl Shell {
         if frame.projection.connection != ConnectionState::Online {
             return;
         }
-        if !frame
+        let read = frame
             .access
             .as_ref()
-            .is_some_and(|access| access.supports_command("get_state"))
-        {
-            self.refresh_usage_history(cx);
-            return;
-        }
-        let read = node.read_runtime_state(frame.session_id.clone());
+            .filter(|access| access.supports_command("get_state"))
+            .map(|_| node.read_runtime_state(frame.session_id.clone()));
+        self.refresh_usage_history(cx);
+        let Some(read) = read else { return };
         let abort = AbortRead(read.abort_handle());
         let display = cx.spawn(async move |this, cx| {
             let runtime = read.await.ok().and_then(Result::ok);
@@ -498,6 +619,7 @@ impl Shell {
                     )
                 })
         });
+        let compaction = self.compaction_section();
         let counters = [
             ("输入（含缓存）", metrics.input),
             ("输出", metrics.output),
@@ -507,7 +629,7 @@ impl Shell {
         ];
         let token_usage =
             counters.iter().any(|(_, value)| value.is_some()) || metrics.cache_percent.is_some();
-        let timing = self.run_timing.elapsed();
+        let timing = self.turn_duration_metric();
         let session_total = self.session_total_time();
         let fields = [
             (
@@ -628,6 +750,7 @@ impl Shell {
                             .overflow_y_scroll()
                             .track_scroll(&self.session_context.scroll)
                             .children(context)
+                            .children(compaction)
                             .when(token_usage, |body| {
                                 body.child(
                                     div()
@@ -690,8 +813,8 @@ impl Shell {
                                 ),
                                 session_total.unwrap_or_else(|| missing.into()),
                             ))
-                            .when_some(timing, |body, elapsed| {
-                                body.child(self.context_fact("最近一轮耗时（桌面观测）", elapsed))
+                            .when_some(timing, |body, (elapsed, label)| {
+                                body.child(self.context_fact(label, elapsed))
                             })
                             .child(
                                 self.text("会话信息", 12.0, palette.text)
@@ -706,6 +829,95 @@ impl Shell {
                             ),
                     ),
             )
+    }
+
+    fn compaction_section(&self) -> Option<gpui::Div> {
+        let active = self.session_is_compacting();
+        let loading = self.session_context.compaction_read.is_some();
+        if !active && !loading && !self.has_compaction_details() {
+            return None;
+        }
+        let palette = self.palette;
+        let details = self
+            .latest_compaction()
+            .filter(CompactionDetails::has_details);
+        let missing = details.is_none();
+        let status = if active {
+            self.tr("正在压缩消息…", "Compacting messages…")
+        } else if loading {
+            self.tr("正在读取压缩详情…", "Loading compaction details…")
+        } else {
+            self.tr("消息已压缩", "Messages compacted")
+        };
+        Some(
+            div()
+                .mt_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    self.text(
+                        self.tr("消息压缩", "Message Compaction"),
+                        12.0,
+                        palette.text,
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(self.text(status, 12.0, palette.muted))
+                .when_some(details, |section, details| {
+                    section
+                        .when(active || loading, |section| {
+                            section.child(self.text(
+                                self.tr("上一次压缩", "Previous compaction"),
+                                12.0,
+                                palette.text,
+                            ))
+                        })
+                        .children(
+                            [
+                                (
+                                    self.tr("压缩前 Token", "Tokens before compaction"),
+                                    details.tokens_before,
+                                ),
+                                (
+                                    self.tr("压缩后 Token", "Tokens after compaction"),
+                                    details.tokens_after,
+                                ),
+                                (
+                                    self.tr("保留消息", "Messages retained"),
+                                    details.retained_messages,
+                                ),
+                            ]
+                            .into_iter()
+                            .filter_map(|(label, count)| {
+                                Some(self.context_fact(label, grouped(Some(count? as f64))))
+                            }),
+                        )
+                        .when_some(details.summary, |section, summary| {
+                            section
+                                .child(self.text(
+                                    self.tr("压缩摘要", "Compaction summary"),
+                                    12.0,
+                                    palette.text,
+                                ))
+                                .child(
+                                    div().text_size(px(12.0)).line_height(px(20.0)).child(
+                                        super::rich_text::selectable_plain(&summary, palette),
+                                    ),
+                                )
+                        })
+                })
+                .when(!active && !loading && missing, |section| {
+                    section.child(self.text(
+                        self.tr(
+                            "节点未提供本次压缩的详细记录。",
+                            "The node did not report details for this compaction.",
+                        ),
+                        12.0,
+                        palette.muted,
+                    ))
+                }),
+        )
     }
 
     fn context_fact(&self, label: &str, value: String) -> impl IntoElement {
@@ -732,6 +944,33 @@ mod tests {
         assert_eq!(session_age(5_000, 5_000), Some(Duration::ZERO));
         assert_eq!(session_age(0, 65_000), None);
         assert_eq!(session_age(65_000, 5_000), None);
+    }
+
+    #[test]
+    fn usage_anchor_stays_on_the_retained_history_when_the_tail_page_advances() {
+        let mut frame = SessionFrame {
+            session_id: "test".into(),
+            history: std::sync::Arc::new(vec![
+                serde_json::json!({"role":"user", "entryId":"oldest-loaded"}),
+                serde_json::json!({"role":"assistant", "entryId":"new-page-start"}),
+            ]),
+            message_page: work_client::MessagePageInfo {
+                first_id: Some("new-page-start".into()),
+                has_more: true,
+                ..Default::default()
+            },
+            projection: work_core::RunProjection::new("test"),
+            access: None,
+            dialogs: vec![],
+            pending_resume: false,
+            event: "agent_settled".into(),
+            tool_call_id: None,
+            compaction_active: None,
+            observed_at: Instant::now(),
+        };
+        assert_eq!(usage_anchor(&frame), Some("oldest-loaded"));
+        frame.message_page.has_more = false;
+        assert_eq!(usage_anchor(&frame), None);
     }
 
     #[test]
@@ -766,27 +1005,75 @@ mod tests {
         assert_eq!(metrics.cache_percent, Some(75.0));
     }
 
+    fn timing_frame(event: &str, phase: RunPhase, observed_at: Instant) -> SessionFrame {
+        let mut projection = work_core::RunProjection::new("session");
+        projection.phase = phase;
+        SessionFrame {
+            session_id: "session".into(),
+            history: Default::default(),
+            message_page: Default::default(),
+            projection,
+            access: None,
+            dialogs: vec![],
+            pending_resume: false,
+            event: event.into(),
+            tool_call_id: None,
+            compaction_active: None,
+            observed_at,
+        }
+    }
+
     #[test]
-    fn elapsed_requires_start_and_settlement_on_the_same_connection() {
+    fn running_snapshot_starts_the_display_without_inventing_a_completed_duration() {
         let start = Instant::now();
-        let end = start + Duration::from_millis(2400);
         let mut timing = RunTiming::default();
-        timing.observe("agent_settled", end);
+        assert!(timing.observe(&timing_frame("", RunPhase::Tool, start)));
+        assert_eq!(timing.start, Some(start));
+        assert!(timing.running_duration().is_some());
+        let end = start + Duration::from_secs(23);
+        assert!(!timing.observe(&timing_frame(
+            "agent_settled",
+            RunPhase::Settled(work_core::SettlementOutcome::Completed),
+            end,
+        )));
+        assert!(timing.running_duration().is_none());
         assert_eq!(timing.elapsed(), None);
+    }
 
-        timing.observe("agent_start", start);
-        timing.observe("agent_start", start + Duration::from_secs(1));
-        timing.observe("agent_end", end);
-        assert_eq!(timing.elapsed(), None);
-        timing.observe("agent_settled", end);
+    #[test]
+    fn ongoing_run_keeps_its_start_across_resync_and_tool_updates() {
+        let start = Instant::now();
+        let mut timing = RunTiming::default();
+        assert!(timing.observe(&timing_frame("agent_start", RunPhase::Accepted, start)));
+        let mut resync = timing_frame(
+            "resync_required",
+            RunPhase::Ready,
+            start + Duration::from_secs(1),
+        );
+        resync.projection.connection = ConnectionState::Resyncing;
+        assert!(!timing.observe(&resync));
+        for (event, phase) in [
+            ("connection_online", RunPhase::Tool),
+            ("tool_execution_start", RunPhase::Tool),
+            ("agent_end", RunPhase::AwaitingSettlement),
+        ] {
+            assert!(!timing.observe(&timing_frame(event, phase, start + Duration::from_secs(2))));
+            assert_eq!(timing.start, Some(start));
+        }
+        let end = start + Duration::from_millis(2400);
+        assert!(!timing.observe(&timing_frame(
+            "agent_settled",
+            RunPhase::Settled(work_core::SettlementOutcome::Completed),
+            end,
+        )));
+        assert!(timing.running_duration().is_none());
         assert_eq!(timing.elapsed().as_deref(), Some("2.4 s"));
-        timing.observe("operation_accepted", end);
+        assert!(timing.observe(&timing_frame("operation_accepted", RunPhase::Accepted, end)));
+        assert_eq!(timing.start, Some(end));
         assert_eq!(timing.elapsed(), None);
-
-        timing.observe("agent_start", start);
-        timing.observe("connection_reconnecting", end);
-        timing.observe("connection_online", end);
-        timing.observe("agent_settled", end);
-        assert_eq!(timing.elapsed(), None);
+        let mut closed = timing_frame("connection_offline", RunPhase::Tool, end);
+        closed.projection.connection = ConnectionState::Offline;
+        assert!(!timing.observe(&closed));
+        assert!(timing.running_duration().is_none());
     }
 }

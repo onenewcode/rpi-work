@@ -1,6 +1,8 @@
 //! Client-side LAN probe; node policy and lifecycle live in the extension host.
-pub use work_http_runtime::public_address;
-pub use work_node_host::http::{MobileAuthorization, Sharing, issue_mobile_authorization};
+pub use work_http_runtime::{public_address, random_secret};
+pub use work_node_host::http::{
+    MobileAuthorization, Sharing, issue_mobile_authorization, issue_mobile_authorization_with_relay,
+};
 // Read only the compatibility view needed by pairing. Extra fields supplied by
 // a newer component (including custom settings) must not break composition.
 #[derive(serde::Deserialize)]
@@ -31,6 +33,8 @@ struct SharingView {
     device_name: Option<String>,
     #[serde(default)]
     login_code_required: Option<bool>,
+    #[serde(default)]
+    relay_available: bool,
     #[serde(default)]
     web_port: Option<work_node_host::http::WebPort>,
     #[serde(default)]
@@ -74,6 +78,7 @@ pub async fn sharing() -> Sharing {
         discovery_enabled: snapshot.discovery_enabled,
         device_name: snapshot.device_name,
         login_code_required: snapshot.login_code_required,
+        relay_available: snapshot.relay_available,
         web_port: snapshot.web_port,
         web_public_url: snapshot.web_public_url,
         ..Sharing::default()

@@ -54,7 +54,9 @@ pub(super) struct Panel {
     more_actions: bool,
     installed_page: (String, usize),
     install_form: Option<install::Form>,
+    uninstall_return: Option<install::Form>,
     destination: Option<destination::Destination>,
+    destination_catalogs: HashMap<destination::CatalogTarget, NativeCatalog>,
     install: install::Activity,
     configuration: configuration::Activity,
     expanded_configuration_projects: HashSet<ProjectTarget>,
@@ -235,6 +237,7 @@ impl Shell {
         self.resource_settings = Panel {
             install: std::mem::take(&mut self.resource_settings.install),
             portal_install: std::mem::take(&mut self.resource_settings.portal_install),
+            destination_catalogs: std::mem::take(&mut self.resource_settings.destination_catalogs),
             plugins: std::mem::take(&mut self.resource_settings.plugins),
             configuration: std::mem::take(&mut self.resource_settings.configuration),
             expanded_configuration_projects: std::mem::take(
@@ -309,8 +312,10 @@ impl Shell {
 
     pub(super) fn resource_catalog_form_open(&self) -> bool {
         self.resource_settings.install_form.is_some()
+            || self.resource_settings.uninstall_return.is_some()
             || self.resource_settings.configuration_form.is_some()
             || self.resource_settings.portal.form.is_some()
+            || self.plugin_review_open()
     }
 
     pub(super) fn project_resources_settings(
@@ -341,6 +346,11 @@ impl Shell {
         }
         if let Some(form) = &self.resource_settings.configuration_form {
             return (self.resource_configuration_form(form, cx), None);
+        }
+        if self.resource_settings.uninstall_return.is_some()
+            && let Some(form) = &self.resource_settings.project_defaults
+        {
+            return (self.project_resource_form(form, cx), None);
         }
         if self.resource_settings.portal.form.is_some() {
             let (body, actions) = self.portal_install_form(cx);
@@ -645,7 +655,7 @@ impl Shell {
             return body.child(self.plugin_page(cx));
         };
         body.children(self.resource_install_notice(Some(kind)))
-            .children(self.portal_install_notice())
+            .children(self.portal_install_notice(cx))
             .child(if self.portal_open() {
                 self.portal_catalog(width, cx)
             } else {
@@ -1000,7 +1010,7 @@ impl Shell {
                                     )),
                             ),
                     )
-                    .child(self.resource_detail(selected, inspection, cx)),
+                    .child(self.resource_detail(selected, inspection, false, cx)),
             );
         let pager = div()
             .flex()
@@ -1059,7 +1069,9 @@ impl Shell {
     ) -> gpui::Stateful<Div> {
         let palette = self.palette;
         let reference = resource.reference.clone();
-        self.button(gpui::SharedString::from(reference.clone()), "")
+        let remove = self.resource_remove_button(resource, cx);
+        let select = self
+            .button("select-installed-resource", "")
             .h_auto()
             .w_full()
             .min_h(px(42.0))
@@ -1114,10 +1126,21 @@ impl Shell {
                         )
                     }),
             )
-            .on_click(cx.listener(move |shell, _, _, cx| {
-                shell.select_resource(reference.clone());
-                cx.notify();
-            }))
+            .on_click(cx.listener({
+                let reference = reference.clone();
+                move |shell, _, _, cx| {
+                    shell.select_resource(reference.clone());
+                    cx.notify();
+                }
+            }));
+        div()
+            .id(gpui::SharedString::from(reference))
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(select.flex_1().min_w_0())
+            .children(remove)
     }
 
     fn resource_mark(&self, size: f32) -> Div {
@@ -1276,7 +1299,7 @@ impl Shell {
                     })),
             )
             .when_some(expanded, |row, detail| {
-                row.child(self.resource_detail(resource, &detail.inspection, cx))
+                row.child(self.resource_detail(resource, &detail.inspection, true, cx))
             })
     }
 
@@ -1284,6 +1307,7 @@ impl Shell {
         &self,
         resource: &NativeResource,
         inspection: &Inspection,
+        show_remove: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.palette;
@@ -1326,7 +1350,7 @@ impl Shell {
                     })),
             )
             .children(self.resource_update_button(resource, cx))
-            .children(self.resource_change_buttons(resource, cx))
+            .children(self.resource_change_buttons(resource, show_remove, cx))
             .children(match inspection {
                 Inspection::Ready => None,
                 Inspection::Pending { .. } => {

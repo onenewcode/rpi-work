@@ -10,12 +10,14 @@ use gpui::{
 };
 use work_viewmodel::conversation::{
     code_tokens,
-    markdown::{CodeToken, Element as Tag, MarkdownView, Node},
+    markdown::{CodeToken, Element as Tag, MarkdownView, Node, safe_href},
 };
 
 use super::{
     Shell,
-    text_selection::{SelectableRegion, SelectionFragments, TextBlock, highlight_selection},
+    text_selection::{
+        LinkTarget, SelectableRegion, SelectionFragments, TextBlock, highlight_selection,
+    },
 };
 use crate::{icons::icon, theme::Palette};
 
@@ -71,6 +73,7 @@ impl Shell {
             view,
             MarkdownStyle::reply(progress),
             self.navigation_keyboard_enabled() && self.overlay.is_none(),
+            LinkTarget::Inspector,
             Some(&code_outlet),
         )
     }
@@ -82,7 +85,14 @@ impl Shell {
         progress: bool,
         keyboard: bool,
     ) -> impl IntoElement {
-        self.render_markdown_with_code(key, view, MarkdownStyle::reply(progress), keyboard, None)
+        self.render_markdown_with_code(
+            key,
+            view,
+            MarkdownStyle::reply(progress),
+            keyboard,
+            LinkTarget::External,
+            None,
+        )
     }
 
     pub(super) fn render_reasoning(&self, key: &str, source: &str) -> impl IntoElement {
@@ -92,6 +102,7 @@ impl Shell {
             &view,
             MarkdownStyle::Reasoning,
             self.navigation_keyboard_enabled() && self.overlay.is_none(),
+            LinkTarget::Inspector,
             None,
         )
     }
@@ -102,6 +113,7 @@ impl Shell {
         view: &MarkdownView,
         style: MarkdownStyle,
         keyboard: bool,
+        link_target: LinkTarget,
         code_outlet: Option<&CodeOutlet<'_>>,
     ) -> gpui::Stateful<Div> {
         let index = std::cell::Cell::new(0);
@@ -127,7 +139,7 @@ impl Shell {
                 keyboard,
                 keyboard_focus: self.reading_keyboard_focus,
                 spacing,
-                fragments,
+                fragments: fragments.with_link_target(link_target),
                 code_outlet,
                 code_index: &index,
             };
@@ -154,16 +166,20 @@ impl Shell {
         selectable_plain(text, self.palette)
     }
 
-    pub(super) fn user_message_text(&self, key: &str, text: &str, keyboard: bool) -> AnyElement {
-        if text.contains("```") || text.contains("~~~") {
-            let view = work_viewmodel::conversation::markdown::present(text);
-            if contains_code_block(&view.nodes) {
-                return self
-                    .render_markdown(key, &view, false, keyboard)
-                    .into_any_element();
-            }
-        }
-        self.selectable_message(text).into_any_element()
+    pub(super) fn user_message_text(
+        &self,
+        key: &str,
+        view: &MarkdownView,
+        keyboard: bool,
+    ) -> impl IntoElement {
+        self.render_markdown_with_code(
+            key,
+            view,
+            MarkdownStyle::Body,
+            keyboard,
+            LinkTarget::Inspector,
+            None,
+        )
     }
 
     pub(super) fn tool_output(
@@ -237,14 +253,6 @@ pub(super) fn selectable_plain(text: &str, palette: Palette) -> impl IntoElement
             fragments,
         }
         .into_any_element()
-    })
-}
-
-fn contains_code_block(nodes: &[Node]) -> bool {
-    nodes.iter().any(|node| match node {
-        Node::CodeBlock { .. } => true,
-        Node::Element { children, .. } => contains_code_block(children),
-        _ => false,
     })
 }
 
@@ -690,7 +698,12 @@ impl Markdown<'_> {
     fn inline(&self, nodes: &[Node]) -> impl IntoElement {
         let mut inline = Inline::default();
         for node in nodes {
-            inline.push(node, InlineStyle::default(), self.palette);
+            inline.push(
+                node,
+                InlineStyle::default(),
+                self.palette,
+                self.fragments.opens_links_in_inspector(),
+            );
         }
         SelectableInline {
             inline,
@@ -922,8 +935,11 @@ struct Inline {
 }
 
 impl Inline {
-    fn push(&mut self, node: &Node, mut style: InlineStyle, palette: Palette) {
+    fn push(&mut self, node: &Node, mut style: InlineStyle, palette: Palette, bare_links: bool) {
         match node {
+            Node::Text { text } if bare_links && !style.code => {
+                self.write_links(text, style, palette)
+            }
             Node::Text { text } => self.write(text, style),
             Node::Task { checked } => self.write(if *checked { "☑ " } else { "☐ " }, style),
             Node::Image { alt, href } => {
@@ -954,7 +970,7 @@ impl Inline {
                 let start = self.text.len();
                 let links = self.links.len();
                 for child in children {
-                    self.push(child, style, palette);
+                    self.push(child, style, palette, false);
                 }
                 if let Some(url) = href
                     && self.text.len() > start
@@ -982,11 +998,58 @@ impl Inline {
                     _ => {}
                 }
                 for child in children {
-                    self.push(child, style, palette);
+                    self.push(child, style, palette, bare_links);
                 }
             }
             Node::CodeBlock { code, .. } => self.write(code, style),
         }
+    }
+
+    fn write_links(&mut self, text: &str, style: InlineStyle, palette: Palette) {
+        let mut end = 0;
+        let mut offset = 0;
+        for word in text.split_inclusive(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '。' | '，' | '！' | '？' | '；' | '）' | '】' | '」' | '”'
+                )
+        }) {
+            let trimmed =
+                word.trim_start_matches(['(', '[', '<', '（', '【', '「', '“', '"', '\'']);
+            let start = offset + word.len() - trimmed.len();
+            offset += word.len();
+            if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+                continue;
+            }
+            let address = trimmed.trim_end().trim_end_matches([
+                '.', ',', ';', '!', '?', ']', '>', '。', '，', '！', '？', '；', '）', '】', '」',
+                '”', '"', '\'',
+            ]);
+            let address = if address.ends_with(')')
+                && address.matches(')').count() > address.matches('(').count()
+            {
+                address.trim_end_matches(')')
+            } else {
+                address
+            };
+            let Some(url) = safe_href(address) else {
+                continue;
+            };
+            self.write(&text[end..start], style);
+            let start_of_link = self.text.len();
+            let mut link_style = style;
+            link_style.highlight.color = Some(palette.info);
+            link_style.highlight.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(palette.info.opacity(0.65)),
+                ..Default::default()
+            });
+            self.write(address, link_style);
+            self.links.push((start_of_link..self.text.len(), url));
+            end = start + address.len();
+        }
+        self.write(&text[end..], style);
     }
 
     fn write(&mut self, value: &str, style: InlineStyle) {
@@ -1085,6 +1148,23 @@ mod tests {
     }
 
     #[test]
+    fn bare_web_addresses_keep_original_text_and_exclude_surrounding_punctuation() {
+        let text = "见 (https://example.org/a?q=1)，以及 http://example.net/. file:///path";
+        let palette = Palette::from_theme(crate::theme::preset("codex").unwrap(), false, false);
+        let mut inline = Inline::default();
+        inline.write_links(text, InlineStyle::default(), palette);
+        assert_eq!(inline.text, text);
+        assert_eq!(
+            inline
+                .links
+                .iter()
+                .map(|(range, _)| &text[range.clone()])
+                .collect::<Vec<_>>(),
+            ["https://example.org/a?q=1", "http://example.net/"]
+        );
+    }
+
+    #[test]
     fn inline_ranges_follow_utf8_and_only_validated_links_are_clickable() {
         let view = markdown::present(
             "中文 **加粗** [安全 `路径` ](https://example.com/) [原文](file:///tmp/x) ![示例](https://example.com/image.png)",
@@ -1095,7 +1175,7 @@ mod tests {
         let palette = Palette::from_theme(crate::theme::preset("codex").unwrap(), false, false);
         let mut inline = Inline::default();
         for node in children {
-            inline.push(node, InlineStyle::default(), palette);
+            inline.push(node, InlineStyle::default(), palette, true);
         }
         assert_eq!(inline.links.len(), 2);
         assert_eq!(&inline.text[inline.links[0].0.clone()], "安全 路径 ");

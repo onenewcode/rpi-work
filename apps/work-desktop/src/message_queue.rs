@@ -41,11 +41,15 @@ enum RowAction {
 }
 
 impl RowAction {
-    fn appearance(self) -> (&'static str, &'static str) {
+    fn appearance(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Send => ("play", "立即发送 · 下一轮"),
-            Self::Edit => ("pencil", "撤回编辑"),
-            Self::Remove => ("x", "移除排队消息"),
+            Self::Send => (
+                "play",
+                "立即发送\n当前轮结束后优先发送",
+                "Send now\nSend first when the current turn ends",
+            ),
+            Self::Edit => ("pencil", "撤回编辑", "Withdraw and edit"),
+            Self::Remove => ("x", "移除排队消息", "Remove queued message"),
         }
     }
 }
@@ -627,6 +631,7 @@ impl Shell {
 
     pub(super) fn can_enqueue(&self, controls: &SessionControls) -> bool {
         self.queue_available(controls)
+            && self.pending_text_question().is_none()
             && self.queue_active()
             && !self.selecting_attachments.contains(&self.draft_key())
             && self.drafts.get(&self.draft_key()).is_some_and(|draft| {
@@ -1057,13 +1062,13 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette;
-        let (shape, label) = action.appearance();
+        let (shape, chinese, english) = action.appearance();
         let label = match feedback {
             Some(SendFeedback::WaitingForTurn) => {
                 self.tr("等待下一轮发送", "Sending on the next turn")
             }
             Some(SendFeedback::Sending) => self.tr("正在发送", "Sending"),
-            None => label,
+            None => self.tr(chinese, english),
         };
         let button = div()
             .id(shape)

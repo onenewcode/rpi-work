@@ -16,6 +16,7 @@ fn request() -> PortalInstall {
         kind: None,
         trusted: false,
         update: None,
+        copy: None,
     }
 }
 async fn check_port(port: &dyn NodeApi, project: &str) {

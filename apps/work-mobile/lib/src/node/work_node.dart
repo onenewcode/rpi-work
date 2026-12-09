@@ -181,7 +181,6 @@ class WorkNode {
       code.origin,
       code.nodeId,
       certificatePin: code._certSha256,
-      easyTier: code._easyTier,
     );
     try {
       void checkCode() {
@@ -208,7 +207,16 @@ class WorkNode {
         );
       }
       checkCode();
-      await node._authorize(['auth', 'qr', 'redeem'], {'ticket': code._ticket});
+      final relay = await node._authorize(
+        ['auth', 'qr', 'redeem'],
+        {
+          'ticket': code._ticket,
+          if (code._allowRelay && Platform.isAndroid) 'easyTier': true,
+        },
+      );
+      if (code._allowRelay && Platform.isAndroid && relay != null) {
+        node._setRelay(relay);
+      }
       return node;
     } finally {
       if (node._cookie == null || !node._confirmed) node.close();
@@ -270,8 +278,8 @@ class WorkNode {
     }
   }
 
-  Future<void> _authorize(List<String> path, Json body) async {
-    await _request(
+  Future<EasyTierProfile?> _authorize(List<String> path, Json body) async {
+    final relay = await _request(
       'POST',
       path,
       authenticated: false,
@@ -279,9 +287,11 @@ class WorkNode {
       body: body,
       captureCookie: true,
       decode: (value) {
-        if (_object(value)['authenticated'] != true) {
-          throw const FormatException();
-        }
+        final response = _object(value);
+        if (response['authenticated'] != true) throw const FormatException();
+        return body['easyTier'] == true && response['easyTier'] != null
+            ? EasyTierProfile.parse(response['easyTier'])
+            : null;
       },
     );
     await _request(
@@ -290,6 +300,7 @@ class WorkNode {
       verifyConnection: false,
       decode: _requireAuth,
     );
+    return relay;
   }
 
   static void _requireAuth(Object? value) {
@@ -817,7 +828,8 @@ String _nodeCookieName(String nodeId, {required bool paired}) {
 bool _sameRelay(EasyTierProfile? left, EasyTierProfile? right) =>
     left?.relay == right?.relay &&
     left?.network == right?.network &&
-    left?.secret == right?.secret &&
+    left?.id == right?.id &&
+    left?.credential == right?.credential &&
     left?.port == right?.port;
 
 HttpClient _nodeHttpClient(Uri origin, String? pin, EasyTierLink? relay) =>

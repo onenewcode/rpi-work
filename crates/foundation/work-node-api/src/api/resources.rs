@@ -51,6 +51,14 @@ pub const SKILL_IMPORT_MAX_FILES: usize = 128;
 pub const SKILL_ENTRY_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeCopySource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub reference: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 pub enum NativeManagement {
     /// Explicit desktop import of a project-scoped Skill snapshot.
@@ -66,6 +74,11 @@ pub enum NativeManagement {
         name: String,
         source: String,
         version: Option<String>,
+        trusted: bool,
+    },
+    Copy {
+        source: NativeCopySource,
+        scope: NativeScope,
         trusted: bool,
     },
     Update {
@@ -87,6 +100,33 @@ pub enum NativeManagement {
         scope: NativeScope,
     },
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeResourceReferences {
+    pub entries: Vec<NativeResourceUsage>,
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum NativeResourceUsage {
+    ProjectDefault {
+        project_id: String,
+    },
+    Session {
+        project_id: String,
+        session_id: String,
+        title: Option<String>,
+        archived: bool,
+        saved: bool,
+        pending: bool,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeResource {
@@ -96,6 +136,29 @@ pub struct NativeResource {
     pub name: String,
     pub facts: Value,
 }
+
+impl NativeResource {
+    /// Name to use when the node can copy the complete, observed installation.
+    #[must_use]
+    pub fn copy_name(&self) -> Option<&str> {
+        if self.facts["installed"] != true || self.facts["path"].as_str().is_none() {
+            return None;
+        }
+        let observed = self.facts["observed"]["sha256"].as_str()?;
+        if observed.len() != 64 || !observed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        match self.facts["ownership"].as_str()? {
+            "resource" if self.facts["recordedDigest"] == observed => Some(&self.name),
+            "legacy-native" if self.kind == NativeKind::Package => Some(&self.name),
+            "legacy-native" if self.kind == NativeKind::Extension => {
+                self.facts["copyPackage"].as_str()
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeCatalog {

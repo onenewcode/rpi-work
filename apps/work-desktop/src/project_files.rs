@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight,
-    HighlightStyle, IntoElement, Pixels, ScrollHandle, SharedString, StyledText, Task, div,
+    HighlightStyle, IntoElement, Pixels, ScrollHandle, SharedString, StyledText, Task, Window, div,
     prelude::*, px, relative,
 };
 use work_client::{ClientError, Diff, FileContent, FileListing, GitStatus, WorkspaceClient};
@@ -216,6 +216,7 @@ pub(super) struct Panel {
     preview: Option<file_preview::Preview>,
     open_error: Option<String>,
     sequence: u64,
+    pub(super) source_line: Option<u32>,
     pending: Option<Pending>,
     result: Option<Result<Contents, String>>,
     changes: Option<GitStatus>,
@@ -335,6 +336,32 @@ impl Shell {
             .child(self.text(format!("−{}", counts.removed), 11.0, self.palette.danger))
     }
 
+    pub(super) fn open_tool_source(
+        &mut self,
+        project: &str,
+        path: &str,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .project
+            .and_then(|index| self.snapshot.projects.get(index))
+            .is_some_and(|selected| !selected.removed && selected.id == project)
+        {
+            return;
+        }
+        self.reveal_inspector(window);
+        self.show_project_tab(Tab::Files, cx);
+        self.open_source(path, cx);
+        self.files.source_line = line;
+        if line.is_some()
+            && let Some(document) = self.active_document_id()
+        {
+            self.files.show_source.insert(document);
+        }
+    }
+
     fn open_source(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(project) = self
             .project
@@ -393,6 +420,7 @@ impl Shell {
         self.files.result = None;
         self.files.preview = None;
         self.files.open_error = None;
+        self.files.source_line = None;
         self.files.diff_scroll = ScrollHandle::new();
         self.files.route = route.clone();
         self.prune_source_documents();

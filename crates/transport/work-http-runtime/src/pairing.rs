@@ -1,9 +1,9 @@
 //! Short-lived explicit bearer delegations. Raw tickets are never retained.
-use crate::{sharing::Access, SharingControl};
+use crate::{SharingControl, sharing::Access};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -25,27 +25,45 @@ struct Record {
     digest: [u8; 32],
     until: Instant,
     generation: u64,
+    allow_relay: bool,
 }
 #[derive(Default)]
 struct Records {
     tickets: Vec<Record>,
     attempts: Vec<Instant>,
 }
+pub type RelayIssuer = Arc<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
+
 pub struct Pairing {
     node_id: String,
     records: Mutex<Records>,
+    relay_issuer: OnceLock<RelayIssuer>,
 }
 impl Pairing {
     pub fn new(node_id: String) -> Self {
         Self {
             node_id,
             records: Mutex::new(Records::default()),
+            relay_issuer: OnceLock::new(),
         }
     }
+    pub fn set_relay_issuer(&self, issuer: RelayIssuer) {
+        let _ = self.relay_issuer.set(issuer);
+    }
+
     pub fn issue(
         &self,
         sharing: &SharingControl,
         access: Access,
+    ) -> Result<QrAuthorization, String> {
+        self.issue_with_relay(sharing, access, false)
+    }
+
+    pub fn issue_with_relay(
+        &self,
+        sharing: &SharingControl,
+        access: Access,
+        allow_relay: bool,
     ) -> Result<QrAuthorization, String> {
         let ticket = crate::random_secret()?;
         let now = Instant::now();
@@ -67,6 +85,7 @@ impl Pairing {
                     digest: Sha256::digest(ticket.as_bytes()).into(),
                     until: now + TTL,
                     generation: access.generation,
+                    allow_relay,
                 });
                 Ok(QrAuthorization {
                     ticket,
@@ -85,6 +104,18 @@ impl Pairing {
         ticket: &str,
         commit: impl FnOnce() -> Result<T, axum::http::StatusCode>,
     ) -> Result<T, axum::http::StatusCode> {
+        self.redeem_with_relay(sharing, access, ticket, false, commit)
+            .map(|(result, _)| result)
+    }
+
+    pub fn redeem_with_relay<T>(
+        &self,
+        sharing: &SharingControl,
+        access: Access,
+        ticket: &str,
+        request_relay: bool,
+        commit: impl FnOnce() -> Result<T, axum::http::StatusCode>,
+    ) -> Result<(T, Option<serde_json::Value>), axum::http::StatusCode> {
         use axum::http::StatusCode;
         let mut records = self
             .records
@@ -121,8 +152,13 @@ impl Pairing {
                 let index = found.ok_or(StatusCode::UNAUTHORIZED)?;
                 // A failed session-capacity commit leaves the ticket usable.
                 let result = commit()?;
-                records.tickets.swap_remove(index);
-                Ok(result)
+                let record = records.tickets.swap_remove(index);
+                let relay = if request_relay && record.allow_relay {
+                    self.relay_issuer.get().and_then(|issue| issue())
+                } else {
+                    None
+                };
+                Ok((result, relay))
             })
             .unwrap_or(Err(StatusCode::FORBIDDEN))
     }
@@ -133,9 +169,44 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn only_a_successful_owner_relay_ticket_can_provision_a_credential() {
+        let pairing = Pairing::new("test-node".into());
+        let policy = SharingControl::new(true);
+        let access = policy.snapshot();
+        let issued = Arc::new(AtomicUsize::new(0));
+        let calls = issued.clone();
+        pairing.set_relay_issuer(Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(serde_json::json!({ "id": "test-credential" }))
+        }));
+        let normal = pairing.issue(&policy, access).unwrap();
+        let relay = pairing.issue_with_relay(&policy, access, true).unwrap();
+        assert_eq!(
+            pairing.redeem_with_relay(&policy, access, &normal.ticket, true, || Ok(())),
+            Ok(((), None))
+        );
+        assert_eq!(
+            pairing.redeem_with_relay(&policy, access, &relay.ticket, true, || Err::<(), _>(
+                StatusCode::CONFLICT
+            )),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(issued.load(Ordering::SeqCst), 0);
+        let (_, grant) = pairing
+            .redeem_with_relay(&policy, access, &relay.ticket, true, || Ok(()))
+            .unwrap();
+        assert_eq!(grant.unwrap()["id"], "test-credential");
+        assert_eq!(
+            pairing.redeem_with_relay(&policy, access, &relay.ticket, true, || Ok(())),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(issued.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn expiry_capacity_hash_storage_and_rate_window() {
