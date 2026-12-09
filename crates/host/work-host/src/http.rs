@@ -7,6 +7,10 @@ pub use work_node_host::http::{
 // a newer component (including custom settings) must not break composition.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The compatibility view mirrors independent serialized status flags"
+)]
 struct SharingView {
     listening: bool,
     enabled: bool,
